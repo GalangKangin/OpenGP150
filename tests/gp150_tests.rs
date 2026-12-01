@@ -1,0 +1,7814 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150 — Clean-room protocol, preset, IR, and firmware verification tests.
+
+use std::path::Path;
+
+use opengp150::firmware::{FirmwarePackage, FlashSafetyVerdict};
+use opengp150::link::{TargetLink, VirtualFirmware, stream_htfw_package};
+use opengp150::model::{
+    IMPORT_PAYLOAD_MAX, IMPORT_RECORD_LEN, PRESET_LEN, Preset, create_import_record, effects_db,
+    parse_slot_entries, prepare_ir_wav,
+};
+use opengp150::protocol::{
+    CMD_FX_PARAM, CMD_MODE2_FW_BLOCK, CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC, CMD_PRESET_READ,
+    CMD_PRESET_RENAME, CMD_SLOTS_CAB, FRAME_SIZE_DEFAULT, HTFW_NIBBLE_CHUNK, LibraryKind,
+    MODE2_FW_BLOCK_SIZE, Parser, RxEvent, ack_sysex, build_chain_order, build_fx_param,
+    build_fx_power, build_fx_select, build_mode2_fw_block, build_mode2_fw_head,
+    build_mode2_region_spec, build_preset_read, build_preset_rename, build_preset_save, crc8,
+    crc16_modbus, encode_ht_midi_frame, frames, from_sysex, lzo1x_compress, lzo1x_decompress,
+    to_sysex,
+};
+use opengp150_core::dataxfer::{ByteRing, RMT_DSP};
+use opengp150_core::dsp::DspEngine;
+use opengp150_core::{
+    CtrlAssign, DrumState, ExpAssign, GlobalSettings, PresetControlMap, TunerState, decode_cstr,
+    default_effect_id_for_category, effect_category_from_id,
+};
+
+fn build_synthetic_a2_lite_json_bytes() -> Vec<u8> {
+    use opengp150_core::nam::{
+        A2_LITE_CHANNELS, A2_LITE_DILATIONS, A2_LITE_KERNELS, A2_LITE_WEIGHT_COUNT,
+    };
+    let mut a2_weights = Vec::with_capacity(A2_LITE_WEIGHT_COUNT);
+    for i in 0..A2_LITE_WEIGHT_COUNT {
+        let s = (((i * 37 + 11) % 200) as f32 - 100.0) * 0.0025;
+        a2_weights.push(s);
+    }
+    let model = serde_json::json!({
+        "version": "0.6.0",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "metadata": {
+            "loudness": -18.0,
+            "input_level_dbu": 12.0,
+            "output_level_dbu": 0.0
+        },
+        "weights": a2_weights,
+        "config": {
+            "head_scale": 0.5,
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "channels": A2_LITE_CHANNELS,
+                "bottleneck": A2_LITE_CHANNELS,
+                "dilations": A2_LITE_DILATIONS,
+                "kernel_sizes": A2_LITE_KERNELS,
+                "activation": "LeakyReLU",
+                "gating_mode": "none",
+                "layer1x1": { "active": true, "groups": 1 },
+                "head1x1": { "active": false },
+                "head": { "out_channels": 1, "kernel_size": 16, "bias": true }
+            }]
+        }
+    });
+    serde_json::to_vec(&model).expect("serialize synthetic A2-Lite WaveNet JSON")
+}
+
+fn load_or_synth_a2lite_opnm() -> (Vec<u8>, opengp150::model::NamA2Summary) {
+    if let Some(dir) = std::env::var_os("OPENGP150_T3K_DIR") {
+        let path = Path::new(&dir).join("weights/a2lite.namb");
+        if path.exists() {
+            let bytes = std::fs::read(&path).expect("read OPENGP150_T3K_DIR weights/a2lite.namb");
+            return opengp150::model::prepare_nam_a2_lite(&bytes)
+                .expect("prepare A2-Lite .namb from OPENGP150_T3K_DIR");
+        }
+    }
+    let json = build_synthetic_a2_lite_json_bytes();
+    opengp150::model::prepare_nam_a2_lite(&json).expect("prepare synthetic A2-Lite WaveNet")
+}
+
+fn load_stock_or_synthetic_mode2_pkg() -> (Vec<u8>, FirmwarePackage) {
+    let stock_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../GP-150 Firmware V1.1.1/GP-150 Firmware V1.1.1.bin");
+    if stock_path.exists() {
+        let bin = std::fs::read(&stock_path).expect("read GP-150 Firmware V1.1.1.bin");
+        let pkg = FirmwarePackage::parse(&bin).expect("parse stock HTFW .bin");
+        return (bin, pkg);
+    }
+
+    // Clean-room synthetic 7-region HTFW package with 4x 4 KiB blocks in region 0x62 so Mode 2 tests run without proprietary binaries.
+    let mut r0 = vec![0xAAu8; 4 * MODE2_FW_BLOCK_SIZE];
+    r0[0..8].fill(0xFF);
+    r0[8..12].copy_from_slice(b"V111");
+    r0[0x10..0x14].copy_from_slice(&0x0003_8028u32.to_le_bytes());
+    r0[0x14..0x18].copy_from_slice(&0x300u32.to_le_bytes());
+    r0[0x18..0x1C].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    r0[0x1C..0x20].copy_from_slice(&0x0003_8328u32.to_le_bytes());
+    r0[0x20..0x24].copy_from_slice(&0x100u32.to_le_bytes());
+    r0[0x24..0x28].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    r0[0x28..0x2C].copy_from_slice(&0x2000_8000u32.to_le_bytes());
+    r0[0x2C..0x30].copy_from_slice(&0x0000_0481u32.to_le_bytes());
+    for slot in (0x30..0x200).step_by(4) {
+        r0[slot..slot + 4].copy_from_slice(&0x0000_0501u32.to_le_bytes());
+    }
+    let fill = vec![0x5Au8; 4096];
+    let regions = [
+        (0x62u8, 0x0003_8000u32, r0.as_slice()),
+        (0x63u8, 0x0074_0000u32, fill.as_slice()),
+        (0x64u8, 0x0080_0000u32, fill.as_slice()),
+        (0x65u8, 0x009C_0000u32, fill.as_slice()),
+        (0x66u8, 0x00A8_0000u32, fill.as_slice()),
+        (0x67u8, 0x0000_0000u32, fill.as_slice()),
+        (0x68u8, 0x0000_0000u32, fill.as_slice()),
+    ];
+    let bin = FirmwarePackage::pack_htfw("GP-150", [1, 1, 1], &regions).expect("pack synthetic HTFW");
+    let pkg = FirmwarePackage::parse(&bin).expect("parse synthetic HTFW");
+    (bin, pkg)
+}
+
+#[test]
+fn crc8_and_crc16_vectors() {
+    assert_eq!(crc8(b"123456789"), 0xa2);
+    assert_eq!(crc16_modbus(b"123456789"), 0x4b37);
+}
+
+#[test]
+fn sysex_roundtrip_and_corruption_rejection() {
+    let raw = [0x7F, 0x00, 0x10, 0x00, 0x00, 0x00, 0x03, 0x00, 0xAB, 0xCD, 0x01];
+    let mut syx = to_sysex(&raw).expect("encode sysex");
+    assert_eq!(syx[0], 0xF0);
+    assert_eq!(*syx.last().unwrap(), 0xF7);
+    assert_eq!(syx.len(), 10 + 3 * 2);
+
+    let decoded = from_sysex(&syx).expect("decode sysex");
+    assert_eq!(decoded[0], raw[0]);
+    assert_eq!(&decoded[2..8], &raw[2..8]);
+    assert_eq!(&decoded[8..], &raw[8..]);
+
+    // Flip a nibble payload byte and expect CRC error
+    syx[10] ^= 0x01;
+    assert!(from_sysex(&syx).is_err());
+
+    // Odd length rejection
+    syx.pop();
+    assert!(from_sysex(&syx).is_err());
+}
+
+#[test]
+fn multi_chunk_frame_assembly_and_ack() {
+    let payload: Vec<u8> = (0..320u16).map(|i| (i.wrapping_mul(7) & 0xFF) as u8).collect();
+    let chunks = frames(3, CMD_PRESET_READ, &payload, 9, 0x78).expect("chunk frames");
+    assert_eq!(chunks.len(), 3);
+
+    let mut parser = Parser::default();
+    let mut result = None;
+    // Deliver out of order (chunk 2, chunk 0, chunk 1)
+    for idx in [2usize, 0, 1] {
+        let syx = to_sysex(&chunks[idx]).unwrap();
+        if let Some(ev) = parser.receive(&syx).unwrap() {
+            result = Some(ev);
+        }
+    }
+
+    match result.expect("reassembled packet") {
+        RxEvent::Packet(pkt) => {
+            assert_eq!(pkt.sub, 3);
+            assert_eq!(pkt.cmd, CMD_PRESET_READ);
+            assert_eq!(pkt.body, payload);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let ack = ack_sysex(9);
+    match parser.receive(&ack).unwrap().unwrap() {
+        RxEvent::Ack { tag, ok } => {
+            assert_eq!(tag, 9);
+            assert!(ok);
+        }
+        other => panic!("expected ack, got {other:?}"),
+    }
+}
+
+#[test]
+fn command_builders_match_wire_layout() {
+    assert_eq!(
+        build_preset_read(None),
+        vec![0x11, 0x30, 0x02, 0x00, 0xFF, 0xFF, 0x01]
+    );
+    assert_eq!(
+        build_preset_read(Some(0x0102)),
+        vec![0x11, 0x30, 0x02, 0x00, 0x02, 0x01, 0x00]
+    );
+
+    let save = build_preset_save(7, "LeadTone").unwrap();
+    assert_eq!(save.len(), 24);
+    assert_eq!(&save[0..6], &[0x20, 0x10, 0x18, 0x00, 0x07, 0x00]);
+    assert_eq!(&save[8..16], b"LeadTone");
+
+    let ren = build_preset_rename(3, "Crunch").unwrap();
+    assert_eq!(ren.len(), 24);
+    assert_eq!(&ren[0..6], &[b'!', b'0', 0x18, 0x00, 0x03, 0x00]);
+    assert_eq!(&ren[6..12], b"Crunch");
+    assert!(build_preset_rename(0, "").is_err());
+    assert!(build_preset_rename(0, "Bad\nName").is_err());
+
+    assert_eq!(build_fx_power(2, true), vec![0x31, 0x30, 0x08, 0x00, 2, 1, 0, 0]);
+    assert_eq!(
+        build_fx_select(3, 0xe4030001),
+        vec![0x32, 0x30, 0x0c, 0x00, 0x01, 0x00, 0x03, 0xe4, 3, 0, 0, 0]
+    );
+
+    let p = build_fx_param(6, 0xe4060001, 7, 3.0);
+    assert_eq!(&p[0..4], &[0x33, 0x30, 0x10, 0x00]);
+    assert_eq!(&p[4..8], &0xe4060001u32.to_be_bytes());
+    assert_eq!(&p[8..12], &3.0f32.to_le_bytes());
+    assert_eq!(&p[12..16], &[6, 7, 0, 0]);
+
+    let order = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    assert_eq!(build_chain_order(&order).unwrap().len(), 16);
+    assert!(build_chain_order(&[0; 12]).is_err());
+
+    // Roundtrip FX_PARAM packet through parser
+    let f = frames(0, CMD_FX_PARAM, &p, 4, 0x78).unwrap();
+    let syx = to_sysex(&f[0]).unwrap();
+    let mut parser = Parser::default();
+    let RxEvent::Packet(pkt) = parser.receive(&syx).unwrap().unwrap() else {
+        panic!("expected packet");
+    };
+    assert_eq!(pkt.cmd, CMD_FX_PARAM);
+    assert_eq!(pkt.body, p);
+
+    let _ = CMD_PRESET_RENAME;
+}
+
+#[test]
+fn effects_db_and_preset_binary_roundtrip() {
+    let db = effects_db();
+    assert_eq!(db.groups.len(), 12);
+
+    let mut demo = Preset::demo_default(db);
+    demo.slot = 42;
+    demo.name = "LiveRock".to_string();
+    demo.order.swap(1, 2);
+    demo.modules[2].enabled = false;
+    demo.modules[2].params[0] = 64.5;
+
+    let bytes = demo.to_bytes();
+    assert_eq!(bytes.len(), PRESET_LEN);
+
+    let parsed = Preset::parse(&bytes).expect("parse roundtrip preset");
+    assert_eq!(parsed.slot, 42);
+    assert_eq!(parsed.device_id, 0x1500);
+    assert_eq!(parsed.name, "LiveRock");
+    assert_eq!(parsed.order, demo.order);
+    assert!(!parsed.modules[2].enabled);
+    assert!((parsed.modules[2].params[0] - 64.5).abs() < 1e-5);
+}
+
+#[test]
+fn slot_entries_and_import_record_and_wav_ir() {
+    let mut raw_slots = vec![0x42, 0x10, 0x00, 0x00];
+    raw_slots.extend_from_slice(&0u16.to_le_bytes());
+    raw_slots.extend_from_slice(&1u16.to_le_bytes());
+    let mut name16 = [0u8; 16];
+    name16[..7].copy_from_slice(b"V30_SM7");
+    raw_slots.extend_from_slice(&name16);
+
+    let entries = parse_slot_entries(&raw_slots).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].occupied);
+    assert_eq!(entries[0].name, "V30_SM7");
+    assert_eq!(CMD_SLOTS_CAB & 0xFF, 0x42);
+
+    // Build synthetic 16-bit mono 44.1kHz WAV (3000 samples of decaying cosine)
+    let n_samples = 3000u32;
+    let data_bytes = n_samples * 2;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&(44100u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..n_samples {
+        let env = (-(i as f64) / 400.0).exp();
+        let val = (0.8 * env * (i as f64 * 0.25).cos() * 32767.0).round() as i16;
+        wav.extend_from_slice(&val.to_le_bytes());
+    }
+
+    let ir_payload = prepare_ir_wav(&wav, 48_000).expect("resample IR WAV");
+    assert_eq!(ir_payload.len(), IMPORT_PAYLOAD_MAX);
+    // Verify Hann taper applied at tail sample (index 2047)
+    let tail = i32::from_le_bytes(ir_payload[8188..8192].try_into().unwrap());
+    assert!(tail.abs() < 10_000);
+
+    let rec = create_import_record(LibraryKind::CabIr, 3, "V30_SM7", &ir_payload).unwrap();
+    assert_eq!(rec.len(), IMPORT_RECORD_LEN);
+    assert_eq!(&rec[0..6], &[0x40, 0x10, 0x1c, 0x20, 0x03, 0x00]);
+    assert_eq!(&rec[8..12], &[0x40, 0x10, 0x1c, 0x20]);
+    assert_eq!(&rec[12..19], b"V30_SM7");
+}
+
+#[test]
+fn real_gp150_firmware_htfw_verification() {
+    let fw_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../GP-150 Firmware V1.1.1/GP-150 Firmware V1.1.1.bin");
+    if !fw_path.exists() {
+        eprintln!(
+            "skipping real_gp150_firmware_htfw_verification: optional proprietary stock image not present at {}",
+            fw_path.display()
+        );
+        return;
+    }
+    let pkg = FirmwarePackage::load_file(&fw_path).expect("parse HTFW firmware");
+    assert_eq!(pkg.device_name, "GP-150");
+    assert_eq!(pkg.version, "V1.1.1");
+    assert!(pkg.header_crc_ok, "header CRC mismatch");
+    assert_eq!(pkg.decompressed_size, 8_031_920);
+    assert_eq!(pkg.regions.len(), 7);
+    for r in &pkg.regions {
+        assert!(r.crc_ok, "region {} CRC mismatch", r.index);
+    }
+}
+
+#[test]
+fn lzo1x_compress_and_decompress_roundtrip() {
+    let empty: &[u8] = b"";
+    assert_eq!(lzo1x_decompress(&lzo1x_compress(empty), Some(0)).unwrap(), empty);
+
+    for n in 1..=25usize {
+        let short: Vec<u8> = (0..n).map(|i| (i as u8).wrapping_mul(37)).collect();
+        let comp = lzo1x_compress(&short);
+        let decomp = lzo1x_decompress(&comp, Some(short.len())).unwrap();
+        assert_eq!(decomp, short, "failed short roundtrip len={n}");
+    }
+
+    let mut mixed = vec![0u8; 4096];
+    for (i, b) in mixed.iter_mut().enumerate() {
+        *b = if (i / 64) % 2 == 0 {
+            0xAA
+        } else {
+            ((i * 13) ^ (i >> 3)) as u8
+        };
+    }
+    let comp = lzo1x_compress(&mixed);
+    assert!(comp.len() < mixed.len());
+    let decomp = lzo1x_decompress(&comp, Some(mixed.len())).unwrap();
+    assert_eq!(decomp, mixed);
+}
+
+#[test]
+fn dataxfer_ring_roundtrip_and_garbage_resync() {
+    let mut ring = ByteRing::new();
+    ring.push_slice(&[0x12, 0x34, 0xFF]).unwrap(); // unaligned garbage prefix
+    ring.send_packet(RMT_DSP, 0x0033, &[1, 2, 3, 4, 5]).unwrap();
+
+    let mut scratch = [0u8; 128];
+    let pkt = ring.recv_frame(&mut scratch).expect("recover DataXfer frame");
+    assert_eq!(pkt.channel, RMT_DSP);
+    assert_eq!(pkt.cmd, 0x0033);
+    assert_eq!(pkt.payload, &[1, 2, 3, 4, 5]);
+    assert!(ring.recv_frame(&mut scratch).is_none());
+}
+
+#[test]
+fn virtual_custom_firmware_sysex_and_dsp_end_to_end() {
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+
+    let info = link.custom_info().expect("query custom FW info");
+    assert_eq!(decode_cstr(&info.banner), "OpenGP150-FW");
+    assert_eq!(info.version, opengp150_core::FW_VERSION);
+    assert_eq!(opengp150_core::FW_VERSION, [0, 1, 0]);
+    assert_eq!(opengp150_core::FW_VERSION_BYTES, b"v0.1.0a");
+    assert_eq!(
+        opengp150::firmware::format_fw_version(info.version),
+        "0.1.0"
+    );
+    assert_eq!(
+        opengp150::firmware::format_fw_display(info.version),
+        "0.1.0-alpha"
+    );
+    assert_eq!(info.sample_rate, 48_000);
+
+    let p1 = link.read_preset(Some(1)).expect("read preset 1");
+    assert_eq!(p1.slot, 1);
+    assert_eq!(p1.name, "OpenGP150 Clean");
+
+    link.set_fx_power(2, true).unwrap();
+    link.select_fx(2, 0x0100_0002).unwrap();
+    link.set_fx_param(2, 0x0100_0002, 0, 82.0).unwrap();
+    let new_order = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    link.set_chain_order(&new_order).unwrap();
+    link.save_preset(1, "CustomCrunch").unwrap();
+
+    let updated = link.read_preset(Some(1)).unwrap();
+    assert_eq!(updated.slot, 1);
+    assert_eq!(updated.name, "CustomCrunch");
+    assert_eq!(updated.order, new_order);
+    assert_eq!(updated.modules[2].effect_id, 0x0100_0002);
+    assert!((updated.modules[2].params[0] - 82.0).abs() < 1e-4);
+
+    // Upload a synthetic IR record via full SysEx framing to slot 5
+    link.upload_library_slot(LibraryKind::CabIr, 5, "Clean4x12", &[1, 2, 3, 4, 5, 6, 7, 8])
+        .unwrap();
+    let slots = link.read_library_slots(LibraryKind::CabIr).unwrap();
+    assert!(slots[5].occupied);
+    assert_eq!(slots[5].name, "Clean4x12");
+
+    let rep = link.custom_dsp_test(None, 12).expect("run DSP self-test");
+    assert_eq!(rep.blocks_processed, 12);
+    assert!(rep.output_rms > 0.0 && rep.output_peak <= 1.0, "{rep:?}");
+
+    let tel = link.custom_telemetry().expect("read live telemetry");
+    assert!(tel.sai_blocks >= 12);
+    assert!(tel.spi_tx_frames >= 6 && tel.spi_rx_frames >= 6);
+    assert!(tel.midi_rx_packets >= 9);
+    assert_eq!(tel.battery_pct, 100);
+    assert!(!tel.battery_charging);
+
+    // Verify CustomTelemetry encode/decode round-trip preserves battery percentage and charging bit.
+    let mut t2 = tel;
+    t2.battery_pct = 64;
+    t2.battery_charging = true;
+    let mut wire = [0u8; opengp150_core::CustomTelemetry::WIRE_LEN];
+    t2.encode(&mut wire);
+    let dec = opengp150_core::CustomTelemetry::decode(&wire).expect("decode telemetry");
+    assert_eq!(dec.battery_pct, 64);
+    assert!(dec.battery_charging);
+}
+
+#[test]
+fn custom_htfw_package_build_and_crc_verify() {
+    let itcm_stub = [0x00u8, 0x80, 0x00, 0x20, 0x81, 0x00, 0x00, 0x00];
+    let xip_stub = [0x70u8, 0x47, 0x00, 0xBF, 0xFE, 0xE7];
+
+    // Minimal valid ARM little-endian ELF32 with two PT_LOAD headers (ITCM + XIP)
+    let mut elf = vec![0u8; 52 + 64 + 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1; // ELF32
+    elf[5] = 1; // LE
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+
+    let ph0_off = 52;
+    let data_itcm_off = 116u32;
+    elf[ph0_off..ph0_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[ph0_off + 4..ph0_off + 8].copy_from_slice(&data_itcm_off.to_le_bytes());
+    elf[ph0_off + 12..ph0_off + 16].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    elf[ph0_off + 16..ph0_off + 20].copy_from_slice(&(itcm_stub.len() as u32).to_le_bytes());
+
+    let ph1_off = 84;
+    let data_xip_off = data_itcm_off + 32;
+    elf[ph1_off..ph1_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[ph1_off + 4..ph1_off + 8].copy_from_slice(&data_xip_off.to_le_bytes());
+    elf[ph1_off + 12..ph1_off + 16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    elf[ph1_off + 16..ph1_off + 20].copy_from_slice(&(xip_stub.len() as u32).to_le_bytes());
+
+    elf[data_itcm_off as usize..data_itcm_off as usize + itcm_stub.len()].copy_from_slice(&itcm_stub);
+    elf[data_xip_off as usize..data_xip_off as usize + xip_stub.len()].copy_from_slice(&xip_stub);
+
+    let bin = FirmwarePackage::build_from_arm_elf(&elf, "GP-150", [0, 1, 0]).unwrap();
+    assert_eq!(bin[0x20], 0x03);
+    assert_eq!(bin[0x21], 0x01);
+    assert_eq!(bin[0x22], 0x01);
+    let parsed = FirmwarePackage::parse(&bin).expect("verify generated HTFW");
+    assert_eq!(parsed.device_name, "GP-150");
+    assert_eq!(parsed.version, "V0.1.0");
+    assert!(parsed.header_crc_ok);
+    assert_eq!(parsed.regions.len(), 1);
+    assert_eq!(parsed.regions[0].kind, 0x62);
+    assert_eq!(parsed.regions[0].load_addr, 0x0003_8000);
+    assert!(parsed.regions.iter().all(|r| r.crc_ok));
+    assert_eq!(&parsed.regions[0].data[0..8], &[0xFF; 8]);
+    assert_eq!(&parsed.regions[0].data[8..12], b"V010");
+
+    let bin_fw = FirmwarePackage::build_from_arm_elf(&elf, "GP-150", opengp150_core::FW_VERSION).unwrap();
+    let parsed_fw = FirmwarePackage::parse(&bin_fw).expect("verify 0.1.0 HTFW");
+    assert_eq!(parsed_fw.version, "V0.1.0");
+    assert_eq!(&parsed_fw.regions[0].data[8..12], b"V010");
+}
+
+#[test]
+fn virtual_global_tuner_drum_ctrl_and_factory_reset_roundtrip() {
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+
+    let mut g = link.get_global().expect("get default global");
+    assert_eq!(g.output_vol, 80);
+    g.input_level_db = -6;
+    g.no_cab_left = true;
+    g.usb_mode = 2; // Reamp
+    g.midi_in_source = 1; // MIDI IN
+    g.eq_enabled = true;
+    g.eq_low_db = 4;
+    let g_ack = link.set_global(&g).expect("set global");
+    assert_eq!(g_ack, g);
+
+    // Enable tuner and generate 16 x 64 = 1024 samples of 196 Hz (G3) into tuner_buf
+    let t_req = TunerState {
+        enabled: true,
+        mode: 1,
+        a4_hz: 440,
+        ..TunerState::default()
+    };
+    link.set_tuner(&t_req).unwrap();
+    let _ = link.custom_dsp_test(Some(false), 16).unwrap();
+    let t_meas = link.get_tuner().expect("read measured tuner pitch");
+    assert!(t_meas.enabled);
+    assert!(
+        (t_meas.freq_hz - 196.0).abs() < 2.5,
+        "expected ~196 Hz G3, got {} Hz",
+        t_meas.freq_hz
+    );
+    assert_eq!(t_meas.note_idx, 7); // G
+    assert_eq!(t_meas.octave, 3);
+
+    // Drum roundtrip + direct DSP synthesizer mix verification
+    let drum_req = DrumState {
+        enabled: true,
+        bpm: 138,
+        style: 2, // Drum&Bass
+        volume: 75,
+        sync: true,
+    };
+    let drum_ack = link.set_drum(&drum_req).unwrap();
+    assert_eq!(drum_ack, drum_req);
+
+    let mut dsp = DspEngine::new();
+    let mut blk = [0.0f32; 64];
+    dsp.mix_drum_block(&mut blk, &drum_req);
+    let drum_energy: f32 = blk.iter().map(|x| x * x).sum();
+    assert!(drum_energy > 0.001, "expected drum synth output energy");
+
+    // EXP / CTRL / Quick-Knob per-preset control map roundtrip
+    let mut ctrl = PresetControlMap::default();
+    ctrl.exp[0] = ExpAssign {
+        slot: 3,
+        param: 0,
+        min_val: 10,
+        max_val: 90,
+    };
+    ctrl.ctrl[2] = CtrlAssign {
+        mode: 4, // Drum toggle
+        target_slot: 9,
+    };
+    ctrl.quick_knobs = [2, 3, 6];
+    let ctrl_ack = link.set_ctrl_map(&ctrl).unwrap();
+    assert_eq!(ctrl_ack, ctrl);
+
+    // Factory reset (All = scope 2) restores GlobalDefaults
+    link.factory_reset(2).unwrap();
+    let g_reset = link.get_global().unwrap();
+    assert_eq!(g_reset, GlobalSettings::defaults());
+}
+
+#[test]
+fn virtual_htfw_flash_protocol_streaming_and_crc_verify() {
+    let itcm_stub = [0x00u8, 0x80, 0x00, 0x20, 0x81, 0x00, 0x00, 0x00];
+    let xip_stub = [0x70u8, 0x47, 0x00, 0xBF, 0xFE, 0xE7, 0x11, 0x22, 0x33, 0x44];
+    let mut elf = vec![0u8; 52 + 64 + 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+
+    elf[52..56].copy_from_slice(&1u32.to_le_bytes());
+    elf[56..60].copy_from_slice(&116u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&(itcm_stub.len() as u32).to_le_bytes());
+    elf[84..88].copy_from_slice(&1u32.to_le_bytes());
+    elf[88..92].copy_from_slice(&148u32.to_le_bytes());
+    elf[96..100].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    elf[100..104].copy_from_slice(&(xip_stub.len() as u32).to_le_bytes());
+    elf[116..116 + itcm_stub.len()].copy_from_slice(&itcm_stub);
+    elf[148..148 + xip_stub.len()].copy_from_slice(&xip_stub);
+
+    let bin = FirmwarePackage::build_from_arm_elf(&elf, "OpenGP150-FW", [0, 1, 0]).unwrap();
+    let parsed = FirmwarePackage::parse(&bin).unwrap();
+    let mut full_stream = Vec::new();
+    for r in &parsed.regions {
+        full_stream.extend_from_slice(&r.data);
+    }
+    let expected_crc = crc16_modbus(&full_stream);
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let mut saw_done = false;
+    let st = link
+        .flash_firmware_htfw(&bin, |pct, _| {
+            if pct >= 1.0 {
+                saw_done = true;
+            }
+        })
+        .expect("flash virtual HTFW firmware");
+    assert!(saw_done);
+    assert!(st.ok);
+    assert_eq!(st.state, 3);
+    assert_eq!(st.regions_done, 1);
+    assert_eq!(st.received_len, full_stream.len() as u32);
+    assert_eq!(st.expected_len, full_stream.len() as u32);
+    assert_eq!(st.crc16, expected_crc);
+}
+
+fn make_mono_pcm16_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let riff_len = 36 + data_len;
+    let byte_rate = sample_rate * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
+}
+
+fn make_synthetic_nam_json() -> Vec<u8> {
+    let weights: Vec<f32> = (0..512)
+        .map(|i| (((i * 37) % 100) as f32 - 50.0) * 0.0025)
+        .collect();
+    let json = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "config": {
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "head_size": 1,
+                "channels": 8,
+                "kernel_size": 3,
+                "dilations": [1, 2, 4, 8],
+                "activation": "Tanh",
+                "gated": false,
+                "head_bias": false
+            }],
+            "head_scale": 0.25
+        },
+        "weights": weights,
+        "metadata": {
+            "name": "Synthetic-A2-Lite",
+            "loudness": -18.0
+        }
+    });
+    serde_json::to_vec(&json).unwrap()
+}
+
+#[test]
+fn nam_a2_lite_opnm_roundtrip_and_virtual_upload() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150::protocol::LibraryKind;
+    use opengp150_core::nam::{OPNM_MAGIC, OPNM_WIRE_LEN};
+
+    let raw = make_synthetic_nam_json();
+    let (opnm, summary) = prepare_nam_a2_lite(&raw).expect("NAM A2 preparation");
+    assert_eq!(opnm.len(), OPNM_WIRE_LEN);
+    assert_eq!(OPNM_WIRE_LEN, 7680);
+    assert_eq!(&opnm[..4], &OPNM_MAGIC);
+    assert_eq!(summary.architecture, "WaveNet");
+    assert_eq!(summary.sample_rate, 48_000);
+    assert_eq!(summary.channels, 8);
+    assert_eq!(summary.layers, 4);
+    assert_eq!(summary.mode, "Fallback-Fixture");
+
+    // Re-importing already-packed OPNM bytes must be idempotent.
+    let (opnm2, _) = prepare_nam_a2_lite(&opnm).expect("OPNM re-import");
+    assert_eq!(opnm, opnm2);
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    link.upload_library_slot(LibraryKind::Nam, 0, "TestA2", &opnm)
+        .expect("upload OPNM to virtual FW");
+    link.set_fx_power(3, true).expect("enable N-S NAM slot");
+
+    let tel = link.custom_telemetry().expect("telemetry");
+    assert!(tel.nam_active, "NAM A2 Lite engine should report active");
+    assert!(tel.dsp_load_pct < 35.0, "CPU load {}%", tel.dsp_load_pct);
+
+    let rep = link.custom_dsp_test(Some(false), 8).expect("dsp test");
+    assert!(rep.output_rms.is_finite() && rep.output_rms > 0.0);
+}
+
+#[test]
+fn cab_ir_minimum_phase_alignment_eliminates_phase_delay() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::prepare_ir_wav;
+    use opengp150::protocol::LibraryKind;
+    use opengp150_core::dsp::IR_TAPS;
+
+    let mut impulse = vec![0i16; 1024];
+    impulse[180] = 28000; // 3.75 ms pre-delay before minimum-phase alignment
+    impulse[181] = -9000;
+    let wav = make_mono_pcm16_wav(&impulse, 48_000);
+
+    let ir_bytes = prepare_ir_wav(&wav, 48_000).expect("minimum-phase IR conversion");
+    assert_eq!(ir_bytes.len(), 2048 * 4);
+
+    let taps: Vec<f64> = ir_bytes[..IR_TAPS * 4]
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as f64)
+        .collect();
+    let total_energy: f64 = taps.iter().map(|t| t * t).sum();
+    let early_energy: f64 = taps[..16].iter().map(|t| t * t).sum();
+    assert!(total_energy > 0.0);
+    assert!(
+        early_energy / total_energy > 0.90,
+        "minimum-phase alignment should move delayed impulse energy to early taps (ratio={:.3})",
+        early_energy / total_energy
+    );
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    link.upload_library_slot(LibraryKind::CabIr, 0, "MinPhaseIR", &ir_bytes)
+        .expect("upload Cab IR");
+    link.set_fx_power(4, true).expect("enable CAB slot");
+
+    let tel = link.custom_telemetry().expect("telemetry");
+    assert_eq!(tel.ir_taps, IR_TAPS as u16);
+}
+
+#[test]
+fn nine_block_heavy_stereo_dsp_nam_chorus_ir_budget() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::{prepare_ir_wav, prepare_nam_a2_lite};
+    use opengp150::protocol::LibraryKind;
+    use opengp150_core::dsp::{DspEngine, IR_TAPS};
+
+    let (opnm, _) = prepare_nam_a2_lite(&make_synthetic_nam_json()).unwrap();
+    let mut impulse = vec![0i16; 1024];
+    impulse[96] = 24000;
+    impulse[98] = 6000;
+    let ir_bytes = prepare_ir_wav(&make_mono_pcm16_wav(&impulse, 48_000), 48_000).unwrap();
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    link.upload_library_slot(LibraryKind::Nam, 0, "StressA2", &opnm)
+        .unwrap();
+    link.upload_library_slot(LibraryKind::CabIr, 0, "StressIR", &ir_bytes)
+        .unwrap();
+    for slot in 0u8..9u8 {
+        link.set_fx_power(slot, true).unwrap();
+    }
+
+    let rep = link.custom_dsp_test(Some(false), 16).unwrap();
+    let tel = link.custom_telemetry().unwrap();
+    assert!(tel.nam_active);
+    assert_eq!(tel.ir_taps, IR_TAPS as u16);
+    assert!(
+        tel.dsp_load_pct < 45.0,
+        "9 heavy blocks + NAM + 512t IR should fit well under Cortex-M7F budget, got {:.1}%",
+        tel.dsp_load_pct
+    );
+    assert!(rep.active_blocks >= 9);
+    assert!(rep.output_rms.is_finite() && rep.output_rms > 0.0);
+    assert!(rep.output_rms_r.is_finite() && rep.output_rms_r > 0.0);
+    assert!(rep.output_peak.is_finite() && rep.output_peak < 2.0);
+
+    // Direct stereo engine check: quadrature BBD chorus produces distinct L/R width.
+    let mut engine = DspEngine::new();
+    for slot in 0..9 {
+        engine.slots[slot].enabled = true;
+    }
+    let mut left = [0.0f32; 64];
+    let mut right = [0.0f32; 64];
+    for n in 0..8 {
+        for (i, s) in left.iter_mut().enumerate() {
+            let phase = ((n * 64 + i) as f32) * 0.045;
+            *s = phase.sin() * 0.35;
+        }
+        right.copy_from_slice(&left);
+        engine.process_stereo_block(&mut left, &mut right);
+    }
+    let lr_diff: f32 = left.iter().zip(right.iter()).map(|(l, r)| (l - r).abs()).sum();
+    assert!(lr_diff > 1e-3, "stereo quadrature chorus/reverb must separate L and R");
+}
+
+#[test]
+fn realtime_sample_rate_switch_and_512_1024_2048_ir_windows() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::prepare_ir_wav;
+    use opengp150::protocol::{AudioEngineConfig, LibraryKind};
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let mut ir_samples = vec![0i16; 2048];
+    ir_samples[40] = 28_000;
+    ir_samples[900] = -6_000;
+    let ir_bytes = prepare_ir_wav(&make_mono_pcm16_wav(&ir_samples, 48_000), 48_000).unwrap();
+    link.upload_library_slot(LibraryKind::CabIr, 1, "LongCab", &ir_bytes)
+        .unwrap();
+    link.set_fx_power(6, true).unwrap();
+
+    for &(rate, taps) in &[
+        (48_000u32, 512u16),
+        (44_100u32, 1024u16),
+        (44_100u32, 2048u16),
+        (48_000u32, 2048u16),
+    ] {
+        let ack = link
+            .set_audio_cfg(AudioEngineConfig {
+                sample_rate: rate,
+                ir_taps: taps,
+            })
+            .expect("set_audio_cfg");
+        assert_eq!(ack.sample_rate, rate);
+        assert_eq!(ack.ir_taps, taps);
+
+        let info = link.custom_info().unwrap();
+        assert_eq!(info.sample_rate, rate);
+
+        let tel = link.custom_telemetry().unwrap();
+        assert_eq!(tel.sample_rate_44k, rate == 44_100);
+        assert_eq!(tel.ir_taps, taps);
+        assert!(tel.dsp_load_pct < 45.0, "CPU {}%", tel.dsp_load_pct);
+
+        let rep = link.custom_dsp_test(Some(false), 16).unwrap();
+        assert!(rep.output_rms.is_finite() && rep.output_rms > 0.0);
+        assert!(rep.output_rms_r.is_finite() && rep.output_rms_r > 0.0);
+    }
+}
+
+#[test]
+fn whitebox_circuit_model_live_and_json_roundtrip() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::{export_whitebox_json, prepare_whitebox_effect};
+    use opengp150::protocol::{AudioEngineConfig, LibraryKind, OWBX_WIRE_LEN, WhiteboxSpec};
+
+    let mut spec = WhiteboxSpec::preset(0); // Amplex Plexi50
+    spec.set_name("CustomLead50");
+    spec.enabled = true;
+    spec.drive_db = 32.0;
+    spec.psu_sag = 0.65;
+    spec.bias_asym = 0.35;
+
+    let json = export_whitebox_json(&spec);
+    let owbx = prepare_whitebox_effect(json.as_bytes()).expect("compile whitebox JSON");
+    assert_eq!(owbx.len(), OWBX_WIRE_LEN);
+    let parsed = WhiteboxSpec::decode(&owbx).unwrap();
+    assert_eq!(parsed.name_str(), "CustomLead50");
+    assert!((parsed.drive_db - 32.0).abs() < 1e-4);
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    link.upload_library_slot(LibraryKind::Alt, 2, "CustomLead50", &owbx)
+        .expect("upload OWBX to Alt slot");
+
+    let tel = link.custom_telemetry().unwrap();
+    assert!(tel.whitebox_active);
+
+    // Live push of Germanium Fuzz topology at 44.1 kHz
+    let _ = link
+        .set_audio_cfg(AudioEngineConfig {
+            sample_rate: 44_100,
+            ir_taps: 1024,
+        })
+        .unwrap();
+    let mut fuzz = WhiteboxSpec::preset(4);
+    fuzz.enabled = true;
+    let ack = link.set_whitebox(&fuzz).unwrap();
+    assert_eq!(ack.topology, 3);
+
+    let rep = link.custom_dsp_test(Some(false), 12).unwrap();
+    assert!(rep.output_rms.is_finite() && rep.output_rms > 0.0);
+    assert!(rep.output_peak <= 1.0);
+}
+
+#[test]
+fn htfw_wire_framing_matches_5868usb_spec() {
+    let itcm_stub = [0x00u8, 0x80, 0x00, 0x20, 0x81, 0x00, 0x00, 0x00];
+    let xip_stub = [0x70u8, 0x47, 0x00, 0xBF, 0xFE, 0xE7, 0x11, 0x22, 0x33, 0x44];
+    let mut elf = vec![0u8; 52 + 64 + 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+    elf[52..56].copy_from_slice(&1u32.to_le_bytes());
+    elf[56..60].copy_from_slice(&116u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&(itcm_stub.len() as u32).to_le_bytes());
+    elf[84..88].copy_from_slice(&1u32.to_le_bytes());
+    elf[88..92].copy_from_slice(&148u32.to_le_bytes());
+    elf[96..100].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    elf[100..104].copy_from_slice(&(xip_stub.len() as u32).to_le_bytes());
+    elf[116..116 + itcm_stub.len()].copy_from_slice(&itcm_stub);
+    elf[148..148 + xip_stub.len()].copy_from_slice(&xip_stub);
+
+    let bin = FirmwarePackage::build_from_arm_elf(&elf, "OpenGP150-FW", [0, 1, 0]).unwrap();
+    let pkg = FirmwarePackage::parse(&bin).unwrap();
+    assert_eq!(pkg.regions.len(), 1);
+    assert_eq!(pkg.regions[0].kind, 0x62);
+    assert_eq!(pkg.regions[0].load_addr, 0x0003_8000);
+
+    let mut captured: Vec<Vec<u8>> = Vec::new();
+    let _ = stream_htfw_package(
+        &pkg,
+        |syx| {
+            captured.push(syx.to_vec());
+            Ok(())
+        },
+        |_, _| {},
+    )
+    .unwrap();
+
+    let decode = |syx: &[u8]| -> (u8, u8, Vec<u8>) {
+        assert_eq!(syx[0], 0xF0);
+        assert_eq!(*syx.last().unwrap(), 0xF7);
+        let nibs = &syx[1..syx.len() - 1];
+        assert_eq!(nibs.len() % 2, 0);
+        let mut raw = vec![0u8; nibs.len() / 2];
+        for i in 0..raw.len() {
+            raw[i] = (nibs[i * 2] << 4) | nibs[i * 2 + 1];
+        }
+        let got_crc = raw[0];
+        raw[0] = 0;
+        assert_eq!(got_crc, crc8(&raw));
+        let plen = raw[3] as usize;
+        assert_eq!(4 + plen, raw.len());
+        (raw[1], raw[2], raw[4..].to_vec())
+    };
+
+    assert_eq!(decode(&captured[0]), (0x01, 0x00, vec![0x11, 0x60]));
+    let mut cursor = 1;
+    for r in &pkg.regions {
+        let (chan, seq, meta) = decode(&captured[cursor]);
+        cursor += 1;
+        assert_eq!((chan, seq), (0x01, 0x00));
+        assert_eq!(meta.len(), 14);
+        assert_eq!(&meta[0..4], &[0x11, 0x61, r.kind, 0x00]);
+        let exp_wire_len = 2 + r.data.len();
+        let exp_chunks = exp_wire_len.div_ceil(HTFW_NIBBLE_CHUNK);
+        assert_eq!(
+            u32::from_le_bytes(meta[6..10].try_into().unwrap()) as usize,
+            exp_chunks
+        );
+        assert_eq!(
+            u32::from_le_bytes(meta[10..14].try_into().unwrap()) as usize,
+            exp_wire_len
+        );
+
+        let mut reassembled = Vec::new();
+        for ci in 0..exp_chunks {
+            let syx = &captured[cursor];
+            cursor += 1;
+            assert!(
+                syx.len() <= (4 + HTFW_NIBBLE_CHUNK) * 2 + 2,
+                "SysEx nibble chunk must fit <= 48 B USB-MIDI budget, got {}",
+                syx.len()
+            );
+            let (c, s, chunk) = decode(syx);
+            assert_eq!(c, 0xFF);
+            assert_eq!(s, (ci & 0xFF) as u8);
+            reassembled.extend_from_slice(&chunk);
+        }
+        assert_eq!(&reassembled[0..2], &[0x11, r.kind]);
+        assert_eq!(&reassembled[2..], r.data.as_slice());
+
+        let (ec, es, end_payload) = decode(&captured[cursor]);
+        cursor += 1;
+        assert_eq!((ec, es, end_payload), (0x01, 0x00, vec![0x11, 0x6E, r.kind, 0x00]));
+    }
+    assert_eq!(
+        decode(&captured[cursor]),
+        (0x01, 0x00, vec![0x11, 0x6E, 0x6E, 0x00])
+    );
+    assert_eq!(cursor + 1, captured.len());
+
+    // Also verify VirtualFirmware rejects missing `[0x11, kind]` prefix if sent directly.
+    let mut virt = VirtualFirmware::default();
+    virt.send_htfw_frame(&encode_ht_midi_frame(0x01, 0, &[0x11, 0x60]).unwrap())
+        .unwrap();
+    let mut bad_meta = [0u8; 14];
+    bad_meta[0..4].copy_from_slice(&[0x11, 0x61, 0x62, 0x00]);
+    bad_meta[6..10].copy_from_slice(&1u32.to_le_bytes());
+    bad_meta[10..14].copy_from_slice(&6u32.to_le_bytes());
+    virt.send_htfw_frame(&encode_ht_midi_frame(0x01, 0, &bad_meta).unwrap())
+        .unwrap();
+    // Missing [0x11, 0x62] prefix -> bytes [0xDE, 0xAD, ...]
+    virt.send_htfw_frame(&encode_ht_midi_frame(0xFF, 0, &[0xDE, 0xAD, 0, 1, 2, 3]).unwrap())
+        .unwrap();
+    assert!(
+        virt.send_htfw_frame(&encode_ht_midi_frame(0x01, 0, &[0x11, 0x6E, 0x62, 0]).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn htfw_preflight_blocks_experimental_and_allows_stock_v111() {
+    let fw_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../GP-150 Firmware V1.1.1/GP-150 Firmware V1.1.1.bin");
+    if fw_path.exists() {
+        let stock_pkg = FirmwarePackage::load_file(&fw_path).expect("parse stock V1.1.1");
+        let stock_report = stock_pkg.preflight();
+        assert_eq!(stock_report.verdict, FlashSafetyVerdict::SafeForStockHardware);
+        assert!(stock_report.hardware_flash_allowed);
+        assert!(stock_report.virtual_flash_allowed);
+        let app = stock_report.app_header.as_ref().expect("app header");
+        assert!(app.is_stock_ff_prefix);
+        assert_eq!(app.initial_sp, Some(0x2000_8000));
+        assert_eq!(app.reset_vector, Some(0x0000_0481));
+        assert!(app.active_irq_handlers >= 32);
+    } else {
+        let (syn_bin, syn_pkg) = load_stock_or_synthetic_mode2_pkg();
+        assert!(!syn_bin.is_empty());
+        let syn_report = syn_pkg.preflight();
+        assert_eq!(syn_report.verdict, FlashSafetyVerdict::SafeForStockHardware);
+        assert!(syn_report.hardware_flash_allowed);
+    }
+
+    // Build and inspect incomplete stub OpenGP150-FW ELF image (should be blocked)
+    let itcm_stub = [0x00u8, 0x80, 0x00, 0x20, 0x81, 0x00, 0x00, 0x00];
+    let xip_stub = [0x70u8, 0x47, 0x00, 0xBF];
+    let mut elf = vec![0u8; 52 + 64 + 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+    elf[52..56].copy_from_slice(&1u32.to_le_bytes());
+    elf[56..60].copy_from_slice(&116u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&(itcm_stub.len() as u32).to_le_bytes());
+    elf[84..88].copy_from_slice(&1u32.to_le_bytes());
+    elf[88..92].copy_from_slice(&148u32.to_le_bytes());
+    elf[96..100].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    elf[100..104].copy_from_slice(&(xip_stub.len() as u32).to_le_bytes());
+    elf[116..116 + itcm_stub.len()].copy_from_slice(&itcm_stub);
+    elf[148..148 + xip_stub.len()].copy_from_slice(&xip_stub);
+
+    let bin = FirmwarePackage::build_from_arm_elf(&elf, "OpenGP150-FW", [0, 1, 0]).unwrap();
+    let exp_pkg = FirmwarePackage::parse(&bin).unwrap();
+    let exp_rep = exp_pkg.preflight();
+    assert_eq!(exp_rep.verdict, FlashSafetyVerdict::BlockedExperimentalFirmware);
+    assert!(!exp_rep.hardware_flash_allowed);
+    assert!(exp_rep.virtual_flash_allowed);
+    assert!(!exp_rep.blocking_reasons.is_empty());
+
+    // Complete 176-vector ELF packed as "GP-150" must pass preflight cleanly
+    let mut full_itcm = vec![0u8; 704];
+    full_itcm[0..4].copy_from_slice(&0x2002_0000u32.to_le_bytes());
+    for slot in (4..704).step_by(4) {
+        full_itcm[slot..slot + 4].copy_from_slice(&0x0000_02c1u32.to_le_bytes());
+    }
+    let mut full_elf = vec![0u8; 52 + 64 + full_itcm.len() + 32];
+    full_elf[0..4].copy_from_slice(b"\x7fELF");
+    full_elf[4] = 1;
+    full_elf[5] = 1;
+    full_elf[6] = 1;
+    full_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    full_elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+    full_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    full_elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+    full_elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    full_elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+    full_elf[52..56].copy_from_slice(&1u32.to_le_bytes());
+    full_elf[56..60].copy_from_slice(&116u32.to_le_bytes());
+    full_elf[68..72].copy_from_slice(&(full_itcm.len() as u32).to_le_bytes());
+    let full_xip_off = 116 + full_itcm.len();
+    full_elf[84..88].copy_from_slice(&1u32.to_le_bytes());
+    full_elf[88..92].copy_from_slice(&(full_xip_off as u32).to_le_bytes());
+    full_elf[96..100].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    full_elf[100..104].copy_from_slice(&(xip_stub.len() as u32).to_le_bytes());
+    full_elf[116..116 + full_itcm.len()].copy_from_slice(&full_itcm);
+    full_elf[full_xip_off..full_xip_off + xip_stub.len()].copy_from_slice(&xip_stub);
+
+    let full_bin = FirmwarePackage::build_from_arm_elf(&full_elf, "GP-150", [0, 1, 0]).unwrap();
+    let full_rep = FirmwarePackage::parse(&full_bin).unwrap().preflight();
+    assert_eq!(full_rep.verdict, FlashSafetyVerdict::SafeForStockHardware);
+    assert!(full_rep.hardware_flash_allowed);
+    assert!(full_rep.blocking_reasons.is_empty());
+
+    // Even if named "GP-150", a package trying to put JSON at 0x64 @ 0x0080_0000 must be blocked.
+    let rogue = FirmwarePackage::pack_htfw("GP-150", [1, 0, 0], &[(0x64, 0x0080_0000, b"{bad}")])
+        .unwrap();
+    let rogue_rep = FirmwarePackage::parse(&rogue).unwrap().preflight();
+    assert_eq!(rogue_rep.verdict, FlashSafetyVerdict::BlockedExperimentalFirmware);
+    assert!(!rogue_rep.hardware_flash_allowed);
+}
+
+#[test]
+fn mode2_firmware_update_packets_encode_and_reassemble() {
+    let payload_data = vec![0x5Au8; MODE2_FW_BLOCK_SIZE + 128];
+    let bin = FirmwarePackage::pack_htfw("GP-150", [1, 2, 3], &[(0x10, 0x0000_0000, &payload_data)])
+        .expect("pack HTFW");
+    let pkg = FirmwarePackage::parse(&bin).expect("parse HTFW");
+    let r = &pkg.regions[0];
+
+    let head = build_mode2_fw_head(&bin).expect("build head");
+    assert_eq!(head.len(), 68);
+    assert_eq!(&head[0..4], &[0x70, 0x00, 0x02, 0x00]);
+    assert_eq!(&head[4..8], b"HTFW");
+    assert_eq!(&head[20..26], b"GP-150");
+    assert_eq!(head[40], bin[32]); // file[32] widened to u16_le
+    assert_eq!(head[42], bin[33]); // file[33] widened to u16_le
+    assert_eq!(head[44], bin[34]); // file[34] widened to u16_le
+    assert_eq!(head[46], bin[35]); // file[35] widened to u16_le
+
+    let spec = build_mode2_region_spec(
+        u16::from(r.kind),
+        r.crc16_expected,
+        u16::from(r.pad),
+        r.load_addr,
+        r.data.len() as u32,
+    );
+    assert_eq!(spec.len(), 28);
+    assert_eq!(&spec[0..4], &[0x20, 0x00, 0x02, 0x00]);
+    assert_eq!(u16::from_le_bytes([spec[4], spec[5]]), 0x10);
+    assert_eq!(&spec[6..8], &r.crc16_expected.to_be_bytes());
+    assert_eq!(u32::from_le_bytes([spec[16], spec[17], spec[18], spec[19]]), payload_data.len() as u32);
+    assert_eq!(u32::from_le_bytes([spec[20], spec[21], spec[22], spec[23]]), 0x1000);
+    assert_eq!(u32::from_le_bytes([spec[24], spec[25], spec[26], spec[27]]), 2);
+
+    let blk1 = build_mode2_fw_block(1, &r.data[..MODE2_FW_BLOCK_SIZE]);
+    assert_eq!(blk1.len(), 8 + MODE2_FW_BLOCK_SIZE);
+    assert_eq!(&blk1[0..4], &[0x30, 0x00, 0x02, 0x00]);
+    assert_eq!(u16::from_le_bytes([blk1[4], blk1[5]]), 1);
+    assert_eq!(u16::from_le_bytes([blk1[6], blk1[7]]), MODE2_FW_BLOCK_SIZE as u16);
+
+    // Multi-frame Mode 2 fragmentation & reassembly (4104-byte body over 0x78-byte frames).
+    let raw_frames = frames(1, CMD_MODE2_FW_BLOCK, &blk1, 5, FRAME_SIZE_DEFAULT).expect("frames");
+    assert!(raw_frames.len() > 30);
+    let mut parser = Parser::default();
+    let mut reassembled = None;
+    for f in &raw_frames {
+        let syx = to_sysex(f).expect("to_sysex");
+        if let Some(RxEvent::Packet(pkt)) = parser.receive(&syx).expect("receive") {
+            reassembled = Some(pkt);
+        }
+    }
+    let pkt = reassembled.expect("reassembled packet");
+    assert_eq!(pkt.sub, 1);
+    assert_eq!(pkt.cmd, CMD_MODE2_FW_BLOCK);
+    assert_eq!(pkt.body, blk1);
+
+    // Verify head command framing too.
+    let head_frames = frames(0, CMD_MODE2_FW_HEAD, &head, 1, FRAME_SIZE_DEFAULT).expect("head frames");
+    let head_pkt = match parser.receive(&to_sysex(&head_frames[0]).unwrap()).unwrap().unwrap() {
+        RxEvent::Packet(p) => p,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(head_pkt.sub, 0);
+    assert_eq!(head_pkt.cmd, CMD_MODE2_FW_HEAD);
+    assert_eq!(head_pkt.body, head);
+    let _ = (CMD_MODE2_FW_SPEC, &head_frames);
+}
+
+#[test]
+fn global_hp_mode_trs_trrs_wire_roundtrip() {
+    assert_eq!(GlobalSettings::WIRE_LEN, 34);
+    let mut g = GlobalSettings::default();
+    assert_eq!(g.hp_mode, 0);
+    assert_eq!(g.usb_charge, 0);
+    assert_eq!(g.lcd_brightness, 75);
+    g.hp_mode = 1;
+    g.usb_charge = 2; // Reverse charge
+    g.lcd_brightness = 45;
+    let mut buf = [0u8; GlobalSettings::WIRE_LEN];
+    g.encode(&mut buf);
+    assert_eq!(buf[15], 1);
+    assert_eq!(buf[20], 2);
+    assert_eq!(buf[23], 45);
+    let decoded = GlobalSettings::decode(&buf).expect("decode GlobalSettings");
+    assert_eq!(decoded.hp_mode, 1);
+    assert_eq!(decoded.usb_charge, 2);
+    assert_eq!(decoded.lcd_brightness, 45);
+
+    // Zero or out-of-range brightness handling: legacy zero-padded byte 23 defaults to 75%,
+    // while encode clamps below 10% up to 10% and above 100% down to 100%.
+    let mut g_low = g;
+    g_low.lcd_brightness = 0;
+    g_low.encode(&mut buf);
+    assert_eq!(buf[23], 10);
+    buf[23] = 0;
+    assert_eq!(GlobalSettings::decode(&buf).unwrap().lcd_brightness, 75);
+    buf[23] = 200;
+    assert_eq!(GlobalSettings::decode(&buf).unwrap().lcd_brightness, 100);
+
+    // Values >= 1 normalize to TRRS (1) and usb_charge clamps to 0..=2.
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let ack = link.set_global(&g).expect("set_global via virtual link");
+    assert_eq!(ack.hp_mode, 1);
+    assert_eq!(ack.usb_charge, 2);
+    assert_eq!(ack.lcd_brightness, 45);
+    let readback = link.get_global().expect("get_global");
+    assert_eq!(readback.hp_mode, 1);
+    assert_eq!(readback.usb_charge, 2);
+    assert_eq!(readback.lcd_brightness, 45);
+}
+
+#[test]
+fn preset_slot_routes_roundtrip_and_virtual_sysex_sync() {
+    let mut p = Preset::demo_default(effects_db());
+    let expected_routes: [u8; 12] = [0, 1, 2, 1, 2, 0, 1, 2, 0, 1, 2, 0];
+    p.routes = expected_routes;
+    let raw = p.to_bytes();
+    assert_eq!(&raw[0x6c..0x78], &expected_routes);
+
+    let parsed = Preset::parse(&raw).expect("parse preset with routes");
+    assert_eq!(parsed.routes, expected_routes);
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let ack = link
+        .set_slot_routes(&expected_routes)
+        .expect("set_slot_routes via virtual fw");
+    assert_eq!(ack, expected_routes);
+}
+
+#[test]
+fn stacked_duplicate_categories_and_stereo_lr_routing_isolation() {
+    // Verify effect_category_from_id maps stacked IDs cleanly regardless of slot index.
+    let dst_id = default_effect_id_for_category(2);
+    let amp_id = default_effect_id_for_category(4);
+    let rvb_id = default_effect_id_for_category(10);
+    assert_eq!(effect_category_from_id(dst_id, 5), 2);
+    assert_eq!(effect_category_from_id(amp_id, 3), 4);
+    assert_eq!(effect_category_from_id(rvb_id, 8), 10);
+
+    // 1) Stereo L/R routing isolation: Dual AMP rig (AMP1 -> L Only, AMP2 -> R Only).
+    let mut engine = DspEngine::new();
+    for s in &mut engine.slots {
+        s.enabled = false;
+    }
+    // Slot 3 acts as second AMP (cat 4) routed L Only (route=1) with moderate gain/vol.
+    engine.slots[3].effect_id = amp_id;
+    engine.slots[3].enabled = true;
+    engine.slots[3].params[0] = 75.0; // Gain
+    engine.slots[3].params[1] = 80.0; // Master/Vol
+    engine.routes[3] = 1; // L Only
+
+    // Slot 4 stays AMP (cat 4) routed R Only (route=2) with distinct higher gain.
+    engine.slots[4].effect_id = amp_id;
+    engine.slots[4].enabled = true;
+    engine.slots[4].params[0] = 25.0;
+    engine.slots[4].params[1] = 45.0;
+    engine.routes[4] = 2; // R Only
+
+    let mut dry_l = [0.0f32; 64];
+    let mut dry_r = [0.0f32; 64];
+    for i in 0..64 {
+        let s = (i as f32 * 0.2).sin() * 0.25;
+        dry_l[i] = s;
+        dry_r[i] = s;
+    }
+    let mut out_l = dry_l;
+    let mut out_r = dry_r;
+    engine.process_stereo_block(&mut out_l, &mut out_r);
+    // Both L and R must differ from dry AND from each other because AMP settings differ per side.
+    assert!(out_l.iter().zip(dry_l.iter()).any(|(a, b)| (a - b).abs() > 1e-3));
+    assert!(out_r.iter().zip(dry_r.iter()).any(|(a, b)| (a - b).abs() > 1e-3));
+    assert!(out_l.iter().zip(out_r.iter()).any(|(a, b)| (a - b).abs() > 1e-3));
+
+    // Single L-Only DST block leaves R identical to dry input.
+    let mut iso_engine = DspEngine::new();
+    for s in &mut iso_engine.slots {
+        s.enabled = false;
+    }
+    iso_engine.slots[2].effect_id = dst_id;
+    iso_engine.slots[2].enabled = true;
+    iso_engine.slots[2].params[0] = 80.0;
+    iso_engine.slots[2].params[2] = 60.0;
+    iso_engine.routes[2] = 1; // L Only
+
+    let mut l_only = dry_l;
+    let mut r_untouched = dry_r;
+    iso_engine.process_stereo_block(&mut l_only, &mut r_untouched);
+    assert!(
+        l_only.iter().zip(dry_l.iter()).any(|(a, b)| (a - b).abs() > 1e-3),
+        "L-only DST must alter left channel"
+    );
+    assert_eq!(r_untouched, dry_r, "L-only block must leave right channel dry");
+
+    // 2) Stacked 2x DST + 2x RVB chain produces valid non-NaN output distinct from single DST.
+    let mut stack_engine = DspEngine::new();
+    for s in &mut stack_engine.slots {
+        s.enabled = false;
+    }
+    stack_engine.slots[0].effect_id = dst_id;
+    stack_engine.slots[0].enabled = true;
+    stack_engine.slots[0].params[0] = 65.0;
+    stack_engine.slots[0].params[2] = 70.0;
+
+    stack_engine.slots[2].effect_id = dst_id;
+    stack_engine.slots[2].enabled = true;
+    stack_engine.slots[2].params[0] = 85.0;
+    stack_engine.slots[2].params[2] = 80.0;
+
+    stack_engine.slots[9].effect_id = rvb_id;
+    stack_engine.slots[9].enabled = true;
+    stack_engine.slots[9].params[0] = 50.0;
+    stack_engine.slots[9].params[1] = 60.0;
+
+    stack_engine.slots[10].effect_id = rvb_id;
+    stack_engine.slots[10].enabled = true;
+    stack_engine.slots[10].params[0] = 60.0;
+    stack_engine.slots[10].params[1] = 75.0;
+
+    let mut sl = dry_l;
+    let mut sr = dry_r;
+    for _ in 0..4 {
+        sl = dry_l;
+        sr = dry_r;
+        stack_engine.process_stereo_block(&mut sl, &mut sr);
+    }
+    assert!(sl.iter().all(|v| v.is_finite()) && sr.iter().all(|v| v.is_finite()));
+    assert!(sl.iter().zip(dry_l.iter()).any(|(a, b)| (a - b).abs() > 1e-3));
+}
+
+#[test]
+fn nam_a2_slimmable_container_imports() {
+    let json = r#"{"version":"0.7.0","architecture":"SlimmableContainer","sample_rate":48000.0,"weights":[],
+      "config":{"submodels":[
+        {"max_value":0.5,"model":{"architecture":"WaveNet","weights":[0.1,-0.2,0.3,0.05],"config":{"layers":[{"channels":3}],"head_scale":0.9}}},
+        {"max_value":1.0,"model":{"architecture":"WaveNet","weights":[0.1,-0.2,0.3,0.05,0.2,0.1,-0.4,0.3],"config":{"layers":[{"channels":8}],"head_scale":1.0}}}]}}"#;
+    let (buf, info) = opengp150::model::prepare_nam_a2_lite(json.as_bytes()).expect("A2 container must import");
+    assert_eq!(info.source_weights, 4);
+    assert_eq!(info.channels, 3);
+    assert!(info.architecture.contains("Slimmable"));
+    assert_eq!(buf.len(), opengp150_core::nam::OPNM_WIRE_LEN);
+}
+
+#[test]
+fn input_gain_is_applied_before_chain() {
+    use opengp150_core::{GlobalSettings, dsp::DspEngine};
+    let mut e = DspEngine::new();
+    let mut g = GlobalSettings::defaults();
+    g.input_level_db = -20;
+    let (mut l, mut r) = ([1.0f32; 64], [1.0f32; 64]);
+    e.apply_input_gain(&mut l, &mut r, &g);
+    assert!((l[0] - 0.1).abs() < 0.01, "got {}", l[0]);
+}
+
+#[test]
+fn preset_switching_reloads_nam_and_cab_ir_per_slot() {
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::{CAB_IR_SLOT_PARAM_IDX, NAM_SLOT_PARAM_IDX, fw_node::FwSysExReceiver};
+
+    // Helper: minimal 16-bit mono 48kHz WAV bytes with an impulse + decay tail
+    fn make_wav(samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
+
+    let mut ir1_pcm = [0i16; 256];
+    ir1_pcm[0] = 28_000;
+    ir1_pcm[1] = -8_000;
+    let mut ir2_pcm = [0i16; 256];
+    for (i, s) in ir2_pcm.iter_mut().enumerate() {
+        *s = (16_000.0 * (-(i as f32) / 24.0).exp()) as i16;
+    }
+    let ir1_payload = prepare_ir_wav(&make_wav(&ir1_pcm), 48_000).unwrap();
+    let ir2_payload = prepare_ir_wav(&make_wav(&ir2_pcm), 48_000).unwrap();
+
+    let nam1_json = br#"{"version":"0.5.4","architecture":"WaveNet","sample_rate":48000.0,"weights":[0.05,0.02,0.01,-0.01,0.05],"config":{"layers":[{"channels":2}],"head_scale":0.35}}"#;
+    let nam2_json = br#"{"version":"0.5.4","architecture":"WaveNet","sample_rate":48000.0,"weights":[0.45,-0.35,0.28,0.22,0.40,-0.30,0.25,0.20,1.2],"config":{"layers":[{"channels":4}],"head_scale":1.6}}"#;
+    let (nam1_buf, _) = prepare_nam_a2_lite(nam1_json).unwrap();
+    let (nam2_buf, _) = prepare_nam_a2_lite(nam2_json).unwrap();
+
+    // Configure Preset 0 with ONLY NAM (slot 3) + CAB (slot 6) active, using User NAM 1 + User IR 1
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let cab_list = link.read_library_slots(LibraryKind::CabIr).unwrap();
+    assert!(!cab_list[0].occupied, "slot 0 must start free until user uploads");
+    let nam_list = link.read_library_slots(LibraryKind::Nam).unwrap();
+    assert!(!nam_list[0].occupied, "NAM slot 0 must start free until user uploads");
+
+    for s in 0..12 {
+        let keep = s == 3 || s == 6;
+        link.set_fx_power(s, keep).unwrap();
+    }
+    link.upload_library_slot(LibraryKind::CabIr, 0, "BrightIR", &ir1_payload).unwrap();
+    link.upload_library_slot(LibraryKind::Nam, 0, "LowNam", &nam1_buf).unwrap();
+    let p0_id_nam = link.read_preset(None).unwrap().modules[3].effect_id;
+    let p0_id_cab = link.read_preset(None).unwrap().modules[6].effect_id;
+    link.set_fx_param(3, p0_id_nam, NAM_SLOT_PARAM_IDX as u8, 1.0).unwrap();
+    link.set_fx_param(6, p0_id_cab, CAB_IR_SLOT_PARAM_IDX as u8, 1.0).unwrap();
+    let rep_p0 = link.custom_dsp_test(Some(false), 8).unwrap();
+
+    // Switch to Preset 2 (also isolate NAM + CAB) and upload/assign User NAM 2 + User IR 2
+    let _ = link.read_preset(Some(2)).unwrap();
+    for s in 0..12 {
+        let keep = s == 3 || s == 6;
+        link.set_fx_power(s, keep).unwrap();
+    }
+    link.upload_library_slot(LibraryKind::CabIr, 1, "WarmIR", &ir2_payload).unwrap();
+    link.upload_library_slot(LibraryKind::Nam, 1, "HotNam", &nam2_buf).unwrap();
+    let p2 = link.read_preset(None).unwrap();
+    assert_eq!(p2.modules[3].params[NAM_SLOT_PARAM_IDX], 2.0);
+    assert_eq!(p2.modules[6].params[CAB_IR_SLOT_PARAM_IDX], 2.0);
+    let rep_p2 = link.custom_dsp_test(Some(false), 8).unwrap();
+    assert!(
+        (rep_p0.output_rms - rep_p2.output_rms).abs() > 1e-3,
+        "Preset 1 and Preset 2 must load distinct NAM/IR DSP states ({} vs {})",
+        rep_p0.output_rms,
+        rep_p2.output_rms
+    );
+
+    // Switch back to Preset 1 and confirm BOTH params and DSP audio match Preset 1 again!
+    let p1_back = link.read_preset(Some(1)).unwrap();
+    assert_eq!(p1_back.modules[3].params[NAM_SLOT_PARAM_IDX], 1.0);
+    assert_eq!(p1_back.modules[6].params[CAB_IR_SLOT_PARAM_IDX], 1.0);
+    let rep_p1_back = link.custom_dsp_test(Some(false), 8).unwrap();
+    assert!(
+        (rep_p1_back.output_rms - rep_p0.output_rms).abs() < 1e-3,
+        "Switching back to Preset 1 must reload Preset 1's NAM & Cab IR ({} vs {})",
+        rep_p1_back.output_rms,
+        rep_p0.output_rms
+    );
+
+    // Also verify FwNode live CMD_FX_PARAM switching & headroom clipping meter on normal guitar signal
+    let mut node = opengp150::link::box_fw_node();
+    let mut rx = FwSysExReceiver::new();
+    let p_set_ir = build_fx_param(6, p0_id_cab, CAB_IR_SLOT_PARAM_IDX as u8, 1.0);
+    for syx in frames(0, CMD_FX_PARAM, &p_set_ir, 1, FRAME_SIZE_DEFAULT).unwrap() {
+        let _ = rx.process_sysex(&mut node, &syx, |_| {});
+    }
+    let mut l = [0.25f32; 64];
+    let mut r = [0.25f32; 64];
+    node.service_stereo_audio_block(&mut l, &mut r);
+    assert!(!node.dsp.output_clip, "normal guitar input should not trigger output_clip");
+}
+
+#[test]
+fn valeton_suite_handshake_and_fw_head_trigger_bootloader() {
+    use opengp150_core::{
+        CMD_DEVICE_INFO, CMD_SUITE_FW_HEAD,
+        fw_node::FwSysExReceiver,
+    };
+
+    for &(sub, cmd) in &[
+        (0x01u8, CMD_DEVICE_INFO),
+        (0x01u8, CMD_SUITE_FW_HEAD),
+        (0x00u8, CMD_SUITE_FW_HEAD),
+        (0x02u8, CMD_SUITE_FW_HEAD),
+    ] {
+        let mut node = opengp150::link::box_fw_node();
+        let mut rx = FwSysExReceiver::new();
+        let mut replies = Vec::new();
+        for f in frames(sub, cmd, &[0x70, 0x02, 0x00, 0x00], 1, FRAME_SIZE_DEFAULT).unwrap() {
+            let syx = to_sysex(&f).unwrap();
+            rx.process_sysex(&mut node, &syx, |rep| replies.push(rep.to_vec()))
+                .expect("process sysex");
+        }
+        assert_eq!(
+            node.fw_status.state, 1,
+            "cmd=0x{cmd:05x} sub={sub} must request bootloader reboot (fw_status.state == 1)"
+        );
+        let mut parser = Parser::default();
+        let mut saw_ok_ack = false;
+        let mut saw_pkt = false;
+        for rep in &replies {
+            if let Some(ev) = parser.receive(rep).expect("parse reply") {
+                match ev {
+                    RxEvent::Ack { ok: true, .. } => saw_ok_ack = true,
+                    RxEvent::Packet(p) if p.cmd == cmd => saw_pkt = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_ok_ack, "expected ACK for cmd=0x{cmd:05x} sub={sub}");
+        if cmd == CMD_SUITE_FW_HEAD && sub != 0 {
+            assert!(saw_pkt, "expected Mode 2 reply packet for sub={sub} 0x00070");
+        }
+    }
+}
+
+#[test]
+fn stock_v1_1_1_preflight_and_mode2_sequence_skips_close_on_success() {
+    use std::time::Duration;
+
+    use opengp150::link::run_mode2_flash_sequence;
+    use opengp150::protocol::{CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_FINISH, CMD_MODE2_FW_VERIFY, Packet};
+
+    let (bin, pkg) = load_stock_or_synthetic_mode2_pkg();
+    assert_eq!(pkg.regions.len(), 7, "stock V1.1.1 has 7 regions (0x62..0x68)");
+    assert_eq!(
+        pkg.regions.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        vec![0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68]
+    );
+    let pre = pkg.preflight();
+    assert_eq!(pre.verdict, FlashSafetyVerdict::SafeForStockHardware);
+    assert!(pre.hardware_flash_allowed);
+
+    let mut sent = Vec::new();
+    let st = run_mode2_flash_sequence(
+        &bin,
+        &pkg,
+        |sub, cmd, _payload, expect_reply, _timeout: Duration| {
+            sent.push((sub, cmd));
+            if expect_reply {
+                Ok(Some(Packet {
+                    sub: 3,
+                    cmd,
+                    body: vec![(cmd & 0xFF) as u8, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+                }))
+            } else {
+                Ok(None)
+            }
+        },
+        true,
+        &mut |_, _| {},
+    )
+    .expect("7-region Mode 2 sequence must succeed");
+    assert_eq!(st.regions_done, 7);
+    assert_eq!(sent.first().copied(), Some((0, CMD_MODE2_FW_HEAD)));
+    assert_eq!(sent.last().copied(), Some((0, CMD_MODE2_FW_FINISH)));
+    assert_eq!(
+        sent.iter().filter(|(_, c)| *c == CMD_MODE2_FW_SPEC).count(),
+        7
+    );
+    assert_eq!(
+        sent.iter().filter(|(_, c)| *c == CMD_MODE2_FW_VERIFY).count(),
+        7
+    );
+    assert_eq!(
+        sent.iter().filter(|(_, c)| *c == CMD_MODE2_FW_CLOSE).count(),
+        0,
+        "must NOT send CMD_MODE2_FW_CLOSE (0x00040) on successful region verify"
+    );
+
+    // On verify failure (body[4] == 1), Mode 2 flash MUST abort with CMD_MODE2_FW_CLOSE (0x00040).
+    let mut err_sent = Vec::new();
+    let err = run_mode2_flash_sequence(
+        &bin,
+        &pkg,
+        |sub, cmd, _payload, expect_reply, _timeout: Duration| {
+            err_sent.push((sub, cmd));
+            if !expect_reply {
+                return Ok(None);
+            }
+            let status_byte = if cmd == CMD_MODE2_FW_VERIFY { 1 } else { 0 };
+            Ok(Some(Packet {
+                sub: 3,
+                cmd,
+                body: vec![
+                    (cmd & 0xFF) as u8,
+                    0x00,
+                    0x08,
+                    0x00,
+                    status_byte,
+                    0x00,
+                    0x00,
+                    0x00,
+                ],
+            }))
+        },
+        true,
+        &mut |_, _| {},
+    )
+    .expect_err("verify failure byte 1 must fail the update");
+    assert!(err.contains("verification"));
+    assert_eq!(err_sent.last().copied(), Some((0, CMD_MODE2_FW_CLOSE)));
+}
+
+#[test]
+fn mode2_block_retries_on_transient_timeout() {
+    use std::time::Duration;
+
+    use opengp150::link::run_mode2_flash_sequence;
+    use opengp150::protocol::{CMD_MODE2_FW_CLOSE, Packet};
+
+    let (bin, pkg) = load_stock_or_synthetic_mode2_pkg();
+
+    let mut block_calls = 0usize;
+    let mut retries_observed = 0usize;
+    let mut sent = Vec::new();
+    let st = run_mode2_flash_sequence(
+        &bin,
+        &pkg,
+        |sub, cmd, payload, expect_reply, _timeout: Duration| {
+            sent.push((sub, cmd));
+            if cmd == CMD_MODE2_FW_BLOCK {
+                block_calls += 1;
+                if matches!(block_calls, 2 | 3) {
+                    retries_observed += 1;
+                    // Same block_idx_1based (2) must be retried idempotently.
+                    assert_eq!(&payload[4..6], &2u16.to_le_bytes());
+                    return Err("timed out waiting for GP-150 reply to 0x00030".to_string());
+                }
+            }
+            if expect_reply {
+                Ok(Some(Packet {
+                    sub: 3,
+                    cmd,
+                    body: vec![(cmd & 0xFF) as u8, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+                }))
+            } else {
+                Ok(None)
+            }
+        },
+        true,
+        &mut |_, _| {},
+    )
+    .expect("transient 0x00030 block timeouts must recover via block retry");
+
+    assert_eq!(retries_observed, 2);
+    assert_eq!(st.regions_done, 7);
+    assert_eq!(
+        sent.iter().filter(|(_, c)| *c == CMD_MODE2_FW_CLOSE).count(),
+        0,
+        "recovered block retry must finish without sending CMD_MODE2_FW_CLOSE"
+    );
+}
+
+#[test]
+fn mode2_step_reply_validation_rejects_nak_missing_or_nonzero_status() {
+    use std::time::Duration;
+
+    use opengp150::link::run_mode2_flash_sequence;
+    use opengp150::protocol::{
+        CMD_MODE2_FW_BLOCK, CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC,
+        CMD_MODE2_FW_VERIFY, MODE2_REPLY_SUB_ACK_ERR, MODE2_REPLY_SUB_ACK_OK,
+        MODE2_REPLY_SUB_ACK_OK_SUB0, Packet, validate_mode2_step_reply,
+    };
+
+    assert!(validate_mode2_step_reply(
+        "spec",
+        CMD_MODE2_FW_SPEC,
+        Some(&Packet {
+            sub: 3,
+            cmd: CMD_MODE2_FW_SPEC,
+            body: vec![0x20, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+        }),
+        true,
+    )
+    .is_ok());
+    // Stock GP-150 V1.1.1 bootloader ACK format (`0x08 | ((err&1)<<2) | (orig_sub&3)` -> 0x08/0x09 OK).
+    assert!(validate_mode2_step_reply(
+        "spec",
+        CMD_MODE2_FW_SPEC,
+        Some(&Packet {
+            sub: MODE2_REPLY_SUB_ACK_OK,
+            cmd: CMD_MODE2_FW_SPEC,
+            body: Vec::new(),
+        }),
+        true,
+    )
+    .is_ok());
+    assert!(validate_mode2_step_reply(
+        "spec",
+        CMD_MODE2_FW_SPEC,
+        Some(&Packet {
+            sub: MODE2_REPLY_SUB_ACK_OK_SUB0,
+            cmd: CMD_MODE2_FW_SPEC,
+            body: vec![0x20, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+        }),
+        true,
+    )
+    .is_ok());
+    assert!(validate_mode2_step_reply("head", CMD_MODE2_FW_HEAD, None, false).is_ok());
+
+    for &(nak_sub, expected) in &[(MODE2_REPLY_SUB_ACK_ERR, "status 0x0D (NAK)"), (0x0Cu8, "status 0x0C (NAK)")] {
+        let nak_err = validate_mode2_step_reply(
+            "spec",
+            CMD_MODE2_FW_SPEC,
+            Some(&Packet {
+                sub: nak_sub,
+                cmd: CMD_MODE2_FW_SPEC,
+                body: Vec::new(),
+            }),
+            true,
+        )
+        .expect_err("0x0C/0x0D NAK must be rejected");
+        assert!(nak_err.contains("bootloader rejected step"));
+        assert!(nak_err.contains(expected), "got: {nak_err}");
+    }
+
+    let bad_sub = validate_mode2_step_reply(
+        "spec",
+        CMD_MODE2_FW_SPEC,
+        Some(&Packet {
+            sub: 7,
+            cmd: CMD_MODE2_FW_SPEC,
+            body: Vec::new(),
+        }),
+        true,
+    )
+    .expect_err("unknown sub=7 must be rejected");
+    assert!(bad_sub.contains("bootloader rejected step"));
+    assert!(bad_sub.contains("status 7"), "got: {bad_sub}");
+
+    assert!(
+        validate_mode2_step_reply("spec", CMD_MODE2_FW_SPEC, None, true)
+            .expect_err("missing reply must be rejected when reply required")
+            .contains("status no-reply")
+    );
+    assert!(
+        validate_mode2_step_reply(
+            "block",
+            CMD_MODE2_FW_BLOCK,
+            Some(&Packet {
+                sub: 3,
+                cmd: CMD_MODE2_FW_BLOCK,
+                body: vec![0x30, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00],
+            }),
+            true,
+        )
+        .expect_err("nonzero status byte must be rejected")
+        .contains("status 2")
+    );
+    assert!(
+        validate_mode2_step_reply(
+            "verify",
+            CMD_MODE2_FW_VERIFY,
+            Some(&Packet {
+                sub: 3,
+                cmd: CMD_MODE2_FW_VERIFY,
+                body: vec![0x50, 0x00],
+            }),
+            true,
+        )
+        .expect_err("truncated 2-byte body must be rejected")
+        .contains("short-body")
+    );
+
+    let (bin, pkg) = load_stock_or_synthetic_mode2_pkg();
+
+    // Step 0x00070 returning sub=0x0D (NAK) must fail immediately before any 0x00020 spec is sent.
+    let mut head_sent = Vec::new();
+    let head_err = run_mode2_flash_sequence(
+        &bin,
+        &pkg,
+        |_sub, cmd, _payload, _expect_reply, _timeout: Duration| {
+            head_sent.push(cmd);
+            Ok(Some(Packet {
+                sub: MODE2_REPLY_SUB_ACK_ERR,
+                cmd,
+                body: Vec::new(),
+            }))
+        },
+        true,
+        &mut |_, _| {},
+    )
+    .expect_err("sub=0x0D on 0x00070 must abort immediately");
+    assert!(head_err.contains("bootloader rejected step"));
+    assert_eq!(head_sent, vec![CMD_MODE2_FW_HEAD]);
+
+    // Step 0x00020, 0x00030, or 0x00050 returning sub=0x0D (NAK) must abort and send CMD_MODE2_FW_CLOSE.
+    for fail_cmd in [CMD_MODE2_FW_SPEC, CMD_MODE2_FW_BLOCK, CMD_MODE2_FW_VERIFY] {
+        let mut sent = Vec::new();
+        let err = run_mode2_flash_sequence(
+            &bin,
+            &pkg,
+            |_sub, cmd, _payload, expect_reply, _timeout: Duration| {
+                sent.push(cmd);
+                if !expect_reply {
+                    return Ok(None);
+                }
+                let sub = if cmd == fail_cmd {
+                    MODE2_REPLY_SUB_ACK_ERR
+                } else {
+                    MODE2_REPLY_SUB_ACK_OK
+                };
+                Ok(Some(Packet {
+                    sub,
+                    cmd,
+                    body: if sub == MODE2_REPLY_SUB_ACK_ERR {
+                        Vec::new()
+                    } else {
+                        vec![(cmd & 0xFF) as u8, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]
+                    },
+                }))
+            },
+            true,
+            &mut |_, _| {},
+        )
+        .expect_err("sub=0x0D NAK on any Mode 2 step must abort flash");
+        assert!(err.contains("bootloader rejected step"), "got: {err}");
+        assert!(err.contains("status 0x0D (NAK)"), "got: {err}");
+        assert_eq!(sent.last().copied(), Some(CMD_MODE2_FW_CLOSE));
+    }
+
+    // Missing reply (Ok(None)) when reply is required must also fail cleanly.
+    let mut none_sent = Vec::new();
+    let none_err = run_mode2_flash_sequence(
+        &bin,
+        &pkg,
+        |_sub, cmd, _payload, _expect_reply, _timeout: Duration| {
+            none_sent.push(cmd);
+            Ok(None)
+        },
+        true,
+        &mut |_, _| {},
+    )
+    .expect_err("Ok(None) on 0x00020 must fail");
+    assert!(none_err.contains("status no-reply"), "got: {none_err}");
+    assert_eq!(none_sent.last().copied(), Some(CMD_MODE2_FW_CLOSE));
+}
+
+#[test]
+fn mode2_detects_write_protected_flash_fast_blocks() {
+    
+    use std::time::Duration;
+
+    
+    use opengp150::link::run_mode2_flash_sequence_checked;
+    use opengp150::protocol::{CMD_MODE2_FW_CLOSE, MODE2_REPLY_SUB_ACK_OK, Packet};
+
+    let (bin, pkg) = load_stock_or_synthetic_mode2_pkg();
+
+    let mut sent = Vec::new();
+    let err = run_mode2_flash_sequence_checked(
+        &bin,
+        &pkg,
+        |_sub, cmd, _payload, expect_reply, _timeout: Duration| {
+            sent.push(cmd);
+            if !expect_reply {
+                return Ok(None);
+            }
+            Ok(Some(Packet {
+                sub: MODE2_REPLY_SUB_ACK_OK,
+                cmd,
+                body: vec![(cmd & 0xFF) as u8, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+            }))
+        },
+        true,
+        Some(18),
+        &mut |_, _| {},
+    )
+    .expect_err("instant <18ms 4K erase replies must be flagged as write-protected NOR flash");
+    assert!(err.contains("write-protected"), "got: {err}");
+    assert!(err.contains("--sdp-flash-unlock"), "got: {err}");
+    assert_eq!(sent.last().copied(), Some(CMD_MODE2_FW_CLOSE));
+}
+
+#[test]
+fn clean_preset_and_all_12_effects_have_clean_headroom_no_clipping() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{CtrlAssign, GlobalSettings, effect_id_for_model};
+
+    // 1. Factory clean preset must have plenty of headroom without clipping on normal guitar signal.
+    let mut clean = DspEngine::new();
+    let g = GlobalSettings::defaults();
+    for b in 0..16 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let t = (b * 64 + i) as f32 / 48_000.0;
+            let s = 0.22 * (std::f32::consts::TAU * 196.0 * t).sin();
+            l[i] = s;
+            r[i] = s;
+        }
+        clean.process_stereo_block(&mut l, &mut r);
+        clean.apply_global_io_stereo(&mut l, &mut r, &g);
+        clean.record_final_output_peak(&l, &r);
+        assert!(l.iter().all(|v| v.is_finite()) && r.iter().all(|v| v.is_finite()));
+    }
+    assert!(!clean.output_clip, "Clean preset clipped (peak {})", clean.output_peak);
+    assert!(clean.output_peak > 0.02 && clean.output_peak < 0.85, "peak={}", clean.output_peak);
+
+    // 2. Sweep all 12 categories and their key models -> finite & bounded output.
+    let model_counts = [4usize, 3, 13, 1, 5, 2, 1, 3, 4, 3, 3, 1];
+    for (cat, &cnt) in model_counts.iter().enumerate() {
+        for m in 0..cnt {
+            let mut dsp = DspEngine::zeroed();
+            dsp.reset_defaults();
+            for s in &mut dsp.slots {
+                s.enabled = false;
+            }
+            dsp.slots[cat].enabled = true;
+            dsp.slots[cat].effect_id = effect_id_for_model(cat, m);
+            for b in 0..8 {
+                let mut l = [0.0f32; 64];
+                let mut r = [0.0f32; 64];
+                for i in 0..64 {
+                    let t = (b * 64 + i) as f32 / 48_000.0;
+                    let s = 0.25 * (std::f32::consts::TAU * 220.0 * t).sin();
+                    l[i] = s;
+                    r[i] = s;
+                }
+                dsp.process_stereo_block(&mut l, &mut r);
+                dsp.apply_global_io_stereo(&mut l, &mut r, &g);
+                assert!(
+                    l.iter().all(|v| v.is_finite() && v.abs() <= 1.0)
+                        && r.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
+                    "non-finite or >1.0 out of limiter on cat={cat} model={m}"
+                );
+            }
+        }
+    }
+
+    // 3. CAB Lo Cut & Hi Cut filter verification + old v0.1.5 params[2]=50 migration guard.
+    let run_cab_rms = |freq_hz: f32, lo_hz: f32, hi_hz: f32| -> f32 {
+        let mut dsp = DspEngine::zeroed();
+        dsp.reset_defaults();
+        for s in &mut dsp.slots {
+            s.enabled = false;
+        }
+        dsp.slots[6].enabled = true;
+        dsp.slots[6].params[0] = 55.0;
+        dsp.slots[6].params[1] = lo_hz;
+        dsp.slots[6].params[2] = hi_hz;
+        let mut sq = 0.0f32;
+        for b in 0..16 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                l[i] = 0.3 * (std::f32::consts::TAU * freq_hz * t).sin();
+                r[i] = l[i];
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if b >= 8 {
+                sq += l.iter().map(|v| v * v).sum::<f32>();
+            }
+        }
+        (sq / (8.0 * 64.0)).sqrt()
+    };
+    let lo20 = run_cab_rms(60.0, 20.0, 12000.0);
+    let lo600 = run_cab_rms(60.0, 600.0, 12000.0);
+    assert!(lo600 < lo20 * 0.5, "CAB Lo Cut failed: 20Hz={lo20}, 600Hz={lo600}");
+    let hi12k = run_cab_rms(8000.0, 80.0, 12000.0);
+    let hi2k = run_cab_rms(8000.0, 80.0, 2000.0);
+    assert!(hi2k < hi12k * 0.55, "CAB Hi Cut failed: 12k={hi12k}, 2k={hi2k}");
+    let mig_50 = run_cab_rms(4000.0, 80.0, 50.0);
+    let mig_12k = run_cab_rms(4000.0, 80.0, 12000.0);
+    assert!((mig_50 - mig_12k).abs() < 1e-3, "old p[2]=50 must default to 12kHz");
+
+    // 4. DLY supports > 250 ms echoes & tap tempo updates params[2] without touching params[1].
+    let mut dly = DspEngine::zeroed();
+    dly.reset_defaults();
+    for s in &mut dly.slots {
+        s.enabled = false;
+    }
+    dly.slots[9].enabled = true;
+    dly.slots[9].params[0] = 75.0; // wet mix (%)
+    dly.slots[9].params[1] = 30.0; // feedback (%)
+    dly.slots[9].params[2] = 416.0; // 416 ms @ 48 kHz
+    let mut mid_peak = 0.0f32;
+    let mut echo_peak = 0.0f32;
+    for b in 0..420 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        if b == 0 {
+            for (i, v) in l.iter_mut().enumerate() {
+                *v = 0.5 * (std::f32::consts::TAU * i as f32 / 32.0).sin();
+            }
+            r = l;
+        }
+        dly.process_stereo_block(&mut l, &mut r);
+        let blk_pk = l.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let sample_pos = b * 64;
+        if (7_000..=15_000).contains(&sample_pos) {
+            mid_peak = mid_peak.max(blk_pk);
+        }
+        if (18_500..=21_500).contains(&sample_pos) {
+            echo_peak = echo_peak.max(blk_pk);
+        }
+    }
+    assert!(mid_peak < 0.005, "unexpected early echo in 145..312 ms: {mid_peak}");
+    assert!(echo_peak > 0.05, "expected >250ms echo near 416 ms, got {echo_peak}");
+
+    let mut node = opengp150::link::box_fw_node();
+    node.ctrl_map.ctrl[0] = CtrlAssign {
+        mode: 2,
+        target_slot: 9,
+    };
+    node.dsp.slots[9].params[1] = 44.0;
+    node.dsp.slots[9].params[2] = 416.0;
+    node.trigger_ctrl_footswitch(0);
+    assert_eq!(node.dsp.slots[9].params[1], 44.0, "tap tempo must not overwrite feedback");
+    assert!(node.dsp.slots[9].params[2] < 416.0, "tap tempo should adjust delay time params[2]");
+
+    // 5. Global EQ Pre vs Post mode (`eq_post`) changes distorted amp response.
+    let run_global_eq = |eq_post: bool| -> f32 {
+        let mut dsp = DspEngine::zeroed();
+        dsp.reset_defaults();
+        for s in &mut dsp.slots {
+            s.enabled = false;
+        }
+        dsp.slots[4].enabled = true;
+        dsp.slots[4].effect_id = effect_id_for_model(4, 2); // JCM800
+        dsp.slots[4].params[0] = 85.0;
+        let mut g_eq = GlobalSettings::defaults();
+        g_eq.eq_enabled = true;
+        g_eq.eq_post = eq_post;
+        g_eq.eq_low_db = 12;
+        g_eq.eq_high_db = -12;
+        let mut sum = 0.0f32;
+        for b in 0..8 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                l[i] = 0.25 * (std::f32::consts::TAU * 110.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 2500.0 * t).sin();
+                r[i] = l[i];
+            }
+            dsp.apply_global_pre_eq_stereo(&mut l, &mut r, &g_eq);
+            dsp.process_stereo_block(&mut l, &mut r);
+            dsp.apply_global_io_stereo(&mut l, &mut r, &g_eq);
+            sum += l.iter().map(|v| v * v).sum::<f32>();
+        }
+        sum
+    };
+    let e_pre = run_global_eq(false);
+    let e_post = run_global_eq(true);
+    assert!((e_pre - e_post).abs() > 0.5, "Pre vs Post global EQ must differ: pre={e_pre}, post={e_post}");
+}
+
+#[test]
+fn whitebox_monotonic_no_foldback_and_amplex_text_roundtrip() {
+    use opengp150::model::{
+        export_whitebox_amplex_text, parse_whitebox_amplex_text, prepare_whitebox_effect,
+    };
+    use opengp150_core::whitebox::{WhiteboxEngine, WhiteboxSpec, WhiteboxTopology, shape_topology};
+
+    // 1. Static transfer curves must be strictly non-decreasing (no foldback) across [-5, +5].
+    for t in 0u8..5 {
+        let topo = WhiteboxTopology::from_u8(t);
+        let mut prev = shape_topology(topo, -5.0);
+        for step in 1..=200 {
+            let x = -5.0 + (step as f32) * 0.05;
+            let y = shape_topology(topo, x);
+            assert!(y.is_finite(), "non-finite output on {topo:?} at x={x}");
+            assert!(
+                y >= prev - 1e-5,
+                "foldback detected on {topo:?} at x={x}: {y} < {prev}"
+            );
+            prev = y;
+        }
+    }
+
+    // 2. High-drive WhiteboxEngine AC sweep across all 5 topologies must stay bounded and DC-clean.
+    for t in 0u8..5 {
+        let mut spec = WhiteboxSpec::preset(0);
+        spec.enabled = true;
+        spec.topology = t;
+        spec.drive_db = 42.0;
+        spec.hardness = 3.5;
+        spec.bias_asym = 0.6;
+        let mut eng = WhiteboxEngine::zeroed();
+        eng.load_spec(spec);
+        let mut sum = 0.0f32;
+        for i in 0..1024 {
+            let x = 0.4 * (std::f32::consts::TAU * 180.0 * (i as f32) / 48_000.0).sin();
+            let y = eng.process_sample(x, 48_000);
+            assert!(y.is_finite() && y.abs() <= 1.0, "topo={t} i={i} y={y}");
+            if i >= 512 {
+                sum += y;
+            }
+        }
+        let dc = (sum / 512.0).abs();
+        assert!(dc < 0.05, "excessive DC offset on topo={t}: {dc}");
+    }
+
+    // 3. Amplex VST-style text export -> parse -> OWBX compile roundtrip (with `#` inside quotes, units, comments).
+    let mut spec = WhiteboxSpec::preset(1);
+    spec.enabled = true;
+    spec.set_name("Plexi #1");
+    spec.topology = 1;
+    spec.pre_hpf_hz = 120.0;
+    spec.drive_db = 28.5;
+    spec.bass = 64.0;
+    let txt = export_whitebox_amplex_text(&spec);
+    let parsed = parse_whitebox_amplex_text(&txt).expect("parse exported Amplex text");
+    assert_eq!(parsed.name_str(), "Plexi #1");
+    assert_eq!(parsed.topology, 1);
+    assert!(parsed.enabled);
+    assert!((parsed.drive_db - 28.5).abs() < 1e-2);
+    assert!((parsed.bass - 64.0).abs() < 1e-1);
+
+    let custom_cfg = r#"
+        # Amplex style comment
+        [amp]
+        name = "Tweed #9" ; inline comment
+        topology = jfet_class_a // C-style comment
+        [preamp]
+        tight = 0.15 kHz
+        gain = 24.5 dB
+        [tonestack]
+        middle = 58 %
+    "#;
+    let owbx = prepare_whitebox_effect(custom_cfg.as_bytes()).expect("compile Amplex text -> OWBX");
+    let decoded = WhiteboxSpec::decode(&owbx).unwrap();
+    assert_eq!(decoded.name_str(), "Tweed #9");
+    assert_eq!(decoded.topology, 1);
+    assert!((decoded.pre_hpf_hz - 150.0).abs() < 1e-3);
+    assert!((decoded.drive_db - 24.5).abs() < 1e-3);
+    assert!((decoded.mid - 58.0).abs() < 1e-3);
+
+    let err = parse_whitebox_amplex_text("[amp]\nunknown_knob = 10\n").expect_err("unknown key must fail");
+    assert!(err.contains("line 2"), "expected line number in error, got: {err}");
+
+    let orange_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Orange_OR120_Whitebox.amp");
+    let orange_amp = std::fs::read(&orange_path)
+        .expect("read examples/Orange_OR120_Whitebox.amp");
+    let orange_owbx = prepare_whitebox_effect(&orange_amp).expect("compile Orange_OR120_Whitebox.amp");
+    let orange_spec = WhiteboxSpec::decode(&orange_owbx).unwrap();
+    assert_eq!(orange_spec.name_str(), "Orange OR120");
+    assert!(orange_spec.enabled);
+    assert_eq!(orange_spec.topology, 0);
+}
+
+#[test]
+fn nam_real_wavenet_direct_and_distilled_accuracy() {
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::nam::NamA2LiteEngine;
+
+    // 1. Exact spec-complete 4-ch 3-layer WaveNet -> Exact-WaveNet direct 1:1 mapping (`ESR < 0.02`).
+    let mut w_exact = Vec::new();
+    // rechannel [4, 1]
+    w_exact.extend_from_slice(&[0.85, -0.55, 0.42, -0.28]);
+    for li in 0..3usize {
+        // conv [4, 4, 3] = 48
+        for oc in 0..4 {
+            for ic in 0..4 {
+                for tap in 0..3 {
+                    let v = if oc == ic && tap == 2 {
+                        0.45
+                    } else if oc == ic && tap == 1 {
+                        0.15
+                    } else {
+                        (((li * 13 + oc * 7 + ic * 5 + tap) % 11) as f32 - 5.0) * 0.02
+                    };
+                    w_exact.push(v);
+                }
+            }
+        }
+        // conv_b [4]
+        w_exact.extend_from_slice(&[0.05, -0.04, 0.02, -0.01]);
+        // input_mixin [4]
+        w_exact.extend_from_slice(&[0.12, -0.08, 0.06, -0.05]);
+        // res [4, 4] = 16
+        for oc in 0..4 {
+            for ic in 0..4 {
+                w_exact.push(if oc == ic { 0.35 } else { 0.04 * ((oc + ic) as f32 - 3.0) * 0.1 });
+            }
+        }
+        // res_b [4]
+        w_exact.extend_from_slice(&[0.01, -0.01, 0.0, 0.02]);
+    }
+    // head_rechannel [1, 4] + head_bias [1] + head_scale [1]
+    w_exact.extend_from_slice(&[0.45, -0.30, 0.25, 0.18, 0.0, 0.9]);
+    let wavenet_direct = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "config": {
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "head_size": 1,
+                "channels": 4,
+                "kernel_size": 3,
+                "dilations": [1, 2, 4],
+                "activation": "Tanh",
+                "gated": false,
+                "head_bias": true
+            }],
+            "head_scale": 0.9
+        },
+        "weights": w_exact
+    });
+    let (opnm_direct, sum_direct) =
+        prepare_nam_a2_lite(&serde_json::to_vec(&wavenet_direct).unwrap()).unwrap();
+    assert_eq!(sum_direct.mode, "Exact-WaveNet");
+    assert!(sum_direct.esr < 0.02, "Exact WaveNet ESR too high: {}", sum_direct.esr);
+    let mut eng = NamA2LiteEngine::zeroed();
+    eng.decode_opnm(&opnm_direct).unwrap();
+    let mut dry_check = [0.25f32; 64];
+    for (i, v) in dry_check.iter_mut().enumerate() {
+        *v = 0.25 * (std::f32::consts::TAU * 220.0 * (i as f32) / 48_000.0).sin();
+    }
+    eng.process_block(&mut dry_check, 0.0, 0.0);
+    assert!(dry_check.iter().all(|v| v.is_finite() && v.abs() < 2.0));
+
+    // 2. Gated 8-ch 4-layer WaveNet -> Distilled-WaveNet (`ESR < 0.15`).
+    let needed_gated = 8 + 4 * (16 * 8 * 3 + 16 + 16 + 8 * 8 + 8) + 8 + 1;
+    let w_gated: Vec<f32> = (0..needed_gated)
+        .map(|i| (((i * 29 + 7) % 97) as f32 - 48.0) * 0.008)
+        .collect();
+    let wavenet_gated = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "config": {
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "head_size": 1,
+                "channels": 8,
+                "kernel_size": 3,
+                "dilations": [1, 2, 4, 8],
+                "activation": "Tanh",
+                "gated": true,
+                "head_bias": false
+            }],
+            "head_scale": 0.5
+        },
+        "weights": w_gated
+    });
+    let (_, sum_gated) =
+        prepare_nam_a2_lite(&serde_json::to_vec(&wavenet_gated).unwrap()).unwrap();
+    assert_eq!(sum_gated.mode, "Distilled-WaveNet");
+    assert!(sum_gated.esr < 0.15, "Distilled WaveNet ESR too high: {}", sum_gated.esr);
+
+    // 3. 1-layer 6-hidden LSTM -> Distilled-LSTM (`ESR < 0.15`).
+    let needed_lstm = 4 * 6 * (1 + 6) + 4 * 6 + 6 + 1;
+    let w_lstm: Vec<f32> = (0..needed_lstm)
+        .map(|i| (((i * 19 + 3) % 61) as f32 - 30.0) * 0.012)
+        .collect();
+    let lstm_json = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "LSTM",
+        "sample_rate": 48000,
+        "config": {
+            "num_layers": 1,
+            "input_size": 1,
+            "hidden_size": 6
+        },
+        "weights": w_lstm
+    });
+    let (_, sum_lstm) =
+        prepare_nam_a2_lite(&serde_json::to_vec(&lstm_json).unwrap()).unwrap();
+    assert_eq!(sum_lstm.mode, "Distilled-LSTM");
+    assert!(sum_lstm.esr < 0.15, "Distilled LSTM ESR too high: {}", sum_lstm.esr);
+}
+
+#[test]
+fn preset_save_and_rename_mark_dirty_save_slot_and_diag_commands_respond() {
+    use opengp150_core::{CMD_CUSTOM_AUDIO_DIAG, CMD_CUSTOM_FL_INSPECT, CMD_PRESET_RENAME, CMD_PRESET_SAVE};
+
+    let mut node = opengp150::link::box_fw_node();
+    assert_eq!(node.dirty_save_slot, None);
+
+    // Save current preset to slot 7
+    let mut save_body = [0u8; 24];
+    save_body[4..6].copy_from_slice(&7u16.to_le_bytes());
+    save_body[8..15].copy_from_slice(b"MyClean");
+    node.handle_command(0, CMD_PRESET_SAVE, &save_body, 1, |_| {});
+    assert_eq!(node.active_slot, 7);
+    assert_eq!(node.dirty_save_slot.take(), Some(7));
+
+    // Rename slot 9 without switching active slot
+    let mut ren_body = [0u8; 22];
+    ren_body[4..6].copy_from_slice(&9u16.to_le_bytes());
+    ren_body[6..14].copy_from_slice(b"LeadTone");
+    node.handle_command(0, CMD_PRESET_RENAME, &ren_body, 2, |_| {});
+    assert_eq!(node.active_slot, 7);
+    assert_eq!(node.dirty_save_slot.take(), Some(9));
+
+    // Verify read-only flash & audio HW diagnostic replies round-trip through TargetLink::Virtual
+    let virt = VirtualFirmware::default();
+    let mut link = TargetLink::Virtual(virt);
+    let fl = link.flash_diag().expect("CMD_CUSTOM_FL_INSPECT reply");
+    assert_eq!(fl.len(), 16);
+    let ad = link.audio_hw_diag().expect("CMD_CUSTOM_AUDIO_DIAG reply");
+    assert_eq!(ad.len(), 32);
+
+    // Also verify FwNode returns exact flash_diag / audio_diag payload bytes
+    node.flash_diag = [0xEF, 0x70, 0x18, 0x00, 0x36, 0x60, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    node.audio_diag[0] = 0x05;
+    let mut fl_frames = Vec::new();
+    node.handle_command(3, CMD_CUSTOM_FL_INSPECT, &[], 3, |f| fl_frames.push(f.to_vec()));
+    assert!(!fl_frames.is_empty());
+    let mut ad_frames = Vec::new();
+    node.handle_command(3, CMD_CUSTOM_AUDIO_DIAG, &[], 4, |f| ad_frames.push(f.to_vec()));
+    assert!(!ad_frames.is_empty());
+}
+
+#[test]
+fn dual_adc_input_crossfade_dc_block_phase_and_clip_guard() {
+    use opengp150_core::GlobalSettings;
+    use opengp150_core::dsp::{DspEngine, DualAdcInput, STOCK_AUDIO_SCALE};
+
+    // 1. DC offset rejection on both ADC channels.
+    let mut adc = DualAdcInput::new();
+    let mut last = 0.0f32;
+    for _ in 0..8000 {
+        last = adc.process_sample(45_000_000, -120_000_000);
+    }
+    assert!(last.abs() < 1e-4, "DC offset leaked through DualAdcInput: {last}");
+
+    // 2. Quiet guitar picking uses high-gain Right/10.01 with positive polarity and exact unity scaling.
+    let mut quiet = DualAdcInput::new();
+    let amp_l = 50_000_000.0f32; // well below XFADE_LO (154_464_000)
+    let mut num = 0.0f64;
+    let mut den_a = 0.0f64;
+    let mut den_b = 0.0f64;
+    let mut out_rms_sq = 0.0f64;
+    for i in 0..2400 {
+        let s = (std::f32::consts::TAU * 220.0 * (i as f32) / 48_000.0).sin();
+        let raw_l = (s * amp_l) as i32;
+        let raw_r = (s * amp_l * 10.01) as i32;
+        let y = quiet.process_sample(raw_l, raw_r);
+        if i >= 1200 {
+            num += (y as f64) * (s as f64);
+            den_a += (y as f64) * (y as f64);
+            den_b += (s as f64) * (s as f64);
+            out_rms_sq += (y as f64) * (y as f64);
+        }
+    }
+    let corr_quiet = num / (den_a.sqrt() * den_b.sqrt());
+    assert!(corr_quiet > 0.995, "Quiet DualAdcInput phase mismatch: {corr_quiet}");
+    let expected_rms = (amp_l / STOCK_AUDIO_SCALE) / std::f32::consts::SQRT_2;
+    let actual_rms = (out_rms_sq / 1200.0).sqrt() as f32;
+    assert!(
+        (actual_rms - expected_rms).abs() < 0.005,
+        "Quiet RMS mismatch: actual={actual_rms} expected={expected_rms}"
+    );
+
+    // 3. Loud pick transient / saturated Right switches immediately to unclipped Left (`w = 1.0`).
+    let mut loud = DualAdcInput::new();
+    let mut num_loud = 0.0f64;
+    let mut den_la = 0.0f64;
+    let mut den_lb = 0.0f64;
+    for i in 0..2400 {
+        let s = (std::f32::consts::TAU * 196.0 * (i as f32) / 48_000.0).sin();
+        let raw_l = (s * 400_000_000.0) as i32;
+        let raw_r = (s * 4_000_000_000.0).clamp(-2_147_483_647.0, 2_147_483_647.0) as i32;
+        let y = loud.process_sample(raw_l, raw_r);
+        assert!(y.is_finite() && y.abs() < 1.0, "Loud output out of range: {y}");
+        if i >= 1200 {
+            num_loud += (y as f64) * (s as f64);
+            den_la += (y as f64) * (y as f64);
+            den_lb += (s as f64) * (s as f64);
+        }
+    }
+    let corr_loud = num_loud / (den_la.sqrt() * den_lb.sqrt());
+    assert!(corr_loud > 0.995, "Loud DualAdcInput clip-guard distortion: {corr_loud}");
+
+    // 4. End-to-end OpenGP150 Clean stereo path: L/R remain strongly in-phase (no cancellation) & unclipped.
+    let mut front = DualAdcInput::new();
+    let mut dsp = DspEngine::new();
+    let g = GlobalSettings::defaults();
+    let mut lr_dot = 0.0f64;
+    let mut l_sq = 0.0f64;
+    let mut r_sq = 0.0f64;
+    for b in 0..24 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let n = (b * 64 + i) as f32;
+            let s = (std::f32::consts::TAU * 196.0 * n / 48_000.0).sin();
+            let raw_l = (s * 180_000_000.0) as i32;
+            let raw_r = (s * 1_801_800_000.0) as i32;
+            let x = front.process_sample(raw_l, raw_r);
+            l[i] = x;
+            r[i] = x;
+        }
+        dsp.process_stereo_block(&mut l, &mut r);
+        dsp.apply_global_io_stereo(&mut l, &mut r, &g);
+        if b >= 8 {
+            for i in 0..64 {
+                lr_dot += (l[i] as f64) * (r[i] as f64);
+                l_sq += (l[i] as f64) * (l[i] as f64);
+                r_sq += (r[i] as f64) * (r[i] as f64);
+            }
+        }
+    }
+    let lr_corr = lr_dot / (l_sq.sqrt() * r_sq.sqrt());
+    assert!(lr_corr > 0.95, "Stereo L/R phase correlation too low (TRS cancellation risk): {lr_corr}");
+    assert!(!dsp.output_clip, "Clean preset clipped via DualAdcInput");
+}
+
+#[test]
+fn nam_lut_tanh_and_layer_major_block_invariance() {
+    use opengp150_core::nam::{NamA2LiteEngine, NamActivation, lut_tanh};
+
+    // 1. LUT tanh accuracy, strict monotonicity, and odd symmetry across [-6.5, 6.5].
+    let mut prev = lut_tanh(-6.5);
+    for step in 0..=1300 {
+        let x = -6.5 + (step as f32) * 0.01;
+        let y = lut_tanh(x);
+        let exact = (x as f64).tanh() as f32;
+        assert!(
+            (y - exact).abs() < 1e-4,
+            "lut_tanh error at x={x}: got {y}, expected {exact}"
+        );
+        assert!(
+            y >= prev - 1e-7,
+            "lut_tanh non-monotonic at x={x}: {y} < {prev}"
+        );
+        assert!(
+            (lut_tanh(-x) + y).abs() < 1e-6,
+            "lut_tanh odd symmetry violated at x={x}"
+        );
+        prev = y;
+    }
+
+    let stimulus: Vec<f32> = (0..256)
+        .map(|i| {
+            let t = i as f32 / 48_000.0;
+            0.42 * (std::f32::consts::TAU * 110.0 * t).sin()
+                + 0.21 * (std::f32::consts::TAU * 331.0 * t + 0.3).sin()
+        })
+        .collect();
+
+    // 2. 4-ch 2-layer clean tube fast path (`chans_n <= 4`) invariance across chunk sizes.
+    let mut e4_1 = NamA2LiteEngine::default();
+    let mut e4_17 = NamA2LiteEngine::default();
+    let mut e4_64 = NamA2LiteEngine::default();
+    let mut e4_256 = NamA2LiteEngine::default();
+    let mut y4_1 = stimulus.clone();
+    let mut y4_17 = stimulus.clone();
+    let mut y4_64 = stimulus.clone();
+    let mut y4_256 = stimulus.clone();
+    for s in y4_1.chunks_mut(1) {
+        e4_1.process_block(s, 3.0, 0.0);
+    }
+    for s in y4_17.chunks_mut(17) {
+        e4_17.process_block(s, 3.0, 0.0);
+    }
+    for s in y4_64.chunks_mut(64) {
+        e4_64.process_block(s, 3.0, 0.0);
+    }
+    e4_256.process_block(&mut y4_256, 3.0, 0.0);
+    for i in 0..stimulus.len() {
+        assert!(y4_64[i].is_finite() && y4_64[i].abs() < 4.0);
+        assert!((y4_1[i] - y4_64[i]).abs() < 1e-5, "C4 chunk 1 vs 64 at {i}");
+        assert!((y4_17[i] - y4_64[i]).abs() < 1e-5, "C4 chunk 17 vs 64 at {i}");
+        assert!((y4_256[i] - y4_64[i]).abs() < 1e-5, "C4 chunk 256 vs 64 at {i}");
+    }
+
+    // 3. Worst-case 8-ch 6-layer WaveNet (`chans_n == 8`) across all 4 activations + chunk sizes.
+    for act in [
+        NamActivation::Tanh,
+        NamActivation::FastTanh,
+        NamActivation::LeakyRelu,
+        NamActivation::Silu,
+    ] {
+        let mut base = NamA2LiteEngine::zeroed();
+        base.loaded = true;
+        base.active_channels = 8;
+        base.active_layers = 6;
+        base.activation = act as u8;
+        base.head_scale = 0.75;
+        let dils = [1u16, 2, 4, 8, 16, 32];
+        for c in 0..8 {
+            base.rechannel_w[c] = if (c & 1) == 0 { 0.45 } else { -0.35 };
+        }
+        for (li, l) in base.layers.iter_mut().enumerate() {
+            l.dilation = dils[li];
+            for oc in 0..8 {
+                l.conv_b[oc] = 0.01 * ((oc as f32) - 3.5);
+                l.input_mixin_w[oc] = 0.08;
+                l.res_b[oc] = -0.005;
+                l.head_w[oc] = if (oc & 1) == 0 { 0.18 } else { -0.14 };
+                for tap in 0..3 {
+                    for ic in 0..8 {
+                        l.conv_w[oc][tap][ic] =
+                            if oc == ic { 0.28 - (tap as f32) * 0.06 } else { 0.02 };
+                    }
+                }
+                for ic in 0..8 {
+                    l.res_w[oc][ic] = if oc == ic { 0.25 } else { -0.015 };
+                }
+            }
+        }
+        let mut opnm = [0u8; opengp150_core::nam::OPNM_WIRE_LEN];
+        base.encode_opnm(&mut opnm);
+
+        let mut e1 = NamA2LiteEngine::zeroed();
+        let mut e17 = NamA2LiteEngine::zeroed();
+        let mut e64 = NamA2LiteEngine::zeroed();
+        let mut e256 = NamA2LiteEngine::zeroed();
+        e1.decode_opnm(&opnm).unwrap();
+        e17.decode_opnm(&opnm).unwrap();
+        e64.decode_opnm(&opnm).unwrap();
+        e256.decode_opnm(&opnm).unwrap();
+
+        let mut y1 = stimulus.clone();
+        let mut y17 = stimulus.clone();
+        let mut y64 = stimulus.clone();
+        let mut y256 = stimulus.clone();
+        for s in y1.chunks_mut(1) {
+            e1.process_block(s, 6.0, 1.2);
+        }
+        for s in y17.chunks_mut(17) {
+            e17.process_block(s, 6.0, 1.2);
+        }
+        for s in y64.chunks_mut(64) {
+            e64.process_block(s, 6.0, 1.2);
+        }
+        e256.process_block(&mut y256, 6.0, 1.2);
+
+        for i in 0..stimulus.len() {
+            assert!(y64[i].is_finite() && y64[i].abs() < 8.0, "{act:?} i={i} y={}", y64[i]);
+            assert!((y1[i] - y64[i]).abs() < 2e-5, "{act:?} C8 chunk 1 vs 64 at {i}");
+            assert!((y17[i] - y64[i]).abs() < 2e-5, "{act:?} C8 chunk 17 vs 64 at {i}");
+            assert!((y256[i] - y64[i]).abs() < 2e-5, "{act:?} C8 chunk 256 vs 64 at {i}");
+        }
+    }
+
+    // 4. Student C=4, L=6 d=[1,2,4,8,16,32] compact chunk-size invariance across all activations.
+    for act in [
+        NamActivation::Tanh,
+        NamActivation::FastTanh,
+        NamActivation::LeakyRelu,
+        NamActivation::Silu,
+    ] {
+        let mut base = NamA2LiteEngine::zeroed();
+        base.loaded = true;
+        base.active_channels = 4;
+        base.active_layers = 6;
+        base.activation = act as u8;
+        base.head_scale = 0.85;
+        let dils = [1u16, 2, 4, 8, 16, 32];
+        for c in 0..4 {
+            base.rechannel_w[c] = if (c & 1) == 0 { 0.52 } else { -0.38 };
+        }
+        for (li, l) in base.layers.iter_mut().enumerate() {
+            l.dilation = dils[li];
+            for oc in 0..4 {
+                l.conv_b[oc] = 0.015 * ((oc as f32) - 1.5);
+                l.input_mixin_w[oc] = 0.09;
+                l.res_b[oc] = -0.004;
+                l.head_w[oc] = if (oc & 1) == 0 { 0.22 } else { -0.17 };
+                for tap in 0..3 {
+                    for ic in 0..4 {
+                        l.conv_w[oc][tap][ic] =
+                            if oc == ic { 0.30 - (tap as f32) * 0.05 } else { 0.03 };
+                    }
+                }
+                for ic in 0..4 {
+                    l.res_w[oc][ic] = if oc == ic { 0.28 } else { -0.02 };
+                }
+            }
+        }
+        let mut opnm = [0u8; opengp150_core::nam::OPNM_WIRE_LEN];
+        base.encode_opnm(&mut opnm);
+        let mut e1 = NamA2LiteEngine::zeroed();
+        let mut e17 = NamA2LiteEngine::zeroed();
+        let mut e64 = NamA2LiteEngine::zeroed();
+        e1.decode_opnm(&opnm).unwrap();
+        e17.decode_opnm(&opnm).unwrap();
+        e64.decode_opnm(&opnm).unwrap();
+        let mut y1 = stimulus.clone();
+        let mut y17 = stimulus.clone();
+        let mut y64 = stimulus.clone();
+        for s in y1.chunks_mut(1) {
+            e1.process_block(s, 3.0, 0.0);
+        }
+        for s in y17.chunks_mut(17) {
+            e17.process_block(s, 3.0, 0.0);
+        }
+        for s in y64.chunks_mut(64) {
+            e64.process_block(s, 3.0, 0.0);
+        }
+        for i in 0..stimulus.len() {
+            assert!(y64[i].is_finite() && y64[i].abs() < 8.0);
+            assert!((y1[i] - y64[i]).abs() < 1e-5, "{act:?} C4L6 chunk 1 vs 64 at {i}");
+            assert!((y17[i] - y64[i]).abs() < 1e-5, "{act:?} C4L6 chunk 17 vs 64 at {i}");
+        }
+    }
+}
+
+#[test]
+fn nam_modern_v06_v07_wavenet_and_two_array_distillation() {
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::nam::NamA2LiteEngine;
+
+    // 1. Two-array ToneHunt Standard-like WaveNet (8ch -> 4ch, head_bias [false, true], saturating nonlinearity).
+    let mut w_2arr = Vec::new();
+    // Array 0: in=1, ch=8, 3 layers, no head_bias
+    for c in 0..8 {
+        w_2arr.push(if c & 1 == 0 { 0.45 } else { -0.38 });
+    }
+    for _li in 0..3 {
+        // conv [8, 8, 3]
+        for oc in 0..8 {
+            for ic in 0..8 {
+                for tap in 0..3 {
+                    w_2arr.push(if oc == ic && tap == 2 { 0.42 } else { 0.015 * (((oc + ic + tap) % 5) as f32 - 2.0) });
+                }
+            }
+        }
+        w_2arr.extend_from_slice(&[0.01; 8]); // conv_b
+        w_2arr.extend_from_slice(&[0.12; 8]); // input_mixin
+        for oc in 0..8 {
+            for ic in 0..8 {
+                w_2arr.push(if oc == ic { 0.30 } else { 0.01 });
+            }
+        }
+        w_2arr.extend_from_slice(&[0.0; 8]); // res_b
+    }
+    // arr0 head_rechannel [head_size=4, ch=8]
+    for ho in 0..4 {
+        for c in 0..8 {
+            w_2arr.push(if ho == (c % 4) { 0.18 } else { 0.02 });
+        }
+    }
+    // Array 1: in=8, ch=4, 2 layers, head_size=1, head_bias=true
+    for oc in 0..4 {
+        for ic in 0..8 {
+            w_2arr.push(if oc == (ic % 4) { 0.35 } else { -0.03 });
+        }
+    }
+    for _li in 0..2 {
+        for oc in 0..4 {
+            for ic in 0..4 {
+                for tap in 0..3 {
+                    w_2arr.push(if oc == ic && tap == 2 { 0.38 } else { 0.02 });
+                }
+            }
+        }
+        w_2arr.extend_from_slice(&[-0.01; 4]);
+        w_2arr.extend_from_slice(&[0.08; 4]);
+        for oc in 0..4 {
+            for ic in 0..4 {
+                w_2arr.push(if oc == ic { 0.25 } else { 0.01 });
+            }
+        }
+        w_2arr.extend_from_slice(&[0.0; 4]);
+    }
+    // arr1 head_rechannel [1, 4] + head_bias [1] + head_scale [1]
+    w_2arr.extend_from_slice(&[0.32, -0.22, 0.19, 0.14, 0.0, 0.85]);
+
+    let nam_2arr = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "config": {
+            "layers": [
+                {
+                    "input_size": 1, "condition_size": 1, "head_size": 4, "channels": 8,
+                    "kernel_size": 3, "dilations": [1, 2, 4], "activation": "Tanh",
+                    "gated": false, "head_bias": false
+                },
+                {
+                    "input_size": 8, "condition_size": 1, "head_size": 1, "channels": 4,
+                    "kernel_size": 3, "dilations": [1, 2], "activation": "Tanh",
+                    "gated": false, "head_bias": true
+                }
+            ],
+            "head_scale": 0.85
+        },
+        "weights": w_2arr
+    });
+    let (opnm_2arr, sum_2arr) = prepare_nam_a2_lite(&serde_json::to_vec(&nam_2arr).unwrap()).unwrap();
+    assert_eq!(sum_2arr.mode, "Distilled-WaveNet");
+    assert_eq!(sum_2arr.channels, 4);
+    assert_eq!(sum_2arr.layers, 6);
+    assert!(sum_2arr.esr < 0.15, "2-array WaveNet held-out ESR too high: {}", sum_2arr.esr);
+    let mut eng_2arr = NamA2LiteEngine::zeroed();
+    eng_2arr.decode_opnm(&opnm_2arr).unwrap();
+    let mut silence = [0.0f32; 512];
+    for ch in silence.chunks_mut(64) {
+        eng_2arr.process_block(ch, 0.0, 0.0);
+    }
+    let sil_peak_2arr = silence[256..].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(sil_peak_2arr < 0.01, "2-array distilled NAM self-noise on silence too high: {sil_peak_2arr}");
+
+    // 2. Modern v0.6/v0.7 A2-style WaveNet: nested head object, bottleneck, kernel_sizes,
+    // gating_mode ["gated", "blended", "none"], layer1x1, head1x1, and conv_post_film.
+    let mut w_mod = Vec::new();
+    // rechannel: 1 -> 6
+    w_mod.extend_from_slice(&[0.5, -0.4, 0.35, -0.25, 0.2, -0.15]);
+    let k_sizes = [3usize, 1, 3];
+    let z_chs = [8usize, 8, 4]; // bottleneck=4: gated(8), blended(8), none(4)
+    for li in 0..3 {
+        let z_ch = z_chs[li];
+        // conv [z_ch, 6, k] + bias [z_ch]
+        for oc in 0..z_ch {
+            for ic in 0..6 {
+                for tap in 0..k_sizes[li] {
+                    w_mod.push(if (oc % 6) == ic && tap + 1 == k_sizes[li] { 0.35 } else { 0.02 });
+                }
+            }
+        }
+        w_mod.extend(std::iter::repeat_n(0.01f32, z_ch));
+        // input_mixin [z_ch, 1] (no bias)
+        w_mod.extend(std::iter::repeat_n(0.12f32, z_ch));
+        // layer1x1 [6, 4] + bias [6]
+        for oc in 0..6 {
+            for ic in 0..4 {
+                w_mod.push(if (oc % 4) == ic { 0.25 } else { 0.01 });
+            }
+        }
+        w_mod.extend(std::iter::repeat_n(0.0f32, 6));
+        // head1x1 [4, 4] + bias [4]
+        for oc in 0..4 {
+            for ic in 0..4 {
+                w_mod.push(if oc == ic { 0.3 } else { 0.02 });
+            }
+        }
+        w_mod.extend(std::iter::repeat_n(0.0f32, 4));
+        // conv_post_film: cond=1 -> 2*z_ch (scale+shift) + bias [2*z_ch]
+        w_mod.extend(std::iter::repeat_n(0.05f32, 2 * z_ch));
+        w_mod.extend(std::iter::repeat_n(1.0f32, z_ch)); // scale bias ~ 1.0
+        w_mod.extend(std::iter::repeat_n(0.0f32, z_ch)); // shift bias ~ 0.0
+    }
+    // head_rechannel [1, 4, k=1] (head_bias=false) + head_scale [1]
+    w_mod.extend_from_slice(&[0.45, -0.3, 0.25, 0.15, 0.8]);
+
+    let nam_mod = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "config": {
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "channels": 6,
+                "bottleneck": 4,
+                "kernel_sizes": [3, 1, 3],
+                "dilations": [1, 2, 4],
+                "activation": ["Tanh", "SiLU", "LeakyReLU"],
+                "gating_mode": ["gated", "blended", "none"],
+                "secondary_activation": "Sigmoid",
+                "layer1x1": {"active": true, "groups": 1},
+                "head1x1": {"active": true, "out_channels": 4, "groups": 1},
+                "conv_post_film": {"active": true, "shift": true, "groups": 1},
+                "head": {"out_channels": 1, "kernel_size": 1, "bias": false}
+            }],
+            "head_scale": 0.8
+        },
+        "weights": w_mod
+    });
+    let (opnm_mod, sum_mod) = prepare_nam_a2_lite(&serde_json::to_vec(&nam_mod).unwrap()).unwrap();
+    assert_eq!(sum_mod.mode, "Distilled-WaveNet");
+    assert!(sum_mod.esr < 0.15, "Modern v0.7 WaveNet held-out ESR too high: {}", sum_mod.esr);
+    let mut eng_mod = NamA2LiteEngine::zeroed();
+    eng_mod.decode_opnm(&opnm_mod).unwrap();
+    let mut silence_mod = [0.0f32; 512];
+    for ch in silence_mod.chunks_mut(64) {
+        eng_mod.process_block(ch, 0.0, 0.0);
+    }
+    let sil_peak_mod = silence_mod[256..].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(sil_peak_mod < 0.01, "Modern distilled NAM self-noise on silence too high: {sil_peak_mod}");
+
+    // 3. Corrupted/unsupported large .nam (>= 1024 weights) must error explicitly, never emit Fallback-Fixture!
+    let bad_large = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "config": {
+            "layers": [{"channels": 16, "dilations": [1, 2], "kernel_size": 3, "activation": "Tanh"}],
+            "head_scale": 0.5
+        },
+        "weights": vec![0.1f32; 1200]
+    });
+    assert!(
+        prepare_nam_a2_lite(&serde_json::to_vec(&bad_large).unwrap()).is_err(),
+        "Large malformed WaveNet must return Err instead of silent Fallback-Fixture noise"
+    );
+}
+
+#[test]
+fn simd_fir_dot4_and_tanh_skip_match_scalar() {
+    use opengp150_core::nam::lut_tanh;
+    use opengp150_core::simd_arm::{
+        fir_dot_f32, fir_dot4_f32, fir_dot8_f32, nam_tanh_skip_ch4_block, nam_tanh_skip_ch8_block,
+    };
+
+    // 1. fir_dot4_f32 and fir_dot8_f32 must match consecutive fir_dot_f32 evaluations across 64/512/2048 taps.
+    let mut hist = vec![0.0f32; 2120];
+    let mut coeffs = vec![0.0f32; 2048];
+    for (i, h) in hist.iter_mut().enumerate() {
+        *h = ((i as f32 * 0.137).sin()) * 0.8 + ((i as f32 * 0.041).cos()) * 0.3;
+    }
+    for (i, c) in coeffs.iter_mut().enumerate() {
+        *c = ((i as f32 * 0.091).cos()) * (-(i as f32) * 0.002).exp();
+    }
+    for taps in [64usize, 512, 2048] {
+        for base in [0usize, 7, 60] {
+            let got = fir_dot4_f32(&hist[base..base + taps + 3], &coeffs[..taps]);
+            for k in 0..4 {
+                let want = fir_dot_f32(&hist[base + k..base + k + taps], &coeffs[..taps]);
+                let err = (got[k] - want).abs();
+                assert!(err < 1e-4, "fir_dot4_f32 mismatch taps={taps} base={base} k={k}: got={} want={want} err={err}", got[k]);
+            }
+            let got8 = fir_dot8_f32(&hist[base..base + taps + 7], &coeffs[..taps]);
+            for k in 0..8 {
+                let want = fir_dot_f32(&hist[base + k..base + k + taps], &coeffs[..taps]);
+                let err = (got8[k] - want).abs();
+                assert!(err < 1e-4, "fir_dot8_f32 mismatch taps={taps} base={base} k={k}: got={} want={want} err={err}", got8[k]);
+            }
+        }
+    }
+
+    // 2. nam_tanh_skip_ch4_block and ch8 must match lut_tanh + skip_acc over [-10, 10] for n=64 and n=17.
+    for n in [64usize, 17] {
+        let mut src = vec![0.0f32; n];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = -10.0 + (20.0 * i as f32) / ((n.saturating_sub(1).max(1)) as f32);
+        }
+
+        let hw4 = -0.375f32;
+        let mut act4 = vec![[1.25f32; 4]; n];
+        let mut skip4 = vec![0.125f32; n];
+        nam_tanh_skip_ch4_block(&src, &mut act4, 2, &mut skip4, hw4);
+        for s in 0..n {
+            let want_a = lut_tanh(src[s]);
+            let want_sk = 0.125 + hw4 * want_a;
+            assert!((act4[s][2] - want_a).abs() < 1e-5, "ch4 act mismatch n={n} s={s}: {} vs {want_a}", act4[s][2]);
+            assert!((skip4[s] - want_sk).abs() < 1e-5, "ch4 skip mismatch n={n} s={s}: {} vs {want_sk}", skip4[s]);
+            assert_eq!(act4[s][0], 1.25);
+            assert_eq!(act4[s][1], 1.25);
+            assert_eq!(act4[s][3], 1.25);
+        }
+
+        let hw8 = 0.625f32;
+        let mut act8 = vec![[-0.5f32; 8]; n];
+        let mut skip8 = vec![-0.25f32; n];
+        nam_tanh_skip_ch8_block(&src, &mut act8, 5, &mut skip8, hw8);
+        for s in 0..n {
+            let want_a = lut_tanh(src[s]);
+            let want_sk = -0.25 + hw8 * want_a;
+            assert!((act8[s][5] - want_a).abs() < 1e-5, "ch8 act mismatch n={n} s={s}: {} vs {want_a}", act8[s][5]);
+            assert!((skip8[s] - want_sk).abs() < 1e-5, "ch8 skip mismatch n={n} s={s}: {} vs {want_sk}", skip8[s]);
+            for ch in 0..8 {
+                if ch != 5 {
+                    assert_eq!(act8[s][ch], -0.5);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ch641_pmu_ack_queue_and_usb_charge_mode_sequences() {
+    use opengp150_core::pmu::{PmuQueue, pmu_checksum};
+
+    let mut pmu = PmuQueue::new();
+    let mut tx = [0u8; 8];
+
+    // 1. Charge mode (0) must send (0x81, 0), wait for ACK, then send (0x82, 1).
+    pmu.set_usb_mode(0);
+    let n1 = pmu.tick_10ms(10, &mut tx);
+    assert_eq!(n1, 5);
+    assert_eq!(&tx[1..5], &[0x81, 1, 0x1F, 0x00]);
+    assert_eq!(tx[0], pmu_checksum(&tx[1..5]));
+    // Must not send next command before ACK or 600ms timeout
+    assert_eq!(pmu.tick_10ms(50, &mut tx), 0);
+    assert_eq!(pmu.tick_10ms(500, &mut tx), 0);
+    // Timeout at +600ms retransmits (0x81, 0)
+    let n_retry = pmu.tick_10ms(620, &mut tx);
+    assert_eq!(n_retry, 5);
+    assert_eq!(&tx[1..5], &[0x81, 1, 0x1F, 0x00]);
+
+    // Feed Ch641 ACK for 0x81: [csum, 0x81, 0, 0x01]
+    let ack81 = [pmu_checksum(&[0x81, 0, 0x01]), 0x81, 0, 0x01];
+    for b in ack81 {
+        pmu.feed_rx_byte(b);
+    }
+    assert!(!pmu.is_mode_acked());
+
+    // Next 10ms tick sends (0x82, 1)
+    let n2 = pmu.tick_10ms(630, &mut tx);
+    assert_eq!(n2, 5);
+    assert_eq!(&tx[1..5], &[0x82, 1, 0x1F, 0x01]);
+    let ack82 = [pmu_checksum(&[0x82, 0, 0x01]), 0x82, 0, 0x01];
+    for b in ack82 {
+        pmu.feed_rx_byte(b);
+    }
+    assert!(pmu.is_mode_acked());
+
+    // 2. Reverse mode (2) sends single (0x81, 1), then initial (0x0F) status query.
+    pmu.set_usb_mode(2);
+    let n_rev = pmu.tick_10ms(640, &mut tx);
+    assert_eq!(n_rev, 5);
+    assert_eq!(&tx[1..5], &[0x81, 1, 0x1F, 0x01]);
+    for b in ack81 {
+        pmu.feed_rx_byte(b);
+    }
+    assert!(pmu.is_mode_acked());
+    assert!(!pmu.status_seen);
+
+    // Immediate initial status poll queued by set_usb_mode
+    let n_init_poll = pmu.tick_10ms(650, &mut tx);
+    assert_eq!(n_init_poll, 4);
+    assert_eq!(&tx[1..4], &[0x0F, 0, 0x1F]);
+    let ack0f = [pmu_checksum(&[0x8F, 1, 0x1F, 0x05]), 0x8F, 1, 0x1F, 0x05];
+    for b in ack0f {
+        pmu.feed_rx_byte(b);
+    }
+    assert!(pmu.status_seen);
+
+    // 3. Periodic status query (0x0F) at +500ms decodes Ch641 status bits (bit0=VBUS, bit1=USB_CHG_EN, bit2=REV, bit3=DC9V).
+    let n_poll = pmu.tick_10ms(1200, &mut tx);
+    assert_eq!(n_poll, 4);
+    assert_eq!(&tx[1..4], &[0x0F, 0, 0x1F]);
+    let feed_status = |pmu: &mut PmuQueue, st: u8| {
+        let body = [0x8F, 1, 0x1F, st];
+        pmu.feed_rx_byte(pmu_checksum(&body));
+        for b in body {
+            pmu.feed_rx_byte(b);
+        }
+    };
+    // 0x02 = usb_chg_en=1 ONLY while vbus_present=0 (unplugged in Charge mode): MUST NOT show charging!
+    feed_status(&mut pmu, 0x02);
+    assert!(!pmu.charging);
+    assert!(!pmu.vbus_present);
+    assert!(pmu.usb_chg_en);
+    assert_eq!(pmu.last_status_byte, 0x02);
+
+    // 0x03 = vbus_present | usb_chg_en (USB plugged + charging): MUST show charging!
+    feed_status(&mut pmu, 0x03);
+    assert!(pmu.charging);
+    assert!(pmu.vbus_present);
+    assert!(pmu.usb_chg_en);
+
+    // 0x08 = 9V DC adapter present: MUST show charging even without USB VBUS!
+    feed_status(&mut pmu, 0x08);
+    assert!(pmu.charging);
+    assert!(pmu.dc_9v_in);
+
+    // 0x05 = vbus_present | reverse_pwr: reverse host OTG mode MUST NOT show battery charging!
+    feed_status(&mut pmu, 0x05);
+    assert!(!pmu.charging);
+    assert!(pmu.reverse_pwr);
+}
+
+#[test]
+fn jieli_bt_lpspi1_protocol_and_ble_midi_sysex_roundtrip() {
+    use opengp150_core::bt_proto::{
+        BleMidiShortEvent, BtLinkState, LPSPI1_DMA_FRAME_LEN, build_handshake_wire, enc14,
+        pack_spi_dma_frame,
+    };
+    use opengp150_core::crc8;
+    use opengp150_core::dataxfer::{RMT_MIDI, RMT_SYS};
+
+    let mut bt = BtLinkState::new();
+    let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+
+    // 1. Incoming Handshake Req (ctrl=1) from JieLi brings link_up=true and queues Handshake Ack (ctrl=2).
+    let hs_req = build_handshake_wire(1, 0x03);
+    pack_spi_dma_frame(&hs_req, &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+    assert!(bt.link_up);
+    assert!(bt.poll_next_tx_frame(10, &mut dma));
+    let wire_len = u16::from_le_bytes([dma[0], dma[1]]) as usize;
+    assert_eq!(wire_len, 8);
+    assert_eq!(&dma[2..8], &[0x7F, dma[3], 0, 0, 2, 0x03]);
+
+    // 2. Step through 4-step RMT_SYS normal boot sequence (0x001D, 0x0004, 0x0001, 0x0007).
+    for step in 0..4 {
+        let t = 100 + step * 100;
+        bt.tick_10ms(t);
+        assert!(bt.poll_next_tx_frame(t, &mut dma), "expected init step {step}");
+        // Simulate JieLi sending ctrl=0 Data Ack (`0x1cad2`)
+        let ack = opengp150_core::bt_proto::build_data_ack_wire(dma[8]);
+        let mut ack_dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+        pack_spi_dma_frame(&ack, &mut ack_dma);
+        assert!(bt.on_rx_dma_frame(&ack_dma, |_| {}, |_| {}));
+        // Drain the ctrl=4 queue if any
+        while bt.has_pending_tx() {
+            let _ = bt.poll_next_tx_frame(t, &mut dma);
+        }
+    }
+
+    // 3. Simulate JieLi sending RMT_SYS cmd 0x0003 (BT Audio connected = 1) and RMT_MIDI with BLE-MIDI timestamps.
+    let build_jieli_data_dma = |channel: u8, cmd: u16, payload: &[u8], seq: u8| -> [u8; LPSPI1_DMA_FRAME_LEN] {
+        let body_len = 4 + payload.len();
+        let total_len = 4 + body_len;
+        let mut msg = vec![0u8; total_len];
+        msg[0] = 0x01;
+        msg[2..4].copy_from_slice(&(body_len as u16).to_le_bytes());
+        msg[4] = 0x01; // request RMT ACK
+        msg[5] = channel;
+        msg[6..8].copy_from_slice(&cmd.to_le_bytes());
+        msg[8..].copy_from_slice(payload);
+        msg[1] = crc8(&msg[4..]);
+
+        let [t_lo, t_hi] = enc14(total_len);
+        let [o_lo, o_hi] = enc14(0);
+        let mut wire = Vec::with_capacity(8 + total_len);
+        wire.extend_from_slice(&[0x7F, 0, t_lo, t_hi, o_lo, o_hi, seq, 0]);
+        wire.extend_from_slice(&msg);
+        wire[1] = crc8(&wire[2..]) & 0x7F;
+        let mut out = [0u8; LPSPI1_DMA_FRAME_LEN];
+        pack_spi_dma_frame(&wire, &mut out);
+        out
+    };
+
+    let sys_conn = build_jieli_data_dma(RMT_SYS, 0x0003, &[1], 3);
+    assert!(bt.on_rx_dma_frame(&sys_conn, |_| {}, |_| {}));
+    assert!(bt.bt_audio_connected);
+
+    // BLE-MIDI packet containing header 0x80, timestamp 0x81, PC 12, timestamp 0x82, and a SysEx frame [F0, 7F, 01, 02, 83(ts), F7].
+    let ble_stream: &[u8] = &[0x80, 0x81, 0xC0, 12, 0x82, 0xF0, 0x7F, 0x01, 0x02, 0x83, 0xF7];
+    let mut rmt_midi_pay = Vec::with_capacity(4 + ble_stream.len());
+    rmt_midi_pay.extend_from_slice(&(ble_stream.len() as u32).to_le_bytes());
+    rmt_midi_pay.extend_from_slice(ble_stream);
+    let midi_dma = build_jieli_data_dma(RMT_MIDI, 0x0001, &rmt_midi_pay, 4);
+
+    let mut got_pc = None;
+    let mut got_syx = Vec::new();
+    assert!(bt.on_rx_dma_frame(
+        &midi_dma,
+        |ev| {
+            if let BleMidiShortEvent::ProgramChange(p) = ev {
+                got_pc = Some(p);
+            }
+        },
+        |syx| got_syx = syx.to_vec(),
+    ));
+    assert_eq!(got_pc, Some(12));
+    assert_eq!(got_syx, vec![0xF0, 0x7F, 0x01, 0x02, 0xF7]);
+}
+
+#[test]
+fn uac2_isochronous_schedule_and_6ch_4ch_pcm_roundtrip() {
+    use opengp150_core::uac2::{
+        UAC2_UFRAME_SCHEDULE, Uac2InScheduler, pack_uac2_in_packet, unpack_uac2_out_packet,
+    };
+
+    // Stock 40-microframe schedule must sum to 240 frames (exact 6.0 frames/uframe = 48 kHz).
+    let sum: u32 = UAC2_UFRAME_SCHEDULE.iter().map(|&x| x as u32).sum();
+    assert_eq!(sum, 240);
+
+    let mut sched = Uac2InScheduler::new();
+    let mut total_40 = 0usize;
+    for _ in 0..40 {
+        total_40 += sched.next_frame_count(true, 48_000, 128, 10);
+    }
+    assert_eq!(total_40, 240);
+
+    // 6-channel 24-in-32-bit IN packet (6 frames = 144 bytes)
+    let frames = [[0.5, -0.5, 0.25, -0.25, 0.75, -0.75]; 6];
+    let mut pkt = [0u8; 256];
+    let n_bytes = pack_uac2_in_packet(&frames, 6, 6, 24, &mut pkt);
+    assert_eq!(n_bytes, 144);
+
+    // 4-channel 24-in-32-bit OUT packet unpacks & sums Ch1/2 + Ch3/4 cleanly
+    let mut out_pkt = [0u8; 64]; // 4 frames x 16 bytes
+    for f in 0..4 {
+        let base = f * 16;
+        let l0 = ((0.4f32 * 8_388_607.0) as i32) << 8;
+        let r0 = ((-0.3f32 * 8_388_607.0) as i32) << 8;
+        let l1 = ((0.1f32 * 8_388_607.0) as i32) << 8;
+        let r1 = ((-0.2f32 * 8_388_607.0) as i32) << 8;
+        out_pkt[base..base + 4].copy_from_slice(&l0.to_le_bytes());
+        out_pkt[base + 4..base + 8].copy_from_slice(&r0.to_le_bytes());
+        out_pkt[base + 8..base + 12].copy_from_slice(&l1.to_le_bytes());
+        out_pkt[base + 12..base + 16].copy_from_slice(&r1.to_le_bytes());
+    }
+    let mut dec_l = [0.0f32; 8];
+    let mut dec_r = [0.0f32; 8];
+    let dec_n = unpack_uac2_out_packet(&out_pkt, 4, 24, &mut dec_l, &mut dec_r);
+    assert_eq!(dec_n, 4);
+    for i in 0..4 {
+        assert!((dec_l[i] - 0.5).abs() < 1e-3, "got {}", dec_l[i]);
+        assert!((dec_r[i] + 0.5).abs() < 1e-3, "got {}", dec_r[i]);
+    }
+}
+
+#[test]
+fn nam_gain_knob_sweeps_from_clean_to_saturated_overdrive() {
+    use opengp150_core::nam::NamA2LiteEngine;
+
+    let mut nam_low = NamA2LiteEngine::default();
+    let mut nam_mid = NamA2LiteEngine::default();
+    let mut nam_high = NamA2LiteEngine::default();
+
+    // Realistic quiet passive guitar pickup level (peak = 0.05 = -26 dBFS)
+    let make_guitar_block = |phase_start: usize| -> [f32; 64] {
+        let mut blk = [0.0f32; 64];
+        for (i, s) in blk.iter_mut().enumerate() {
+            let t = (phase_start + i) as f32 * 0.08;
+            *s = 0.05 * t.sin();
+        }
+        blk
+    };
+
+    let mut rms_low = 0.0f32;
+    let mut rms_mid = 0.0f32;
+    let mut rms_high = 0.0f32;
+    let mut peak_high = 0.0f32;
+    for b in 0..8 {
+        let mut b_lo = make_guitar_block(b * 64);
+        let mut b_md = b_lo;
+        let mut b_hi = b_lo;
+        nam_low.process_block(&mut b_lo, -12.0, 0.0);
+        nam_mid.process_block(&mut b_md, 0.0, 0.0);
+        nam_high.process_block(&mut b_hi, 18.0, 0.0);
+        if b >= 4 {
+            rms_low += b_lo.iter().map(|x| x * x).sum::<f32>() / 64.0;
+            rms_mid += b_md.iter().map(|x| x * x).sum::<f32>() / 64.0;
+            rms_high += b_hi.iter().map(|x| x * x).sum::<f32>() / 64.0;
+            peak_high = peak_high.max(b_hi.iter().map(|x| x.abs()).fold(0.0f32, f32::max));
+        }
+    }
+    rms_low = (rms_low / 4.0).sqrt();
+    rms_mid = (rms_mid / 4.0).sqrt();
+    rms_high = (rms_high / 4.0).sqrt();
+
+    assert!(
+        rms_mid > rms_low * 2.5,
+        "NAM Gain=50 ({rms_mid:.4}) must be significantly hotter than Gain=10 ({rms_low:.4})"
+    );
+    assert!(
+        rms_high > rms_mid * 2.2,
+        "NAM Gain=95 ({rms_high:.4}) must drive much stronger saturation than Gain=50 ({rms_mid:.4})"
+    );
+    // At Gain=95, crest factor (peak / rms) must reflect genuine tube saturation (< 1.38 vs 1.414 sine).
+    let crest_high = peak_high / rms_high.max(1e-5);
+    assert!(
+        crest_high < 1.35,
+        "NAM Gain=95 must compress sine crest factor via tube saturation, got crest={crest_high:.3}"
+    );
+}
+
+#[test]
+fn nam_gain_sweep_drives_both_clean_and_high_gain_distilled_models() {
+    use opengp150_core::nam::{NamA2LiteEngine, NamActivation};
+
+    let measure_gain = |eng: &mut NamA2LiteEngine, amp: f32, gain: f32| -> (f32, f32, f32) {
+        eng.clear_state();
+        let mut rms_sq = 0.0f64;
+        let mut fund_cos = 0.0f64;
+        let mut fund_sin = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut n_eval = 0usize;
+        for b in 0..16usize {
+            let mut blk = [0.0f32; 64];
+            for i in 0..64 {
+                let ph = std::f32::consts::TAU * 187.5 * ((b * 64 + i) as f32) / 48_000.0;
+                blk[i] = amp * ph.sin();
+            }
+            eng.process_block(&mut blk, gain, 0.0);
+            if b >= 8 {
+                for i in 0..64 {
+                    let y = blk[i];
+                    let ph = std::f64::consts::TAU * 187.5 * ((b * 64 + i) as f64) / 48_000.0;
+                    rms_sq += (y as f64) * (y as f64);
+                    fund_cos += (y as f64) * ph.cos();
+                    fund_sin += (y as f64) * ph.sin();
+                    peak = peak.max(y.abs());
+                    n_eval += 1;
+                }
+            }
+        }
+        let rms = (rms_sq / (n_eval as f64)).sqrt() as f32;
+        let mag_sq = 2.0 * (fund_cos * fund_cos + fund_sin * fund_sin)
+            / ((n_eval as f64) * (n_eval as f64));
+        let thd_ratio = (((rms_sq / (n_eval as f64)) - mag_sq).max(0.0).sqrt()
+            / mag_sq.sqrt().max(1e-9)) as f32;
+        let crest = peak / rms.max(1e-6);
+        (rms, crest, thd_ratio)
+    };
+
+    // 1. Clean .nam model (input_gain = 1.0, unity-ish weights) at -18 dBFS guitar picking (0.12)
+    let mut eng_w = NamA2LiteEngine::zeroed();
+    eng_w.loaded = true;
+    eng_w.active_channels = 4;
+    eng_w.active_layers = 2;
+    eng_w.activation = NamActivation::Tanh as u8;
+    eng_w.input_gain = 1.0;
+    eng_w.output_gain = 1.0;
+    eng_w.head_scale = 0.8;
+    for c in 0..4 {
+        eng_w.rechannel_w[c] = if (c & 1) == 0 { 0.8 } else { 0.6 };
+        eng_w.layers[0].dilation = 1;
+        eng_w.layers[1].dilation = 2;
+        for li in 0..2 {
+            eng_w.layers[li].conv_w[c][2][c] = 0.85;
+            eng_w.layers[li].res_w[c][c] = 0.5;
+            eng_w.layers[li].head_w[c] = 0.35;
+        }
+    }
+    let (rms50, _, thd50) = measure_gain(&mut eng_w, 0.12, 0.0);
+    let (rms80, _, thd80) = measure_gain(&mut eng_w, 0.12, 12.0);
+    let (rms100, crest100, thd100) = measure_gain(&mut eng_w, 0.12, 20.0);
+    assert!(thd50 < 0.12, "clean model at Gain=0dB should stay fairly clean: thd={thd50}");
+    assert!(
+        thd80 > thd50 * 1.1 && thd100 > thd80 * 1.5,
+        "clean model saturation must grow across 0->+12->+20dB: thd=({thd50:.3},{thd80:.3},{thd100:.3})"
+    );
+    assert!(
+        rms80 > rms50 * 1.8 && rms100 > rms50 * 2.2 && crest100 < 1.39,
+        "clean model Gain=+20dB must saturate loudly: rms=({rms50:.3},{rms80:.3},{rms100:.3}) crest={crest100:.3}"
+    );
+
+    // 2. High-gain distilled WaveNet (`input_gain = 6.0`) with hot input (`0.45`, e.g. TS9 boost):
+    // Gain=-14dB must genuinely clean up at playable volume; Gain=0->+20dB must keep compressing!
+    eng_w.input_gain = 6.0;
+    let (h_rms15, _, h_thd15) = measure_gain(&mut eng_w, 0.45, -14.0);
+    let (_, h_crest50, h_thd50) = measure_gain(&mut eng_w, 0.45, 0.0);
+    let (_, h_crest100, h_thd100) = measure_gain(&mut eng_w, 0.45, 20.0);
+    assert!(
+        h_rms15 > 0.08 && h_thd15 < h_thd50 * 0.65,
+        "high-gain NAM Gain=-14dB must clean up while keeping playable level: rms15={h_rms15:.3} thd15={h_thd15:.3} thd50={h_thd50:.3}"
+    );
+    assert!(
+        h_thd100 > h_thd50 * 1.15 && h_crest100 < h_crest50,
+        "high-gain NAM Gain=0->+20dB must not stall at a pre-clipper: crest=({h_crest50:.3}->{h_crest100:.3}) thd=({h_thd50:.3}->{h_thd100:.3})"
+    );
+}
+
+#[test]
+fn bt_proto_stock_6byte_cmds_lzo_rx_and_ble_midi_roundtrip() {
+    use opengp150_core::bt_proto::{
+        BtLinkState, LPSPI1_DMA_FRAME_LEN, build_data_ack_wire, build_handshake_wire,
+        build_resend_req_wire, dec14, enc14, pack_spi_dma_frame,
+    };
+    use opengp150_core::crc8;
+    use opengp150_core::dataxfer::{RMT_SYS, RMT_TRSMIT};
+
+    let mut bt = BtLinkState::new();
+    let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+    bt.trrs_mic_active = false;
+
+    // Bring link up
+    let hs = build_handshake_wire(1, 0x03);
+    pack_spi_dma_frame(&hs, &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+
+    // Advance full 4-step stock normal boot sequence (`0x2a0e0..0x2a124`):
+    // 0x001D, 0x0004 (8B flags=0x03), 0x0001(1), 0x0007(1)
+    let mut seen_cmds = Vec::new();
+    let times = [30u32, 60, 90, 120];
+    for t in times {
+        bt.tick_10ms(t);
+        if bt.poll_next_tx_frame(t, &mut dma) {
+            let wire_len = u16::from_le_bytes([dma[0], dma[1]]) as usize;
+            let total_len = dec14(dma[4], dma[5]);
+            if total_len > 0 && wire_len >= 16 {
+                assert_eq!(dma[9], 1, "first fragment must use 1-based frag_idx");
+                let rmt_flags = dma[14];
+                let ch = dma[15];
+                let cmd = u16::from_le_bytes([dma[16], dma[17]]);
+                let body_len = u16::from_le_bytes([dma[12], dma[13]]) as usize;
+                seen_cmds.push((ch, cmd, rmt_flags, body_len, dma[18]));
+                let ack = build_data_ack_wire(dma[8]);
+                pack_spi_dma_frame(&ack, &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+                while bt.has_pending_tx() {
+                    let _ = bt.poll_next_tx_frame(t, &mut dma);
+                }
+            } else {
+                // Drain handshake ack if still queued, then re-poll
+                assert!(bt.poll_next_tx_frame(t, &mut dma));
+                assert_eq!(dma[9], 1, "first fragment must use 1-based frag_idx");
+                let _total_len = dec14(dma[4], dma[5]);
+                let rmt_flags = dma[14];
+                let ch = dma[15];
+                let cmd = u16::from_le_bytes([dma[16], dma[17]]);
+                let body_len = u16::from_le_bytes([dma[12], dma[13]]) as usize;
+                seen_cmds.push((ch, cmd, rmt_flags, body_len, dma[18]));
+                let ack = build_data_ack_wire(dma[8]);
+                pack_spi_dma_frame(&ack, &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
+    }
+    assert_eq!(
+        seen_cmds,
+        vec![
+            (RMT_SYS, 0x001D, 0x01, 6, 0),
+            (RMT_SYS, 0x0004, 0x03, 8, 0),
+            (RMT_SYS, 0x0001, 0x01, 6, 0),
+            (RMT_SYS, 0x0007, 0x01, 6, 0),
+        ]
+    );
+    seen_cmds.clear();
+    bt.set_bt_enabled(true);
+    let mut t_en = 120u32;
+    for _ in 0..8 {
+        t_en += 30;
+        bt.tick_10ms(t_en);
+        while bt.poll_next_tx_frame(t_en, &mut dma) {
+            let total_len = dec14(dma[4], dma[5]);
+            let wire_len = dec14(dma[2], dma[3]);
+            if total_len > 0 && wire_len >= 16 {
+                let rmt_flags = dma[14];
+                let ch = dma[15];
+                let cmd = u16::from_le_bytes([dma[16], dma[17]]);
+                let body_len = u16::from_le_bytes([dma[12], dma[13]]) as usize;
+                if ch == RMT_SYS && matches!(cmd, 0x0001 | 0x0007) {
+                    seen_cmds.push((ch, cmd, rmt_flags, body_len, dma[18]));
+                }
+                pack_spi_dma_frame(&build_data_ack_wire(dma[8]), &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
+    }
+    assert_eq!(
+        seen_cmds,
+        vec![
+            (RMT_SYS, 0x0001, 0x01, 6, 1),
+            (RMT_SYS, 0x0007, 0x01, 6, 1),
+        ]
+    );
+
+    // Build an LZO1X-compressed (`flags = 0x03`) RMT_SYS cmd 0x0003 status=2 frame (uncompressed=6B, LZO stream=10B)
+    let raw_body: [u8; 6] = [0x01, RMT_SYS, 0x03, 0x00, 0x02, 0x00];
+    let mut lzo_stream = Vec::with_capacity(10);
+    lzo_stream.push(17 + 6);
+    lzo_stream.extend_from_slice(&raw_body);
+    lzo_stream.extend_from_slice(&[17, 0, 0]);
+    let total_len = 4 + lzo_stream.len();
+    let mut msg = vec![0u8; total_len];
+    msg[0] = 0x03; // inner CRC + LZO1X
+    msg[1] = crc8(&lzo_stream);
+    msg[2..4].copy_from_slice(&(raw_body.len() as u16).to_le_bytes());
+    msg[4..].copy_from_slice(&lzo_stream);
+
+    let [t_lo, t_hi] = enc14(total_len);
+    let [o_lo, o_hi] = enc14(0);
+    let mut wire = Vec::with_capacity(8 + total_len);
+    wire.extend_from_slice(&[0x7F, 0, t_lo, t_hi, o_lo, o_hi, 7, 1]);
+    wire.extend_from_slice(&msg);
+    wire[1] = crc8(&wire[2..]) & 0x7F;
+    pack_spi_dma_frame(&wire, &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+    assert_eq!(bt.bt_audio_status, 2);
+    assert!(bt.bt_audio_connected);
+    assert_eq!(bt.last_rx_cmd, ((RMT_SYS as u16) << 8) | 0x03);
+
+    // First queued TX response must be the 8-byte ctrl_type=0 Data ACK for seq=7 (`0x1cad2`)
+    assert!(bt.poll_next_tx_frame(1900, &mut dma));
+    assert_eq!(u16::from_le_bytes([dma[0], dma[1]]), 8);
+    assert_eq!(dma[6], 0); // ctrl_type = 0
+    assert_eq!(dma[8], 7); // seq_id = 7
+
+    // Next queued TX response must be the 4-byte RMT ACK (`rmt_flags = 0x0A`, `0x800162ec`)
+    assert!(bt.poll_next_tx_frame(1905, &mut dma));
+    assert_eq!(dma[14], 0x0A);
+    let ack = build_data_ack_wire(dma[8]);
+    pack_spi_dma_frame(&ack, &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+
+    // Drain any remaining TX, then test outgoing BLE MIDI TX + ctrl_type=4 resend handling
+    while bt.has_pending_tx() {
+        let _ = bt.poll_next_tx_frame(1950, &mut dma);
+        let tl = dec14(dma[4], dma[5]);
+        if tl > 0 {
+            let ack = build_data_ack_wire(dma[8]);
+            pack_spi_dma_frame(&ack, &mut dma);
+            assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+        }
+    }
+    assert!(bt.queue_ble_midi_tx(&[0xF0, 0x01, 0x02, 0xF7]));
+    assert!(bt.poll_next_tx_frame(1960, &mut dma));
+    assert_eq!(dma[15], RMT_TRSMIT);
+    assert_eq!(u16::from_le_bytes([dma[16], dma[17]]), 2);
+
+    // Incoming ctrl_type=4 Resend Req must trigger re-transmission of the queued BLE MIDI message
+    let resend = build_resend_req_wire(dma[8], dec14(dma[4], dma[5]));
+    pack_spi_dma_frame(&resend, &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+    assert!(bt.poll_next_tx_frame(1220, &mut dma));
+    assert_eq!(dma[15], RMT_TRSMIT);
+}
+
+#[test]
+fn tuner_decimated_pitch_accuracy_and_modes() {
+    use opengp150_core::dsp::DspEngine;
+
+    // 1) Verify 4x-decimated McLeod NSDF accuracy across bass/guitar tuning range.
+    let cases = [
+        (82.41f32, 4u8, 2i8),  // E2
+        (110.00f32, 9u8, 2i8), // A2
+        (196.00f32, 7u8, 3i8), // G3
+        (329.63f32, 4u8, 4i8), // E4
+    ];
+    for (target_hz, exp_note, exp_oct) in cases {
+        let mut dsp = DspEngine::new();
+        for blk in 0..20u32 {
+            let mut samples = [0.0f32; 64];
+            for (i, s) in samples.iter_mut().enumerate() {
+                let n = (blk * 64 + i as u32) as f32;
+                let ph = 2.0 * core::f32::consts::PI * target_hz * n / 48_000.0;
+                *s = 0.25 * ph.sin();
+            }
+            dsp.process_block(&mut samples);
+        }
+        let (freq, note, oct, cents) = dsp
+            .detect_tuner_pitch(440)
+            .unwrap_or_else(|| panic!("failed to detect {target_hz} Hz"));
+        assert!(
+            (freq - target_hz).abs() < 1.5,
+            "expected ~{target_hz} Hz, got {freq} Hz"
+        );
+        assert_eq!(note, exp_note, "note mismatch for {target_hz} Hz");
+        assert_eq!(oct, exp_oct, "octave mismatch for {target_hz} Hz");
+        assert!(cents.abs() <= 15, "cents={cents} too far for {target_hz} Hz");
+    }
+
+    // 2) Verify Mute mode (mode == 2) zeroes EVERY block, not just 1 in 16.
+    let mut node = opengp150::link::box_fw_node();
+    node.tuner.enabled = true;
+    node.tuner.mode = 2;
+    for blk in 0..20u32 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let n = (blk * 64 + i as u32) as f32;
+            let x = 0.3 * (2.0 * core::f32::consts::PI * 196.0 * n / 48_000.0).sin();
+            l[i] = x;
+            r[i] = x;
+        }
+        node.service_stereo_audio_block(&mut l, &mut r);
+        let peak = l
+            .iter()
+            .chain(r.iter())
+            .fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(peak, 0.0, "block {blk} was not muted in tuner Mute mode");
+    }
+
+    // 3) Verify Bypass mode (mode == 0) bypasses FX while still recording tuner history.
+    let mut node_byp = opengp150::link::box_fw_node();
+    node_byp.global.output_vol = 80; // out_trim = 1.0
+    node_byp.tuner.enabled = true;
+    node_byp.tuner.mode = 0;
+    let mut max_diff = 0.0f32;
+    for blk in 0..20u32 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let n = (blk * 64 + i as u32) as f32;
+            let x = 0.25 * (2.0 * core::f32::consts::PI * 196.0 * n / 48_000.0).sin();
+            l[i] = x;
+            r[i] = x;
+        }
+        let orig = l;
+        node_byp.service_stereo_audio_block(&mut l, &mut r);
+        for i in 0..64 {
+            max_diff = max_diff.max((l[i] - orig[i]).abs());
+        }
+    }
+    assert!(
+        max_diff < 1e-4,
+        "tuner Bypass mode altered dry signal (max_diff={max_diff})"
+    );
+    let (f, _, _, _) = node_byp
+        .dsp
+        .detect_tuner_pitch(440)
+        .expect("tuner buffer still tracks pitch in Bypass mode");
+    assert!((f - 196.0).abs() < 1.5, "expected ~196 Hz in bypass, got {f}");
+}
+
+#[test]
+fn bt_proto_steady_state_sync_backoff_stops_spam() {
+    use opengp150_core::bt_proto::{
+        BtLinkState, LPSPI1_DMA_FRAME_LEN, build_data_ack_wire, build_handshake_wire, dec14,
+        pack_spi_dma_frame,
+    };
+
+    let mut bt = BtLinkState::new();
+    let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+
+    // Bring link up and finish 4-step init.
+    pack_spi_dma_frame(&build_handshake_wire(1, 0x03), &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+    for t in [30u32, 60, 90, 120] {
+        bt.tick_10ms(t);
+        while bt.poll_next_tx_frame(t, &mut dma) {
+            if dec14(dma[4], dma[5]) > 0 {
+                pack_spi_dma_frame(&build_data_ack_wire(dma[8]), &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
+    }
+
+    // Enable Bluetooth and drain its enable commands before testing steady-state aud=1, ble=0 backoff.
+    bt.set_bt_enabled(true);
+    let mut drain_t = 120u32;
+    for _ in 0..8 {
+        drain_t += 30;
+        bt.tick_10ms(drain_t);
+        while bt.poll_next_tx_frame(drain_t, &mut dma) {
+            if dec14(dma[4], dma[5]) > 0 {
+                pack_spi_dma_frame(&build_data_ack_wire(dma[8]), &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
+    }
+
+    // Suppose JieLi reports audio=1, ble=0 (mismatch on BLE) and ignores further 0x0007 writes.
+    // `tick_10ms` should retry with exponential backoff at most 5 times, then stop.
+    bt.bt_audio_status = 1;
+    bt.ble_status = 0;
+    let mut sent = 0u32;
+    let mut t = 400u32;
+    for _ in 0..3000 {
+        t += 10;
+        bt.tick_10ms(t);
+        while bt.poll_next_tx_frame(t, &mut dma) {
+            if dec14(dma[4], dma[5]) > 0 {
+                sent += 1;
+                pack_spi_dma_frame(&build_data_ack_wire(dma[8]), &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
+    }
+    assert_eq!(sent, 5, "steady-state sync must stop after 5 retries");
+
+    // Re-toggling `set_bt_enabled(true)` resets retry budget.
+    bt.set_bt_enabled(true);
+    let mut after_reset = 0u32;
+    for _ in 0..200 {
+        t += 10;
+        bt.tick_10ms(t);
+        while bt.poll_next_tx_frame(t, &mut dma) {
+            if dec14(dma[4], dma[5]) > 0 {
+                after_reset += 1;
+                pack_spi_dma_frame(&build_data_ack_wire(dma[8]), &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
+    }
+    assert!(after_reset >= 2, "set_bt_enabled should reset retry budget");
+}
+
+#[test]
+#[ignore = "requires physical GP-150 connected over USB-C"]
+fn live_hw_tuner_and_pmu_verification() {
+    use opengp150_core::TunerState;
+    use opengp150::link::{Link, TargetLink};
+
+    let mut link = TargetLink::Hardware(Link::connect(None).expect("connect to live GP-150"));
+    let info = link.custom_info().expect("read custom_info");
+    let orig_tuner = link.get_tuner().expect("get initial tuner state");
+    let orig_global = link.get_global().expect("get initial global settings");
+
+    // 1) Tuner live stress verification across Thru (1), Bypass (0), and Mute (2) modes
+    for mode in [1u8, 0u8, 2u8] {
+        let req = TunerState {
+            enabled: true,
+            mode,
+            a4_hz: 440,
+            ..orig_tuner
+        };
+        link.set_tuner(&req).expect("enable tuner");
+        let mut prev_blocks = None;
+        let mut max_cpu = 0.0f32;
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let tel = link.custom_telemetry().expect("read telemetry during tuner");
+            if let Some(pb) = prev_blocks {
+                let delta = tel.sai_blocks.wrapping_sub(pb);
+                assert!(delta > 40, "SAI stalled with tuner mode={mode}: delta={delta}");
+            }
+            prev_blocks = Some(tel.sai_blocks);
+            max_cpu = max_cpu.max(tel.dsp_load_pct);
+            let cpu_limit = if mode == 1 { 70.0 } else { 15.0 };
+            assert!(
+                tel.dsp_load_pct < cpu_limit,
+                "CPU overload with tuner mode={mode}: {:.1}% >= {cpu_limit:.1}% (v{:?})",
+                tel.dsp_load_pct,
+                info.version
+            );
+        }
+        let diag = link.audio_hw_diag().expect("audio_hw_diag during tuner");
+        let rec = diag[1];
+        let tcsr = u32::from_le_bytes(diag[4..8].try_into().unwrap());
+        let rcsr = u32::from_le_bytes(diag[8..12].try_into().unwrap());
+        assert_eq!(rec, 0, "expected 0 audio recoveries with tuner mode={mode}");
+        assert_eq!(
+            (tcsr | rcsr) & 0x000C_0000,
+            0,
+            "unexpected SAI FIFO error (TCSR=0x{tcsr:08X} RCSR=0x{rcsr:08X}) in tuner mode={mode}"
+        );
+        eprintln!("Tuner mode={mode}: OK max_cpu={max_cpu:.1}% rec={rec} TCSR=0x{tcsr:08X}");
+    }
+    link.set_tuner(&TunerState {
+        enabled: false,
+        ..orig_tuner
+    })
+    .expect("restore tuner off");
+
+    // 2) PMU USB charge mode check (Charge=0 -> NoPower=1 -> Charge=0; never Reverse=2 on host USB)
+    let mut g_nopower = orig_global;
+    g_nopower.usb_charge = 1;
+    let ack_np = link.set_global(&g_nopower).expect("set usb_charge=1");
+    assert_eq!(ack_np.usb_charge, 1);
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    let d_np = link.audio_hw_diag().expect("audio_hw_diag in NoPower");
+    let pmu_ack_np = (d_np[3] & 0x40) != 0;
+    let pmu_chg_np = (d_np[3] & 0x80) != 0;
+    let pmu_mode_ok_np = (d_np[2] & 0x40) != 0;
+    eprintln!("PMU NoPower(1): ack={pmu_ack_np} mode_ok={pmu_mode_ok_np} chg={pmu_chg_np}");
+    assert!(pmu_ack_np && pmu_mode_ok_np && !pmu_chg_np, "NoPower mode failed: {d_np:?}");
+
+    let mut g_chg = orig_global;
+    g_chg.usb_charge = 0;
+    let ack_chg = link.set_global(&g_chg).expect("restore usb_charge=0");
+    assert_eq!(ack_chg.usb_charge, 0);
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    let d_chg = link.audio_hw_diag().expect("audio_hw_diag in Charge");
+    let pmu_ack_c = (d_chg[3] & 0x40) != 0;
+    let pmu_chg_c = (d_chg[3] & 0x80) != 0;
+    let pmu_mode_ok_c = (d_chg[2] & 0x40) != 0;
+    eprintln!("PMU Charge(0):  ack={pmu_ack_c} mode_ok={pmu_mode_ok_c} chg={pmu_chg_c}");
+    assert!(pmu_ack_c && pmu_mode_ok_c && pmu_chg_c, "Charge mode failed: {d_chg:?}");
+}
+
+#[test]
+fn nam_activation_stereo_symmetry_and_gain_sweep() {
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{NAM_BANK, NAM_SLOT_PARAM_IDX};
+
+    // Compile a real WaveNet .nam payload (4ch) and verify upload, active state, symmetry & gain sweep.
+    let nam_json = br#"{"version":"0.5.4","architecture":"WaveNet","sample_rate":48000.0,"weights":[0.35,-0.22,0.41,0.18,-0.28,0.33,0.14,-0.19,0.52,-0.15,0.29,0.11,1.1],"config":{"layers":[{"channels":4}],"head_scale":1.2}}"#;
+    let (opnm, _) = prepare_nam_a2_lite(nam_json).expect("compile OPNM v2");
+
+    // 1. VirtualFirmware upload ACK/NACK check and telemetry verification.
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    // Out-of-range NAM slot (>= NAM_BANK) must fail with NACK.
+    assert!(
+        link.upload_library_slot(LibraryKind::Nam, NAM_BANK as u16, "TooHigh", &opnm)
+            .is_err(),
+        "slot >= NAM_BANK must be rejected"
+    );
+    // Valid NAM slot must succeed, mark slot occupied, activate NAM block, and advance nam_frames.
+    link.upload_library_slot(LibraryKind::Nam, 0, "JcmTest", &opnm)
+        .expect("upload NAM to slot 0");
+    let p = link.read_preset(None).unwrap();
+    assert!(p.modules[3].enabled, "NAM upload must enable NAM block");
+    assert_eq!(p.modules[3].params[NAM_SLOT_PARAM_IDX], 1.0);
+    let nd0 = link.read_nam_diag().expect("query NamDiag");
+    assert!(nd0.nam_loaded && nd0.nam_active);
+    let _ = link.custom_dsp_test(Some(false), 6).unwrap();
+    let nd1 = link.read_nam_diag().expect("query post-run NamDiag");
+    assert!(
+        nd1.nam_frames > nd0.nam_frames,
+        "nam_frames must advance when NAM executes ({} -> {})",
+        nd0.nam_frames,
+        nd1.nam_frames
+    );
+
+    // 2. Direct DspEngine verification: mono route=0 produces finite, identical L/R outputs and transforms input vs bypass.
+    let mut dsp_nam = Box::new(DspEngine::zeroed());
+    dsp_nam.reset_defaults();
+    for s in &mut dsp_nam.slots {
+        s.enabled = false;
+    }
+    dsp_nam.slots[3].enabled = true;
+    dsp_nam.routes[3] = 0; // L+R
+    dsp_nam.nam.decode_opnm(&opnm).unwrap();
+    dsp_nam.slots[3].params[0] = 65.0; // Gain
+    dsp_nam.slots[3].params[1] = 55.0; // Master
+
+    let mut dry_acc = 0.0f32;
+    let mut diff_acc = 0.0f32;
+    for b in 0..8usize {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let x = if b == 0 && i == 0 {
+                0.8
+            } else {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                0.28 * (std::f32::consts::TAU * 220.0 * t).sin()
+            };
+            l[i] = x;
+            r[i] = x;
+            dry_acc += x.abs();
+        }
+        let orig = l;
+        dsp_nam.process_stereo_block(&mut l, &mut r);
+        for i in 0..64 {
+            assert!(l[i].is_finite() && r[i].is_finite(), "non-finite NAM sample");
+            assert_eq!(l[i], r[i], "mono route=0 must produce bit-identical L/R without L bitcrush");
+            diff_acc += (l[i] - orig[i]).abs();
+        }
+    }
+    assert!(dry_acc > 1.0 && diff_acc > 1.0, "NAM must measurably transform signal");
+
+    // 3. Input dB sweep [-16..+16 dB] + Output -40 dB must remain bounded, finite, non-zero, and increase saturation cleanly.
+    for gain in [-16.0f32, -8.0, 0.0, 8.0, 16.0] {
+        let mut eng = Box::new(opengp150_core::nam::NamA2LiteEngine::zeroed());
+        eng.decode_opnm(&opnm).unwrap();
+        let mut rms_sq = 0.0f64;
+        let mut n_eval = 0usize;
+        for b in 0..16usize {
+            let mut blk = [0.0f32; 64];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let ph = std::f32::consts::TAU * 187.5 * ((b * 64 + i) as f32) / 48_000.0;
+                *s = 0.25 * ph.sin();
+            }
+            eng.process_block(&mut blk, gain, 0.0);
+            for &y in &blk {
+                assert!(y.is_finite() && y.abs() <= 8.0, "gain={gain} produced out-of-range sample {y}");
+            }
+            if b >= 8 {
+                for &y in &blk {
+                    rms_sq += (y as f64) * (y as f64);
+                    n_eval += 1;
+                }
+            }
+        }
+        let rms = (rms_sq / (n_eval as f64)).sqrt() as f32;
+        assert!(rms > 0.015, "gain={gain} produced near-silent output rms={rms}");
+
+        // Output -40 dB attenuates by 0.01x cleanly.
+        let mut eng_mute = Box::new(opengp150_core::nam::NamA2LiteEngine::zeroed());
+        eng_mute.decode_opnm(&opnm).unwrap();
+        let mut mute_sq = 0.0f64;
+        for b in 0..4usize {
+            let mut blk = [0.0f32; 64];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let ph = std::f32::consts::TAU * 187.5 * ((b * 64 + i) as f32) / 48_000.0;
+                *s = 0.25 * ph.sin();
+            }
+            eng_mute.process_block(&mut blk, gain, -40.0);
+            for &y in &blk {
+                assert!(y.is_finite(), "gain={gain} out=-40dB non-finite sample {y}");
+                mute_sq += (y as f64) * (y as f64);
+            }
+        }
+        let mute_rms = (mute_sq / (4.0 * 64.0)).sqrt() as f32;
+        assert!(mute_rms < 0.01, "gain={gain} out=-40dB must strongly attenuate output, got rms={mute_rms}");
+    }
+
+    // Verify harmonic distortion (THD) growth & peak compression on clean zero-bias default WaveNet across -10 -> +20 dB.
+    let measure_thd = |gain: f32| -> (f32, f32) {
+        let mut eng = Box::new(opengp150_core::nam::NamA2LiteEngine::default());
+        eng.clear_state();
+        let mut rms_sq = 0.0f64;
+        let mut fund_cos = 0.0f64;
+        let mut fund_sin = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut n_eval = 0usize;
+        for b in 0..16usize {
+            let mut blk = [0.0f32; 64];
+            for i in 0..64 {
+                let ph = std::f32::consts::TAU * 187.5 * ((b * 64 + i) as f32) / 48_000.0;
+                blk[i] = 0.15 * ph.sin();
+            }
+            eng.process_block(&mut blk, gain, 0.0);
+            if b >= 8 {
+                for i in 0..64 {
+                    let y = blk[i];
+                    let ph = std::f64::consts::TAU * 187.5 * ((b * 64 + i) as f64) / 48_000.0;
+                    rms_sq += (y as f64) * (y as f64);
+                    fund_cos += (y as f64) * ph.cos();
+                    fund_sin += (y as f64) * ph.sin();
+                    peak = peak.max(y.abs());
+                    n_eval += 1;
+                }
+            }
+        }
+        let mean_sq = rms_sq / (n_eval as f64);
+        let mag_sq = 2.0 * (fund_cos * fund_cos + fund_sin * fund_sin)
+            / ((n_eval as f64) * (n_eval as f64));
+        let thd_ratio = ((mean_sq - mag_sq).max(0.0).sqrt() / mag_sq.sqrt().max(1e-9)) as f32;
+        let crest = peak / (mean_sq.sqrt() as f32).max(1e-6);
+        (thd_ratio, crest)
+    };
+    let (thd_low, _) = measure_thd(-10.0);
+    let (thd_hi, crest_hi) = measure_thd(20.0);
+    assert!(
+        thd_hi > thd_low * 1.5,
+        "gain=+20dB must increase harmonic distortion vs gain=-10dB (thd -10={thd_low:.4}, +20={thd_hi:.4})"
+    );
+    assert!(
+        crest_hi < 1.38,
+        "gain=+20dB must compress peaks cleanly via saturation, got crest={crest_hi:.3}"
+    );
+}
+
+#[test]
+fn preset_p000_removed_and_p001_edits_preserved_across_switches() {
+    use opengp150_core::{PRESET_SLOT_MAX, PRESET_SLOT_MIN};
+
+    let mut node = opengp150::link::box_fw_node();
+    assert_eq!(node.active_slot, PRESET_SLOT_MIN);
+
+    // Attempting to switch to slot 0 (`P000`) via load_bank_slot/switch_preset or Preset::parse clamps to P001.
+    node.switch_preset(0);
+    assert_eq!(node.active_slot, 1, "P000 must be unreachable");
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let p_clamp = link.read_preset(Some(0)).unwrap();
+    assert_eq!(p_clamp.slot, 1, "SysEx read of slot 0 must resolve to P001");
+
+    // Step wrap-around stays strictly in 1..=99: P001 <-> P099.
+    node.switch_preset(PRESET_SLOT_MIN);
+    node.step_preset(-1);
+    assert_eq!(node.active_slot, PRESET_SLOT_MAX, "P001 - 1 must wrap to P099");
+    node.step_preset(1);
+    assert_eq!(node.active_slot, PRESET_SLOT_MIN, "P099 + 1 must wrap to P001");
+
+    // Simulate editing P001 (enabling DST + tweaking Drive), saving to bank, switching to P099 & back to P001.
+    node.toggle_slot_power(2);
+    let was_enabled = node.dsp.slots[2].enabled;
+    node.set_slot_param(2, 0, 88.5);
+    node.save_active_to_bank();
+    node.switch_preset(99);
+    assert_eq!(node.active_slot, 99);
+    node.switch_preset(1);
+    assert_eq!(node.active_slot, 1);
+    assert_eq!(node.dsp.slots[2].enabled, was_enabled, "P001 power edit must survive switch");
+    assert!((node.dsp.slots[2].params[0] - 88.5).abs() < 1e-4, "P001 param edit must survive switch");
+
+    // Ctrl footswitch Preset+ wraps cleanly 99 -> 1 without touching 0.
+    node.switch_preset(99);
+    node.ctrl_map.ctrl[0].mode = 5;
+    node.trigger_ctrl_footswitch(0);
+    assert_eq!(node.active_slot, 1);
+}
+
+#[test]
+fn five_schematic_whitebox_amps_and_circuit_inspector() {
+    use opengp150::model::{inspect_builtin_whitebox, inspect_custom_whitebox, prepare_whitebox_effect};
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::whitebox::{BUILTIN_AMP_COUNT, WhiteboxSpec, builtin_amp_meta, parse_builtin_amp_name};
+    use opengp150_core::effect_id_for_model;
+
+    let mut rms_list = [0.0f32; BUILTIN_AMP_COUNT];
+    let mut hi_band_list = [0.0f32; BUILTIN_AMP_COUNT];
+    for m in 0..BUILTIN_AMP_COUNT {
+        let mut dsp = DspEngine::zeroed();
+        dsp.reset_defaults();
+        for s in &mut dsp.slots {
+            s.enabled = false;
+        }
+        dsp.whitebox.spec.enabled = false; // Built-in schematic mode
+        dsp.slots[4].enabled = true;
+        dsp.slots[4].effect_id = effect_id_for_model(4, m);
+        dsp.slots[4].params = [72.0, 55.0, 52.0, 58.0, 60.0, 54.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, m as f32];
+        dsp.routes[4] = 0;
+
+        let mut prev_y = 0.0f32;
+        let mut sq = 0.0f32;
+        let mut hi = 0.0f32;
+        for b in 0..8usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let x = 0.25 * (std::f32::consts::TAU * 110.0 * t).sin()
+                    + 0.12 * (std::f32::consts::TAU * 660.0 * t).sin();
+                l[i] = x;
+                r[i] = x;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                assert!(l[i].is_finite() && r[i].is_finite(), "amp {m} produced non-finite output");
+                assert_eq!(l[i], r[i], "amp {m} mono route=0 L/R must match");
+                sq += l[i] * l[i];
+                let d = l[i] - prev_y;
+                hi += d * d;
+                prev_y = l[i];
+            }
+        }
+        rms_list[m] = (sq / 512.0).sqrt();
+        hi_band_list[m] = (hi / 512.0).sqrt() / rms_list[m].max(1e-4);
+        assert!(rms_list[m] > 0.05, "amp {m} too quiet: {}", rms_list[m]);
+
+        // Verify metadata & inspector for every built-in amp.
+        let meta = builtin_amp_meta(m);
+        let rep = inspect_builtin_whitebox(m);
+        assert_eq!(rep.stages.len(), meta.stages.len());
+        assert!(rep.est_total_cycles_64 < 40_000 && rep.est_cpu_pct < 6.0);
+    }
+
+    // Verify Twin (0) and OR120 (3) / JCM800 (2) / SLO100 (4) produce measurably distinct harmonic brightness.
+    assert!(
+        (hi_band_list[0] - hi_band_list[2]).abs() > 0.01
+            || (rms_list[0] - rms_list[4]).abs() > 0.02,
+        "built-in schematic amps must produce distinct voicings: rms={rms_list:?} hi={hi_band_list:?}"
+    );
+    assert!(parse_builtin_amp_name("jcm800").is_some());
+    assert!(parse_builtin_amp_name("slo100").is_some());
+    assert!(parse_builtin_amp_name("twin").is_some());
+    assert!(parse_builtin_amp_name("ac30tb").is_some());
+    assert!(parse_builtin_amp_name("or120").is_some());
+
+    // Verify Orange_OR120_Whitebox.amp still parses cleanly and produces valid WhiteboxCircuitReport.
+    let or120_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Orange_OR120_Whitebox.amp");
+    let raw = std::fs::read(&or120_path).expect("read examples/Orange_OR120_Whitebox.amp");
+    let owbx = prepare_whitebox_effect(&raw).expect("parse Orange_OR120_Whitebox.amp");
+    let spec = WhiteboxSpec::decode(&owbx).expect("decode OWBX");
+    assert_eq!(spec.name_str(), "Orange OR120");
+    let rep = inspect_custom_whitebox(&spec);
+    assert_eq!(rep.stages.len(), 5);
+}
+
+#[test]
+fn simd_ch8_4out_kernels_match_scalar_and_multi_channel_nam() {
+    use opengp150_core::nam::{NamA2LiteEngine, NamActivation, lut_tanh};
+    use opengp150_core::simd_arm::{
+        nam_conv1d_ch8_4out_acc_block, nam_conv1d_ch8_4out_init_block,
+        nam_res1x1_ch8_4out_block, nam_tanh_skip_ch8_4ch_block,
+    };
+
+    for &n in &[17usize, 64usize] {
+        let mut p0 = vec![[0.0f32; 8]; n];
+        let mut p1 = vec![[0.0f32; 8]; n];
+        let mut p2 = vec![[0.0f32; 8]; n];
+        let mut x_in = vec![0.0f32; n];
+        for s in 0..n {
+            x_in[s] = ((s as f32) * 0.19).sin() * 0.7;
+            for c in 0..8 {
+                p0[s][c] = ((s * 7 + c) as f32 * 0.23).sin() * 0.45;
+                p1[s][c] = ((s * 5 + c) as f32 * 0.31).cos() * 0.40;
+                p2[s][c] = ((s * 3 + c) as f32 * 0.41).sin() * 0.35;
+            }
+        }
+        let mut conv_w = [[[0.0f32; 8]; 3]; 8];
+        let mut conv_b = [0.0f32; 8];
+        let mut mixin = [0.0f32; 8];
+        let mut rw = [[0.0f32; 8]; 8];
+        let mut rb = [0.0f32; 8];
+        let mut hw = [0.0f32; 8];
+        for oc in 0..8 {
+            conv_b[oc] = ((oc as f32) - 3.5) * 0.05;
+            mixin[oc] = ((oc as f32) * 0.37).cos() * 0.3;
+            rb[oc] = ((oc as f32) - 2.5) * 0.04;
+            hw[oc] = 0.25 + (oc as f32) * 0.04;
+            for tap in 0..3 {
+                for ic in 0..8 {
+                    conv_w[oc][tap][ic] = (((oc * 24 + tap * 8 + ic) as f32) * 0.17).sin() * 0.25;
+                }
+            }
+            for ic in 0..8 {
+                rw[oc][ic] = (((oc * 8 + ic) as f32) * 0.29).cos() * 0.22;
+            }
+        }
+
+        let mut act = vec![[0.0f32; 8]; n];
+        let mut skip = vec![0.0f32; n];
+        let mut act_ref = vec![[0.0f32; 8]; n];
+        let mut skip_ref = vec![0.0f32; n];
+
+        for &oc_base in &[0usize, 4usize] {
+            let b4 = [conv_b[oc_base], conv_b[oc_base + 1], conv_b[oc_base + 2], conv_b[oc_base + 3]];
+            let mx4 = [mixin[oc_base], mixin[oc_base + 1], mixin[oc_base + 2], mixin[oc_base + 3]];
+            let hw4 = [hw[oc_base], hw[oc_base + 1], hw[oc_base + 2], hw[oc_base + 3]];
+            let mut out4 = vec![[0.0f32; 4]; n];
+            nam_conv1d_ch8_4out_init_block(&p0, &x_in, &b4, &mx4, &conv_w, oc_base, &mut out4);
+            nam_conv1d_ch8_4out_acc_block(&p0, 4, &conv_w, oc_base, 0, &mut out4);
+            nam_conv1d_ch8_4out_acc_block(&p1, 0, &conv_w, oc_base, 1, &mut out4);
+            nam_conv1d_ch8_4out_acc_block(&p1, 4, &conv_w, oc_base, 1, &mut out4);
+            nam_conv1d_ch8_4out_acc_block(&p2, 0, &conv_w, oc_base, 2, &mut out4);
+            nam_conv1d_ch8_4out_acc_block(&p2, 4, &conv_w, oc_base, 2, &mut out4);
+
+            for s in 0..n {
+                for k in 0..4 {
+                    let oc = oc_base + k;
+                    let mut ref_v = conv_b[oc] + mixin[oc] * x_in[s];
+                    for ic in 0..8 {
+                        ref_v += p0[s][ic] * conv_w[oc][0][ic]
+                            + p1[s][ic] * conv_w[oc][1][ic]
+                            + p2[s][ic] * conv_w[oc][2][ic];
+                    }
+                    assert!(
+                        (out4[s][k] - ref_v).abs() < 1e-4,
+                        "conv1d ch8 4out mismatch n={n} s={s} oc={oc}: got {} expected {ref_v}",
+                        out4[s][k]
+                    );
+                    let a_ref = lut_tanh(ref_v);
+                    act_ref[s][oc] = a_ref;
+                    skip_ref[s] += hw[oc] * a_ref;
+                }
+            }
+
+            nam_tanh_skip_ch8_4ch_block(&out4, &mut act, oc_base, &mut skip, &hw4);
+        }
+
+        for s in 0..n {
+            assert!(
+                (skip[s] - skip_ref[s]).abs() < 2e-4,
+                "tanh skip ch8 mismatch n={n} s={s}: got {} expected {}",
+                skip[s],
+                skip_ref[s]
+            );
+            for oc in 0..8 {
+                assert!(
+                    (act[s][oc] - act_ref[s][oc]).abs() < 2e-4,
+                    "tanh act ch8 mismatch n={n} s={s} oc={oc}: got {} expected {}",
+                    act[s][oc],
+                    act_ref[s][oc]
+                );
+            }
+        }
+
+        let mut cur = p2.clone();
+        let cur_ref = p2.clone();
+        nam_res1x1_ch8_4out_block(&act, &rw, &rb, 0, &mut cur);
+        nam_res1x1_ch8_4out_block(&act, &rw, &rb, 4, &mut cur);
+        for s in 0..n {
+            for oc in 0..8 {
+                let mut sum = cur_ref[s][oc] + rb[oc];
+                for ic in 0..8 {
+                    sum += act[s][ic] * rw[oc][ic];
+                }
+                let expected = sum.clamp(-16.0, 16.0);
+                assert!(
+                    (cur[s][oc] - expected).abs() < 1e-4,
+                    "res1x1 ch8 mismatch n={n} s={s} oc={oc}: got {} expected {expected}",
+                    cur[s][oc]
+                );
+            }
+        }
+    }
+
+    // End-to-end 5..=8ch x 6-layer WaveNet invariance across Tanh, LeakyRelu, and Silu.
+    for ch in 5u8..=8 {
+        for act in [NamActivation::Tanh, NamActivation::LeakyRelu, NamActivation::Silu] {
+            let mut eng = NamA2LiteEngine::zeroed();
+            eng.loaded = true;
+            eng.active_channels = ch;
+            eng.active_layers = 6;
+            eng.activation = act as u8;
+            eng.input_gain = 1.6;
+            eng.output_gain = 1.0;
+            eng.head_scale = 0.7;
+            for c in 0..ch as usize {
+                eng.rechannel_w[c] = if (c & 1) == 0 { 0.85 } else { -0.55 };
+            }
+            let dils = [1u16, 2, 4, 8, 16, 32];
+            for li in 0..6 {
+                eng.layers[li].dilation = dils[li];
+                for oc in 0..ch as usize {
+                    eng.layers[li].conv_w[oc][2][oc] = 0.72;
+                    eng.layers[li].conv_w[oc][1][(oc + 1) % ch as usize] = 0.21;
+                    eng.layers[li].res_w[oc][oc] = 0.45;
+                    eng.layers[li].head_w[oc] = 0.25;
+                    eng.layers[li].input_mixin_w[oc] = 0.18;
+                }
+            }
+            let mut sq = 0.0f32;
+            for b in 0..8usize {
+                let mut blk = [0.0f32; 64];
+                for (i, s) in blk.iter_mut().enumerate() {
+                    let t = (b * 64 + i) as f32 / 48_000.0;
+                    *s = 0.30 * (std::f32::consts::TAU * 196.0 * t).sin();
+                }
+                eng.process_block(&mut blk, 6.0, 0.0);
+                for &y in &blk {
+                    assert!(y.is_finite() && y.abs() <= 8.0, "non-finite sample ch={ch} act={act:?}");
+                    if b >= 4 {
+                        sq += y * y;
+                    }
+                }
+            }
+            let rms = (sq / (4.0 * 64.0)).sqrt();
+            assert!(rms > 0.02, "ch={ch} act={act:?} output too quiet rms={rms}");
+        }
+    }
+}
+
+
+
+#[test]
+fn official_a2_lite_golden_parity_and_slimmable_loader() {
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::nam::{
+        A2_LITE_CHANNELS, A2_LITE_DILATIONS, A2_LITE_KERNELS,
+        A2_LITE_WEIGHT_COUNT, NamA2LiteEngine, OPNM_WIRE_LEN,
+    };
+
+    // 1. SlimmableContainer with A2-Lite (size=0.25, 1871 weights) + A2-Full (size=1.0, stub larger weights)
+    // must extract A2-Lite loss-free without mixing A2-Full weights.
+    let mut a2_weights = Vec::with_capacity(A2_LITE_WEIGHT_COUNT);
+    for i in 0..A2_LITE_WEIGHT_COUNT {
+        let s = (((i * 37 + 11) % 200) as f32 - 100.0) * 0.0025;
+        a2_weights.push(s);
+    }
+    let full_stub_weights = vec![0.01f32; 4000];
+    let slimmable_json = serde_json::json!({
+        "version": "0.6.0",
+        "architecture": "SlimmableContainer",
+        "sample_rate": 48000,
+        "metadata": {
+            "loudness": -18.0,
+            "input_level_dbu": 12.0,
+            "output_level_dbu": 0.0
+        },
+        "config": {
+            "submodels": [
+                {
+                    "min_size": 0.0,
+                    "max_size": 0.49,
+                    "model": {
+                        "architecture": "WaveNet",
+                        "sample_rate": 48000,
+                        "weights": a2_weights,
+                        "config": {
+                            "head_scale": 0.5,
+                            "layers": [{
+                                "input_size": 1,
+                                "condition_size": 1,
+                                "channels": A2_LITE_CHANNELS,
+                                "bottleneck": A2_LITE_CHANNELS,
+                                "dilations": A2_LITE_DILATIONS,
+                                "kernel_sizes": A2_LITE_KERNELS,
+                                "activation": "LeakyReLU",
+                                "gating_mode": "none",
+                                "layer1x1": { "active": true, "groups": 1 },
+                                "head1x1": { "active": false },
+                                "head": { "out_channels": 1, "kernel_size": 16, "bias": true }
+                            }]
+                        }
+                    }
+                },
+                {
+                    "min_size": 0.5,
+                    "max_size": 1.0,
+                    "model": {
+                        "architecture": "WaveNet",
+                        "sample_rate": 48000,
+                        "weights": full_stub_weights,
+                        "config": { "layers": [{ "channels": 8, "dilations": [1, 2] }] }
+                    }
+                }
+            ]
+        }
+    });
+    let json_bytes = serde_json::to_vec(&slimmable_json).unwrap();
+    let (opnm, summary) = prepare_nam_a2_lite(&json_bytes).expect("compile A2-Lite SlimmableContainer");
+    assert_eq!(summary.channels, 3);
+    assert_eq!(summary.layers, 23);
+    assert_eq!(summary.mode, "Exact-A2Lite");
+    assert_eq!(opnm.len(), OPNM_WIRE_LEN);
+
+    let mut eng = NamA2LiteEngine::zeroed();
+    eng.decode_opnm(&opnm).expect("decode OPNM v3");
+    assert!(eng.is_a2_lite);
+    assert_ne!(eng.weight_crc32, 0);
+
+    // 2. If OPENGP150_T3K_DIR golden A2-Lite binary & test vectors are supplied, verify <1e-5 parity across chunk sizes.
+    if let Some(dir) = std::env::var_os("OPENGP150_T3K_DIR") {
+        let base = Path::new(&dir);
+        if base.join("weights/a2lite.namb").exists() {
+            let namb = std::fs::read(base.join("weights/a2lite.namb")).unwrap();
+            let gin_bytes = std::fs::read(base.join("test/golden_input.raw")).unwrap();
+            let gout_bytes = std::fs::read(base.join("test/golden_a2lite_output.raw")).unwrap();
+            let gin: Vec<f32> = gin_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let gout: Vec<f32> = gout_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let (namb_opnm, namb_sum) = prepare_nam_a2_lite(&namb).expect("parse a2lite.namb");
+            assert_eq!(namb_sum.mode, "Exact-NAMB-A2Lite");
+            assert_eq!(namb_sum.channels, 3);
+            assert_eq!(namb_sum.layers, 23);
+
+            for chunk_sz in [64usize, 48, 32, 16, 1] {
+                let mut dut = NamA2LiteEngine::zeroed();
+                dut.decode_opnm(&namb_opnm).expect("decode a2lite OPNM v3");
+                let mut work = gin.clone();
+                for c in work.chunks_mut(chunk_sz) {
+                    dut.process_a2_lite_raw(c);
+                }
+                let max_err = work
+                    .iter()
+                    .zip(gout.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-5,
+                    "A2-Lite golden parity failed for chunk_sz={chunk_sz}: max_err={max_err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn whitebox_gain_sweep_compresses_and_saturates_like_real_tube_amps() {
+    use opengp150_core::whitebox::{BUILTIN_AMP_COUNT, WhiteboxEngine, WhiteboxSpec};
+
+    let measure_thd_crest = |mut process_fn: Box<dyn FnMut(f32) -> f32>| -> (f32, f32, f32) {
+        let freq = 187.5f32;
+        let fs = 48_000.0f32;
+        let mut sq = 0.0f64;
+        let mut fund_cos = 0.0f64;
+        let mut fund_sin = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut n = 0usize;
+        for i in 0..4096usize {
+            let ph = std::f32::consts::TAU * freq * (i as f32) / fs;
+            let x = 0.24 * ph.sin();
+            let y = process_fn(x);
+            assert!(y.is_finite() && y.abs() <= 1.25, "unstable sample {y} at i={i}");
+            if i >= 2048 {
+                sq += (y as f64) * (y as f64);
+                fund_cos += (y as f64) * (ph as f64).cos();
+                fund_sin += (y as f64) * (ph as f64).sin();
+                peak = peak.max(y.abs());
+                n += 1;
+            }
+        }
+        let rms = (sq / n as f64).sqrt() as f32;
+        let fc = 2.0 * fund_cos / (n as f64);
+        let fs_c = 2.0 * fund_sin / (n as f64);
+        let fund_rms = ((fc * fc + fs_c * fs_c) * 0.5).sqrt() as f32;
+        let harm_sq = (rms * rms - fund_rms * fund_rms).max(0.0);
+        let thd = harm_sq.sqrt() / fund_rms.max(1e-6);
+        let crest = peak / rms.max(1e-6);
+        (thd, crest, rms)
+    };
+
+    for amp_idx in 0..BUILTIN_AMP_COUNT {
+        let run = |gain: f32| {
+            let mut wb = WhiteboxEngine::zeroed();
+            wb.set_sample_rate(48_000);
+            let mut params = opengp150_core::default_params_for_effect(
+                opengp150_core::effect_id_for_model(4, amp_idx),
+                4,
+            );
+            params[0] = gain;
+            params[1] = 60.0;
+            measure_thd_crest(Box::new(move |x| wb.process_builtin_sample(amp_idx, 0, x, &params)))
+        };
+        let (thd10, crest10, rms10) = run(10.0);
+        let (thd50, _crest50, _) = run(50.0);
+        let (thd100, crest100, rms100) = run(100.0);
+        assert!(rms10 > 0.01 && rms100 > 0.05, "amp {amp_idx} silent: {rms10} -> {rms100}");
+        assert!(
+            thd100 > thd50 && thd50 > thd10,
+            "amp {amp_idx} THD must rise with Gain: {thd10:.4} -> {thd50:.4} -> {thd100:.4}"
+        );
+        assert!(
+            crest100 < crest10,
+            "amp {amp_idx} must compress (crest factor drop) as Gain goes 10->100: {crest10:.3} -> {crest100:.3}"
+        );
+    }
+
+    // Also verify custom OWBX WhiteboxSpec (Orange OR120 preset 0/3)
+    for preset_id in [0u8, 1] {
+        let spec = WhiteboxSpec::preset(preset_id);
+        let run_wb = |gain: f32| {
+            let mut wb = WhiteboxEngine::zeroed();
+            wb.load_spec(spec);
+            measure_thd_crest(Box::new(move |x| {
+                wb.process_sample_with_knobs(0, x, gain, 50.0, 50.0, 50.0, 60.0)
+            }))
+        };
+        let (thd10, crest10, _) = run_wb(10.0);
+        let (thd100, crest100, _) = run_wb(100.0);
+        assert!(
+            thd100 > thd10 * 1.3,
+            "custom whitebox {preset_id} THD must grow with Gain: {thd10:.4} -> {thd100:.4}"
+        );
+        assert!(
+            crest100 < crest10,
+            "custom whitebox {preset_id} must compress with Gain: {crest10:.3} -> {crest100:.3}"
+        );
+    }
+}
+
+#[test]
+fn preset_switch_persistence_and_global_exp_target() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::{GlobalSettings, nam::{A2_LITE_CHANNELS, A2_LITE_DILATIONS, A2_LITE_KERNELS, A2_LITE_WEIGHT_COUNT}};
+
+    // GlobalSettings wire compatibility (21-byte legacy + 22-byte exp_target + 23-byte cpu_mode + 24-byte lcd_brightness)
+    let mut g = GlobalSettings::defaults();
+    g.exp_target = 4; // Amp Gain
+    g.cpu_mode = 4; // Turbo (Auto 528-792)
+    g.lcd_brightness = 60;
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    g.encode(&mut wire);
+    let dec = GlobalSettings::decode(&wire).unwrap();
+    assert_eq!(dec.exp_target, 4);
+    assert_eq!(dec.cpu_mode, 4);
+    assert_eq!(dec.lcd_brightness, 60);
+    let dec21 = GlobalSettings::decode(&wire[..21]).unwrap();
+    assert_eq!(dec21.exp_target, 0);
+    assert_eq!(dec21.cpu_mode, 0);
+    assert_eq!(dec21.lcd_brightness, 75);
+    let dec22 = GlobalSettings::decode(&wire[..22]).unwrap();
+    assert_eq!(dec22.exp_target, 4);
+    assert_eq!(dec22.cpu_mode, 0);
+    assert_eq!(dec22.lcd_brightness, 75);
+    let dec23 = GlobalSettings::decode(&wire[..23]).unwrap();
+    assert_eq!(dec23.cpu_mode, 4);
+    assert_eq!(dec23.lcd_brightness, 75);
+
+    // CustomNamDiag wire roundtrip for cpu_mhz & die_temp_c
+    let mut nd = opengp150_core::CustomNamDiag::zeroed();
+    for &(mhz, temp) in &[(528u16, -5i8), (600, 42), (720, 61), (792, 78)] {
+        nd.cpu_mhz = mhz;
+        nd.die_temp_c = temp;
+        let mut nd_wire = [0u8; opengp150_core::CustomNamDiag::WIRE_LEN];
+        nd.encode(&mut nd_wire);
+        let nd_dec = opengp150_core::CustomNamDiag::decode(&nd_wire).unwrap();
+        assert_eq!(nd_dec.cpu_mhz, mhz);
+        assert_eq!(nd_dec.die_temp_c, temp);
+    }
+
+    // Preset P001 saved -> switch P002 -> switch P001 preserves name, params, and A2-Lite NAM
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let a2_weights = vec![0.005f32; A2_LITE_WEIGHT_COUNT];
+    let js = serde_json::json!({
+        "architecture": "WaveNet",
+        "sample_rate": 48000,
+        "weights": a2_weights,
+        "config": {
+            "head_scale": 0.5,
+            "layers": [{
+                "channels": A2_LITE_CHANNELS,
+                "dilations": A2_LITE_DILATIONS,
+                "kernel_sizes": A2_LITE_KERNELS,
+                "activation": "LeakyReLU",
+                "gating_mode": "none",
+                "layer1x1": { "active": true },
+                "head": { "out_channels": 1, "kernel_size": 16, "bias": true }
+            }]
+        }
+    });
+    let (opnm, _) = prepare_nam_a2_lite(&serde_json::to_vec(&js).unwrap()).unwrap();
+    link.upload_library_slot(opengp150::protocol::LibraryKind::Nam, 0, "A2Golden", &opnm)
+        .unwrap();
+    let p1 = link.read_preset(Some(1)).unwrap();
+    link.set_fx_param(3, p1.modules[3].effect_id, 0, 77.5).unwrap();
+    link.save_preset(1, "SavedP1").unwrap();
+
+    let p2 = link.read_preset(Some(2)).unwrap();
+    assert_eq!(p2.slot, 2);
+    let p1_back = link.read_preset(Some(1)).unwrap();
+    assert_eq!(p1_back.slot, 1);
+    assert_eq!(p1_back.name, "SavedP1");
+    assert!((p1_back.modules[3].params[0] - 77.5).abs() < 0.01);
+}
+
+#[test]
+#[ignore = "requires physical GP-150 connected over USB-C"]
+fn live_hw_a2lite_and_persistence_verification() {
+    use opengp150::link::{Link, TargetLink};
+    
+    use opengp150::protocol::LibraryKind;
+    use opengp150_core::NAM_SLOT_PARAM_IDX;
+
+    let mut link = TargetLink::Hardware(Link::connect(None).expect("connect to live GP-150"));
+    let orig_global = link.get_global().expect("get_global");
+    let orig_p1 = link.read_preset(Some(1)).expect("read P001");
+
+    // 1) EXP Target global setting roundtrip on hardware
+    let mut g_test = orig_global;
+    g_test.exp_target = 4; // Amp Gain
+    let ack_g = link.set_global(&g_test).expect("set_global exp_target=4");
+    assert_eq!(ack_g.exp_target, 4);
+    assert_eq!(link.get_global().expect("readback global").exp_target, 4);
+    link.set_global(&orig_global).expect("restore global");
+
+    // 2) Upload real Official A2-Lite (23L x 3ch, 1871 weights) to slot 19 & verify Cortex-M7F telemetry
+    let (opnm, summary) = load_or_synth_a2lite_opnm();
+    assert_eq!(summary.channels, 3);
+    assert_eq!(summary.layers, 23);
+
+    // Work on P002 so P001 test below is independent, upload A2-Lite to slot 0 (1-based param 1.0)
+    let p2_orig = link.read_preset(Some(2)).expect("read P002");
+    link.upload_library_slot(LibraryKind::Nam, 0, "A2LiteGold", &opnm)
+        .expect("upload A2-Lite to slot 0");
+    link.set_fx_power(3, true).expect("enable NAM slot");
+    link.set_fx_param(3, p2_orig.modules[3].effect_id, NAM_SLOT_PARAM_IDX as u8, 1.0)
+        .expect("select NAM slot 1");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let _ = link.custom_dsp_test(Some(false), 4).expect("run DSP test on hardware");
+    let nd = link.read_nam_diag().expect("read_nam_diag with A2-Lite");
+    let ahd = link.audio_hw_diag().expect("audio_hw_diag");
+    eprintln!(
+        "Live A2-Lite HW: loaded={} active={} ch={} L={} wt_crc=0x{:08X} nam_cyc={} isr_cyc={} overrun={} rec={} bt_corr={:?}(valid={})",
+        nd.nam_loaded, nd.nam_active, nd.nam_channels, nd.nam_layers, nd.weight_crc32,
+        nd.nam_cycles, nd.isr_cycles, nd.overrun_skips, ahd[1],
+        nd.bt_corr, nd.bt_corr_valid
+    );
+    assert!(nd.nam_loaded && nd.nam_active);
+    assert_eq!(nd.nam_channels, 3);
+    assert_eq!(nd.nam_layers, 23);
+    assert_ne!(nd.weight_crc32, 0);
+    assert_eq!(nd.overrun_skips, 0);
+    assert_eq!(ahd[1], 0);
+
+    // 3) Live P001 save -> switch P002 -> switch P001 persistence verification (then restore P001/P002)
+    let p1 = link.read_preset(Some(1)).expect("switch to P001");
+    link.set_fx_param(3, p1.modules[3].effect_id, 0, 77.5).expect("tweak P001 NAM Gain");
+    link.save_preset(1, "LiveSaveP1").expect("save P001");
+    let slots_nam = link.read_library_slots(LibraryKind::Nam).expect("read_library_slots NAM");
+    assert!(slots_nam[0].occupied, "NAM slot 0 must persist in NOR");
+
+    let _ = link.read_preset(Some(2)).expect("switch away to P002");
+    let p1_check = link.read_preset(Some(1)).expect("switch back to P001");
+    assert_eq!(p1_check.name, "LiveSaveP1", "P001 saved name must survive switch");
+    assert!((p1_check.modules[3].params[0] - 77.5).abs() < 0.05, "P001 saved Gain must survive switch");
+
+    // Restore original P002 & P001
+    link.read_preset(Some(2)).expect("select P002 for restore");
+    link.set_fx_power(3, p2_orig.modules[3].enabled).unwrap();
+    link.set_fx_param(3, p2_orig.modules[3].effect_id, NAM_SLOT_PARAM_IDX as u8, p2_orig.modules[3].params[NAM_SLOT_PARAM_IDX]).unwrap();
+    link.save_preset(2, &p2_orig.name).unwrap();
+
+    link.read_preset(Some(1)).expect("select P001 for restore");
+    link.set_fx_param(3, orig_p1.modules[3].effect_id, 0, orig_p1.modules[3].params[0]).unwrap();
+    link.save_preset(1, &orig_p1.name).unwrap();
+}
+
+#[test]
+fn exhaustive_all_blocks_and_submodels_dsp_audit() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::prepare_ir_wav;
+    use opengp150::protocol::LibraryKind;
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::whitebox::WhiteboxSpec;
+    use opengp150_core::{
+        BLOCK_COUNT, CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_SLOT_PARAM_IDX,
+        effect_id_for_model, effect_param_descs, model_count,
+    };
+
+    fn gen_chord_block(block_idx: usize, amp: f32) -> ([f32; 64], [f32; 64]) {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        let sr = 48_000.0f32;
+        for i in 0..64 {
+            let t = (block_idx * 64 + i) as f32 / sr;
+            let s = 0.35 * (std::f32::consts::TAU * 165.0 * t).sin()
+                + 0.25 * (std::f32::consts::TAU * 390.0 * t).sin()
+                + 0.20 * (std::f32::consts::TAU * 1250.0 * t).sin()
+                + 0.20 * (std::f32::consts::TAU * 3900.0 * t).sin();
+            let v = s * amp;
+            l[i] = v;
+            r[i] = v;
+        }
+        (l, r)
+    }
+
+    fn calibrated_params(cat: usize, effect_id: u32) -> [f32; 15] {
+        let mut p = opengp150_core::default_params_for_effect(effect_id, cat);
+        match cat {
+            5 => p[0] = -36.0, // NR open threshold on 0.25 chord (-12 dBFS)
+            6 => {
+                p[0] = 55.0;
+                p[1] = 80.0;
+                p[2] = 12_000.0;
+            }
+            9 => {
+                p[0] = 50.0;
+                p[1] = 45.0;
+                p[2] = 20.0; // 20 ms -> echoes arrive well within 64 blocks
+            }
+            _ => {}
+        }
+        p
+    }
+
+    fn setup_single_slot(cat: usize, effect_id: u32, enabled: bool) -> Box<DspEngine> {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == cat && enabled;
+            eng.routes[s] = 0;
+        }
+        eng.slots[cat].effect_id = effect_id;
+        eng.slots[cat].params = calibrated_params(cat, effect_id);
+        eng.no_cab_left = false;
+        eng.no_cab_right = false;
+        eng.global_bypass = false;
+        eng.whitebox.spec.enabled = false;
+        eng
+    }
+
+    fn run_blocks(eng: &mut DspEngine, blocks: usize, amp: f32) -> (Vec<f32>, Vec<f32>, f32) {
+        let mut out_l = Vec::with_capacity(blocks * 64);
+        let mut out_r = Vec::with_capacity(blocks * 64);
+        let mut tail_sq = 0.0f64;
+        let tail_start = blocks.saturating_sub(8);
+        for b in 0..blocks {
+            let (mut l, mut r) = gen_chord_block(b, amp);
+            eng.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                assert!(l[i].is_finite() && r[i].is_finite(), "non-finite sample in block {b}");
+                if b >= tail_start {
+                    tail_sq += (l[i] as f64) * (l[i] as f64);
+                }
+            }
+            out_l.extend_from_slice(&l);
+            out_r.extend_from_slice(&r);
+        }
+        let tail_rms = (tail_sq / ((blocks - tail_start).max(1) * 64) as f64).sqrt() as f32;
+        (out_l, out_r, tail_rms)
+    }
+
+    fn run_dynamic_burst(eng: &mut DspEngine, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut out_l = Vec::with_capacity(blocks * 64);
+        let mut out_r = Vec::with_capacity(blocks * 64);
+        for b in 0..blocks {
+            let amp = if b < 8 { 0.012 } else if b < 20 { 0.55 } else { 0.012 };
+            let (mut l, mut r) = gen_chord_block(b, amp);
+            eng.process_stereo_block(&mut l, &mut r);
+            out_l.extend_from_slice(&l);
+            out_r.extend_from_slice(&r);
+        }
+        (out_l, out_r)
+    }
+
+    // 1. Audit every block (0..12) and every model (0..model_count(cat)).
+    for cat in 0..BLOCK_COUNT {
+        for model in 0..model_count(cat) {
+            let id = effect_id_for_model(cat, model);
+
+            // (a) Silence stability (192 blocks = 256 ms, lets all tube coupling & DC blockers settle)
+            {
+                let mut eng = setup_single_slot(cat, id, true);
+                let mut max_abs = 0.0f32;
+                for b in 0..192 {
+                    let mut l = [0.0f32; 64];
+                    let mut r = [0.0f32; 64];
+                    eng.process_stereo_block(&mut l, &mut r);
+                    for i in 0..64 {
+                        assert!(l[i].is_finite() && r[i].is_finite(), "cat={cat} m={model} NaN on silence");
+                        if b >= 184 {
+                            max_abs = max_abs.max(l[i].abs()).max(r[i].abs());
+                        }
+                    }
+                }
+                assert!(max_abs < 1e-4, "cat={cat} m={model} self-noise on silence: {max_abs}");
+            }
+
+            // (b) Bypass parity
+            {
+                let mut eng = setup_single_slot(cat, id, false);
+                for b in 0..8 {
+                    let (in_l, in_r) = gen_chord_block(b, 0.25);
+                    let (mut l, mut r) = (in_l, in_r);
+                    eng.process_stereo_block(&mut l, &mut r);
+                    for i in 0..64 {
+                        assert!((l[i] - in_l[i]).abs() < 1e-6 && (r[i] - in_r[i]).abs() < 1e-6,
+                            "cat={cat} m={model} bypass mismatch");
+                    }
+                }
+            }
+
+            // (c) Active finite & audible signal
+            {
+                let mut eng = setup_single_slot(cat, id, true);
+                let (_, _, rms) = run_blocks(&mut eng, 24, 0.25);
+                assert!(rms > 1e-4, "cat={cat} m={model} produced silent output rms={rms}");
+            }
+
+            // (d) Every exposed parameter min vs max sweep alters audio output
+            for desc in effect_param_descs(id, cat) {
+                let p_idx = desc.param_idx as usize;
+                if p_idx == MODEL_PARAM_IDX
+                    || (cat == 3 && p_idx == NAM_SLOT_PARAM_IDX)
+                    || (cat == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX)
+                    || (cat == 9 && p_idx == 10) // Trails toggle tested on bypass
+                    || (cat == 10 && p_idx == 9)  // Trails toggle tested on bypass
+                {
+                    continue;
+                }
+                let amp = if cat == 5 { 0.04 } else { 0.25 };
+                let blocks = if cat == 10 {
+                    128
+                } else if matches!(cat, 8 | 9) {
+                    64
+                } else {
+                    24
+                };
+
+                let mut eng_min = setup_single_slot(cat, id, true);
+                let mut eng_max = setup_single_slot(cat, id, true);
+                // Ensure dynamic / ParaEQ frequency & Q controls have active gain/signal to modulate
+                if cat == 0 && model == 0 {
+                    eng_min.slots[0].params[0] = -24.0;
+                    eng_max.slots[0].params[0] = -24.0;
+                } else if cat == 3 {
+                    eng_min.nam.output_gain = 1.6;
+                    eng_max.nam.output_gain = 1.6;
+                    eng_min.slots[3].params[2] = 9.0;
+                    eng_max.slots[3].params[2] = 9.0;
+                    eng_min.slots[3].params[3] = 1.5;
+                    eng_max.slots[3].params[3] = 1.5;
+                    eng_min.slots[3].params[4] = 8.5;
+                    eng_max.slots[3].params[4] = 8.5;
+                } else if cat == 5 {
+                    eng_min.slots[5].params[0] = -26.0;
+                    eng_max.slots[5].params[0] = -26.0;
+                } else if cat == 7 && model < 3 {
+                    eng_min.slots[7].params[0] = 6.0;
+                    eng_max.slots[7].params[0] = 6.0;
+                    eng_min.slots[7].params[2] = -6.0;
+                    eng_max.slots[7].params[2] = -6.0;
+                } else if cat == 7 && model == 3 {
+                    eng_min.slots[7].params[1] = 6.0;
+                    eng_max.slots[7].params[1] = 6.0;
+                    eng_min.slots[7].params[3] = 6.0;
+                    eng_max.slots[7].params[3] = 6.0;
+                    eng_min.slots[7].params[6] = 6.0;
+                    eng_max.slots[7].params[6] = 6.0;
+                    eng_min.slots[7].params[9] = 6.0;
+                    eng_max.slots[7].params[9] = 6.0;
+                } else if cat == 8 && model == 6 && p_idx == 1 {
+                    eng_min.slots[8].params[7] = 1.0;
+                    eng_max.slots[8].params[7] = 1.0;
+                }
+
+                eng_min.slots[cat].params[p_idx] = desc.min;
+                eng_max.slots[cat].params[p_idx] = desc.max;
+
+                let (l_min, r_min, l_max, r_max) = if (cat == 0 && model == 0) || cat == 5 {
+                    let (lm, rm) = run_dynamic_burst(&mut eng_min, 128);
+                    let (lx, rx) = run_dynamic_burst(&mut eng_max, 128);
+                    (lm, rm, lx, rx)
+                } else {
+                    let (lm, rm, _) = run_blocks(&mut eng_min, blocks, amp);
+                    let (lx, rx, _) = run_blocks(&mut eng_max, blocks, amp);
+                    (lm, rm, lx, rx)
+                };
+
+                let max_diff = l_min
+                    .iter()
+                    .zip(l_max.iter())
+                    .chain(r_min.iter().zip(r_max.iter()))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff > 1e-4,
+                    "cat={cat} m={model} param {} (idx={p_idx} [{}..{}]) had no audible effect (diff={max_diff})",
+                    desc.name,
+                    desc.min,
+                    desc.max
+                );
+            }
+        }
+    }
+
+    // 2. Whitebox enabled (custom schematic OR120 preset) all 6 knobs + silence/bypass check.
+    {
+        let wb_id = effect_id_for_model(4, 0);
+        for desc in effect_param_descs(wb_id, 4) {
+            let p_idx = desc.param_idx as usize;
+            if p_idx == MODEL_PARAM_IDX || p_idx >= 6 {
+                continue;
+            }
+            let mut eng_min = setup_single_slot(4, wb_id, true);
+            eng_min.whitebox.spec = WhiteboxSpec::preset(0);
+            eng_min.whitebox.spec.enabled = true;
+            eng_min.slots[4].params[p_idx] = desc.min as f32;
+            let (l_min, _, _) = run_blocks(&mut eng_min, 24, 0.25);
+
+            let mut eng_max = setup_single_slot(4, wb_id, true);
+            eng_max.whitebox.spec = WhiteboxSpec::preset(0);
+            eng_max.whitebox.spec.enabled = true;
+            eng_max.slots[4].params[p_idx] = desc.max as f32;
+            let (l_max, _, _) = run_blocks(&mut eng_max, 24, 0.25);
+
+            let max_diff = l_min.iter().zip(l_max.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff > 1e-4, "whitebox param {} had no effect ({max_diff})", desc.name);
+        }
+    }
+
+    // 3. Extreme out-of-range & NaN/Inf param resilience across all 12 slots
+    for bad in [-100.0f32, 1e9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = true;
+            eng.slots[s].params = [bad; 15];
+        }
+        let _ = run_blocks(&mut eng, 8, 0.25);
+    }
+
+    // 4. L-only (route=1) and R-only (route=2) channel isolation across all 12 blocks
+    for cat in 0..BLOCK_COUNT {
+        let id = effect_id_for_model(cat, 0);
+        for &route in &[1u8, 2u8] {
+            let mut eng = setup_single_slot(cat, id, true);
+            eng.routes[cat] = route;
+            // Pick strongly transforming parameters on all categories so processed channel differs cleanly.
+            eng.slots[cat].params = match cat {
+                0 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[4] = 18.0; p } // Comp +18dB makeup on active channel
+                2 => [100.0; 15],
+                1 => { let mut p = [80.0; 15]; p[0] = 90.0; p[1] = 85.0; p }
+                3 | 4 => { let mut p = [50.0; 15]; p[1] = 0.0; p } // Master=0 mutes active channel only
+                5 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[0] = -10.0; p } // NR closed gates active channel only
+                6 => { let mut p = [0.0; 15]; p[1] = 80.0; p[2] = 12_000.0; p } // Vol=0 mutes active cab channel
+                7 => { let mut p = [50.0; 15]; p[0] = 100.0; p[2] = 0.0; p }
+                8 => opengp150_core::default_params_for_effect(id, cat),
+                9 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[0] = 100.0; p[2] = 20.0; p }
+                10 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[0] = 100.0; p }
+                _ => [0.0; 15], // VOL=0 mutes active channel only
+            };
+            let blocks = if matches!(cat, 9 | 10) { 64 } else { 16 };
+            let amp = if cat == 5 { 0.04 } else { 0.25 };
+            let mut diff_l = 0.0f32;
+            let mut diff_r = 0.0f32;
+            for b in 0..blocks {
+                let (in_l, _) = gen_chord_block(b, amp);
+                let mut in_r = [0.0f32; 64];
+                for i in 0..64 {
+                    let t = (b * 64 + i) as f32 / 48_000.0;
+                    in_r[i] = ((std::f32::consts::TAU * 660.0 * t).sin() * 0.5
+                        + (std::f32::consts::TAU * 1980.0 * t).sin() * 0.5) * amp;
+                }
+                let (mut l, mut r) = (in_l, in_r);
+                eng.process_stereo_block(&mut l, &mut r);
+                for i in 0..64 {
+                    diff_l = diff_l.max((l[i] - in_l[i]).abs());
+                    diff_r = diff_r.max((r[i] - in_r[i]).abs());
+                }
+            }
+            if route == 1 {
+                assert!(diff_l > 1e-4, "cat={cat} route=1 did not affect L ({diff_l})");
+                assert!(diff_r < 1e-5, "cat={cat} route=1 bled into R ({diff_r})");
+            } else {
+                assert!(diff_r > 1e-4, "cat={cat} route=2 did not affect R ({diff_r})");
+                assert!(diff_l < 1e-5, "cat={cat} route=2 bled into L ({diff_l})");
+            }
+        }
+    }
+
+    // 5. NAM Slot 0 vs Slot 1 (real A2-Lite) and CAB Slot 0 vs Slot 1 (real WAV IR) via VirtualFirmware
+    {
+        let (opnm, _) = load_or_synth_a2lite_opnm();
+        let mut virt = TargetLink::Virtual(VirtualFirmware::default());
+        virt.upload_library_slot(LibraryKind::Nam, 0, "A2Audit", &opnm).unwrap();
+
+        // Build a synthetic 256-sample decaying 16-bit mono WAV IR cleanly different from built-in default IR.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        let pcm_bytes = 256u32 * 2;
+        wav.extend_from_slice(&(36 + pcm_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&pcm_bytes.to_le_bytes());
+        for i in 0..256 {
+            let v = if i == 12 { 24_000i16 } else if i == 24 { -12_000i16 } else { 0 };
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        let opir = prepare_ir_wav(&wav, 48_000).expect("prepare synthetic IR");
+        virt.upload_library_slot(LibraryKind::CabIr, 0, "SynthIR", &opir).unwrap();
+
+        let cab_id = effect_id_for_model(6, 0);
+        if let TargetLink::Virtual(ref mut vf) = virt {
+            let n = &mut vf.node;
+
+            // Test NAM slot 0 vs slot 1 on FwNode
+            for s in 0..BLOCK_COUNT {
+                n.dsp.slots[s].enabled = s == 3;
+            }
+            n.set_slot_param(3, NAM_SLOT_PARAM_IDX, 0.0);
+            let (nam0, _, _) = run_blocks(&mut n.dsp, 16, 0.25);
+            n.set_slot_param(3, NAM_SLOT_PARAM_IDX, 1.0);
+            let (nam1, _, _) = run_blocks(&mut n.dsp, 16, 0.25);
+            let nam_diff = nam0.iter().zip(nam1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(nam_diff > 1e-3, "NAM slot 0 vs 1 did not change audio ({nam_diff})");
+
+            // Test CAB slot 0 vs slot 1 on FwNode
+            for s in 0..BLOCK_COUNT {
+                n.dsp.slots[s].enabled = s == 6;
+            }
+            n.dsp.slots[6].effect_id = cab_id;
+            n.dsp.slots[6].params = calibrated_params(6, cab_id);
+            n.set_slot_param(6, CAB_IR_SLOT_PARAM_IDX, 0.0);
+            let (cab0, _, _) = run_blocks(&mut n.dsp, 16, 0.25);
+            n.set_slot_param(6, CAB_IR_SLOT_PARAM_IDX, 1.0);
+            let (cab1, _, _) = run_blocks(&mut n.dsp, 16, 0.25);
+            let cab_diff = cab0.iter().zip(cab1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(cab_diff > 1e-3, "CAB slot 0 vs 1 did not change audio ({cab_diff})");
+        }
+    }
+
+    // 6. All 12 blocks active simultaneously stress test
+    {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = true;
+            eng.slots[s].params = calibrated_params(s, eng.slots[s].effect_id);
+            eng.routes[s] = 0;
+        }
+        eng.whitebox.spec = WhiteboxSpec::preset(0);
+        eng.whitebox.spec.enabled = true;
+        let (out_l, out_r, rms) = run_blocks(&mut eng, 128, 0.20);
+        assert!(rms > 1e-3, "all-12-blocks active produced near-silent output ({rms})");
+        assert!(out_l.iter().chain(out_r.iter()).all(|s| s.is_finite() && s.abs() <= 8.0));
+    }
+}
+
+#[test]
+fn eq_and_tone_stack_flat_unity_and_bt_boot_off_tests() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150_core::bt_proto::{BtLinkState, LPSPI1_DMA_FRAME_LEN, build_handshake_wire, pack_spi_dma_frame};
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, GlobalSettings, effect_id_for_model};
+
+    // 1. Global Pre-EQ flat unity at (0, 0, 0) dB
+    {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        let mut g = GlobalSettings::defaults();
+        g.eq_enabled = true;
+        g.eq_low_db = 0;
+        g.eq_mid_db = 0;
+        g.eq_high_db = 0;
+        for b in 0..24 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            let mut ref_l = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.2 * (std::f32::consts::TAU * 120.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 1000.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 4500.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+                ref_l[i] = s;
+            }
+            eng.apply_global_pre_eq_stereo(&mut l, &mut r, &g);
+            for i in 0..64 {
+                assert!((l[i] - ref_l[i]).abs() < 1e-5 && (r[i] - ref_l[i]).abs() < 1e-5,
+                    "Global flat EQ deviated from unity: {}", (l[i] - ref_l[i]).abs());
+            }
+        }
+    }
+
+    // 2. EQ block models (3BAND@50/50/50, TILT@50/50/50, MIDBST@50/0/50) exact 0 dB unity
+    for (model, mid_flat) in [(0usize, 50.0f32), (1, 50.0), (2, 0.0)] {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 7;
+        }
+        eng.slots[7].effect_id = effect_id_for_model(7, model);
+        eng.slots[7].params[0] = 50.0;
+        eng.slots[7].params[1] = mid_flat;
+        eng.slots[7].params[2] = 50.0;
+
+        for b in 0..24 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            let mut ref_s = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.2 * (std::f32::consts::TAU * 120.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 1000.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 4500.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+                ref_s[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                assert!((l[i] - ref_s[i]).abs() < 1e-5 && (r[i] - ref_s[i]).abs() < 1e-5,
+                    "EQ model {model} flat setting not unity: {}", (l[i] - ref_s[i]).abs());
+            }
+        }
+    }
+
+    // 3. Bluetooth boot-OFF default & runtime toggle via BtLinkState and VirtualFirmware
+    let mut bt = BtLinkState::new();
+    assert!(!bt.bt_enabled, "BtLinkState must default OFF at boot");
+    assert_eq!(bt.bt_diag_bytes(false, 0, 0)[4] & 2, 0);
+    let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+    pack_spi_dma_frame(&build_handshake_wire(1, 0x03), &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+    for t in [30u32, 60, 90, 120] {
+        bt.tick_10ms(t);
+        let _ = bt.poll_next_tx_frame(t, &mut dma);
+    }
+    assert!(bt.is_idle_off(), "BT should report idle-off when disabled and synced OFF");
+    bt.set_bt_enabled(true);
+    assert!(!bt.is_idle_off(), "BT should exit idle-off immediately when enabled");
+
+    let mut virt = TargetLink::Virtual(VirtualFirmware::default());
+    let d0 = virt.bt_diag().expect("virtual bt_diag");
+    assert_eq!(d0[4] & 2, 0);
+    if let TargetLink::Virtual(ref mut vf) = virt {
+        assert_eq!(vf.node.bt_enabled_req, None);
+    }
+    let d1 = virt.set_bt_enabled(true).expect("virtual enable bt");
+    assert_ne!(d1[4] & 2, 0);
+    if let TargetLink::Virtual(ref mut vf) = virt {
+        assert_eq!(vf.node.bt_enabled_req.take(), Some(true));
+    }
+    let d2 = virt.set_bt_enabled(false).expect("virtual disable bt");
+    assert_eq!(d2[4] & 2, 0);
+    if let TargetLink::Virtual(ref mut vf) = virt {
+        assert_eq!(vf.node.bt_enabled_req.take(), Some(false));
+    }
+}
+
+#[test]
+fn pro_reverb_predelay_rt60_cuts_spring_shimmer_and_trails() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    let make_rvb = |model: usize| {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 10;
+        }
+        let id = effect_id_for_model(10, model);
+        eng.slots[10].effect_id = id;
+        eng.slots[10].params = default_params_for_effect(id, 10);
+        eng
+    };
+
+    // 1. Exact Pre-Delay impulse timing (80.0 ms = 3840 samples @ 48 kHz)
+    {
+        let mut eng = make_rvb(1); // Dynamic Hall
+        eng.slots[10].params[0] = 100.0; // Mix 100% wet (zero dry leak)
+        eng.slots[10].params[2] = 80.0;  // 80 ms Pre-Delay
+        eng.slots[10].params[4] = 50.0;  // Diffusion 50%
+        let mut first_wet: Option<usize> = None;
+        for b in 0..80 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b == 0 {
+                l[0] = 0.8;
+                r[0] = 0.8;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                if first_wet.is_none() && (l[i].abs() > 1e-4 || r[i].abs() > 1e-4) {
+                    first_wet = Some(b * 64 + i);
+                }
+            }
+        }
+        let onset = first_wet.expect("wet impulse arrived");
+        assert!(
+            (onset as i32 - 3840).abs() <= 2,
+            "expected Pre-Delay 80ms @ 3840 samples, got {onset}"
+        );
+    }
+
+    // 2. Calibrated RT60 Decay slope (500 ms vs 8000 ms)
+    let tail_energy = |decay_ms: f32| -> f32 {
+        let mut eng = make_rvb(1);
+        eng.slots[10].params[0] = 100.0;
+        eng.slots[10].params[1] = decay_ms;
+        eng.slots[10].params[2] = 0.0;
+        eng.slots[10].params[3] = 16_000.0;
+        let mut late_sq = 0.0f64;
+        for b in 0..600 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b < 8 {
+                for i in 0..64 {
+                    let t = (b * 64 + i) as f32 / 48_000.0;
+                    let s = 0.5 * (std::f32::consts::TAU * 440.0 * t).sin();
+                    l[i] = s;
+                    r[i] = s;
+                }
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 450 {
+                for i in 0..64 {
+                    late_sq += (l[i] * l[i]) as f64;
+                }
+            }
+        }
+        (late_sq / (150.0 * 64.0)).sqrt() as f32
+    };
+    let short_tail = tail_energy(500.0);
+    let long_tail = tail_energy(8000.0);
+    assert!(
+        short_tail < long_tail * 0.15 && long_tail > 1e-3,
+        "RT60 slope broken: 500ms={short_tail}, 8000ms={long_tail}"
+    );
+
+    // 3. Low Cut & High Cut attenuation on wet reverb output
+    let band_rms = |freq_hz: f32, locut_hz: f32, hicut_hz: f32| -> f32 {
+        let mut eng = make_rvb(2); // Studio Plate
+        eng.slots[10].params[0] = 100.0;
+        eng.slots[10].params[2] = 0.0;
+        eng.slots[10].params[7] = locut_hz;
+        eng.slots[10].params[8] = hicut_hz;
+        let mut sq = 0.0f64;
+        for b in 0..64 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.35 * (std::f32::consts::TAU * freq_hz * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 32 {
+                for &s in &l {
+                    sq += (s * s) as f64;
+                }
+            }
+        }
+        (sq / (32.0 * 64.0)).sqrt() as f32
+    };
+    assert!(band_rms(80.0, 600.0, 20000.0) < band_rms(80.0, 20.0, 20000.0) * 0.4);
+    assert!(band_rms(5000.0, 20.0, 1000.0) < band_rms(5000.0, 20.0, 20000.0) * 0.4);
+
+    // 4. Shimmer adds bright octave content & Trails continues ringing cleanly after bypass
+    {
+        let mut shim0 = make_rvb(4);
+        shim0.slots[10].params[0] = 100.0;
+        shim0.slots[10].params[10] = 0.0;
+        let mut shim85 = make_rvb(4);
+        shim85.slots[10].params[0] = 100.0;
+        shim85.slots[10].params[10] = 85.0;
+        let mut diff = 0.0f32;
+        for b in 0..96 {
+            let mut l0 = [0.0f32; 64];
+            let mut r0 = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.3 * (std::f32::consts::TAU * 220.0 * t).sin();
+                l0[i] = s;
+                r0[i] = s;
+            }
+            let (mut l1, mut r1) = (l0, r0);
+            shim0.process_stereo_block(&mut l0, &mut r0);
+            shim85.process_stereo_block(&mut l1, &mut r1);
+            for i in 0..64 {
+                diff = diff.max((l0[i] - l1[i]).abs());
+            }
+        }
+        assert!(diff > 1e-3, "Shimmer control must alter harmonic tail ({diff})");
+    }
+
+    for trails_on in [true, false] {
+        let mut eng = make_rvb(1);
+        eng.slots[10].params[0] = 50.0;
+        eng.slots[10].params[1] = 4000.0;
+        eng.slots[10].params[9] = if trails_on { 1.0 } else { 0.0 };
+        for b in 0..24 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.4 * (std::f32::consts::TAU * 330.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+        }
+        eng.slots[10].enabled = false;
+        let mut ring_pk = 0.0f32;
+        for _ in 0..32 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            eng.process_stereo_block(&mut l, &mut r);
+            for &s in &l {
+                ring_pk = ring_pk.max(s.abs());
+            }
+        }
+        if trails_on {
+            assert!(ring_pk > 0.01, "Reverb Trails ON must ring after bypass ({ring_pk})");
+        } else {
+            assert!(ring_pk < 1e-6, "Reverb Trails OFF must silence immediately ({ring_pk})");
+        }
+    }
+}
+
+#[test]
+fn pro_delay_2000ms_tempo_sync_feedback_stability_tape_and_trails() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    let make_dly = |model: usize| {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 9;
+        }
+        let id = effect_id_for_model(9, model);
+        eng.slots[9].effect_id = id;
+        eng.slots[9].params = default_params_for_effect(id, 9);
+        eng.slots[9].params[0] = 80.0; // Mix
+        eng.slots[9].params[1] = 25.0; // Feedback
+        eng.slots[9].params[7] = 0.0;  // Zero mod jitter for exact sample tap tests
+        eng.slots[9].params[9] = 0.0;  // Spread 0
+        eng
+    };
+
+    // 1. Exact tap timing across 250 ms, 1200 ms, and 1950 ms (verifies 2000 ms SDRAM delay buffer)
+    for ms in [250.0f32, 1200.0, 1950.0] {
+        let mut eng = make_dly(0);
+        eng.slots[9].params[2] = ms;
+        let expected_samp = (ms * 48.0).round() as usize;
+        let total_blocks = (expected_samp / 64) + 12;
+        let mut best_idx = 0usize;
+        let mut best_amp = 0.0f32;
+        for b in 0..total_blocks {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b == 0 {
+                l[0] = 0.7;
+                r[0] = 0.7;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 2 {
+                for (i, &s) in l.iter().enumerate() {
+                    if s.abs() > best_amp {
+                        best_amp = s.abs();
+                        best_idx = b * 64 + i;
+                    }
+                }
+            }
+        }
+        assert!(best_amp > 0.1, "echo missing for {ms} ms");
+        assert!(
+            (best_idx as i32 - expected_samp as i32).abs() <= 4,
+            "Delay {ms} ms tapped at {best_idx} vs expected {expected_samp}"
+        );
+    }
+
+    // 2. Tempo Sync 1/8D @ 120 BPM = 375 ms = 18000 samples
+    {
+        let mut eng = make_dly(0);
+        eng.tempo_bpm = 120;
+        eng.slots[9].params[3] = 2.0; // 1/8D
+        let mut best_idx = 0usize;
+        let mut best_amp = 0.0f32;
+        for b in 0..320 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b == 0 {
+                l[0] = 0.7;
+                r[0] = 0.7;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 2 {
+                for (i, &s) in l.iter().enumerate() {
+                    if s.abs() > best_amp {
+                        best_amp = s.abs();
+                        best_idx = b * 64 + i;
+                    }
+                }
+            }
+        }
+        assert!((best_idx as i32 - 18_000).abs() <= 4, "1/8D sync expected 18000, got {best_idx}");
+    }
+
+    // 3. Feedback = 100% stays strictly bounded (no NaN / clip explosion) on Tape & Digital
+    for model in [0usize, 1, 2, 3] {
+        let mut eng = make_dly(model);
+        eng.slots[9].params[1] = 100.0;
+        eng.slots[9].params[2] = 25.0;
+        eng.slots[9].params[8] = 85.0; // Heavy Drive
+        for b in 0..200 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b < 10 {
+                for i in 0..64 {
+                    l[i] = 0.5 * ((b * 64 + i) as f32 * 0.06).sin();
+                    r[i] = l[i];
+                }
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            assert!(l.iter().chain(r.iter()).all(|s| s.is_finite() && s.abs() <= 8.0));
+        }
+    }
+
+    // 4. Delay Trails ON preserves scheduled echo after bypass; OFF stops it immediately
+    for trails_on in [true, false] {
+        let mut eng = make_dly(3); // Tape Echo
+        eng.slots[9].params[2] = 60.0; // ~45 blocks
+        eng.slots[9].params[10] = if trails_on { 1.0 } else { 0.0 };
+        for b in 0..10 {
+            let mut l = [if b == 0 { 0.6 } else { 0.0 }; 64];
+            let mut r = l;
+            eng.process_stereo_block(&mut l, &mut r);
+        }
+        eng.slots[9].enabled = false;
+        let mut pk = 0.0f32;
+        for _ in 0..60 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            eng.process_stereo_block(&mut l, &mut r);
+            for &s in &l {
+                pk = pk.max(s.abs());
+            }
+        }
+        if trails_on {
+            assert!(pk > 0.05, "Delay Trails ON missed echo ({pk})");
+        } else {
+            assert!(pk < 1e-6, "Delay Trails OFF leaked echo ({pk})");
+        }
+    }
+}
+
+#[test]
+fn pro_modulation_decorrelation_and_rotary_ramp() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model, model_count};
+
+    // Every MOD model with Spread > 0 decorrelates L vs R cleanly with zero NaN/DC runaway
+    for m in 0..model_count(8) {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 8;
+        }
+        let id = effect_id_for_model(8, m);
+        eng.slots[8].effect_id = id;
+        eng.slots[8].params = default_params_for_effect(id, 8);
+        eng.slots[8].params[6] = 120.0; // Spread 120 deg
+        let mut diff_lr = 0.0f32;
+        for b in 0..96 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.3 * (std::f32::consts::TAU * 330.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 990.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                assert!(l[i].is_finite() && r[i].is_finite());
+                if b >= 16 {
+                    diff_lr = diff_lr.max((l[i] - r[i]).abs());
+                }
+            }
+        }
+        assert!(diff_lr > 1e-3, "MOD model {m} failed stereo decorrelation ({diff_lr})");
+    }
+}
+
+#[test]
+fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
+    use opengp150::link::box_fw_node;
+    use opengp150::model::Preset;
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{
+        BLOCK_COUNT, PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, default_params_for_effect,
+        effect_id_for_model,
+    };
+
+    // 1. Studio Comp (Thresh, Ratio, SC HPF, Mix)
+    {
+        let mut comp_hi = Box::new(DspEngine::zeroed());
+        comp_hi.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            comp_hi.slots[s].enabled = s == 0;
+        }
+        comp_hi.slots[0].params = default_params_for_effect(effect_id_for_model(0, 0), 0);
+        comp_hi.slots[0].params[0] = -32.0; // Threshold -32 dB
+        comp_hi.slots[0].params[1] = 12.0;  // 12:1
+        comp_hi.slots[0].params[4] = 0.0;   // Makeup 0 dB
+        comp_hi.slots[0].params[5] = 20.0;  // SC HPF 20 Hz
+
+        let mut comp_sc = Box::new(DspEngine::zeroed());
+        comp_sc.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            comp_sc.slots[s].enabled = s == 0;
+        }
+        comp_sc.slots[0].params = comp_hi.slots[0].params;
+        comp_sc.slots[0].params[5] = 250.0; // SC HPF 250 Hz rejects 50 Hz bass pumping
+
+        let mut rms_20 = 0.0f64;
+        let mut rms_250 = 0.0f64;
+        for b in 0..48 {
+            let mut l0 = [0.0f32; 64];
+            let mut r0 = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.45 * (std::f32::consts::TAU * 55.0 * t).sin();
+                l0[i] = s;
+                r0[i] = s;
+            }
+            let (mut l1, mut r1) = (l0, r0);
+            comp_hi.process_stereo_block(&mut l0, &mut r0);
+            comp_sc.process_stereo_block(&mut l1, &mut r1);
+            if b >= 24 {
+                for i in 0..64 {
+                    rms_20 += (l0[i] * l0[i]) as f64;
+                    rms_250 += (l1[i] * l1[i]) as f64;
+                }
+            }
+        }
+        assert!(
+            rms_250 > rms_20 * 1.4,
+            "Comp SC HPF 250 Hz should reduce 55 Hz gain reduction: sc20={rms_20}, sc250={rms_250}"
+        );
+    }
+
+    // 2. 4-Band Parametric EQ flat unity & Mid1 +10 dB boost
+    {
+        let peq_id = effect_id_for_model(7, 3);
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 7;
+        }
+        eng.slots[7].effect_id = peq_id;
+        eng.slots[7].params = default_params_for_effect(peq_id, 7);
+        for b in 0..16 {
+            let mut l = [0.0f32; 64];
+            for i in 0..64 {
+                l[i] = 0.3 * (((b * 64 + i) as f32 * 0.13).sin());
+            }
+            let ref_l = l;
+            let mut r = l;
+            eng.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                assert!((l[i] - ref_l[i]).abs() < 1e-6, "ParaEQ flat not unity");
+            }
+        }
+        eng.slots[7].params[3] = 10.0; // M1 +10 dB
+        eng.slots[7].params[4] = 800.0;
+        let mut boost_sq = 0.0f64;
+        for b in 0..32 {
+            let mut l = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                l[i] = 0.2 * (std::f32::consts::TAU * 800.0 * t).sin();
+            }
+            let mut r = l;
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 16 {
+                for &s in &l {
+                    boost_sq += (s * s) as f64;
+                }
+            }
+        }
+        let rms_boost = (boost_sq / (16.0 * 64.0)).sqrt() as f32;
+        assert!(rms_boost > 0.35, "ParaEQ M1 +10 dB @ 800 Hz failed to boost: rms={rms_boost}");
+    }
+
+    // 3. Legacy v0.2.4 preset (schema_ver == 0) migrates losslessly without losing P001 name/order/NAM/AMP/CAB
+    {
+        let mut raw = [0u8; PRESET_LEN];
+        raw[0..2].copy_from_slice(&0x3011u16.to_le_bytes());
+        raw[4..6].copy_from_slice(&1u16.to_le_bytes());
+        raw[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
+        raw[12..14].copy_from_slice(&0x1500u16.to_le_bytes());
+        raw[0x2c..0x35].copy_from_slice(b"LegacyP01");
+        raw[0x6c..0x78].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0]);
+        for i in 0..12 {
+            raw[0x78 + i] = i as u8;
+            let base = 0x84 + i * 0x44;
+            raw[base] = 1;
+            raw[base + 4..base + 8].copy_from_slice(&effect_id_for_model(i, 0).to_le_bytes());
+        }
+        let set_p = |buf: &mut [u8; PRESET_LEN], s: usize, p: usize, v: f32| {
+            let off = 0x84 + s * 0x44 + 8 + p * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        set_p(&mut raw, 0, 0, 70.0); // Legacy Comp Sustain=70 -> -30.4 dB
+        set_p(&mut raw, 0, 1, 60.0); // Legacy Comp Vol=60 -> +7.2 dB Makeup
+        set_p(&mut raw, 3, 6, 1.0);  // NAM slot 1
+        set_p(&mut raw, 4, 0, 64.0); // AMP Gain 64
+        set_p(&mut raw, 5, 0, 40.0); // Legacy NR 40 -> -44.4 dB
+        set_p(&mut raw, 6, 2, 9500.0);
+        set_p(&mut raw, 9, 2, 60.0); // Legacy Delay Time 60 -> 413 ms
+        set_p(&mut raw, 10, 1, 50.0); // Legacy Reverb Decay 50 -> 3400 ms
+
+        let mut node = box_fw_node();
+        node.active_preset = raw;
+        node.sync_dsp_from_active();
+        let ver = u16::from_le_bytes([
+            node.active_preset[PRESET_SCHEMA_OFFSET],
+            node.active_preset[PRESET_SCHEMA_OFFSET + 1],
+        ]);
+        assert_eq!(ver, PRESET_SCHEMA_V3);
+        assert!((node.dsp.slots[0].params[0] - (-30.4)).abs() < 0.1);
+        assert!((node.dsp.slots[5].params[0] - (-44.4)).abs() < 0.1);
+        assert!((node.dsp.slots[9].params[2] - 413.0).abs() < 0.1);
+        assert!((node.dsp.slots[10].params[1] - 3400.0).abs() < 0.5);
+        assert_eq!(node.dsp.slots[4].params[0], 64.0);
+        assert_eq!(node.dsp.slots[6].params[2], 9500.0);
+
+        let parsed = Preset::parse(&raw).expect("parse legacy preset");
+        assert_eq!(parsed.name, "LegacyP01");
+        assert_eq!(parsed.routes[3], 1);
+        assert_eq!(parsed.routes[10], 2);
+        assert!((parsed.modules[9].params[2] - 413.0).abs() < 0.1);
+        assert!((parsed.modules[10].params[1] - 3400.0).abs() < 0.5);
+    }
+
+    // 4. Full-chain Cortex-M7F CPU headroom & real-time safety benchmark
+    {
+        let (opnm, _) = load_or_synth_a2lite_opnm();
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        assert!(eng.nam.decode_opnm(&opnm).is_ok());
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s != 4; // Comp+Wah+DST+NAM A2-Lite+NR+CAB+ParaEQ+Mod+TapeDly+ShimmerFDN+Vol
+        }
+        eng.slots[7].effect_id = effect_id_for_model(7, 3);
+        eng.slots[7].params = default_params_for_effect(eng.slots[7].effect_id, 7);
+        eng.slots[9].effect_id = effect_id_for_model(9, 3); // Tape Echo
+        eng.slots[9].params = default_params_for_effect(eng.slots[9].effect_id, 9);
+        eng.slots[10].effect_id = effect_id_for_model(10, 4); // Shimmer FDN
+        eng.slots[10].params = default_params_for_effect(eng.slots[10].effect_id, 10);
+
+        let cpu = eng.estimated_cpu_pct();
+        assert!(cpu < 75.0, "full pro chain + NAM A2-Lite exceeded 75% budget: {cpu:.1}%");
+
+        for b in 0..128 {
+            let mut l = [0.0f32; 64];
+            for i in 0..64 {
+                l[i] = 0.25 * (((b * 64 + i) as f32 * 0.04).sin());
+            }
+            let mut r = l;
+            eng.process_stereo_block(&mut l, &mut r);
+            assert!(l.iter().chain(r.iter()).all(|s| s.is_finite() && s.abs() <= 8.0));
+        }
+    }
+}
+
+#[test]
+fn upols_fft_cab_ir_matches_direct_fir_and_dynamic_tap_governor() {
+    use opengp150_core::dsp::{irfft_128, rfft_128, DspEngine, IR_FFT_LEN};
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    // 1. 128-pt RFFT -> IRFFT exact roundtrip
+    let mut x = [0.0f32; IR_FFT_LEN];
+    for i in 0..IR_FFT_LEN {
+        x[i] = 0.4 * ((i as f32) * 0.13).sin() + 0.2 * ((i as f32) * 0.37).cos();
+    }
+    let mut spec = [0.0f32; IR_FFT_LEN];
+    let mut rt = [0.0f32; IR_FFT_LEN];
+    rfft_128(&x, &mut spec);
+    irfft_128(&spec, &mut rt, 1.0 / 64.0);
+    let max_rt_err = x.iter().zip(rt.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_rt_err < 1e-5, "rfft_128/irfft_128 roundtrip err={max_rt_err}");
+
+    // 2. Compare n=64 UPOLS FFT Cab IR against n=32 direct time-domain FIR across 512, 1024, 2048 taps
+    let make_ir_i16 = |len: usize| -> Vec<i16> {
+        (0..len)
+            .map(|i| {
+                let n = i as f32;
+                let v = if i == 0 {
+                    0.7
+                } else {
+                    (0.55 * (-n * 0.003).exp()) * (n * 0.17).sin()
+                };
+                (v * 20_000.0).clamp(-32_767.0, 32_767.0) as i16
+            })
+            .collect()
+    };
+    let ir_taps_i16 = make_ir_i16(2048);
+
+    for taps in [512u16, 1024u16, 2048u16] {
+        let mut eng_fft = Box::new(DspEngine::zeroed());
+        let mut eng_dir = Box::new(DspEngine::zeroed());
+        for eng in [&mut eng_fft, &mut eng_dir] {
+            eng.reset_defaults();
+            for s in 0..BLOCK_COUNT {
+                eng.slots[s].enabled = s == 6;
+                eng.routes[s] = 0;
+            }
+            eng.slots[6].effect_id = effect_id_for_model(6, 0);
+            eng.slots[6].params = default_params_for_effect(eng.slots[6].effect_id, 6);
+            eng.slots[6].params[0] = 65.0;
+            eng.slots[6].params[1] = 75.0;
+            eng.slots[6].params[2] = 10_500.0;
+            eng.load_cab_ir_i16(&ir_taps_i16);
+            eng.set_ir_taps(taps);
+        }
+
+        // Feed 40 blocks: first 20 mono-deduped (L == R), next 20 true stereo (L != R)
+        let mut max_err = 0.0f32;
+        for b in 0..40usize {
+            let mut fl = [0.0f32; 64];
+            let mut fr = [0.0f32; 64];
+            for i in 0..64 {
+                let s = (b * 64 + i) as f32;
+                fl[i] = 0.35 * (s * 0.07).sin() + 0.12 * (s * 0.29).cos();
+                fr[i] = if b < 20 {
+                    fl[i]
+                } else {
+                    0.30 * (s * 0.11).sin() - 0.10 * (s * 0.23).cos()
+                };
+            }
+            let mut dl = fl;
+            let mut dr = fr;
+            eng_fft.process_stereo_block(&mut fl, &mut fr);
+            // Process direct FIR in two 32-sample sub-blocks (`n != 64` fallback path)
+            eng_dir.process_stereo_block(&mut dl[..32], &mut dr[..32]);
+            eng_dir.process_stereo_block(&mut dl[32..], &mut dr[32..]);
+
+            for i in 0..64 {
+                max_err = max_err.max((fl[i] - dl[i]).abs()).max((fr[i] - dr[i]).abs());
+            }
+            if b < 20 {
+                assert!(eng_fft.cab_last_deduped, "expected mono dedup on b={b} taps={taps}");
+            } else {
+                assert!(!eng_fft.cab_last_deduped, "expected stereo non-dedup on b={b} taps={taps}");
+            }
+        }
+        assert!(max_err < 1e-4, "UPOLS vs direct FIR diverged for taps={taps}: max_err={max_err}");
+    }
+
+    // 3. Dynamic IR Tap Governor step-down & click-free step-up recovery
+    let mut eng = Box::new(DspEngine::zeroed());
+    eng.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        eng.slots[s].enabled = s == 6;
+    }
+    eng.load_cab_ir_i16(&ir_taps_i16);
+    eng.set_ir_taps(2048);
+    assert_eq!(eng.ir_dyn_taps, 2048);
+
+    // Sustained overload > 80% (640k cycles) steps 2048 -> 1024 -> 512, and > 700k steps -> 256
+    for _ in 0..4 { eng.update_dynamic_ir_budget(650_000); }
+    assert_eq!(eng.ir_dyn_taps, 1024);
+    for _ in 0..4 { eng.update_dynamic_ir_budget(650_000); }
+    assert_eq!(eng.ir_dyn_taps, 512);
+    for _ in 0..4 { eng.update_dynamic_ir_budget(710_000); }
+    assert_eq!(eng.ir_dyn_taps, 256);
+
+    // 4. Clock-aware Dynamic IR Tap Governor scaling (528 MHz / 720 MHz / 792 MHz budgets)
+    let mut dvfs_eng = Box::new(DspEngine::zeroed());
+    dvfs_eng.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dvfs_eng.slots[s].enabled = s == 6;
+    }
+    dvfs_eng.load_cab_ir_i16(&ir_taps_i16);
+    dvfs_eng.set_ir_taps(1024);
+    // 650k cycles is > 80% of 800k (600 MHz), so 600 MHz drops to 512 taps:
+    for _ in 0..4 {
+        dvfs_eng.update_dynamic_ir_budget_for(650_000, 800_000);
+    }
+    assert_eq!(dvfs_eng.ir_dyn_taps, 512);
+    // Same 650k cycles is only 67.7% of 960k (720 MHz), below 80%, so 1024 taps holds steady:
+    dvfs_eng.set_ir_taps(1024);
+    for _ in 0..4 {
+        dvfs_eng.update_dynamic_ir_budget_for(650_000, 960_000);
+    }
+    assert_eq!(dvfs_eng.ir_dyn_taps, 1024);
+    // At 528 MHz (704k budget), 575k cycles (>80% = 563.2k) drops 1024 -> 512 taps:
+    for _ in 0..4 {
+        dvfs_eng.update_dynamic_ir_budget_for(575_000, 704_000);
+    }
+    assert_eq!(dvfs_eng.ir_dyn_taps, 512);
+
+    // Process steady sine across dynamic transition -> check sample continuity (no discontinuity click)
+    let mut prev_s = 0.0f32;
+    let mut max_step = 0.0f32;
+    for b in 0..380usize {
+        if b == 4 {
+            for _ in 0..180 { eng.update_dynamic_ir_budget(400_000); }
+            assert_eq!(eng.ir_dyn_taps, 512);
+        } else if b == 8 {
+            for _ in 0..180 { eng.update_dynamic_ir_budget(400_000); }
+            assert_eq!(eng.ir_dyn_taps, 1024);
+        } else if b == 12 {
+            for _ in 0..180 { eng.update_dynamic_ir_budget(400_000); }
+            assert_eq!(eng.ir_dyn_taps, 2048);
+        }
+        let mut l = [0.0f32; 64];
+        for i in 0..64 {
+            let phase = (b * 64 + i) as f32 * 0.025;
+            l[i] = 0.25 * phase.sin();
+        }
+        let mut r = l;
+        eng.process_stereo_block(&mut l, &mut r);
+        if b >= 2 {
+            for &s in &l {
+                assert!(s.is_finite());
+                max_step = max_step.max((s - prev_s).abs());
+                prev_s = s;
+            }
+        } else {
+            prev_s = l[63];
+        }
+    }
+    assert!(max_step < 0.15, "click detected across Dynamic IR transition: max_step={max_step}");
+}
+
+#[test]
+fn a2lite_kernels_match_reference_and_dst_nam_cab_mod_chain() {
+    
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::simd_arm::{
+        a2lite_conv_lrelu_head_quads, a2lite_head_k16_quads, a2lite_res3x3_block, fft_cmac_64_bins,
+    };
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    // 1. Kernel parity against scalar reference equations
+    let w_conv: Vec<f32> = (0..54).map(|i| ((i as f32) * 0.37).sin() * 0.25).collect();
+    let cb = [0.05f32, -0.12, 0.08];
+    let mx = [0.4f32, -0.3, 0.25];
+    let rb: Vec<f32> = (0..240).map(|i| ((i as f32) * 0.19).cos() * 0.5).collect();
+    let tap_offs: [u32; 6] = [0, 36, 72, 108, 144, 180];
+    let cond: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.11).sin() * 0.8).collect();
+    let mut head_k = [0.1f32; 192];
+    let mut head_ref = head_k;
+    let mut act_k = [0.0f32; 192];
+    a2lite_conv_lrelu_head_quads(&w_conv, &cb, &mx, &rb, &tap_offs, &cond, &mut head_k, &mut act_k, 16);
+
+    for f in 0..64usize {
+        let mut s = [
+            cb[0] + mx[0] * cond[f],
+            cb[1] + mx[1] * cond[f],
+            cb[2] + mx[2] * cond[f],
+        ];
+        let mut wk = 0usize;
+        for &boff in &tap_offs {
+            let base = (boff as usize) / 4 + f * 3;
+            for ic in 0..3 {
+                let xv = rb[base + ic];
+                s[0] += w_conv[wk] * xv;
+                s[1] += w_conv[wk + 1] * xv;
+                s[2] += w_conv[wk + 2] * xv;
+                wk += 3;
+            }
+        }
+        for oc in 0..3 {
+            let a = if s[oc] >= 0.0 { s[oc] } else { 0.01 * s[oc] };
+            assert!((act_k[f * 3 + oc] - a).abs() < 1e-5);
+            head_ref[f * 3 + oc] += a;
+            assert!((head_k[f * 3 + oc] - head_ref[f * 3 + oc]).abs() < 1e-5);
+        }
+    }
+
+    let lw = [0.1f32, -0.2, 0.3, -0.15, 0.25, -0.05, 0.12, -0.08, 0.22];
+    let lb = [0.03f32, -0.02, 0.04];
+    let mut res_k = [0.0f32; 192];
+    a2lite_res3x3_block(&rb[45..], &act_k, &lw, &lb, &mut res_k, 64);
+    for t in 0..64usize {
+        let b = t * 3;
+        let xin = &rb[45 + b..45 + b + 3];
+        let a = &act_k[b..b + 3];
+        let r0 = xin[0] + lb[0] + lw[0] * a[0] + lw[3] * a[1] + lw[6] * a[2];
+        let r1 = xin[1] + lb[1] + lw[1] * a[0] + lw[4] * a[1] + lw[7] * a[2];
+        let r2 = xin[2] + lb[2] + lw[2] * a[0] + lw[5] * a[1] + lw[8] * a[2];
+        assert!((res_k[b] - r0).abs() < 1e-5 && (res_k[b + 1] - r1).abs() < 1e-5 && (res_k[b + 2] - r2).abs() < 1e-5);
+    }
+
+    let hw: Vec<f32> = (0..48).map(|i| ((i as f32) * 0.23).sin() * 0.15).collect();
+    let mut hbuf = vec![0.0f32; (64 + 15) * 3];
+    for (i, v) in hbuf.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.17).cos() * 0.5;
+    }
+    let mut hout_k = [0.0f32; 64];
+    a2lite_head_k16_quads(&hw, 0.07, &hbuf, &mut hout_k, 16);
+    for f in 0..64usize {
+        let mut s = 0.07f32;
+        for k in 0..16usize {
+            let b = (f + k) * 3;
+            s += hw[k * 3] * hbuf[b] + hw[k * 3 + 1] * hbuf[b + 1] + hw[k * 3 + 2] * hbuf[b + 2];
+        }
+        assert!((hout_k[f] - s).abs() < 1e-5);
+    }
+
+    let mut fx = [0.0f32; 128];
+    let mut fh = [0.0f32; 128];
+    for i in 0..128usize {
+        fx[i] = ((i as f32) * 0.21).sin();
+        fh[i] = ((i as f32) * 0.31).cos();
+    }
+    let mut facc = [0.0f32; 128];
+    fft_cmac_64_bins(&fx, &fh, &mut facc);
+    assert!((facc[0] - fx[0] * fh[0]).abs() < 1e-6);
+    assert!((facc[1] - fx[1] * fh[1]).abs() < 1e-6);
+    for b in (2..128).step_by(2) {
+        let er = fx[b] * fh[b] - fx[b + 1] * fh[b + 1];
+        let ei = fx[b] * fh[b + 1] + fx[b + 1] * fh[b];
+        assert!((facc[b] - er).abs() < 1e-5 && (facc[b + 1] - ei).abs() < 1e-5);
+    }
+
+    // 2. Simultaneous DST + Official A2-Lite NAM + 2048-tap CAB + Tri-Chorus MOD run cleanly
+    let (opnm, _) = load_or_synth_a2lite_opnm();
+    let mut eng = Box::new(DspEngine::zeroed());
+    eng.reset_defaults();
+    assert!(eng.nam.decode_opnm(&opnm).is_ok());
+    for s in 0..BLOCK_COUNT {
+        eng.slots[s].enabled = matches!(s, 2 | 3 | 6 | 8);
+    }
+    eng.slots[8].effect_id = effect_id_for_model(8, 0);
+    eng.slots[8].params = default_params_for_effect(eng.slots[8].effect_id, 8);
+    eng.set_ir_taps(2048);
+
+    let cpu = eng.estimated_cpu_pct();
+    assert!(cpu < 35.0, "DST+NAM+CAB2048+MOD estimated CPU too high: {cpu:.1}%");
+
+    let mut rms_sq = 0.0f64;
+    for b in 0..64usize {
+        let mut l = [0.0f32; 64];
+        for i in 0..64 {
+            let t = (b * 64 + i) as f32;
+            l[i] = 0.25 * (t * 0.03).sin();
+        }
+        let mut r = l;
+        eng.process_stereo_block(&mut l, &mut r);
+        for &s in l.iter().chain(r.iter()) {
+            assert!(s.is_finite() && s.abs() <= 8.0);
+            rms_sq += (s * s) as f64;
+        }
+    }
+    let rms = (rms_sq / (64.0 * 128.0)).sqrt();
+    assert!(rms > 1e-3, "DST+NAM+CAB+MOD chain produced too quiet output rms={rms}");
+}
+
+#[test]
+fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
+    use opengp150::link::box_fw_node;
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{
+        BLOCK_COUNT, PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, default_params_for_effect,
+        effect_category_from_id, effect_id_for_model,
+    };
+
+    // 1. Two different built-in AMPs routed L Only (Slot 3 = JCM800) & R Only (Slot 4 = Twin Reverb)
+    //    must stay dead silent on zero input (no 750 Hz triode clear_state feedback loop!)
+    //    and produce independent L and R tones under input excitation, even with CAB + MOD + RVB active.
+    for &(m_l, m_r) in &[(2usize, 0usize), (0usize, 4usize)] {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = matches!(s, 3 | 4 | 6 | 8 | 10);
+            eng.routes[s] = 0;
+        }
+        let id_l = effect_id_for_model(4, m_l);
+        let id_r = effect_id_for_model(4, m_r);
+        eng.slots[3].effect_id = id_l;
+        eng.slots[3].params = default_params_for_effect(id_l, 3);
+        eng.routes[3] = 1; // L Only
+        eng.slots[4].effect_id = id_r;
+        eng.slots[4].params = default_params_for_effect(id_r, 4);
+        eng.routes[4] = 2; // R Only
+        eng.whitebox.spec.enabled = false;
+
+        let mut max_sil_mid = 0.0f32;
+        let mut max_sil_tail = 0.0f32;
+        for b in 0..900 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            eng.process_stereo_block(&mut l, &mut r);
+            if b == 192 {
+                for &s in l.iter().chain(r.iter()) {
+                    assert!(s.is_finite(), "NaN in silent dual-amp block {b}");
+                    max_sil_mid = max_sil_mid.max(s.abs());
+                }
+            }
+            if b >= 850 {
+                for &s in l.iter().chain(r.iter()) {
+                    assert!(s.is_finite(), "NaN in silent dual-amp block {b}");
+                    max_sil_tail = max_sil_tail.max(s.abs());
+                }
+            }
+        }
+        assert!(
+            max_sil_tail < 1e-4 && max_sil_tail <= max_sil_mid + 1e-6,
+            "Dual-amp L={m_l} R={m_r} self-oscillated on silence: mid={max_sil_mid} tail={max_sil_tail}"
+        );
+
+        let mut diff_lr = 0.0f32;
+        let mut rms_l_sq = 0.0f64;
+        let mut rms_r_sq = 0.0f64;
+        for b in 0..48 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.25 * (std::f32::consts::TAU * 196.0 * t).sin()
+                    + 0.12 * (std::f32::consts::TAU * 1250.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 16 {
+                for i in 0..64 {
+                    assert!(l[i].is_finite() && r[i].is_finite());
+                    diff_lr = diff_lr.max((l[i] - r[i]).abs());
+                    rms_l_sq += (l[i] * l[i]) as f64;
+                    rms_r_sq += (r[i] * r[i]) as f64;
+                }
+            }
+        }
+        assert!(rms_l_sq > 1e-4 && rms_r_sq > 1e-4, "Dual-amp L/R signal too quiet");
+        assert!(diff_lr > 0.05, "Dual different amps L={m_l} R={m_r} did not diverge ({diff_lr})");
+    }
+
+    // 2. Schema v2 dual-AMP preset preserves both Slot 3 & Slot 4 `0xE404` across sync_dsp_from_active,
+    //    while schema==0 legacy preset still heals back to Slot 3 = NAM + Slot 4 bypassed.
+    {
+        let mut node = box_fw_node();
+        let jcm_id = effect_id_for_model(4, 2);
+        let twin_id = effect_id_for_model(4, 0);
+        node.set_slot_effect_id(3, jcm_id);
+        if !node.dsp.slots[3].enabled {
+            node.toggle_slot_power(3);
+        }
+        node.set_slot_route(3, 1);
+        node.set_slot_effect_id(4, twin_id);
+        if !node.dsp.slots[4].enabled {
+            node.toggle_slot_power(4);
+        }
+        node.set_slot_route(4, 2);
+        node.save_active_to_bank();
+        node.switch_preset(2);
+        node.switch_preset(1);
+        assert_eq!(effect_category_from_id(node.dsp.slots[3].effect_id, 3), 4);
+        assert_eq!(effect_category_from_id(node.dsp.slots[4].effect_id, 4), 4);
+        assert!(node.dsp.slots[3].enabled && node.dsp.slots[4].enabled);
+
+        // Legacy schema==0 dual-AMP image must still heal.
+        let mut raw = [0u8; PRESET_LEN];
+        raw[0..2].copy_from_slice(&0x3011u16.to_le_bytes());
+        raw[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2].copy_from_slice(&0u16.to_le_bytes());
+        for i in 0..BLOCK_COUNT {
+            raw[0x78 + i] = i as u8;
+            let base = 0x84 + i * 0x44;
+            raw[base] = u8::from(matches!(i, 3 | 4));
+            let id = if matches!(i, 3 | 4) { 0xE404_0001u32 } else { effect_id_for_model(i, 0) };
+            raw[base + 4..base + 8].copy_from_slice(&id.to_le_bytes());
+        }
+        node.active_preset = raw;
+        node.sync_dsp_from_active();
+        assert_eq!(node.dsp.slots[3].effect_id, 0xE403_0001);
+        assert!(!node.dsp.slots[4].enabled);
+        let ver = u16::from_le_bytes([
+            node.active_preset[PRESET_SCHEMA_OFFSET],
+            node.active_preset[PRESET_SCHEMA_OFFSET + 1],
+        ]);
+        assert_eq!(ver, PRESET_SCHEMA_V3);
+    }
+}
+
+#[test]
+fn amp_model_switches_and_channels_schematic_behavior() {
+    use opengp150_core::whitebox::WhiteboxEngine;
+    use opengp150_core::{default_params_for_effect, effect_id_for_model};
+
+    fn run_sine_rms(amp_idx: usize, mut params: [f32; 15], freq_hz: f32, amp: f32) -> f32 {
+        let mut wb = WhiteboxEngine::zeroed();
+        wb.set_sample_rate(48_000);
+        let mut buf = [0.0f32; 64];
+        let mut sq = 0.0f64;
+        params[1] = params[1].max(65.0);
+        for b in 0..48 {
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                buf[i] = amp * (std::f32::consts::TAU * freq_hz * t).sin();
+            }
+            wb.process_builtin_channel_block(0, amp_idx, 0, &mut buf, &params);
+            if b >= 24 {
+                for &s in &buf {
+                    assert!(s.is_finite());
+                    sq += (s * s) as f64;
+                }
+            }
+        }
+        (sq / (24.0 * 64.0)).sqrt() as f32
+    }
+
+    // 1. Fender Twin Reverb: 120 pF Bright cap boosts 3.9 kHz strongly at Gain=25 and tapers down at Gain=95;
+    //    Vibrato differs from Normal; Mid Boost raises 750 Hz midrange.
+    {
+        let mut p_low_off = default_params_for_effect(effect_id_for_model(4, 0), 4);
+        p_low_off[0] = 25.0;
+        p_low_off[7] = 0.0;
+        let mut p_low_on = p_low_off;
+        p_low_on[7] = 1.0;
+        let boost_at_low_gain = run_sine_rms(0, p_low_on, 3900.0, 0.12) / run_sine_rms(0, p_low_off, 3900.0, 0.12);
+
+        let mut p_hi_off = default_params_for_effect(effect_id_for_model(4, 0), 4);
+        p_hi_off[0] = 95.0;
+        p_hi_off[7] = 0.0;
+        let mut p_hi_on = p_hi_off;
+        p_hi_on[7] = 1.0;
+        let boost_at_hi_gain = run_sine_rms(0, p_hi_on, 3900.0, 0.12) / run_sine_rms(0, p_hi_off, 3900.0, 0.12);
+        assert!(
+            boost_at_low_gain > 1.15 && boost_at_low_gain > boost_at_hi_gain + 0.08,
+            "Twin Bright taper broken: low_gain={boost_at_low_gain}, hi_gain={boost_at_hi_gain}"
+        );
+
+        let p_norm = default_params_for_effect(effect_id_for_model(4, 0), 4);
+        let mut p_vib = p_norm;
+        p_vib[6] = 1.0;
+        assert!(
+            run_sine_rms(0, p_vib, 550.0, 0.12) > run_sine_rms(0, p_norm, 550.0, 0.12) * 1.04,
+            "Twin Vibrato channel should add recovery gain"
+        );
+        let mut p_mid = p_norm;
+        p_mid[8] = 1.0;
+        assert!(
+            run_sine_rms(0, p_mid, 750.0, 0.12) > run_sine_rms(0, p_norm, 750.0, 0.12) * 1.12,
+            "Twin Mid Boost should lift midrange"
+        );
+    }
+
+    // 2. Marshall JCM800 2203: Low input (bypassing V1B) has much cleaner/lower gain than High input;
+    //    Bright 1000pF boosts HF at Gain=30; Boost adds drive.
+    {
+        let mut p_hi = default_params_for_effect(effect_id_for_model(4, 2), 4);
+        p_hi[0] = 55.0;
+        p_hi[6] = 0.0; // High
+        let mut p_lo = p_hi;
+        p_lo[6] = 1.0; // Low
+        assert!(
+            run_sine_rms(2, p_lo, 440.0, 0.08) < run_sine_rms(2, p_hi, 440.0, 0.08) * 0.65,
+            "JCM800 Low input should strongly reduce preamp gain vs High input"
+        );
+
+        let mut p_br_off = default_params_for_effect(effect_id_for_model(4, 2), 4);
+        p_br_off[0] = 20.0;
+        p_br_off[7] = 0.0;
+        let mut p_br_on = p_br_off;
+        p_br_on[7] = 1.0;
+        let br_on_rms = run_sine_rms(2, p_br_on, 3500.0, 0.025);
+        let br_off_rms = run_sine_rms(2, p_br_off, 3500.0, 0.025);
+        assert!(
+            br_on_rms > br_off_rms * 1.12,
+            "JCM800 Bright cap should boost 3.5 kHz (off={br_off_rms}, on={br_on_rms})"
+        );
+
+        let mut p_bst_off = default_params_for_effect(effect_id_for_model(4, 2), 4);
+        p_bst_off[0] = 20.0;
+        p_bst_off[6] = 1.0; // Clean Low input or High at micro-level cleanly measures Boost gain
+        p_bst_off[8] = 0.0;
+        let mut p_bst_on = p_bst_off;
+        p_bst_on[8] = 1.0;
+        assert!(
+            run_sine_rms(2, p_bst_on, 1200.0, 0.025) > run_sine_rms(2, p_bst_off, 1200.0, 0.025) * 1.15,
+            "JCM800 Boost should add gain"
+        );
+    }
+
+    // 2b. Vox AC30: Normal vs Top Boost, Bright, Hot Bias
+    {
+        let mut p_tb = default_params_for_effect(effect_id_for_model(4, 1), 4);
+        p_tb[0] = 50.0;
+        p_tb[6] = 0.0; // Top Boost
+        let mut p_norm = p_tb;
+        p_norm[6] = 1.0; // Normal
+        assert!(
+            run_sine_rms(1, p_norm, 500.0, 0.05) < run_sine_rms(1, p_tb, 500.0, 0.05) * 0.90,
+            "AC30 Normal channel should have lower preamp gain than Top Boost"
+        );
+        let mut p_br = p_tb;
+        p_br[0] = 20.0;
+        let mut p_br_on = p_br;
+        p_br_on[7] = 1.0;
+        assert!(
+            run_sine_rms(1, p_br_on, 3200.0, 0.025) > run_sine_rms(1, p_br, 3200.0, 0.025) * 1.12,
+            "AC30 Bright switch should boost HF"
+        );
+    }
+
+    // 3. Orange OR120: 6-pos FAC switch uses real ascending coupling caps (470pF..47nF):
+    //    pos 0 (470pF, 338.6 Hz tightest) -> pos 5 (47nF, 3.4 Hz fullest) monotonically increases 75 Hz bass.
+    {
+        let mut prev_rms = 0.0f32;
+        for fac in 0..=5 {
+            let mut p = default_params_for_effect(effect_id_for_model(4, 3), 4);
+            p[0] = 35.0;
+            p[6] = fac as f32;
+            let rms = run_sine_rms(3, p, 75.0, 0.12);
+            assert!(
+                rms > prev_rms,
+                "OR120 FAC={fac} (75 Hz RMS={rms}) not monotonically fuller than prev={prev_rms}"
+            );
+            prev_rms = rms;
+        }
+    }
+
+    // 4. Soldano SLO-100: Clean (2) < Crunch (1) < Overdrive (0) gain, and Depth 100 boosts 75 Hz vs Depth 0.
+    {
+        let mut p_clean = default_params_for_effect(effect_id_for_model(4, 4), 4);
+        p_clean[0] = 45.0;
+        p_clean[6] = 2.0;
+        let mut p_crunch = p_clean;
+        p_crunch[6] = 1.0;
+        let mut p_od = p_clean;
+        p_od[6] = 0.0;
+        let r_clean = run_sine_rms(4, p_clean, 440.0, 0.04);
+        let r_crunch = run_sine_rms(4, p_crunch, 440.0, 0.04);
+        let r_od = run_sine_rms(4, p_od, 440.0, 0.04);
+        assert!(
+            r_clean < r_crunch && r_crunch < r_od,
+            "SLO100 channel gain ordering broken: clean={r_clean}, crunch={r_crunch}, od={r_od}"
+        );
+
+        let mut p_d0 = default_params_for_effect(effect_id_for_model(4, 4), 4);
+        p_d0[0] = 35.0;
+        p_d0[1] = 45.0;
+        p_d0[6] = 1.0; // Crunch channel, below power soft-limiter ceiling
+        p_d0[8] = 0.0;
+        let mut p_d100 = p_d0;
+        p_d100[8] = 100.0;
+        assert!(
+            run_sine_rms(4, p_d100, 85.0, 0.06) > run_sine_rms(4, p_d0, 85.0, 0.06) * 1.15,
+            "SLO100 Depth should boost 85 Hz power resonance"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires physical GP-150 connected over USB-C"]
+fn live_hw_dvfs_clock_modes_verification() {
+    use opengp150::link::{Link, TargetLink};
+
+    let mut link = TargetLink::Hardware(Link::connect(None).expect("connect to live GP-150"));
+    let orig_global = link.get_global().expect("get_global");
+
+    let mut observations = Vec::new();
+    let mut err_msg: Option<String> = None;
+
+    for &(mode, label) in &[
+        (1u8, "Eco (528)"),
+        (2u8, "Stock (600)"),
+        (3u8, "Boost (720)"),
+        (0u8, "Auto-Boost"),
+    ] {
+        let mut g = orig_global;
+        g.cpu_mode = mode;
+        if let Err(e) = link.set_global(&g) {
+            err_msg = Some(format!("set_global({label}) failed: {e}"));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let hw = match link.audio_hw_diag() {
+            Ok(d) => d,
+            Err(e) => {
+                err_msg = Some(format!("audio_hw_diag({label}) failed: {e}"));
+                break;
+            }
+        };
+        let tel = match link.custom_telemetry() {
+            Ok(t) => t,
+            Err(e) => {
+                err_msg = Some(format!("custom_telemetry({label}) failed: {e}"));
+                break;
+            }
+        };
+        let nd = match link.read_nam_diag() {
+            Ok(n) => n,
+            Err(e) => {
+                err_msg = Some(format!("read_nam_diag({label}) failed: {e}"));
+                break;
+            }
+        };
+        let rec = hw[1];
+        println!(
+            "[DVFS {label}] mode={} clk={}MHz temp={}C isr_cyc={} cpu={:.1}% skips={} rec={rec}",
+            mode, nd.cpu_mhz, nd.die_temp_c, nd.isr_cycles, tel.dsp_load_pct, nd.overrun_skips
+        );
+        observations.push((mode, label, nd.cpu_mhz, nd.die_temp_c, nd.overrun_skips, rec));
+    }
+
+    let _ = link.set_global(&orig_global);
+    assert!(err_msg.is_none(), "{}", err_msg.unwrap_or_default());
+
+    for &(mode, label, mhz, temp, skips, rec) in &observations {
+        assert_eq!(rec, 0, "{label}: expected rec=0, got {rec}");
+        assert_eq!(skips, 0, "{label}: expected overrun_skips=0, got {skips}");
+        assert!(
+            (15..=85).contains(&temp),
+            "{label}: unexpected die_temp_c={temp}C"
+        );
+        match mode {
+            1 => assert_eq!(mhz, 528, "{label}: expected 528 MHz, got {mhz}"),
+            2 => assert_eq!(mhz, 600, "{label}: expected 600 MHz, got {mhz}"),
+            3 => assert_eq!(mhz, 720, "{label}: expected 720 MHz, got {mhz} (check SEMC_CLK_SEL)"),
+            0 => assert!(
+                matches!(mhz, 528 | 600 | 720),
+                "{label}: expected 528/600/720 MHz, got {mhz}"
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn high_gain_amps_saturate_and_compress_on_realistic_guitar_level() {
+    use opengp150_core::whitebox::WhiteboxEngine;
+
+    fn measure_220hz_thd_crest(amp_idx: usize, gain: f32, voice: f32) -> (f32, f32, f32) {
+        let mut wb = WhiteboxEngine::zeroed();
+        wb.set_sample_rate(48_000);
+        let mut params = opengp150_core::default_params_for_effect(
+            opengp150_core::effect_id_for_model(4, amp_idx),
+            4,
+        );
+        params[0] = gain;
+        params[1] = 50.0; // Master = 50 nominal
+        params[6] = voice;
+        let freq = 220.0f32;
+        let fs = 48_000.0f32;
+        let mut sq = 0.0f64;
+        let mut fund_cos = 0.0f64;
+        let mut fund_sin = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut n = 0usize;
+        for i in 0..8192usize {
+            let ph = std::f32::consts::TAU * freq * (i as f32) / fs;
+            let x = 0.063f32 * ph.sin(); // -24 dBFS realistic passive pickup
+            let y = wb.process_builtin_sample(amp_idx, 0, x, &params);
+            assert!(y.is_finite(), "non-finite output on amp {amp_idx} at gain={gain}");
+            if i >= 4096 {
+                sq += (y as f64) * (y as f64);
+                fund_cos += (y as f64) * (ph as f64).cos();
+                fund_sin += (y as f64) * (ph as f64).sin();
+                peak = peak.max(y.abs());
+                n += 1;
+            }
+        }
+        let rms = (sq / n as f64).sqrt() as f32;
+        let fc = 2.0 * fund_cos / (n as f64);
+        let fs_c = 2.0 * fund_sin / (n as f64);
+        let fund_rms = ((fc * fc + fs_c * fs_c) * 0.5).sqrt() as f32;
+        let harm_sq = (rms * rms - fund_rms * fund_rms).max(0.0);
+        let thd = (harm_sq.sqrt() / fund_rms.max(1e-6)) * 100.0;
+        let crest = peak / rms.max(1e-6);
+        (thd, crest, rms)
+    }
+
+    // (amp_idx, voice_idx, name) — all flagship high-gain channels
+    let high_gain_cases = [
+        (2usize, 0.0f32, "JCM800 High"),
+        (4, 0.0, "SLO100 Overdrive"),
+        (6, 2.0, "Recto Ch2 Orange Modern"),
+        (7, 2.0, "Recto Ch3 Red Modern"),
+    ];
+    for (amp_idx, voice, name) in high_gain_cases {
+        let (thd20, crest20, _) = measure_220hz_thd_crest(amp_idx, 20.0, voice);
+        let (thd50, _, _) = measure_220hz_thd_crest(amp_idx, 50.0, voice);
+        let (thd80, crest80, rms80) = measure_220hz_thd_crest(amp_idx, 80.0, voice);
+        let (thd100, crest100, rms100) = measure_220hz_thd_crest(amp_idx, 100.0, voice);
+        assert!(
+            rms80 > 0.05 && rms100 > 0.05,
+            "{name} unexpectedly quiet on -24 dBFS input: rms80={rms80:.4}, rms100={rms100:.4}"
+        );
+        assert!(
+            thd50 >= thd20 && thd80 > thd50 && thd100 >= thd80,
+            "{name} THD not monotonic on -24 dBFS input: 20={thd20:.1}% -> 50={thd50:.1}% -> 80={thd80:.1}% -> 100={thd100:.1}%"
+        );
+        assert!(
+            thd80 > 35.0 && thd100 > 35.0,
+            "{name} stuck at low-gain breakup! Need >35% THD on -24 dBFS @ Gain 80-100: thd80={thd80:.1}%, thd100={thd100:.1}%"
+        );
+        assert!(
+            crest80 < 1.35 && crest100 < 1.35 && crest100 <= crest20,
+            "{name} crest factor not compressed on -24 dBFS @ Gain 80-100: c20={crest20:.3}, c80={crest80:.3}, c100={crest100:.3}"
+        );
+    }
+}
+
+#[test]
+fn mesa_dual_rectifier_three_channels_schematic_verification() {
+    use opengp150_core::{default_params_for_effect, effect_id_for_model};
+    use opengp150_core::whitebox::WhiteboxEngine;
+
+    fn run_recto(amp_idx: usize, params: [f32; 15], freq_hz: f32, amp: f32) -> (f32, f32) {
+        let mut wb = WhiteboxEngine::zeroed();
+        wb.set_sample_rate(48_000);
+        let fs = 48_000.0f32;
+        let mut sq = 0.0f64;
+        let mut fund_cos = 0.0f64;
+        let mut fund_sin = 0.0f64;
+        let mut n = 0usize;
+        for i in 0..8192usize {
+            let ph = std::f32::consts::TAU * freq_hz * (i as f32) / fs;
+            let y = wb.process_builtin_sample(amp_idx, 0, amp * ph.sin(), &params);
+            if i >= 4096 {
+                sq += (y as f64) * (y as f64);
+                fund_cos += (y as f64) * (ph as f64).cos();
+                fund_sin += (y as f64) * (ph as f64).sin();
+                n += 1;
+            }
+        }
+        let rms = (sq / n as f64).sqrt() as f32;
+        let fc = 2.0 * fund_cos / (n as f64);
+        let fs_c = 2.0 * fund_sin / (n as f64);
+        let fund_rms = ((fc * fc + fs_c * fs_c) * 0.5).sqrt() as f32;
+        let thd = ((rms * rms - fund_rms * fund_rms).max(0.0).sqrt() / fund_rms.max(1e-6)) * 100.0;
+        (rms, thd)
+    }
+
+    // 1. Ch 1: Clean (0) vs Pushed (1) — Pushed has higher midrange & harmonic saturation.
+    let mut p1_clean = default_params_for_effect(effect_id_for_model(4, 5), 4);
+    p1_clean[0] = 65.0;
+    p1_clean[6] = 0.0;
+    let mut p1_pushed = p1_clean;
+    p1_pushed[6] = 1.0;
+    let (rms_clean, thd_clean) = run_recto(5, p1_clean, 330.0, 0.10);
+    let (rms_pushed, thd_pushed) = run_recto(5, p1_pushed, 330.0, 0.10);
+    assert!(
+        thd_pushed > thd_clean * 1.4 && rms_pushed > rms_clean * 1.05,
+        "Recto Ch1 Pushed should clip/boost harder than Clean: clean=({rms_clean:.4}, {thd_clean:.1}%) vs pushed=({rms_pushed:.4}, {thd_pushed:.1}%)"
+    );
+
+    // 2. Ch 2 Orange: Vintage (NFB closed-loop) vs Modern (global NFB disconnected at PI) + Presence direction!
+    let mut p2_vint_p0 = default_params_for_effect(effect_id_for_model(4, 6), 4);
+    p2_vint_p0[0] = 45.0;
+    p2_vint_p0[6] = 1.0; // Vintage
+    p2_vint_p0[5] = 0.0; // Presence 0
+    let mut p2_vint_p100 = p2_vint_p0;
+    p2_vint_p100[5] = 100.0;
+    let (r_v0, _) = run_recto(6, p2_vint_p0, 3200.0, 0.03);
+    let (r_v100, _) = run_recto(6, p2_vint_p100, 3200.0, 0.03);
+    assert!(
+        r_v100 > r_v0 * 1.10,
+        "Recto Vintage Presence must lift HF via NFB bypass: p0={r_v0:.4}, p100={r_v100:.4}"
+    );
+
+    let mut p2_mod_p100 = p2_vint_p100;
+    p2_mod_p100[6] = 2.0; // Modern
+    let (r_v_lo, _) = run_recto(6, p2_vint_p100, 95.0, 0.05);
+    let (r_m_lo, _) = run_recto(6, p2_mod_p100, 95.0, 0.05);
+    assert!(
+        r_m_lo > r_v_lo * 1.15,
+        "Recto Modern un-damped PI (no NFB) must have stronger 95 Hz low-end roar vs Vintage: vint={r_v_lo:.4}, mod={r_m_lo:.4}"
+    );
+
+    // 3. Ch 3 Red Modern (2.24 kHz presence axis) is brighter than Ch 2 Orange Modern (1.6 kHz axis)
+    let mut p3_mod = p2_mod_p100;
+    p3_mod[5] = 65.0;
+    let mut p2_mod = p2_mod_p100;
+    p2_mod[5] = 65.0;
+    let (r2_hi, _) = run_recto(6, p2_mod, 3600.0, 0.025);
+    let (r3_hi, _) = run_recto(7, p3_mod, 3600.0, 0.025);
+    assert!(
+        r3_hi > r2_hi * 1.08,
+        "Recto Ch3 Red Modern (2.24 kHz axis) should be brighter at 3.6 kHz than Ch2 Orange Modern (1.6 kHz): ch2={r2_hi:.4}, ch3={r3_hi:.4}"
+    );
+
+    // 4. Rectifier (Silicon=0 vs 5U4 Tube=1) & Power Tubes (6L6GC=0 vs EL34=1)
+    let mut p_si = p2_vint_p100;
+    p_si[7] = 0.0; // Silicon
+    let mut p_tube = p_si;
+    p_tube[7] = 1.0; // 5U4 Tube sag
+    let (r_si, _) = run_recto(6, p_si, 110.0, 0.20);
+    let (r_tube, _) = run_recto(6, p_tube, 110.0, 0.20);
+    assert!(
+        (r_si - r_tube).abs() > 0.005,
+        "Silicon vs 5U4 Tube rectifier should differ under heavy bass drive: si={r_si:.4}, tube={r_tube:.4}"
+    );
+
+    let mut p_6l6 = p2_vint_p100;
+    p_6l6[8] = 0.0;
+    let mut p_el34 = p2_vint_p100;
+    p_el34[8] = 1.0;
+    let (r_6l6, thd_6l6) = run_recto(6, p_6l6, 850.0, 0.06);
+    let (r_el34, thd_el34) = run_recto(6, p_el34, 850.0, 0.06);
+    assert!(
+        (r_6l6 - r_el34).abs() > 0.004 || (thd_6l6 - thd_el34).abs() > 0.5,
+        "6L6GC vs EL34 power tubes should measurably shift midrange/harmonics"
+    );
+}
+
+#[test]
+fn standardized_minus18_dbfs_gain_structure_across_amps_nam_fx() {
+    use opengp150_core::{
+        default_params_for_effect, dsp::DspEngine, effect_id_for_model, nam::NamA2LiteEngine,
+        whitebox::{BUILTIN_AMP_COUNT, WhiteboxEngine},
+    };
+
+    // -18 dBFS RMS = 10^(-18/20) = 0.12589 RMS => 0.17804 peak sine wave.
+    const TARGET_RMS: f32 = 0.125_892_5;
+    const SINE_PK: f32 = 0.178_038_9;
+    let lo_bound = TARGET_RMS * 0.794_3; // -2.0 dB (~0.100 RMS)
+    let hi_bound = TARGET_RMS * 1.258_9; // +2.0 dB (~0.159 RMS)
+
+    let mut rms_outliers = Vec::new();
+    for amp_idx in 0..BUILTIN_AMP_COUNT {
+        let mut wb = WhiteboxEngine::zeroed();
+        wb.set_sample_rate(48_000);
+        let mut p = default_params_for_effect(effect_id_for_model(4, amp_idx), 4);
+        p[0] = 50.0; // Gain 50
+        p[1] = 50.0; // Master 50 nominal
+        let mut sq = 0.0f64;
+        let mut n = 0usize;
+        for i in 0..8192usize {
+            let ph = std::f32::consts::TAU * 220.0 * (i as f32) / 48_000.0;
+            let y = wb.process_builtin_sample(amp_idx, 0, SINE_PK * ph.sin(), &p);
+            if i >= 4096 {
+                sq += (y as f64) * (y as f64);
+                n += 1;
+            }
+        }
+        let rms = (sq / n as f64).sqrt() as f32;
+        if !(lo_bound..=hi_bound).contains(&rms) {
+            rms_outliers.push(format!("Amp #{amp_idx} RMS={rms:.4}"));
+        }
+    }
+    assert!(
+        rms_outliers.is_empty(),
+        "Amps @ Master=50 Gain=50 outside -18 dBFS ±2 dB [{lo_bound:.4}..{hi_bound:.4}]: {:?}",
+        rms_outliers
+    );
+
+    // NAM gain calibration against +12 dBu / -18 dBFS reference
+    let (in_u, out_u) = NamA2LiteEngine::calibrate_a2_gains(Some(12.0), Some(12.0), Some(-18.0));
+    assert!((in_u - 1.0).abs() < 0.02 && (out_u - 1.0).abs() < 0.02);
+    let (in_hot, out_loud) = NamA2LiteEngine::calibrate_a2_gains(Some(18.0), Some(12.0), Some(-12.0));
+    assert!(in_hot < 0.6 && out_loud < 0.6, "hot NAM metadata must attenuate to -18 dBFS unity");
+    let mut nam = NamA2LiteEngine::zeroed();
+    nam.load_clean_tube_default();
+    nam.prewarm_a2_lite();
+    let mut nam_blk = [0.0f32; 64];
+    let mut nam_sq = 0.0f64;
+    for b in 0..8 {
+        for i in 0..64 {
+            nam_blk[i] = SINE_PK * (std::f32::consts::TAU * 220.0 * ((b * 64 + i) as f32) / 48_000.0).sin();
+        }
+        nam.process_block(&mut nam_blk, 0.0, 0.0);
+        if b >= 4 {
+            for i in 0..64 {
+                nam_sq += (nam_blk[i] as f64) * (nam_blk[i] as f64);
+            }
+        }
+    }
+    let nam_rms = (nam_sq / (4.0 * 64.0)).sqrt() as f32;
+    assert!(nam_rms > 0.05 && nam_rms < 0.35, "NAM default clean RMS out of nominal band: {nam_rms:.4}");
+
+    // FX unity check at flat / dry mix=0 settings
+    let mut dsp = Box::new(DspEngine::new());
+    for slot in &mut dsp.slots {
+        slot.enabled = false;
+    }
+    dsp.slots[0].enabled = true; // Comp neutral (-18 dB threshold on -18 dBFS, makeup 0 dB -> near unity)
+    dsp.slots[0].params[4] = 0.0;
+    dsp.slots[7].enabled = true; // Classic 3-Band EQ flat 50/50/50
+    dsp.slots[8].enabled = true; // Mod Mix = 0
+    dsp.slots[8].params[0] = 0.0;
+    dsp.slots[9].enabled = true; // Delay Mix = 0
+    dsp.slots[9].params[0] = 0.0;
+    dsp.slots[10].enabled = true; // Reverb Mix = 0
+    dsp.slots[10].params[0] = 0.0;
+    let mut l = [0.0f32; 64];
+    let mut r = [0.0f32; 64];
+    let mut sq = 0.0f64;
+    let mut phase = 0usize;
+    for blk in 0..32 {
+        for i in 0..64 {
+            let ph = std::f32::consts::TAU * 220.0 * (phase as f32) / 48_000.0;
+            let s = SINE_PK * ph.sin();
+            l[i] = s;
+            r[i] = s;
+            phase += 1;
+        }
+        dsp.process_stereo_block(&mut l, &mut r);
+        if blk >= 16 {
+            for i in 0..64 {
+                sq += (l[i] as f64) * (l[i] as f64);
+            }
+        }
+    }
+    let fx_rms = (sq / (16.0 * 64.0)).sqrt() as f32;
+    assert!(
+        (TARGET_RMS * 0.90..=TARGET_RMS * 1.10).contains(&fx_rms),
+        "FX chain flat/dry unity failed: got RMS={fx_rms:.4} vs target {TARGET_RMS:.4}"
+    );
+}
+
+#[test]
+fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
+    use opengp150_core::{
+        default_params_for_effect, dsp::DspEngine, effect_id_for_model,
+    };
+
+    fn make_engine_with_amp_mix() -> Box<DspEngine> {
+        let mut dsp = Box::new(DspEngine::new());
+        for s in &mut dsp.slots {
+            s.enabled = false;
+        }
+        // Amp A = Twin Reverb (slot 4, model 0)
+        dsp.slots[4].effect_id = effect_id_for_model(4, 0);
+        dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
+        dsp.slots[4].enabled = true;
+        // Cab A = built-in (slot 6)
+        dsp.slots[6].enabled = true;
+        // Amp Mix = slot 7, EQ model 4
+        let mix_id = effect_id_for_model(7, 4);
+        dsp.slots[7].effect_id = mix_id;
+        dsp.slots[7].params = default_params_for_effect(mix_id, 7);
+        dsp.slots[7].enabled = true;
+        dsp
+    }
+
+    fn run_block_tone(dsp: &mut DspEngine, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        let mut phase = 0usize;
+        for b in 0..blocks {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let s = 0.08 * (std::f32::consts::TAU * 220.0 * (phase as f32) / 48_000.0).sin();
+                l[i] = s;
+                r[i] = s;
+                phase += 1;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if b >= blocks / 2 {
+                out_l.extend_from_slice(&l);
+                out_r.extend_from_slice(&r);
+            }
+        }
+        (out_l, out_r)
+    }
+
+    let rms_of = |v: &[f32]| -> f32 {
+        (v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / v.len().max(1) as f64).sqrt() as f32
+    };
+
+    // 1. Identical Path A & B: Blend=50% with Phase Normal vs Phase Invert cancels cleanly
+    let mut dsp_norm = make_engine_with_amp_mix();
+    dsp_norm.slots[6].enabled = false; // disable Cab A
+    dsp_norm.slots[7].params[0] = 0.0; // Amp B = Twin Reverb (identical to Amp A)
+    dsp_norm.slots[7].params[1] = 50.0; // Match Gain 50
+    dsp_norm.slots[7].params[7] = 0.0; // Cab B Off
+    dsp_norm.slots[7].params[8] = 50.0; // 50/50 blend
+    dsp_norm.slots[7].params[9] = 0.0; // Centered
+    dsp_norm.slots[7].params[10] = 0.0; // Phase Normal
+    let (norm_l, _) = run_block_tone(&mut dsp_norm, 20);
+
+    let mut dsp_inv = make_engine_with_amp_mix();
+    dsp_inv.slots[6].enabled = false;
+    dsp_inv.slots[7].params[0] = 0.0;
+    dsp_inv.slots[7].params[1] = 50.0;
+    dsp_inv.slots[7].params[7] = 0.0;
+    dsp_inv.slots[7].params[8] = 50.0;
+    dsp_inv.slots[7].params[9] = 0.0;
+    dsp_inv.slots[7].params[10] = 1.0; // Phase Invert
+    let (inv_l, _) = run_block_tone(&mut dsp_inv, 20);
+    assert!(
+        rms_of(&inv_l) < rms_of(&norm_l) * 0.25,
+        "Amp Mix Phase Invert failed to cancel identical Path A & B: norm={:.4}, inv={:.4}",
+        rms_of(&norm_l),
+        rms_of(&inv_l)
+    );
+
+    // 2. Spread = 100% sends Path A Left and Path B Right independently
+    let mut dsp_spread = make_engine_with_amp_mix();
+    dsp_spread.slots[7].params[0] = 7.0; // Amp B = Recto Ch3
+    dsp_spread.slots[7].params[1] = 85.0; // High gain on Right only
+    dsp_spread.slots[7].params[8] = 50.0;
+    dsp_spread.slots[7].params[9] = 100.0; // Full A=L, B=R separation
+    let (sp_l, sp_r) = run_block_tone(&mut dsp_spread, 24);
+    let diff_vec: Vec<f32> = sp_l.iter().zip(&sp_r).map(|(a, b)| a - b).collect();
+    let sep = rms_of(&diff_vec) / rms_of(&sp_l).max(rms_of(&sp_r)).max(1e-6);
+    assert!(
+        sep > 0.25,
+        "Amp Mix Spread=100% did not separate Path A (Twin) & Path B (Recto): sep={sep:.4}"
+    );
+
+    // 3. Time Align = 2.0 ms shifts Path B impulse by ~96 samples @ 48 kHz
+    let mut dsp_align = Box::new(DspEngine::new());
+    for s in &mut dsp_align.slots {
+        s.enabled = false;
+    }
+    let mix_id = effect_id_for_model(7, 4);
+    dsp_align.slots[7].effect_id = mix_id;
+    dsp_align.slots[7].params = default_params_for_effect(mix_id, 7);
+    dsp_align.slots[7].params[0] = 0.0; // Twin
+    dsp_align.slots[7].params[7] = 0.0; // Cab B off
+    dsp_align.slots[7].params[8] = 100.0; // 100% Path B
+    dsp_align.slots[7].params[11] = 2.0; // 2.0 ms = 96 samples @ 48 kHz
+    dsp_align.slots[7].enabled = true;
+    let mut impulse_out = Vec::new();
+    for b in 0..4 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        if b == 0 {
+            l[10] = 0.12;
+            r[10] = 0.12;
+        }
+        dsp_align.process_stereo_block(&mut l, &mut r);
+        impulse_out.extend_from_slice(&l);
+    }
+    let pk_idx = impulse_out
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap())
+        .map(|(i, _)| i)
+        .unwrap();
+    let lag = pk_idx as i32 - 10;
+    assert!(
+        (92..=104).contains(&lag),
+        "Amp Mix Align=2.0 ms expected ~96 sample delay (+2x OS group delay), got lag={lag} (pk_idx={pk_idx})"
+    );
+
+    // 4. Smart CPU Budget Guard when primary NAM slot AND Amp Mix Amp B = NAM are both active
+    let mut dsp_guard = make_engine_with_amp_mix();
+    dsp_guard.slots[3].enabled = true; // Primary NAM ON
+    dsp_guard.slots[7].params[0] = 8.0; // Amp B tries NAM 1
+    let (gl, gr) = run_block_tone(&mut dsp_guard, 12);
+    assert!(dsp_guard.amp_mix_nam_guarded, "double-NAM guard should activate");
+    assert!(rms_of(&gl) > 0.01 && rms_of(&gr) > 0.01 && gl.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn empty_slot_is_zero_cost_passthrough_and_survives_preset_roundtrip() {
+    use opengp150_core::{
+        EFFECT_ID_EMPTY, dsp::DspEngine, fw_node::FwNode, is_effect_empty,
+        migrate_legacy_preset_bytes,
+    };
+
+    let mut dsp = Box::new(DspEngine::new());
+    for s in &mut dsp.slots {
+        s.enabled = false;
+    }
+    let idle_cpu = dsp.estimated_cpu_pct();
+    dsp.slots[0].effect_id = EFFECT_ID_EMPTY;
+    dsp.slots[0].enabled = true; // even if enabled flag is set, Empty adds 0% CPU and passes bit-exact audio
+    assert!(is_effect_empty(dsp.slots[0].effect_id));
+    assert_eq!(dsp.empty_mask() & 1, 1);
+    assert_eq!(dsp.active_mask(), 0);
+    assert_eq!(dsp.estimated_cpu_pct(), idle_cpu);
+
+    let orig_l = [0.1234f32; 64];
+    let orig_r = [-0.5678f32; 64];
+    let mut l = orig_l;
+    let mut r = orig_r;
+    dsp.process_stereo_block(&mut l, &mut r);
+    assert_eq!(l, orig_l, "Empty slot must pass audio through bit-exactly");
+    assert_eq!(r, orig_r);
+
+    // toggle_slot_power on Empty slot is a no-op and saves cleanly into bank + survives migration
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    node.set_slot_effect_id(8, EFFECT_ID_EMPTY);
+    node.toggle_slot_power(8);
+    assert!(!node.dsp.slots[8].enabled, "Empty slot must never toggle ON");
+    node.save_active_to_bank();
+    let mut preset_bytes = node.active_preset;
+    assert!(!migrate_legacy_preset_bytes(&mut preset_bytes));
+    let mut legacy_bytes = preset_bytes;
+    legacy_bytes[opengp150_core::PRESET_SCHEMA_OFFSET..opengp150_core::PRESET_SCHEMA_OFFSET + 2]
+        .copy_from_slice(&1u16.to_le_bytes());
+    assert!(migrate_legacy_preset_bytes(&mut legacy_bytes));
+    let id8_off = 0x84 + 8 * 0x44 + 4;
+    assert_eq!(
+        u32::from_le_bytes(legacy_bytes[id8_off..id8_off + 4].try_into().unwrap()),
+        EFFECT_ID_EMPTY,
+        "Legacy migration must preserve EFFECT_ID_EMPTY"
+    );
+    node.switch_preset(2);
+    assert_ne!(node.dsp.slots[8].effect_id, EFFECT_ID_EMPTY);
+    node.switch_preset(1);
+    assert!(is_effect_empty(node.dsp.slots[8].effect_id));
+    assert!(!node.dsp.slots[8].enabled);
+}
+
+#[test]
+fn ten_nam_and_ten_cab_slots_and_non_overlapping_flash_layout() {
+    use opengp150_core::{
+        CAB_IR_BANK, NAM_BANK, PRESET_SLOT_MAX, PRESET_SLOT_MIN,
+        cab_slot_flash_addr, fw_node::FwNode, nam::OPNM_WIRE_LEN, nam_slot_flash_addr,
+    };
+
+    assert_eq!(CAB_IR_BANK, 10);
+    assert_eq!(NAM_BANK, 10);
+
+    // Non-overlapping 16 MiB SPI NOR flash layout verification + legacy offset preservation
+    assert_eq!(cab_slot_flash_addr(0), Some(0x00F6_8000));
+    assert_eq!(cab_slot_flash_addr(7), Some(0x00F6_F000));
+    assert_eq!(cab_slot_flash_addr(8), Some(0x00F9_0000));
+    assert_eq!(cab_slot_flash_addr(9), Some(0x00F9_1000));
+    assert_eq!(cab_slot_flash_addr(10), None);
+    assert_eq!(nam_slot_flash_addr(0), Some(0x00F7_0000));
+    assert_eq!(nam_slot_flash_addr(3), Some(0x00F7_9000));
+    assert_eq!(nam_slot_flash_addr(9), Some(0x00F8_B000));
+    assert_eq!(nam_slot_flash_addr(10), None);
+
+    let mut ranges: Vec<(u32, u32, String)> = Vec::new();
+    ranges.push((0x00F0_0000, 0x00F0_1000, "Globals".into()));
+    for s in PRESET_SLOT_MIN..=PRESET_SLOT_MAX {
+        let a = 0x00F0_1000 + ((s as u32) - 1) * 0x1000;
+        ranges.push((a, a + 0x1000, format!("P{s:03}")));
+    }
+    for i in 0..CAB_IR_BANK {
+        let a = cab_slot_flash_addr(i).unwrap();
+        ranges.push((a, a + 0x1000, format!("IR{}", i + 1)));
+    }
+    for i in 0..NAM_BANK {
+        let a = nam_slot_flash_addr(i).unwrap();
+        ranges.push((a, a + 0x3000, format!("NAM{}", i + 1)));
+    }
+    ranges.sort_by_key(|r| r.0);
+    for w in ranges.windows(2) {
+        assert!(
+            w[0].1 <= w[1].0,
+            "Flash region overlap between {} ({:#x}..{:#x}) and {} ({:#x}..{:#x})",
+            w[0].2, w[0].0, w[0].1, w[1].2, w[1].0, w[1].1
+        );
+        assert!(w[1].1 <= 0x0100_0000, "Flash overflow past 16 MiB at {}", w[1].2);
+    }
+
+    // Verify slots 9 & 10 (IR & NAM) work end-to-end on FwNode
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    let ir10_name = *b"Test_IR_Slot10  ";
+    let mut ir10_taps = [0i16; 128];
+    ir10_taps[0] = 28000;
+    node.restore_cab_bank_slot(9, &ir10_name, &ir10_taps);
+    node.select_cab_ir(10);
+    assert!(node.cab_slots[9].occupied);
+    assert_eq!(node.cab_bank_slot_data(9).unwrap().1.len(), 128);
+
+    let mut clean_nam = opengp150_core::nam::NamA2LiteEngine::zeroed();
+    clean_nam.load_clean_tube_default();
+    let mut opnm = [0u8; OPNM_WIRE_LEN];
+    clean_nam.encode_opnm(&mut opnm);
+    let mut ref_nam = opengp150_core::nam::NamA2LiteEngine::zeroed();
+    ref_nam.decode_opnm(&opnm).unwrap();
+    let nam10_name = *b"Test_NAM_Slot10 ";
+    node.restore_nam_bank_slot(9, &nam10_name, &opnm);
+    node.select_nam_model(10);
+    assert!(node.nam_slots[9].occupied);
+    assert_eq!(node.nam_bank_slot_data(9).unwrap().1, true);
+    assert_ne!(node.dsp.nam.weight_crc32, 0);
+    assert_eq!(node.dsp.nam.weight_crc32, ref_nam.weight_crc32);
+}
+
+#[test]
+fn glitch_free_preset_fade_and_menu_clamp() {
+    use opengp150_core::{
+        EFFECT_ID_EMPTY, MODEL_PARAM_IDX, clamp_menu_after_effect_change,
+        dsp::{DspEngine, SWITCH_FADE_SAMPLES},
+        effect_id_for_model, effect_param_descs,
+    };
+
+    // 1. PresetSwitchFade ramp: smooth fade-out -> exact silence HoldMute -> smooth fade-in
+    let mut dsp = Box::new(DspEngine::new());
+    for s in &mut dsp.slots {
+        s.enabled = false;
+    }
+    dsp.start_switch_fade_out();
+    let mut prev = 0.0f32;
+    let mut max_delta = 0.0f32;
+    let mut saw_mute = false;
+    for blk in 0..16 {
+        let mut l = [0.2f32; 64];
+        let mut r = [0.2f32; 64];
+        dsp.process_stereo_block(&mut l, &mut r);
+        for (idx, &v) in l.iter().enumerate() {
+            if !(blk == 0 && idx == 0) {
+                max_delta = max_delta.max((v - prev).abs());
+            }
+            prev = v;
+        }
+        if dsp.is_switch_muted() {
+            saw_mute = true;
+            assert!(blk >= (SWITCH_FADE_SAMPLES as usize / 64) - 1);
+            // HoldMute block stays at zero
+            let mut ml = [0.2f32; 64];
+            let mut mr = [0.2f32; 64];
+            dsp.process_stereo_block(&mut ml, &mut mr);
+            assert!(ml.iter().all(|&x| x == 0.0));
+            dsp.start_switch_fade_in();
+            prev = 0.0;
+            for _ in 0..8 {
+                let mut fl = [0.2f32; 64];
+                let mut fr = [0.2f32; 64];
+                dsp.process_stereo_block(&mut fl, &mut fr);
+                for &v in &fl {
+                    max_delta = max_delta.max((v - prev).abs());
+                    prev = v;
+                }
+            }
+            assert_eq!(dsp.switch_fade_mode, 0, "FadeIn must settle back to Idle");
+            break;
+        }
+    }
+    assert!(saw_mute, "FadeOut must reach HoldMute within 16 blocks");
+    assert!(max_delta < 0.01, "Switch fade produced step glitch max_delta={max_delta}");
+
+    // 2. Menu clamping when switching between 15-param Recto, 7-param FX, and Empty
+    let recto3 = effect_id_for_model(4, 7);
+    let amp_mix = effect_id_for_model(7, 4);
+    let mix_descs = effect_param_descs(amp_mix, 7);
+    assert!(mix_descs.len() >= 10);
+    let recto_descs = effect_param_descs(recto3, 4);
+    let (cur, scr) = clamp_menu_after_effect_change(recto3, 4, true, 14, 10, 5);
+    assert_eq!(
+        recto_descs[cur as usize].param_idx as usize,
+        MODEL_PARAM_IDX,
+        "Editing Model must keep cursor anchored on Model row"
+    );
+    assert!((cur as usize) >= (scr as usize) && (cur as usize) < (scr as usize) + 5);
+
+    let comp_id = effect_id_for_model(0, 0);
+    let comp_len = effect_param_descs(comp_id, 0).len();
+    let (cur2, scr2) = clamp_menu_after_effect_change(comp_id, 0, false, 14, 10, 5);
+    assert!((cur2 as usize) < comp_len);
+    assert!((scr2 as usize) <= comp_len.saturating_sub(5));
+
+    assert_eq!(clamp_menu_after_effect_change(EFFECT_ID_EMPTY, 0, false, 9, 5, 5), (0, 0));
+}
+
+#[test]
+fn bug_hunt_empty_slot_guards_factory_reset_and_exp_pedal() {
+    use opengp150_core::{
+        CMD_CUSTOM_FACTORY_RESET, CMD_FX_PARAM, CMD_FX_POWER, EFFECT_ID_EMPTY,
+        effect_id_for_model, fw_node::FwNode,
+    };
+
+    let mut node = FwNode::default();
+    // 1. Clear slot 1 (WAH) -> Empty, then try CMD_FX_POWER=1 & CMD_FX_PARAM=77.0.
+    node.set_slot_effect_id(1, EFFECT_ID_EMPTY);
+    assert_eq!(node.dsp.slots[1].effect_id, EFFECT_ID_EMPTY);
+    assert!(!node.dsp.slots[1].enabled);
+
+    node.handle_command(0, CMD_FX_POWER, &[0, 0, 0, 0, 1, 1], 1, |_| {});
+    assert!(
+        !node.dsp.slots[1].enabled,
+        "Empty slot must stay disabled across CMD_FX_POWER and drain_spi_bridge"
+    );
+
+    let mut param_body = [0u8; 14];
+    param_body[8..12].copy_from_slice(&77.0f32.to_le_bytes());
+    param_body[12] = 1;
+    param_body[13] = 0;
+    node.handle_command(0, CMD_FX_PARAM, &param_body, 2, |_| {});
+    assert_eq!(node.dsp.slots[1].effect_id, EFFECT_ID_EMPTY);
+    assert_eq!(node.dsp.slots[1].params[0], 0.0, "Empty slot must ignore CMD_FX_PARAM");
+
+    // 2. CMD_CUSTOM_FACTORY_RESET scope 0 clears dsp.no_cab_left/right as well as global.
+    node.global.no_cab_left = true;
+    node.global.no_cab_right = true;
+    node.dsp.no_cab_left = true;
+    node.dsp.no_cab_right = true;
+    node.handle_command(0, CMD_CUSTOM_FACTORY_RESET, &[0], 3, |_| {});
+    assert!(!node.global.no_cab_left && !node.global.no_cab_right);
+    assert!(
+        !node.dsp.no_cab_left && !node.dsp.no_cab_right,
+        "Factory reset scope 0 must sync dsp.no_cab_left/right"
+    );
+
+    // 3. apply_exp_pedal with exp_target=1 (Wah) skips empty slot 1 and controls Wah moved to slot 0.
+    let wah_id = effect_id_for_model(1, 0);
+    node.set_slot_effect_id(0, wah_id);
+    node.dsp.slots[0].enabled = true;
+    node.global.exp_target = 1;
+    node.apply_exp_pedal(0, 82);
+    assert_eq!(node.dsp.slots[0].params[0], 82.0);
+    assert_eq!(node.dsp.slots[1].effect_id, EFFECT_ID_EMPTY);
+    assert_eq!(node.dsp.slots[1].params[0], 0.0);
+}
+
+#[test]
+fn dual_adc_decay_no_sputter_or_gating_through_amp() {
+    use opengp150_core::dsp::{DspEngine, DualAdcInput, STOCK_AUDIO_SCALE};
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    // 1. Direct DualAdcInput crossfade sweep with realistic +3% L/R analog tolerance:
+    //    decaying 82 Hz Low-E across the Right->Left crossfade threshold must have zero ripple chatter
+    //    or sudden clip-guard step transients.
+    let mut adc = DualAdcInput::new();
+    let total_samples = 57_600usize; // 1.2 s @ 48 kHz
+    let mut adc_out = Vec::with_capacity(total_samples);
+    for i in 0..total_samples {
+        let t = (i as f32) / 48_000.0;
+        let env = 0.45 * (-3.8 * t).exp();
+        let x = env * (std::f32::consts::TAU * 82.41 * t).sin();
+        let raw_l = (x * STOCK_AUDIO_SCALE) as i32;
+        let raw_r = (x * 1.03 * 10.01 * STOCK_AUDIO_SCALE).clamp(-2.14e9, 2.14e9) as i32;
+        adc_out.push(adc.process_sample(raw_l, raw_r));
+    }
+    let mut max_step_mid_late = 0.0f32;
+    for i in 9600..total_samples {
+        let y = adc_out[i];
+        assert!(y.is_finite());
+        max_step_mid_late = max_step_mid_late.max((y - adc_out[i - 1]).abs());
+    }
+    assert!(
+        max_step_mid_late < 0.008,
+        "DualAdcInput produced discontinuity step={max_step_mid_late:.6} during decay"
+    );
+
+    // 2. Full guitar chain (TS9 -> Vox AC30 TB L + Orange OR120 R -> Cab -> Room Rvb):
+    //    sliding ~12.5 ms (600-sample ~ 1 period of 82 Hz) RMS must decay smoothly without gate sputter.
+    let mut eng = Box::new(DspEngine::zeroed());
+    eng.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        eng.slots[s].enabled = matches!(s, 2 | 3 | 4 | 6 | 10);
+        eng.routes[s] = 0;
+    }
+    eng.slots[2].effect_id = effect_id_for_model(2, 0); // TS9
+    eng.slots[2].params = default_params_for_effect(eng.slots[2].effect_id, 2);
+    eng.slots[3].effect_id = effect_id_for_model(4, 1); // Vox AC30 Top Boost
+    eng.slots[3].params = default_params_for_effect(eng.slots[3].effect_id, 3);
+    eng.routes[3] = 1;
+    eng.slots[4].effect_id = effect_id_for_model(4, 3); // Orange OR120
+    eng.slots[4].params = default_params_for_effect(eng.slots[4].effect_id, 4);
+    eng.routes[4] = 2;
+
+    let mut out_l = Vec::with_capacity(total_samples);
+    let mut out_r = Vec::with_capacity(total_samples);
+    for blk in adc_out.chunks_exact(64) {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        l.copy_from_slice(blk);
+        r.copy_from_slice(blk);
+        eng.process_stereo_block(&mut l, &mut r);
+        out_l.extend_from_slice(&l);
+        out_r.extend_from_slice(&r);
+    }
+
+    let win = 600usize;
+    let mut prev_rms_l = f32::MAX;
+    let mut prev_rms_r = f32::MAX;
+    for start in (12_000..(total_samples - win)).step_by(win) {
+        let rms = |slice: &[f32]| -> f32 {
+            let sq: f64 = slice.iter().map(|&v| {
+                assert!(v.is_finite());
+                (v as f64) * (v as f64)
+            }).sum();
+            (sq / slice.len() as f64).sqrt() as f32
+        };
+        let rl = rms(&out_l[start..start + win]);
+        let rr = rms(&out_r[start..start + win]);
+        if prev_rms_l < f32::MAX {
+            assert!(
+                rl <= prev_rms_l * 1.05 + 1e-4 && rl >= prev_rms_l * 0.78 - 1e-5,
+                "Vox AC30 L decay sputtered at sample {start}: prev={prev_rms_l:.6} cur={rl:.6}"
+            );
+            assert!(
+                rr <= prev_rms_r * 1.05 + 1e-4 && rr >= prev_rms_r * 0.78 - 1e-5,
+                "Orange OR120 R decay sputtered at sample {start}: prev={prev_rms_r:.6} cur={rr:.6}"
+            );
+        }
+        prev_rms_l = rl;
+        prev_rms_r = rr;
+    }
+}
+
+#[test]
+fn stereo_delay_lr_rms_balanced_across_all_models_and_spread() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    for model in 0..4usize {
+        for &spread in &[0.0f32, 50.0, 100.0] {
+            let mut eng = Box::new(DspEngine::zeroed());
+            eng.reset_defaults();
+            for s in 0..BLOCK_COUNT {
+                eng.slots[s].enabled = s == 9;
+                eng.routes[s] = 0;
+            }
+            let dly_id = effect_id_for_model(9, model);
+            eng.slots[9].effect_id = dly_id;
+            eng.slots[9].params = default_params_for_effect(dly_id, 9);
+            eng.slots[9].params[0] = 50.0;  // Mix 50%
+            eng.slots[9].params[1] = 45.0;  // Feedback 45%
+            eng.slots[9].params[2] = 120.0; // 120 ms = 90 blocks
+            eng.slots[9].params[3] = 0.0;   // Sync Off
+            eng.slots[9].params[9] = spread;
+
+            let mut wet_sq_l = 0.0f64;
+            let mut wet_sq_r = 0.0f64;
+            for b in 0..380usize {
+                let mut l = [0.0f32; 64];
+                let mut r = [0.0f32; 64];
+                if b < 48 {
+                    for i in 0..64 {
+                        let t = (b * 64 + i) as f32 / 48_000.0;
+                        let s = 0.30 * (std::f32::consts::TAU * 220.0 * t).sin()
+                            + 0.10 * (std::f32::consts::TAU * 660.0 * t).sin();
+                        l[i] = s;
+                        r[i] = s;
+                    }
+                }
+                eng.process_stereo_block(&mut l, &mut r);
+                if b >= 55 {
+                    for i in 0..64 {
+                        assert!(l[i].is_finite() && r[i].is_finite());
+                        wet_sq_l += (l[i] * l[i]) as f64;
+                        wet_sq_r += (r[i] * r[i]) as f64;
+                    }
+                }
+            }
+            let rms_l = (wet_sq_l / (325.0 * 64.0)).sqrt();
+            let rms_r = (wet_sq_r / (325.0 * 64.0)).sqrt();
+            assert!(
+                rms_l > 1e-3 && rms_r > 1e-3,
+                "Delay model={model} spread={spread} tail too quiet: L={rms_l:.6} R={rms_r:.6}"
+            );
+            let ratio = rms_r / rms_l;
+            assert!(
+                (0.82..=1.22).contains(&ratio),
+                "Delay model={model} spread={spread} L/R imbalanced: ratio={ratio:.3} (L={rms_l:.5}, R={rms_r:.5})"
+            );
+        }
+    }
+}
+
+#[test]
+fn nam_preset_switch_single_prewarm_zero_dc_step_and_ir_ready() {
+    use opengp150::link::box_fw_node;
+    
+    use opengp150_core::{NAM_SLOT_PARAM_IDX, default_params_for_effect, effect_id_for_model, nam::OPNM_WIRE_LEN};
+
+    let (opnm, _) = load_or_synth_a2lite_opnm();
+    let opnm_arr: [u8; OPNM_WIRE_LEN] = opnm.as_slice().try_into().unwrap();
+
+    let mut node = box_fw_node();
+    let nam_name = *b"Test_A2Lite_01  ";
+    node.restore_nam_bank_slot(0, &nam_name, &opnm_arr);
+
+    // Preset 1: Clean Whitebox Twin Reverb (NAM bypassed)
+    node.switch_preset(1);
+    if node.dsp.slots[3].enabled {
+        node.toggle_slot_power(3);
+    }
+    node.set_slot_effect_id(4, effect_id_for_model(4, 0));
+    node.dsp.slots[4].params = default_params_for_effect(node.dsp.slots[4].effect_id, 4);
+    for (pi, &pv) in node.dsp.slots[4].params.clone().iter().enumerate() {
+        node.set_slot_param(4, pi, pv);
+    }
+    if !node.dsp.slots[4].enabled {
+        node.toggle_slot_power(4);
+    }
+    node.save_active_to_bank();
+
+    // Preset 2: NAM slot 1 ON with high Drive=75 & low Level=32 (off-center output scale)
+    node.switch_preset(2);
+    node.set_slot_effect_id(3, effect_id_for_model(3, 0));
+    let nam_def = default_params_for_effect(node.dsp.slots[3].effect_id, 3);
+    for (pi, &pv) in nam_def.iter().enumerate() {
+        node.set_slot_param(3, pi, pv);
+    }
+    node.set_slot_param(3, 0, 75.0);
+    node.set_slot_param(3, 1, 32.0);
+    node.set_slot_param(3, NAM_SLOT_PARAM_IDX, 1.0);
+    if !node.dsp.slots[3].enabled {
+        node.toggle_slot_power(3);
+    }
+    if node.dsp.slots[4].enabled {
+        node.toggle_slot_power(4);
+    }
+    if !node.dsp.slots[6].enabled {
+        node.toggle_slot_power(6);
+    }
+    node.save_active_to_bank();
+
+    // Preset 3: NAM slot 1 ON with Drive=28 & Level=78 (same slot, different gains)
+    node.switch_preset(3);
+    node.set_slot_effect_id(3, effect_id_for_model(3, 0));
+    for (pi, &pv) in nam_def.iter().enumerate() {
+        node.set_slot_param(3, pi, pv);
+    }
+    node.set_slot_param(3, 0, -6.0);
+    node.set_slot_param(3, 1, 12.0);
+    node.set_slot_param(3, NAM_SLOT_PARAM_IDX, 1.0);
+    if !node.dsp.slots[3].enabled {
+        node.toggle_slot_power(3);
+    }
+    if node.dsp.slots[4].enabled {
+        node.toggle_slot_power(4);
+    }
+    if !node.dsp.slots[6].enabled {
+        node.toggle_slot_power(6);
+    }
+    node.save_active_to_bank();
+
+    // Switch 1 -> 2
+    node.switch_preset(1);
+    assert!(!node.dsp.preset_uses_nam());
+    node.switch_preset(2);
+    assert!(node.dsp.preset_uses_nam());
+    assert!(node.dsp.nam.prewarmed, "NAM must be prewarmed after switch to NAM preset");
+    assert!(node.dsp.is_ir_fft_ready(), "Cab IR FFT partitions must be ready eagerly before ISR");
+
+    let mut blk0_pk = 0.0f32;
+    for b in 0..4 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        node.service_stereo_audio_block(&mut l, &mut r);
+        if b == 0 {
+            for &s in l.iter().chain(r.iter()) {
+                assert!(s.is_finite());
+                blk0_pk = blk0_pk.max(s.abs());
+            }
+        }
+    }
+    assert!(blk0_pk < 0.005, "NAM preset switch 1->2 produced DC/pop spike peak={blk0_pk:.5}");
+
+    // Switch 2 -> 3 (same NAM slot, different Drive/Level)
+    node.switch_preset(3);
+    assert!(node.dsp.nam.prewarmed);
+    assert!(node.dsp.is_ir_fft_ready());
+    let mut blk0_pk_3 = 0.0f32;
+    for b in 0..4 {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        node.service_stereo_audio_block(&mut l, &mut r);
+        if b == 0 {
+            for &s in l.iter().chain(r.iter()) {
+                assert!(s.is_finite());
+                blk0_pk_3 = blk0_pk_3.max(s.abs());
+            }
+        }
+    }
+    assert!(blk0_pk_3 < 0.005, "NAM preset switch 2->3 produced DC/pop spike peak={blk0_pk_3:.5}");
+}
+
+#[test]
+fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
+    let g = GlobalSettings {
+        exp_source: 2,
+        ext_jack_mode: 1,
+        exp2_target: 3, // Out Vol
+        exp2_cal_min: 120,
+        exp2_cal_max: 3980,
+        exp_target: 4, // Amp Gain
+        exp_cal_min: 50,
+        exp_cal_max: 4000,
+        lcd_brightness: 85,
+        ..GlobalSettings::defaults()
+    };
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    assert_eq!(GlobalSettings::WIRE_LEN, 34);
+    g.encode(&mut wire);
+
+    let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
+    assert_eq!(decoded, g);
+
+    // 31-byte legacy wire compatibility (pre-exp_curve/invert/auto_engage)
+    let legacy31 = GlobalSettings::decode(&wire[..31]).expect("31-byte legacy decode");
+    assert_eq!(legacy31.exp_source, 2);
+    assert_eq!(legacy31.exp2_target, 3);
+    assert_eq!(legacy31.exp_curve, 0);
+    assert!(!legacy31.exp_invert);
+    assert_eq!(legacy31.exp_auto_engage, 0);
+
+    let legacy = GlobalSettings::decode(&wire[..24]).expect("24-byte legacy decode");
+    assert_eq!(legacy.exp_target, 4);
+    assert_eq!(legacy.exp_cal_min, 50);
+    assert_eq!(legacy.exp_cal_max, 4000);
+    assert_eq!(legacy.lcd_brightness, 85);
+    assert_eq!(legacy.exp_source, 0);
+    assert_eq!(legacy.ext_jack_mode, 0);
+    assert_eq!(legacy.exp2_target, 0);
+    assert_eq!(legacy.exp2_cal_min, 32);
+    assert_eq!(legacy.exp2_cal_max, 4060);
+
+    let mut node = opengp150_core::fw_node::FwNode::new();
+    node.global.exp_target = 6; // Off
+    node.global.exp2_target = 3; // Out Vol
+    node.global.output_vol = 80;
+    node.apply_exp_pedal(2, 57);
+    assert_eq!(node.global.output_vol, 57);
+
+    // EXP2 targeting Amp Gain (4) should adjust active AMP block's gain parameter.
+    node.set_slot_effect_id(4, default_effect_id_for_category(4));
+    if !node.dsp.slots[4].enabled {
+        node.toggle_slot_power(4);
+    }
+    node.global.exp2_target = 4;
+    let before_gain = node.dsp.slots[4].params[0];
+    node.apply_exp_pedal(2, 91);
+    assert_ne!(node.dsp.slots[4].params[0], before_gain);
+}
+
+#[test]
+fn hx_qc_chain_layout_single_and_amp_mix_dual_path() {
+    use opengp150_core::{EFFECT_ID_EMPTY, clamp_menu_after_effect_change, effect_id_for_model, is_amp_mix_effect};
+    use opengp150::ui::build_chain_layout;
+
+    let mut p = Preset::demo_default(effects_db());
+    // Default demo has no active Amp Mix -> pure serial single-path
+    p.modules[7].effect_id = effect_id_for_model(7, 0); // 3-Band EQ
+    p.modules[7].enabled = true;
+    assert!(!is_amp_mix_effect(p.modules[7].effect_id, 7));
+
+    let single = build_chain_layout(&p);
+    assert_eq!(single.amp_mix_slot, None);
+    assert_eq!(single.pre_slots.len(), 12);
+    assert!(single.lane_a_slots.is_empty());
+    assert!(single.post_slots.is_empty());
+
+    // Activate Amp Mix (category 7, model 4) in slot 7 while bypassed -> stays single-path
+    let amp_mix_id = effect_id_for_model(7, 4);
+    assert!(is_amp_mix_effect(amp_mix_id, 7));
+    assert!(!is_amp_mix_effect(EFFECT_ID_EMPTY, 7));
+    p.modules[7].effect_id = amp_mix_id;
+    p.modules[7].enabled = false;
+    assert_eq!(build_chain_layout(&p).amp_mix_slot, None);
+
+    // Enable Amp Mix -> splits before NAM(3)/AMP(4) through slot 7 into Path A + Path B -> post
+    p.modules[7].enabled = true;
+    let dual = build_chain_layout(&p);
+    assert_eq!(dual.amp_mix_slot, Some(7));
+    assert_eq!(dual.pre_slots, vec![0, 1, 2]);
+    assert_eq!(dual.lane_a_slots, vec![3, 4, 5, 6]);
+    assert_eq!(dual.post_slots, vec![8, 9, 10, 11]);
+
+    // Menu cursor/scroll clamping when switching from long Amp Mix (15 params) -> VOL (3 params: Level/Min/Taper) -> Empty (0)
+    let (cur_v, scr_v) = clamp_menu_after_effect_change(default_effect_id_for_category(11), 11, false, 14, 10, 5);
+    assert_eq!((cur_v, scr_v), (2, 0));
+    let (cur_e, scr_e) = clamp_menu_after_effect_change(EFFECT_ID_EMPTY, 7, false, 9, 4, 5);
+    assert_eq!((cur_e, scr_e), (0, 0));
+}
+
+#[test]
+fn priority1_pmu_real_battery_soc_no_1pct_per_sec_creep() {
+    use opengp150_core::pmu::{
+        BatterySocTracker, DEFAULT_PACK_R_INT_MOHM, LIION_OCV_LUT, PmuChargeState,
+        compensate_ocv_mv, ocv_mv_to_soc_pct,
+    };
+
+    // 1) 21-point OCV LUT monotonicity & bounds
+    for w in LIION_OCV_LUT.windows(2) {
+        assert!(w[1] > w[0], "OCV LUT must be strictly increasing: {:?}", w);
+    }
+    assert_eq!(ocv_mv_to_soc_pct(3000), 0);
+    assert_eq!(ocv_mv_to_soc_pct(4200), 100);
+    let mid_soc = ocv_mv_to_soc_pct(3850);
+    assert!((45..=75).contains(&mid_soc), "3.85V mid SoC={mid_soc}%");
+
+    // 2) IR compensation lowers terminal voltage while charging, raises slightly under discharge
+    let ocv_chg = compensate_ocv_mv(4050, None, true, false, DEFAULT_PACK_R_INT_MOHM);
+    let ocv_dis = compensate_ocv_mv(3800, None, false, false, DEFAULT_PACK_R_INT_MOHM);
+    assert!(ocv_chg < 4050, "charging IR comp must subtract I*R: {ocv_chg}");
+    assert!(ocv_dis > 3800, "discharge IR comp must add I*R: {ocv_dis}");
+
+    // 3) Flat 4050 mV while actively charging for 120 seconds MUST NEVER climb +1%/s
+    let mut tr = BatterySocTracker::new();
+    let initial = tr.update(4050, None, true, true, false, true, false, true, 1000, 1000);
+    assert_eq!(tr.chg_state, PmuChargeState::ChargingCcCv);
+    assert!(tr.is_actively_charging());
+    let mut last = initial;
+    for sec in 2..=120u32 {
+        last = tr.update(4050, None, true, true, false, true, false, true, 1000, sec * 1000);
+    }
+    assert!(
+        last <= initial + 1 && last <= 99,
+        "Flat 4050mV charging crept artificially: start={initial}% end={last}%"
+    );
+
+    // 4) Even at 4200 mV CV taper while CHRG# still asserted -> capped at 99% until ChargeDone
+    for sec in 121..=260u32 {
+        last = tr.update(4200, None, true, true, false, true, false, true, 1000, sec * 1000);
+    }
+    assert!(last <= 99, "Must cap at 99% during active CC/CV charging, got {last}%");
+    assert!(tr.is_actively_charging());
+
+    // 5) Once CHRG# deasserts at >= 4110 mV -> ChargeDone -> 100% and '+' indicator clears!
+    for sec in 261..=270u32 {
+        last = tr.update(4190, None, true, true, false, true, false, false, 1000, sec * 1000);
+    }
+    assert_eq!(tr.chg_state, PmuChargeState::ChargeDone);
+    assert!(!tr.is_actively_charging(), "+ indicator must clear on ChargeDone");
+    assert_eq!(last, 100);
+
+    // 6) CV-taper IR compensation tracks 4080..4200 mV smoothly (82..88% at 4132 mV, 99% at 4200 mV)
+    let ocv_cv_mid = compensate_ocv_mv(4132, None, true, false, DEFAULT_PACK_R_INT_MOHM);
+    let soc_cv_mid = ocv_mv_to_soc_pct(ocv_cv_mid);
+    assert!(
+        (4040..=4052).contains(&ocv_cv_mid) && (82..=88).contains(&soc_cv_mid),
+        "CV-taper at 4132 mV should yield ~4044 mV / 84%, got {ocv_cv_mid} mV / {soc_cv_mid}%"
+    );
+    let ocv_cv_top = compensate_ocv_mv(4200, None, true, false, DEFAULT_PACK_R_INT_MOHM);
+    assert_eq!(ocv_cv_top, 4185, "CV-taper at 4200 mV should subtract 15 mV");
+    assert_eq!(ocv_mv_to_soc_pct(ocv_cv_top), 99);
+
+    // 7) Periodic V_rechg maintenance pulse (chg_pin=true at 4130 mV while plugged in) stays latched at ChargeDone (100%, no '+')
+    for sec in 271..=285u32 {
+        last = tr.update(4130, None, true, true, false, true, false, true, 1000, sec * 1000);
+    }
+    assert_eq!(tr.chg_state, PmuChargeState::ChargeDone);
+    assert!(!tr.is_actively_charging(), "maintenance top-off pulse must not flap '+' at 100%");
+    assert_eq!(last, 100);
+
+    // Unplugging external power clears full_latched cleanly to Discharging
+    let _ = tr.update(4120, None, true, false, false, false, false, false, 1000, 286_000);
+    assert_eq!(tr.chg_state, PmuChargeState::Discharging);
+    assert!(!tr.full_latched);
+}
+
+#[test]
+fn priority2_nam_async_chunked_prewarm_matches_steady_state() {
+    use opengp150_core::nam::{A2_LITE_WEIGHT_COUNT, NamA2LiteEngine, OPNM_WIRE_LEN};
+
+    let mut sync_eng = NamA2LiteEngine::zeroed();
+    let mut weights = [0.0f32; A2_LITE_WEIGHT_COUNT];
+    for (i, w) in weights.iter_mut().enumerate() {
+        *w = (((i as i32 * 37) % 101) as f32 - 50.0) * 0.0025;
+    }
+    let _ = sync_eng.load_a2_lite_raw_weights(&weights, 48_000, 1.0, 1.0, None, None, None);
+    let mut opnm = [0u8; OPNM_WIRE_LEN];
+    sync_eng.encode_opnm(&mut opnm);
+
+    // Deferred load + chunked 256-sample prewarm across full 6347-sample A2-Lite receptive field
+    let mut async_eng = NamA2LiteEngine::zeroed();
+    async_eng.decode_opnm_deferred(&opnm).expect("deferred decode");
+    async_eng.begin_async_prewarm(6.0, 0.0);
+    let mut chunks = 0usize;
+    while !async_eng.step_async_prewarm(256) {
+        chunks += 1;
+        assert!(chunks < 64, "async prewarm did not converge");
+    }
+    assert!(chunks >= 20, "expected >= 20 chunks for 6347 samples, got {chunks}");
+
+    // First post-prewarm silence block must have near-zero DC transient (< 1e-3)
+    let mut buf = [0.0f32; 128];
+    async_eng.process_block(&mut buf, 6.0, 0.0);
+    let mut max_dc = 0.0f32;
+    for &y in &buf {
+        assert!(y.is_finite());
+        max_dc = max_dc.max(y.abs());
+    }
+    assert!(max_dc < 1e-3, "Post-prewarm silence residual too high: {max_dc}");
+}
+
+#[test]
+fn priority3_whitebox_reactive_cab_load_and_adaa_clean_dynamics() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::whitebox::{BUILTIN_AMP_COUNT, ReactiveCabLoad};
+    use opengp150_core::{default_params_for_effect, effect_id_for_model};
+
+    let run_amp_freq = |amp_idx: usize, cab_load: ReactiveCabLoad, freq_hz: f32, amp_in: f32| -> f32 {
+        let mut eng = DspEngine::new();
+        for s in 0..12 {
+            eng.slots[s].enabled = false;
+        }
+        eng.slots[4].enabled = true;
+        eng.slots[4].effect_id = effect_id_for_model(4, amp_idx);
+        let mut p = default_params_for_effect(eng.slots[4].effect_id, 4);
+        p[0] = 55.0; // Gain
+        p[1] = 75.0; // Master
+        for d in opengp150_core::effect_param_descs(eng.slots[4].effect_id, 4) {
+            if d.unit == opengp150_core::ParamUnit::AmpCabLoad {
+                p[d.param_idx as usize] = cab_load as u8 as f32;
+            }
+        }
+        eng.slots[4].params = p;
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        let mut ph = 0.0f32;
+        let dph = 2.0 * std::f32::consts::PI * freq_hz / 48_000.0;
+        for blk in 0..36 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let x = amp_in * ph.sin();
+                l[i] = x;
+                r[i] = x;
+                ph += dph;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            for &y in &l {
+                assert!(y.is_finite(), "Non-finite output in amp {amp_idx}");
+                if blk >= 16 {
+                    sum_sq += (y as f64) * (y as f64);
+                    count += 1;
+                }
+            }
+        }
+        (sum_sq / count as f64).sqrt() as f32
+    };
+
+    // Reactive 4x12 V30 load must exhibit clear speaker low-resonance lift near ~100 Hz vs Flat Resistive
+    let v30_100 = run_amp_freq(2, ReactiveCabLoad::CelestionV30_4x12, 100.0, 0.06);
+    let flat_100 = run_amp_freq(2, ReactiveCabLoad::FlatResistive, 100.0, 0.06);
+    assert!(
+        v30_100 > flat_100 * 1.12,
+        "V30 reactive load should boost 100 Hz resonance vs Flat Resistive: v30={v30_100:.4} flat={flat_100:.4}"
+    );
+
+    // Every built-in amp must process -24 dBFS (0.063) cleanly with finite, audible output
+    for amp_idx in 0..BUILTIN_AMP_COUNT {
+        let rms = run_amp_freq(amp_idx, ReactiveCabLoad::Matched, 220.0, 0.063);
+        assert!(rms > 0.01 && rms < 2.0, "Amp {amp_idx} RMS out of range: {rms}");
+    }
+}
+
+#[test]
+fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{
+        MODELS, ParamUnit, default_params_for_effect, effect_id_for_model, effect_param_descs,
+        step_param_value,
+    };
+
+    let is_switch = |u: ParamUnit| -> bool {
+        !matches!(
+            u,
+            ParamUnit::Percent
+                | ParamUnit::Ms
+                | ParamUnit::Hz
+                | ParamUnit::Db
+                | ParamUnit::Ratio
+                | ParamUnit::Degrees
+                | ParamUnit::Q
+                | ParamUnit::Decimal1
+                | ParamUnit::Plain
+                | ParamUnit::SlotIndex
+                | ParamUnit::ModelIndex
+                | ParamUnit::AmpMixModel
+                | ParamUnit::AmpMixCabSlot
+                | ParamUnit::SyncDiv
+        )
+    };
+
+    let render_model = |cat: usize, model: usize, params: [f32; 15]| -> (Vec<f32>, Vec<f32>) {
+        let mut eng = DspEngine::new();
+        for s in 0..12 {
+            eng.slots[s].enabled = false;
+        }
+        eng.slots[cat].enabled = true;
+        eng.slots[cat].effect_id = effect_id_for_model(cat, model);
+        eng.slots[cat].params = params;
+        if cat == 3 {
+            eng.nam.output_gain = 1.6;
+        }
+        let n_blks = if cat == 10 { 112usize } else { 40usize };
+        let mut out_l = Vec::with_capacity(n_blks * 64);
+        let mut out_r = Vec::with_capacity(n_blks * 64);
+        for blk in 0..n_blks {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (blk * 64 + i) as f32 / 48_000.0;
+                let env = if cat == 5 {
+                    if blk < 10 {
+                        0.01
+                    } else if blk < 30 {
+                        1.2
+                    } else {
+                        0.02
+                    }
+                } else if blk < 28 {
+                    1.0
+                } else {
+                    0.08
+                };
+                let x = env
+                    * 0.14
+                    * ((2.0 * std::f32::consts::PI * 95.0 * t).sin() * 0.5
+                        + (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.4
+                        + (2.0 * std::f32::consts::PI * 1450.0 * t).sin() * 0.35
+                        + (2.0 * std::f32::consts::PI * 3400.0 * t).sin() * 0.25);
+                l[i] = x;
+                r[i] = x;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                assert!(
+                    l[i].is_finite() && r[i].is_finite(),
+                    "Non-finite audio in cat={cat} model={model}"
+                );
+            }
+            out_l.extend_from_slice(&l);
+            out_r.extend_from_slice(&r);
+        }
+        (out_l, out_r)
+    };
+
+    let mut tested_switches = 0usize;
+    for (cat, models) in MODELS.iter().enumerate() {
+        for (model_idx, &(short_name, _)) in models.iter().enumerate() {
+            if cat == 7 && model_idx == 4 {
+                continue;
+            }
+            let eid = effect_id_for_model(cat, model_idx);
+            let descs = effect_param_descs(eid, cat);
+            let base_p = default_params_for_effect(eid, cat);
+            for d in descs {
+                if !is_switch(d.unit)
+                    || (cat == 9 && d.param_idx == 10)
+                    || (cat == 10 && d.param_idx == 9)
+                {
+                    continue;
+                }
+                let p_idx = d.param_idx as usize;
+                let mut p_a = base_p;
+                p_a[p_idx] = d.min;
+                if cat == 0 {
+                    p_a[0] = 75.0;
+                } else if cat == 2 {
+                    p_a[0] = 72.0;
+                } else if cat == 3 {
+                    p_a[2] = 9.0;
+                    p_a[3] = 1.5;
+                    p_a[4] = 8.5;
+                } else if cat == 4 {
+                    p_a[0] = 65.0;
+                    p_a[1] = 70.0;
+                } else if cat == 5 {
+                    p_a[0] = -26.0; // Threshold -26 dB (0.050): closes during quiet intro, opens on loud burst
+                    p_a[1] = 10.0;  // 10 ms decay so gate closes promptly during blocks 0..10
+                } else if cat == 7 {
+                    p_a[0] = 8.0;
+                    p_a[1] = -6.0;
+                    p_a[2] = 6.0;
+                } else if cat == 8 {
+                    p_a[0] = 70.0;
+                    p_a[1] = 75.0;
+                    p_a[2] = 75.0;
+                } else if cat == 9 {
+                    p_a[0] = 60.0;
+                    p_a[1] = 45.0;
+                    p_a[2] = 28.0;
+                } else if cat == 10 {
+                    p_a[0] = 75.0;   // High wet mix so Hall/Room/Plate/Spring/Shimmer switches stand out clearly
+                    p_a[1] = 2200.0; // Active decay
+                    p_a[2] = 0.0;    // 0 ms pre-delay so early reflections + tail fill the test window
+                    if model_idx == 4 {
+                        p_a[10] = 65.0; // Active Shimmer amount so Interval switch (+12/+12+7/-12+12) stands out
+                    }
+                } else if cat == 11 {
+                    p_a[0] = 45.0;
+                }
+                let mut p_b = p_a;
+                p_b[p_idx] = if d.unit == ParamUnit::AmpCabLoad {
+                    d.max // Compare Matched (0) against FlatResistive (5)
+                } else {
+                    step_param_value(d, d.min, 1)
+                };
+                if (p_b[p_idx] - p_a[p_idx]).abs() < 1e-4 {
+                    continue;
+                }
+
+                let (la, ra) = render_model(cat, model_idx, p_a);
+                let (lb, rb) = render_model(cat, model_idx, p_b);
+                let mut diff_sq = 0.0f64;
+                for i in 0..la.len() {
+                    let dl = (la[i] - lb[i]) as f64;
+                    let dr = (ra[i] - rb[i]) as f64;
+                    diff_sq += dl * dl + dr * dr;
+                }
+                let rms_diff = (diff_sq / (2 * la.len()) as f64).sqrt();
+                assert!(
+                    rms_diff > 1e-4,
+                    "Switch '{}' ({:?}) on cat={} model={} ('{}') had no measurable audio diff: rms_diff={:.7} (val {} -> {})",
+                    d.name,
+                    d.unit,
+                    cat,
+                    model_idx,
+                    short_name,
+                    rms_diff,
+                    p_a[p_idx],
+                    p_b[p_idx]
+                );
+                tested_switches += 1;
+            }
+        }
+    }
+    assert!(
+        tested_switches >= 45,
+        "Expected >= 45 verified hardware switches across all 45 models, tested {tested_switches}"
+    );
+}
+
+#[test]
+fn priority5_and_6_nam_48byte_names_and_exp_curve_auto_engage() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150::model::create_import_record;
+    use opengp150::protocol::LibraryKind;
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::{
+        apply_exp_curve, decode_cstr, default_effect_id_for_category, sanitize_model_display_name,
+    };
+
+    // 1) 48-byte display name sanitization strips .nam / .wav / .amp
+    let mut clean = [0u8; 48];
+    sanitize_model_display_name(b"Marshall_JCM800_2203_Boosted_V30_SM57.nam", &mut clean);
+    assert_eq!(decode_cstr(&clean), "Marshall_JCM800_2203_Boosted_V30_SM57");
+
+    // 2) Import record carries NM48 tail metadata for long model names
+    let payload = [0x42u8; 256];
+    let rec = create_import_record(
+        LibraryKind::Nam,
+        0,
+        "Mesa_DualRectifier_Modern_Red_Ch3.nam",
+        &payload,
+    )
+    .expect("create_import_record");
+    assert_eq!(&rec[8168..8172], b"NM48");
+    assert_eq!(
+        decode_cstr(&rec[8172..8220]),
+        "Mesa_DualRectifier_Modern_Red_Ch3"
+    );
+
+    // 3) Full Host <-> Protocol <-> FwNode CMD_CUSTOM_SLOT_NAMES write/read roundtrip
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    link.write_slot_long_name(0, 2, "Friedman_BE100_HBE_C45.nam")
+        .expect("write_slot_long_name");
+    let (nam_names, _cab_names) = link.read_slot_long_names().expect("read_slot_long_names");
+    assert_eq!(nam_names[2].1, "Friedman_BE100_HBE_C45");
+
+    // 4) Expression curve shaping (Linear/Log/Exp/S-Curve + Invert) & Auto-Engage
+    assert!((apply_exp_curve(0.5, 0, false) - 0.5).abs() < 1e-6);
+    assert!(apply_exp_curve(0.5, 1, false) < 0.35, "Log curve dips below linear at mid-sweep");
+    assert!(apply_exp_curve(0.5, 2, false) > 0.75, "Exp curve rises above linear at mid-sweep");
+    assert!((apply_exp_curve(0.5, 3, false) - 0.5).abs() < 1e-6, "S-curve passes through 0.5");
+    assert!((apply_exp_curve(0.25, 0, true) - 0.75).abs() < 1e-6, "Invert flips polarity");
+
+    let mut node = FwNode::new();
+    node.set_slot_effect_id(1, default_effect_id_for_category(1)); // Wah
+    node.dsp.slots[1].enabled = false;
+    node.global.exp_target = 1; // Wah Pos
+    node.global.exp_auto_engage = 10;
+    node.apply_exp_pedal(0, 5);
+    assert!(!node.dsp.slots[1].enabled, "Pedal below auto-engage threshold stays bypassed");
+    node.apply_exp_pedal(0, 25);
+    assert!(node.dsp.slots[1].enabled, "Pedal crossing auto-engage threshold engages Wah");
+    node.apply_exp_pedal(0, 4);
+    assert!(!node.dsp.slots[1].enabled, "Parking heel below threshold auto-bypasses Wah");
+}
+
+#[test]
+fn exp_auto_engage_preserves_effect_id_and_respects_invert() {
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::{BLOCK_COUNT, default_effect_id_for_category};
+
+    let mut node = FwNode::new();
+    let wah_eid = default_effect_id_for_category(1);
+    node.set_slot_effect_id(1, wah_eid);
+    node.dsp.slots[1].enabled = false;
+    let enabled_off = 0x84 + 1 * 0x44;
+    let eid_off = 0x84 + 1 * 0x44 + 4;
+    let orig_eid_bytes = &node.active_preset[eid_off..eid_off + 4];
+    assert_eq!(u32::from_le_bytes(orig_eid_bytes.try_into().unwrap()), wah_eid);
+
+    node.global.exp_target = 1; // Wah Pos
+    node.global.exp_auto_engage = 10;
+    node.global.exp_invert = false;
+
+    node.apply_exp_pedal(0, 30);
+    assert!(node.dsp.slots[1].enabled);
+    assert_eq!(node.active_preset[enabled_off], 1, "active_preset enabled byte must be updated");
+    assert_eq!(
+        u32::from_le_bytes(node.active_preset[eid_off..eid_off + 4].try_into().unwrap()),
+        wah_eid,
+        "Auto-engage must NEVER overwrite effect_id at +4"
+    );
+
+    node.apply_exp_pedal(0, 2);
+    assert!(!node.dsp.slots[1].enabled);
+    assert_eq!(node.active_preset[enabled_off], 0);
+    assert_eq!(
+        u32::from_le_bytes(node.active_preset[eid_off..eid_off + 4].try_into().unwrap()),
+        wah_eid,
+        "Auto-bypass must NEVER overwrite effect_id at +4"
+    );
+
+    // Quick Target 4 (Gain/Drive/Input of first active Amp or NAM block) uses scaled norm_to_param
+    let nam_slot = 3usize;
+    let nam_eid = default_effect_id_for_category(3);
+    node.set_slot_effect_id(nam_slot, nam_eid);
+    node.dsp.slots[nam_slot].enabled = true;
+    node.global.exp_target = 4;
+    node.global.exp_auto_engage = 0;
+    node.global.exp_curve = 0;
+    node.global.exp_invert = false;
+    node.apply_exp_pedal(0, 50);
+    assert!(
+        (node.dsp.slots[nam_slot].params[0] - 0.0).abs() < 1e-3,
+        "NAM Input dB at 50% EXP must be 0.0 dB, got {}",
+        node.dsp.slots[nam_slot].params[0]
+    );
+    node.apply_exp_pedal(0, 100);
+    assert!((node.dsp.slots[nam_slot].params[0] - 20.0).abs() < 1e-3);
+    node.apply_exp_pedal(0, 0);
+    assert!((node.dsp.slots[nam_slot].params[0] - (-20.0)).abs() < 1e-3);
+
+    // Inverted EXP + auto-engage: raw heel (100% effective) engages, raw toe (0% effective) bypasses
+    node.set_slot_effect_id(1, wah_eid);
+    node.dsp.slots[1].enabled = false;
+    node.global.exp_target = 1;
+    node.global.exp_auto_engage = 15;
+    node.global.exp_invert = true;
+    node.apply_exp_pedal(0, 0); // effective = 100%
+    assert!(node.dsp.slots[1].enabled, "Inverted heel raw=0 => effective=100% must engage");
+    node.apply_exp_pedal(0, 95); // effective = 5%
+    assert!(!node.dsp.slots[1].enabled, "Inverted toe raw=95 => effective=5% must auto-bypass");
+    for s in 0..BLOCK_COUNT {
+        assert_ne!(
+            u32::from_le_bytes(
+                node.active_preset[0x84 + s * 0x44 + 4..0x84 + s * 0x44 + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+    }
+}
+
+#[test]
+fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::nam::{A2_LITE_WEIGHT_COUNT, NamA2LiteEngine};
+    use opengp150_core::{
+        PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V2, PRESET_SCHEMA_V3,
+        default_params_for_effect, effect_param_descs, migrate_legacy_preset_bytes,
+    };
+
+    let mut eng = NamA2LiteEngine::zeroed();
+    let weights = vec![0.0f32; A2_LITE_WEIGHT_COUNT];
+    eng.load_a2_lite_raw_weights(&weights, 48_000, 0.25, 4.0, None, None, None)
+        .expect("load zero A2-Lite weights");
+
+    // At 0 dB Input & 0 dB Output with Norm ON: in_scale == input_gain (0.25), out_scale == output_gain (4.0)
+    let (in0, out0) = eng.compute_knob_scales(0.0, 0.0);
+    assert!((in0 - 0.25).abs() < 1e-6);
+    assert!((out0 - 4.0).abs() < 1e-6);
+
+    // +6 dB Input / -6 dB Output follows pure linear 10^(dB/20)
+    let (in6, out_m6) = eng.compute_knob_scales(6.0, -6.0);
+    assert!((in6 / in0 - 10.0f32.powf(6.0 / 20.0)).abs() < 1e-4);
+    assert!((out_m6 / out0 - 10.0f32.powf(-6.0 / 20.0)).abs() < 1e-4);
+
+    // BasicNamToneStack descriptor verification & flat/boost/cut responses
+    let nam_eid = opengp150_core::default_effect_id_for_category(3);
+    let descs = effect_param_descs(nam_eid, 3);
+    assert_eq!(descs.len(), 8);
+    assert_eq!(descs[0].name, "Input");
+    assert_eq!(descs[1].name, "Output");
+    assert_eq!(descs[2].name, "Bass");
+    assert_eq!(descs[3].name, "Middle");
+    assert_eq!(descs[4].name, "Treble");
+    assert_eq!(descs[5].name, "EQ");
+    assert_eq!(descs[6].name, "NAM Slot");
+    assert_eq!(descs[7].name, "Norm");
+    let defs = default_params_for_effect(nam_eid, 3);
+    assert_eq!(defs[..8], [0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.0, 1.0]);
+
+    // ToneStack at 5.0/5.0/5.0 (0 dB all bands) must leave a 400 Hz sine bit-exact
+    let mut dsp = DspEngine::new();
+    let mut sine = [0.0f32; 256];
+    for (i, s) in sine.iter_mut().enumerate() {
+        *s = 0.25 * (core::f32::consts::TAU * 400.0 * i as f32 / 48_000.0).sin();
+    }
+    let orig = sine;
+    dsp.apply_nam_tonestack_ch(&mut sine, 0, [5.0, 5.0, 5.0]);
+    for (a, b) in orig.iter().zip(sine.iter()) {
+        assert!((a - b).abs() < 1e-6, "5.0/5.0/5.0 BasicNamToneStack must be unity");
+    }
+
+    // Bass=10 boosts 80 Hz; Mid=0 cuts 425 Hz; Treble=10 boosts 4000 Hz
+    let rms = |xs: &[f32]| -> f32 {
+        (xs.iter().map(|&v| v * v).sum::<f32>() / xs.len() as f32).sqrt()
+    };
+    let mut lo_buf = [0.0f32; 512];
+    for (i, s) in lo_buf.iter_mut().enumerate() {
+        *s = 0.1 * (core::f32::consts::TAU * 80.0 * i as f32 / 48_000.0).sin();
+    }
+    let lo_in_rms = rms(&lo_buf[256..]);
+    dsp.clear_fx_states();
+    dsp.apply_nam_tonestack_ch(&mut lo_buf, 0, [10.0, 5.0, 5.0]);
+    assert!(rms(&lo_buf[256..]) > lo_in_rms * 2.5, "Bass=10 must boost 80 Hz");
+
+    let mut mid_buf = [0.0f32; 512];
+    for (i, s) in mid_buf.iter_mut().enumerate() {
+        *s = 0.25 * (core::f32::consts::TAU * 425.0 * i as f32 / 48_000.0).sin();
+    }
+    let mid_in_rms = rms(&mid_buf[256..]);
+    dsp.clear_fx_states();
+    dsp.apply_nam_tonestack_ch(&mut mid_buf, 0, [5.0, 0.0, 5.0]);
+    assert!(rms(&mid_buf[256..]) < mid_in_rms * 0.35, "Mid=0 must cut 425 Hz");
+
+    let mut hi_buf = [0.0f32; 512];
+    for (i, s) in hi_buf.iter_mut().enumerate() {
+        *s = 0.1 * (core::f32::consts::TAU * 4000.0 * i as f32 / 48_000.0).sin();
+    }
+    let hi_in_rms = rms(&hi_buf[256..]);
+    dsp.clear_fx_states();
+    dsp.apply_nam_tonestack_ch(&mut hi_buf, 0, [5.0, 5.0, 10.0]);
+    assert!(rms(&hi_buf[256..]) > hi_in_rms * 2.0, "Treble=10 must boost 4 kHz");
+
+    // Legacy Schema V2 NAM params (50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 2.0) migrate cleanly to V3
+    let mut preset = [0u8; PRESET_LEN];
+    preset[0] = 0x11;
+    preset[1] = 0x30;
+    preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
+        .copy_from_slice(&PRESET_SCHEMA_V2.to_le_bytes());
+    let s_off = 0x84 + 3 * 0x44;
+    preset[s_off] = 1;
+    preset[s_off + 4..s_off + 8].copy_from_slice(&nam_eid.to_le_bytes());
+    for (idx, val) in [75.0f32, 25.0, 60.0, 40.0, 80.0, 50.0, 2.0, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        let o = s_off + 8 + idx * 4;
+        preset[o..o + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    assert!(migrate_legacy_preset_bytes(&mut preset));
+    let ver = u16::from_le_bytes(
+        preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(ver, PRESET_SCHEMA_V3);
+    let migrated: Vec<f32> = (0..8)
+        .map(|i| {
+            let o = s_off + 8 + i * 4;
+            f32::from_le_bytes(preset[o..o + 4].try_into().unwrap())
+        })
+        .collect();
+    assert!((migrated[0] - 10.0).abs() < 1e-5); // 75 -> +10 dB Input
+    assert!((migrated[1] - (-20.0)).abs() < 1e-5); // 25 -> -20 dB Output
+    assert!((migrated[2] - 6.0).abs() < 1e-5); // Bass 60 -> 6.0
+    assert!((migrated[3] - 4.0).abs() < 1e-5); // Mid 40 -> 4.0
+    assert!((migrated[4] - 8.0).abs() < 1e-5); // Treb 80 -> 8.0
+    assert_eq!(migrated[5], 1.0); // EQ ON
+    assert_eq!(migrated[6], 2.0); // NAM Slot preserved
+    assert_eq!(migrated[7], 1.0); // Norm ON
+}
+
+#[test]
+fn pmu_rx_parser_rejects_shifted_alias_frame() {
+    use opengp150_core::pmu::{PmuRxParser, pmu_checksum};
+
+    let mut parser = PmuRxParser::new();
+    // Construct genuine Ch641 frame: [csum, cmd=0x0F, len=4, type=0x01, 0x01, 0x55, 0x0E, 0xAF]
+    let real_body = [0x0Fu8, 0x04, 0x01, 0x01, 0x55, 0x0E, 0xAF];
+    let real_csum = pmu_checksum(&real_body);
+    // Prefix with shifted boot noise that would match `type=0x00` and eat the real frame if type=0x00 weren't rejected
+    let alias_body = [0x00u8, 0x04, 0x00, real_csum, 0x0F, 0x04, 0x01];
+    let alias_csum = pmu_checksum(&alias_body);
+    let mut stream = vec![alias_csum, 0x00, 0x04, 0x00, real_csum];
+    stream.extend_from_slice(&real_body);
+
+    let mut decoded = Vec::new();
+    for b in stream {
+        if let Some(frame) = parser.feed_byte(b) {
+            decoded.push(frame);
+        }
+    }
+    assert_eq!(
+        decoded.len(),
+        1,
+        "Must reject the false `type=0x00` shifted alias and recover the genuine PMU frame"
+    );
+    assert_eq!(decoded[0].cmd, 0x0F);
+    assert_eq!(decoded[0].type_byte, 0x01);
+    assert_eq!(decoded[0].len, 4);
+    assert_eq!(&decoded[0].payload[..4], &[0x01, 0x55, 0x0E, 0xAF]);
+}
+
+#[test]
+fn exhaustive_dsp_fuzzer_all_45_models_and_switches() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, MODELS, default_params_for_effect, effect_id_for_model};
+
+    let mut dsp = DspEngine::new();
+    for (cat, models) in MODELS.iter().enumerate() {
+        for (mi, _) in models.iter().enumerate() {
+            let eid = effect_id_for_model(cat, mi);
+            dsp.clear_fx_states();
+            for s in 0..BLOCK_COUNT {
+                dsp.slots[s].enabled = false;
+                dsp.slots[s].effect_id = 0xFFFFFFFF;
+            }
+            let slot = cat.min(BLOCK_COUNT - 1);
+            dsp.slots[slot].effect_id = eid;
+            dsp.slots[slot].enabled = true;
+            dsp.slots[slot].params = default_params_for_effect(eid, cat);
+
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                l[i] = 0.35 * (core::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin();
+                r[i] = 0.25 * (core::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin();
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            for (&sl, &sr) in l.iter().zip(r.iter()) {
+                assert!(sl.is_finite() && sr.is_finite(), "Non-finite output on cat={cat} model={mi}");
+                assert!(sl.abs() <= 4.0 && sr.abs() <= 4.0, "Blow-up on cat={cat} model={mi}: ({sl}, {sr})");
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
+    use opengp150_core::CustomExtDiag;
+
+    let mut d = CustomExtDiag::default();
+    d.exp1_raw = 1234;
+    d.exp2_raw = 3456;
+    d.bat_mv = 4120;
+    d.pmu_chg_ma = 850;
+    let mut wire = [0u8; CustomExtDiag::WIRE_LEN];
+    d.encode(&mut wire);
+    assert_eq!(wire.len(), CustomExtDiag::WIRE_LEN);
+    let dec = CustomExtDiag::decode(&wire).expect("decode full 66B wire");
+    assert_eq!(dec.exp1_raw, 1234);
+    assert_eq!(dec.exp2_raw, 3456);
+    assert_eq!(dec.bat_mv, 4120);
+    assert_eq!(dec.pmu_chg_ma, 850);
+
+    // Backward compat: 64-byte legacy frame decodes with exp1_raw = exp2_raw = 0xFFFF
+    let dec_legacy = CustomExtDiag::decode(&wire[..64]).expect("decode 64B legacy wire");
+    assert_eq!(dec_legacy.exp1_raw, 0xFFFF);
+    assert_eq!(dec_legacy.exp2_raw, 0xFFFF);
+    assert_eq!(dec_legacy.pmu_chg_ma, 850);
+}

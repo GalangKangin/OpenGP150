@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150-Core — Clean-room JieLi (U12) Bluetooth Audio + BLE MIDI protocol over LPSPI1 Slave DMA.
+//
+// Reverse-engineered from stock GP-150 V1.1.1 (`0x5c04..0x5e78`, `0x1cde0..0x1d400`, `0x2adce..0x2b100`, `0x2d940..0x2dd20`):
+// - Physical transport: 172-byte (`0xAC`) LPSPI1 Slave Mode 3 DMA frames:
+//   `[wire_len: u16_le (1..=170)][wire: [u8; 170]]`.
+// - On-wire Mode-1 DataXfer framing (`wire[0] == 0x7F`, `wire[1] = crc8(&wire[2..wire_len]) & 0x7F`):
+//   * 14-bit 7-bit-safe integer encoding: `enc14(v) = [v & 0x7F, (v >> 7) & 0x7F]`, `dec14(lo, hi) = (lo & 0x7F) | ((hi & 0x7F) << 7)`.
+//   * Control packets (`wire[2..4] == [0, 0]`, `wire[4] = ctrl_type`):
+//     - `ctrl_type = 0` (8 B): Data Ack `[0x7F, crc, 0, 0, 0, 0, seq_id & 0x7F, 0]` (`0x1cad2`)
+//     - `ctrl_type = 1` (8 B): Handshake Req `[0x7F, crc, 0, 0, 1, 0x03, 0, 0]` -> reply `ctrl_type = 2`
+//     - `ctrl_type = 2` (8 B): Handshake Ack `[0x7F, crc, 0, 0, 2, 0x03, 0, 0]`
+//     - `ctrl_type = 3` (16 B): Window / retransmit request
+//     - `ctrl_type = 4` (16 B): Whole-message resend request on CRC error/timeout (`0x1d1c8`)
+//   * Data packets (`dec14(wire[2], wire[3]) = total_msg_len > 0`):
+//     - `dec14(wire[4], wire[5]) = offset`, `wire[6] = seq_id & 0x7F`, `wire[7] = frag_idx & 0x7F`, `wire[8..wire_len] = chunk` (up to 162 B).
+//     - Reassembled message has 4-byte inner DataXfer header `[flags=0x01, crc8(body), body_len_lo, body_len_hi]` + `body`.
+// - RMT channel multiplexer (`body = [rmt_flags, channel, cmd_lo, cmd_hi, payload..]`):
+//   * `RMT_SYS = 1`: BT/BLE names (`0x0002`, `0x0008`), version query (`0x0004`), BT Audio switch (`0x0001`),
+//     BLE switch (`0x0007`), BT Audio status (`0x0003`), BLE Server status (`0x0006`), BLE Client status (`0x000B`).
+//   * `RMT_TRSMIT = 4` & `RMT_MIDI = 5`: `[len: u32_le][midi_or_sysex_bytes: len]`.
+
+use crate::crc8;
+use crate::dataxfer::{RMT_MIDI, RMT_SYS, RMT_TRSMIT};
+
+pub const LPSPI1_DMA_FRAME_LEN: usize = 172;
+pub const LPSPI1_WIRE_MAX: usize = 170;
+pub const LPSPI1_CHUNK_MAX: usize = 162;
+const BT_MSG_BUF_MAX: usize = 2048;
+
+#[inline]
+pub const fn enc14(v: usize) -> [u8; 2] {
+    [(v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8]
+}
+
+#[inline]
+pub const fn dec14(lo: u8, hi: u8) -> usize {
+    ((lo & 0x7F) as usize) | (((hi & 0x7F) as usize) << 7)
+}
+
+/// Builds an 8-byte Mode-1 DataXfer handshake control packet (`ctrl_type = 1` Req or `2` Ack).
+pub fn build_handshake_wire(ctrl_type: u8, flags: u8) -> [u8; 8] {
+    let mut w = [0x7F, 0, 0, 0, ctrl_type, flags & 0x7F, 0, 0];
+    w[1] = crc8(&w[2..8]) & 0x7F;
+    w
+}
+
+/// Builds an 8-byte Mode-1 DataXfer Data ACK packet (`ctrl_type = 0`, stock `0x1cad2`).
+pub fn build_data_ack_wire(seq_id: u8) -> [u8; 8] {
+    let mut w = [0x7F, 0, 0, 0, 0, 0, seq_id & 0x7F, 0];
+    w[1] = crc8(&w[2..8]) & 0x7F;
+    w
+}
+
+/// Builds a 16-byte Mode-1 DataXfer whole-message resend request (`ctrl_type = 4`, stock `0x1d1c8`).
+pub fn build_resend_req_wire(seq_id: u8, total_msg_len: usize) -> [u8; 16] {
+    let [t_lo, t_hi] = enc14(total_msg_len);
+    let mut w = [
+        0x7F,
+        0,
+        0,
+        0,
+        4,
+        6,
+        seq_id & 0x7F,
+        0,
+        0,
+        0,
+        0,
+        0,
+        t_lo,
+        t_hi,
+        0,
+        0,
+    ];
+    w[1] = crc8(&w[2..16]) & 0x7F;
+    w
+}
+
+/// Packs a raw wire packet (`1..=170` bytes) into a 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]`.
+pub fn pack_spi_dma_frame(wire: &[u8], out: &mut [u8; LPSPI1_DMA_FRAME_LEN]) {
+    out.fill(0);
+    let n = wire.len().min(LPSPI1_WIRE_MAX);
+    out[0..2].copy_from_slice(&(n as u16).to_le_bytes());
+    out[2..2 + n].copy_from_slice(&wire[..n]);
+}
+
+/// Parsed short MIDI channel event from BLE MIDI (`PC` or `CC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleMidiShortEvent {
+    ProgramChange(u8),
+    ControlChange(u8, u8),
+}
+
+/// Strips BLE-MIDI RFC 7612 timestamp bytes (`0x80..0xFF` header/timestamp markers) and extracts
+/// both short channel messages (`PC`/`CC`) and complete SysEx frames (`0xF0 .. 0xF7`).
+pub struct BleMidiParser {
+    sysex_buf: [u8; 1024],
+    sysex_len: usize,
+    in_sysex: bool,
+    status: u8,
+    data0: u8,
+    have_data0: bool,
+}
+
+impl Default for BleMidiParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BleMidiParser {
+    pub const fn new() -> Self {
+        Self {
+            sysex_buf: [0; 1024],
+            sysex_len: 0,
+            in_sysex: false,
+            status: 0,
+            data0: 0,
+            have_data0: false,
+        }
+    }
+
+    pub fn feed_bytes<FShort, FSysex>(
+        &mut self,
+        bytes: &[u8],
+        mut on_short: FShort,
+        mut on_sysex: FSysex,
+    ) where
+        FShort: FnMut(BleMidiShortEvent),
+        FSysex: FnMut(&[u8]),
+    {
+        // If a raw packet is not SysEx and starts with a BLE-MIDI header byte (bit 7 = 1, bit 6 = 1, i.e. 0x80..0xBF)
+        // followed by a timestamp byte (bit 7 = 1), skip the 1-byte header so timestamps aren't misread as MIDI status.
+        let mut i = 0usize;
+        if bytes.len() >= 3
+            && (bytes[0] & 0xC0) == 0x80
+            && (bytes[1] & 0x80) != 0
+            && (bytes[2] & 0x80) != 0
+        {
+            i = 1;
+        }
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+
+            if b == 0xF0 {
+                self.in_sysex = true;
+                self.sysex_len = 1;
+                self.sysex_buf[0] = 0xF0;
+                continue;
+            }
+            if self.in_sysex {
+                if b == 0xF7 {
+                    if self.sysex_len < self.sysex_buf.len() {
+                        self.sysex_buf[self.sysex_len] = 0xF7;
+                        self.sysex_len += 1;
+                        on_sysex(&self.sysex_buf[..self.sysex_len]);
+                    }
+                    self.in_sysex = false;
+                    self.sysex_len = 0;
+                } else if (b & 0x80) == 0 {
+                    if self.sysex_len < self.sysex_buf.len() {
+                        self.sysex_buf[self.sysex_len] = b;
+                        self.sysex_len += 1;
+                    } else {
+                        self.in_sysex = false;
+                        self.sysex_len = 0;
+                    }
+                } else {
+                    // BLE-MIDI interleaves a timestamp byte (`0x80..0xFF`) right before `0xF7` or at packet boundaries; ignore it inside SysEx.
+                }
+                continue;
+            }
+
+            if (b & 0x80) != 0 {
+                // If followed immediately by another status byte (`0x80..0xF7`), `b` was a BLE-MIDI timestamp byte.
+                if i < bytes.len() && (bytes[i] & 0x80) != 0 && bytes[i] != 0xF7 {
+                    continue;
+                }
+                if b < 0xF0 {
+                    self.status = b & 0xF0;
+                    self.have_data0 = false;
+                }
+                continue;
+            }
+
+            match self.status {
+                0xC0 => {
+                    on_short(BleMidiShortEvent::ProgramChange(b & 0x7F));
+                }
+                0xB0 => {
+                    if !self.have_data0 {
+                        self.data0 = b & 0x7F;
+                        self.have_data0 = true;
+                    } else {
+                        self.have_data0 = false;
+                        on_short(BleMidiShortEvent::ControlChange(self.data0, b & 0x7F));
+                    }
+                }
+                _ => {
+                    self.have_data0 = false;
+                }
+            }
+        }
+    }
+}
+
+/// Clean-room no_std LZO1X-1 decompressor into a fixed caller buffer.
+/// Returns the decompressed byte count on success, or `None` on malformed/overflow input.
+pub fn lzo1x_decompress_slice(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    if src.is_empty() {
+        return None;
+    }
+    let mut ip = 0usize;
+    let mut op = 0usize;
+
+    let read_u8 = |ip: &mut usize| -> Option<usize> {
+        let b = *src.get(*ip)?;
+        *ip += 1;
+        Some(b as usize)
+    };
+
+    let read_ext_len = |ip: &mut usize, mut len: usize| -> Option<usize> {
+        loop {
+            let b = *src.get(*ip)?;
+            *ip += 1;
+            if b == 0 {
+                len = len.checked_add(255)?;
+            } else {
+                return len.checked_add(b as usize);
+            }
+        }
+    };
+
+    let copy_match = |dst: &mut [u8], op: &mut usize, dist: usize, len: usize| -> Option<()> {
+        if dist == 0 || dist > *op || *op + len > dst.len() {
+            return None;
+        }
+        for _ in 0..len {
+            let b = dst[*op - dist];
+            dst[*op] = b;
+            *op += 1;
+        }
+        Some(())
+    };
+
+    let copy_lit = |dst: &mut [u8], op: &mut usize, ip: &mut usize, count: usize| -> Option<()> {
+        if *ip + count > src.len() || *op + count > dst.len() {
+            return None;
+        }
+        dst[*op..*op + count].copy_from_slice(&src[*ip..*ip + count]);
+        *ip += count;
+        *op += count;
+        Some(())
+    };
+
+    let mut t = src[ip] as usize;
+    let mut gt_first = false;
+
+    if t > 17 {
+        ip += 1;
+        t -= 17;
+        copy_lit(dst, &mut op, &mut ip, t)?;
+        if t < 4 {
+            t = read_u8(&mut ip)?;
+            gt_first = true;
+        } else {
+            t = read_u8(&mut ip)?;
+            if t < 16 {
+                let b1 = read_u8(&mut ip)?;
+                let d = 1 + 0x0800 + (t >> 2) + (b1 << 2);
+                copy_match(dst, &mut op, d, 3)?;
+                let trail = (src.get(ip.checked_sub(2)?)? & 3) as usize;
+                if trail > 0 {
+                    copy_lit(dst, &mut op, &mut ip, trail)?;
+                    t = read_u8(&mut ip)?;
+                    gt_first = true;
+                }
+            } else {
+                gt_first = true;
+            }
+        }
+    }
+
+    loop {
+        if !gt_first {
+            t = read_u8(&mut ip)?;
+        }
+        gt_first = false;
+
+        if t < 16 {
+            let lit = if t == 0 { read_ext_len(&mut ip, 15)? } else { t };
+            copy_lit(dst, &mut op, &mut ip, lit + 3)?;
+
+            t = read_u8(&mut ip)?;
+            if t < 16 {
+                let b1 = read_u8(&mut ip)?;
+                let d = 1 + 0x0800 + (t >> 2) + (b1 << 2);
+                copy_match(dst, &mut op, d, 3)?;
+                let trail = (src.get(ip.checked_sub(2)?)? & 3) as usize;
+                if trail == 0 {
+                    continue;
+                }
+                copy_lit(dst, &mut op, &mut ip, trail)?;
+                t = read_u8(&mut ip)?;
+            }
+        }
+
+        loop {
+            let (m_len, m_pos) = if t >= 64 {
+                let len = (t >> 5) - 1 + 2;
+                let dist = 1 + ((t >> 2) & 7) + (read_u8(&mut ip)? << 3);
+                (len, dist)
+            } else if t >= 32 {
+                let mut len = t & 31;
+                if len == 0 {
+                    len = read_ext_len(&mut ip, 31)?;
+                }
+                let lo = read_u8(&mut ip)?;
+                let hi = read_u8(&mut ip)?;
+                let dist = 1 + (lo >> 2) + (hi << 6);
+                (len + 2, dist)
+            } else if t >= 16 {
+                let off_hi = (t & 8) << 11;
+                let mut len = t & 7;
+                if len == 0 {
+                    len = read_ext_len(&mut ip, 7)?;
+                }
+                let lo = read_u8(&mut ip)?;
+                let hi = read_u8(&mut ip)?;
+                let dist = off_hi + (lo >> 2) + (hi << 6);
+                if dist == 0 {
+                    return Some(op);
+                }
+                (len + 2, dist + 0x4000)
+            } else {
+                let dist = 1 + (t >> 2) + (read_u8(&mut ip)? << 2);
+                (2, dist)
+            };
+
+            copy_match(dst, &mut op, m_pos, m_len)?;
+            let trail = (src.get(ip.checked_sub(2)?)? & 3) as usize;
+            if trail == 0 {
+                break;
+            }
+            copy_lit(dst, &mut op, &mut ip, trail)?;
+            t = read_u8(&mut ip)?;
+        }
+    }
+}
+
+/// Complete JieLi (`U12`) Bluetooth Audio + BLE MIDI link state machine.
+pub struct BtLinkState {
+    pub link_up: bool,
+    pub bt_enabled: bool,
+    pub bt_audio_connected: bool,
+    pub ble_connected: bool,
+    pub bt_audio_status: u8,
+    pub ble_status: u8,
+    pub ble_client_status: u8,
+    pub trrs_mic_active: bool,
+    pub last_rx_cmd: u16,
+    pub bt_fw_ver: [u8; 4],
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    pub rx_rmt_packets: u32,
+    pub tx_rmt_packets: u32,
+    pub rx_data_acks: u16,
+    pub rx_resends: u16,
+    pub rx_crc_err: u16,
+    pub last_rx_wire: [u8; 8],
+    pub last_rx_rmt: [u8; 8],
+
+    init_step: u8,
+    last_init_ms: u32,
+    last_poll_status_ms: u32,
+    sync_retry_cnt: u8,
+    active_midi_channel: u8,
+    active_midi_cmd: u16,
+    tx_seq_id: u8,
+
+    // Priority control / ACK wire queue (up to 4 small <=16B control frames)
+    ctrl_queue: [[u8; 16]; 4],
+    ctrl_lens: [u8; 4],
+    ctrl_head: usize,
+    ctrl_tail: usize,
+    ctrl_count: usize,
+
+    // Outgoing RMT message fragmentation buffer (one message at a time, up to 2048 B)
+    tx_msg_buf: [u8; BT_MSG_BUF_MAX],
+    tx_msg_len: usize,
+    tx_msg_offset: usize,
+    tx_msg_frag_idx: u8,
+    tx_msg_seq: u8,
+    tx_waiting_ack: bool,
+    tx_sent_ms: u32,
+    tx_retries: u8,
+
+    // Small RMT command queue (up to 8 RMT commands waiting to be wrapped into `tx_msg_buf`)
+    rmt_cmd_q: [([u8; 40], u8); 8],
+    rmt_q_head: usize,
+    rmt_q_tail: usize,
+    rmt_q_count: usize,
+
+    // Incoming DataXfer reassembly & optional LZO1X decompression buffer (kept in .ocram_bss, not on DTCM stack)
+    rx_msg_buf: [u8; BT_MSG_BUF_MAX],
+    rx_decomp_buf: [u8; BT_MSG_BUF_MAX],
+    rx_msg_expected: usize,
+    rx_msg_received: usize,
+    rx_msg_seq: u8,
+
+    pub ble_midi: BleMidiParser,
+}
+
+impl Default for BtLinkState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BtLinkState {
+    pub const fn new() -> Self {
+        Self {
+            link_up: false,
+            bt_enabled: false,
+            bt_audio_connected: false,
+            ble_connected: false,
+            bt_audio_status: 0,
+            ble_status: 0,
+            ble_client_status: 0,
+            trrs_mic_active: false,
+            last_rx_cmd: 0,
+            bt_fw_ver: [0; 4],
+            rx_frames: 0,
+            tx_frames: 0,
+            rx_rmt_packets: 0,
+            tx_rmt_packets: 0,
+            rx_data_acks: 0,
+            rx_resends: 0,
+            rx_crc_err: 0,
+            last_rx_wire: [0; 8],
+            last_rx_rmt: [0; 8],
+
+            init_step: 0,
+            last_init_ms: 0,
+            last_poll_status_ms: 0,
+            sync_retry_cnt: 0,
+            active_midi_channel: RMT_TRSMIT,
+            active_midi_cmd: 2,
+            tx_seq_id: 1,
+
+            ctrl_queue: [[0; 16]; 4],
+            ctrl_lens: [0; 4],
+            ctrl_head: 0,
+            ctrl_tail: 0,
+            ctrl_count: 0,
+
+            tx_msg_buf: [0; BT_MSG_BUF_MAX],
+            tx_msg_len: 0,
+            tx_msg_offset: 0,
+            tx_msg_frag_idx: 1,
+            tx_msg_seq: 0,
+            tx_waiting_ack: false,
+            tx_sent_ms: 0,
+            tx_retries: 0,
+
+            rmt_cmd_q: [([0; 40], 0); 8],
+            rmt_q_head: 0,
+            rmt_q_tail: 0,
+            rmt_q_count: 0,
+
+            rx_msg_buf: [0; BT_MSG_BUF_MAX],
+            rx_decomp_buf: [0; BT_MSG_BUF_MAX],
+            rx_msg_expected: 0,
+            rx_msg_received: 0,
+            rx_msg_seq: 0,
+
+            ble_midi: BleMidiParser::new(),
+        }
+    }
+
+    /// Initializes non-zero defaults after zero-initialized static placement (`.ocram_bss`).
+    pub fn init_defaults(&mut self) {
+        self.bt_enabled = false;
+        self.sync_retry_cnt = 0;
+        self.active_midi_channel = RMT_TRSMIT;
+        self.active_midi_cmd = 2;
+        self.tx_seq_id = 1;
+        self.tx_msg_frag_idx = 1;
+    }
+
+    fn queue_ctrl_wire(&mut self, wire: &[u8]) {
+        if self.ctrl_count >= 4 || wire.len() > 16 {
+            return;
+        }
+        self.ctrl_queue[self.ctrl_tail][..wire.len()].copy_from_slice(wire);
+        self.ctrl_lens[self.ctrl_tail] = wire.len() as u8;
+        self.ctrl_tail = (self.ctrl_tail + 1) & 3;
+        self.ctrl_count += 1;
+    }
+
+    fn pop_ctrl_wire(&mut self, out: &mut [u8; 16]) -> Option<usize> {
+        if self.ctrl_count == 0 {
+            return None;
+        }
+        let n = self.ctrl_lens[self.ctrl_head] as usize;
+        out[..n].copy_from_slice(&self.ctrl_queue[self.ctrl_head][..n]);
+        self.ctrl_head = (self.ctrl_head + 1) & 3;
+        self.ctrl_count -= 1;
+        Some(n)
+    }
+
+    fn queue_small_rmt(&mut self, rmt_flags: u8, channel: u8, cmd: u16, payload: &[u8]) {
+        if self.rmt_q_count >= 8 || 4 + payload.len() > 40 {
+            return;
+        }
+        let mut buf = [0u8; 40];
+        buf[0] = rmt_flags;
+        buf[1] = channel;
+        buf[2..4].copy_from_slice(&cmd.to_le_bytes());
+        buf[4..4 + payload.len()].copy_from_slice(payload);
+        let len = (4 + payload.len()) as u8;
+        self.rmt_cmd_q[self.rmt_q_tail] = (buf, len);
+        self.rmt_q_tail = (self.rmt_q_tail + 1) & 7;
+        self.rmt_q_count += 1;
+    }
+
+    /// Stock `RMT_SYS` 6-byte control packet (`[0x01, 0x01, cmd_lo, cmd_hi, val, 0x00]`,
+    /// used by `0x0000`, `0x0001`, `0x0007`, and `0x001D`).
+    fn queue_sys_u8_padded(&mut self, cmd: u16, val: u8) {
+        self.queue_small_rmt(0x01, RMT_SYS, cmd, &[val, 0x00]);
+    }
+
+    /// Stock `RMT_SYS` 8-byte version query (`[0x03, 0x01, 0x04, 0x00, 0, 0, 0, 0]`, `0x2dc1e`).
+    fn queue_sys_ver_query(&mut self) {
+        self.queue_small_rmt(0x03, RMT_SYS, 0x0004, &[0, 0, 0, 0]);
+    }
+
+    fn start_tx_rmt_body(&mut self, body: &[u8]) -> bool {
+        if self.tx_msg_len > 0 || 4 + body.len() > BT_MSG_BUF_MAX {
+            return false;
+        }
+        let blen = body.len() as u16;
+        self.tx_msg_buf[0] = 0x01; // inner CRC present
+        self.tx_msg_buf[1] = crc8(body);
+        self.tx_msg_buf[2..4].copy_from_slice(&blen.to_le_bytes());
+        self.tx_msg_buf[4..4 + body.len()].copy_from_slice(body);
+        self.tx_msg_len = 4 + body.len();
+        self.tx_msg_offset = 0;
+        self.tx_msg_frag_idx = 1;
+        if self.tx_seq_id == 0 {
+            self.tx_seq_id = 1;
+        }
+        self.tx_msg_seq = self.tx_seq_id & 0x7F;
+        self.tx_seq_id = (self.tx_seq_id.wrapping_add(1)) & 0x7F;
+        if self.tx_seq_id == 0 {
+            self.tx_seq_id = 1;
+        }
+        self.tx_waiting_ack = false;
+        self.tx_retries = 0;
+        self.tx_rmt_packets = self.tx_rmt_packets.wrapping_add(1);
+        true
+    }
+
+    /// Updates TRRS headset mic / BT audio route (`RMT_SYS 0x001D`) when state changes.
+    pub fn set_trrs_mic_active(&mut self, active: bool) {
+        if self.trrs_mic_active != active {
+            self.trrs_mic_active = active;
+            if self.link_up {
+                self.queue_sys_u8_padded(0x001D, u8::from(active));
+            }
+        }
+    }
+
+    /// Toggles or sets Bluetooth Audio + BLE radio enable (`RMT_SYS` commands `0x0001` & `0x0007`).
+    pub fn set_bt_enabled(&mut self, enabled: bool) {
+        self.bt_enabled = enabled;
+        self.sync_retry_cnt = 0;
+        let v = u8::from(enabled);
+        self.queue_sys_u8_padded(0x0001, v);
+        self.queue_sys_u8_padded(0x0007, v);
+        if !enabled {
+            self.bt_audio_status = 0;
+            self.ble_status = 0;
+            self.bt_audio_connected = false;
+            self.ble_connected = false;
+        }
+    }
+
+    /// Queues an outgoing BLE MIDI / SysEx packet (`RMT_TRSMIT = 4` `cmd=2` or `RMT_MIDI = 5`).
+    pub fn queue_ble_midi_tx(&mut self, midi_bytes: &[u8]) -> bool {
+        if midi_bytes.is_empty() || 8 + midi_bytes.len() + 3 > BT_MSG_BUF_MAX - 4 {
+            return false;
+        }
+        if self.tx_msg_len > 0 {
+            return false;
+        }
+        let needs_ble_sysex_wrap =
+            self.active_midi_channel == RMT_MIDI && midi_bytes.first() == Some(&0xF0);
+        let payload_len = if needs_ble_sysex_wrap {
+            let tail_f7 = usize::from(midi_bytes.last() == Some(&0xF7));
+            let body_bytes = &midi_bytes[1..midi_bytes.len().saturating_sub(tail_f7)];
+            // RFC 7612 BLE-MIDI packet: [0x80 hdr, 0x80 ts, 0xF0, body..., 0x80 ts, 0xF7]
+            self.tx_msg_buf[12] = 0x80;
+            self.tx_msg_buf[13] = 0x80;
+            self.tx_msg_buf[14] = 0xF0;
+            self.tx_msg_buf[15..15 + body_bytes.len()].copy_from_slice(body_bytes);
+            let end = 15 + body_bytes.len();
+            self.tx_msg_buf[end] = 0x80;
+            self.tx_msg_buf[end + 1] = 0xF7;
+            5 + body_bytes.len()
+        } else {
+            self.tx_msg_buf[12..12 + midi_bytes.len()].copy_from_slice(midi_bytes);
+            midi_bytes.len()
+        };
+
+        let total_body = 8 + payload_len;
+        let blen = total_body as u16;
+        self.tx_msg_buf[0] = 0x01;
+        self.tx_msg_buf[2..4].copy_from_slice(&blen.to_le_bytes());
+        self.tx_msg_buf[4] = 0x00; // streaming data matching `0x80001168`
+        self.tx_msg_buf[5] = self.active_midi_channel;
+        self.tx_msg_buf[6..8].copy_from_slice(&self.active_midi_cmd.to_le_bytes());
+        self.tx_msg_buf[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        self.tx_msg_buf[1] = crc8(&self.tx_msg_buf[4..4 + total_body]);
+        self.tx_msg_len = 4 + total_body;
+        self.tx_msg_offset = 0;
+        self.tx_msg_frag_idx = 1;
+        if self.tx_seq_id == 0 {
+            self.tx_seq_id = 1;
+        }
+        self.tx_msg_seq = self.tx_seq_id & 0x7F;
+        self.tx_seq_id = (self.tx_seq_id.wrapping_add(1)) & 0x7F;
+        if self.tx_seq_id == 0 {
+            self.tx_seq_id = 1;
+        }
+        self.tx_waiting_ack = false;
+        self.tx_retries = 0;
+        self.tx_rmt_packets = self.tx_rmt_packets.wrapping_add(1);
+        true
+    }
+
+    /// Periodic 10 ms housekeeping: drives the boot handshake and stock V1.1.1 `RMT_SYS` bringup.
+    pub fn tick_10ms(&mut self, now_ms: u32) {
+        if self.tx_waiting_ack && now_ms.wrapping_sub(self.tx_sent_ms) >= 350 {
+            if self.tx_retries < 2 {
+                self.tx_retries += 1;
+                self.tx_msg_offset = 0;
+                self.tx_msg_frag_idx = 1;
+                self.tx_waiting_ack = false;
+            } else {
+                // Drop after 2 retries so TX queue never stalls if JieLi doesn't send ctrl=4 ACK.
+                self.tx_msg_len = 0;
+                self.tx_waiting_ack = false;
+            }
+        }
+
+        if !self.link_up {
+            let interval = if self.tx_frames == 0 { 150 } else { 500 };
+            if now_ms.wrapping_sub(self.last_init_ms) >= interval && self.ctrl_count == 0 {
+                self.last_init_ms = now_ms;
+                let hs = build_handshake_wire(1, 0x03);
+                self.queue_ctrl_wire(&hs);
+            }
+            return;
+        }
+
+        // Exact stock V1.1.1 normal boot sequence (4 steps, 30 ms apart, no 0x0000 reset on boot):
+        // 0: 0x001D (TRRS mic switch), 1: 0x0004 (BT fw ver query), 2: 0x0001 (BT Audio), 3: 0x0007 (BLE)
+        if self.init_step < 4
+            && now_ms.wrapping_sub(self.last_init_ms) >= 30
+            && self.rmt_q_count < 4
+        {
+            self.last_init_ms = now_ms;
+            match self.init_step {
+                0 => {
+                    self.queue_sys_u8_padded(0x001D, u8::from(self.trrs_mic_active));
+                    self.init_step = 1;
+                }
+                1 => {
+                    self.queue_sys_ver_query();
+                    self.init_step = 2;
+                }
+                2 => {
+                    self.queue_sys_u8_padded(0x0001, u8::from(self.bt_enabled));
+                    self.init_step = 3;
+                }
+                3 => {
+                    self.queue_sys_u8_padded(0x0007, u8::from(self.bt_enabled));
+                    self.last_poll_status_ms = now_ms;
+                    self.init_step = 4;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Steady-state status synchronization with backoff (`0x2a0e8..0x2a124`), capped at 5 attempts so
+        // non-changing JieLi statuses cannot trigger infinite SPI retry spam.
+        if self.init_step >= 4 && self.rmt_q_count == 0 && self.tx_msg_len == 0 {
+            let need_aud_sync = if self.bt_enabled {
+                self.bt_audio_status == 0
+            } else {
+                self.bt_audio_status != 0
+            };
+            let need_ble_sync = if self.bt_enabled {
+                self.ble_status == 0
+            } else {
+                self.ble_status != 0
+            };
+            if !need_aud_sync && !need_ble_sync {
+                self.sync_retry_cnt = 0;
+            } else if self.sync_retry_cnt < 5 {
+                let interval = 500u32 << self.sync_retry_cnt.min(3);
+                if now_ms.wrapping_sub(self.last_poll_status_ms) >= interval {
+                    self.last_poll_status_ms = now_ms;
+                    self.sync_retry_cnt = self.sync_retry_cnt.saturating_add(1);
+                    let v = u8::from(self.bt_enabled);
+                    if need_aud_sync {
+                        self.queue_sys_u8_padded(0x0001, v);
+                    }
+                    if need_ble_sync {
+                        self.queue_sys_u8_padded(0x0007, v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if there is a control or data frame ready to transmit over `LPSPI1`.
+    pub fn has_pending_tx(&self) -> bool {
+        self.ctrl_count > 0
+            || (self.tx_msg_len > 0 && !self.tx_waiting_ack)
+            || (self.tx_msg_len == 0 && self.rmt_q_count > 0)
+    }
+
+    /// Returns `true` when BT is intentionally OFF, boot init finished, and nothing is queued.
+    pub fn is_idle_off(&self) -> bool {
+        !self.bt_enabled && self.init_step >= 4 && !self.has_pending_tx()
+    }
+
+    /// Formats the next 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]` into `out_dma`.
+    pub fn poll_next_tx_frame(
+        &mut self,
+        now_ms: u32,
+        out_dma: &mut [u8; LPSPI1_DMA_FRAME_LEN],
+    ) -> bool {
+        let mut ctrl = [0u8; 16];
+        if let Some(n) = self.pop_ctrl_wire(&mut ctrl) {
+            pack_spi_dma_frame(&ctrl[..n], out_dma);
+            self.tx_frames = self.tx_frames.wrapping_add(1);
+            return true;
+        }
+
+        if self.tx_msg_len == 0 && self.rmt_q_count > 0 {
+            let (buf, len) = self.rmt_cmd_q[self.rmt_q_head];
+            self.rmt_q_head = (self.rmt_q_head + 1) & 7;
+            self.rmt_q_count -= 1;
+            let _ = self.start_tx_rmt_body(&buf[..len as usize]);
+        }
+
+        if self.tx_msg_len > 0 && !self.tx_waiting_ack {
+            let rem = self.tx_msg_len.saturating_sub(self.tx_msg_offset);
+            if rem == 0 {
+                self.tx_msg_len = 0;
+                return false;
+            }
+            let chunk_len = rem.min(LPSPI1_CHUNK_MAX);
+            let [tot_lo, tot_hi] = enc14(self.tx_msg_len);
+            let [off_lo, off_hi] = enc14(self.tx_msg_offset);
+            let mut wire = [0u8; LPSPI1_WIRE_MAX];
+            wire[0] = 0x7F;
+            wire[2] = tot_lo;
+            wire[3] = tot_hi;
+            wire[4] = off_lo;
+            wire[5] = off_hi;
+            wire[6] = self.tx_msg_seq & 0x7F;
+            wire[7] = self.tx_msg_frag_idx & 0x7F;
+            wire[8..8 + chunk_len]
+                .copy_from_slice(&self.tx_msg_buf[self.tx_msg_offset..self.tx_msg_offset + chunk_len]);
+            let wire_len = 8 + chunk_len;
+            wire[1] = crc8(&wire[2..wire_len]) & 0x7F;
+            pack_spi_dma_frame(&wire[..wire_len], out_dma);
+
+            self.tx_msg_offset += chunk_len;
+            let next_frag = self.tx_msg_frag_idx.wrapping_add(1) & 0x7F;
+            self.tx_msg_frag_idx = if next_frag == 0 { 1 } else { next_frag };
+            self.tx_sent_ms = now_ms;
+            if self.tx_msg_offset >= self.tx_msg_len {
+                self.tx_waiting_ack = true;
+            }
+            self.tx_frames = self.tx_frames.wrapping_add(1);
+            return true;
+        }
+
+        false
+    }
+
+    /// Processes a received 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]`.
+    pub fn on_rx_dma_frame<FShort, FSysex>(
+        &mut self,
+        dma_frame: &[u8; LPSPI1_DMA_FRAME_LEN],
+        on_short: FShort,
+        on_sysex: FSysex,
+    ) -> bool
+    where
+        FShort: FnMut(BleMidiShortEvent),
+        FSysex: FnMut(&[u8]),
+    {
+        let wire_len = u16::from_le_bytes([dma_frame[0], dma_frame[1]]) as usize;
+        if !(8..=LPSPI1_WIRE_MAX).contains(&wire_len) {
+            return false;
+        }
+        self.on_rx_wire(&dma_frame[2..2 + wire_len], on_short, on_sysex)
+    }
+
+    /// Processes a raw Mode-1 DataXfer wire slice (`wire[0] == 0x7F`).
+    pub fn on_rx_wire<FShort, FSysex>(
+        &mut self,
+        wire: &[u8],
+        on_short: FShort,
+        on_sysex: FSysex,
+    ) -> bool
+    where
+        FShort: FnMut(BleMidiShortEvent),
+        FSysex: FnMut(&[u8]),
+    {
+        if wire.len() < 8 || wire[0] != 0x7F {
+            return false;
+        }
+        let expected_crc = crc8(&wire[2..]) & 0x7F;
+        if wire[1] != expected_crc {
+            self.rx_crc_err = self.rx_crc_err.saturating_add(1);
+            return false;
+        }
+        self.rx_frames = self.rx_frames.wrapping_add(1);
+        let copy_n = wire.len().min(8);
+        self.last_rx_wire = [0; 8];
+        self.last_rx_wire[..copy_n].copy_from_slice(&wire[..copy_n]);
+        let total_len = dec14(wire[2], wire[3]);
+
+        // Control frame (`total_len == 0`)
+        if total_len == 0 {
+            let ctrl_type = wire[4];
+            match ctrl_type {
+                0 => {
+                    // Data Ack (`0x1d3aa`)
+                    self.rx_data_acks = self.rx_data_acks.saturating_add(1);
+                    self.tx_msg_len = 0;
+                    self.tx_waiting_ack = false;
+                    if !self.link_up {
+                        self.link_up = true;
+                        self.init_step = 0;
+                    }
+                }
+                1 => {
+                    // Handshake Req -> reply with Handshake Ack (`ctrl_type = 2`, stock `0x1cf48`)
+                    let ack = build_handshake_wire(2, wire[5] & 0x03);
+                    self.queue_ctrl_wire(&ack);
+                    if !self.link_up {
+                        self.link_up = true;
+                        self.init_step = 0;
+                    }
+                }
+                2 => {
+                    // Handshake Ack
+                    if !self.link_up {
+                        self.link_up = true;
+                        self.init_step = 0;
+                    }
+                }
+                3 | 4 => {
+                    // Window Nack / Resend Whole Message (`0x1d414` / `0x1d4a4`)
+                    self.rx_resends = self.rx_resends.saturating_add(1);
+                    if self.tx_msg_len > 0 {
+                        self.tx_msg_offset = 0;
+                        self.tx_msg_frag_idx = 1;
+                        self.tx_waiting_ack = false;
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if !self.link_up {
+            self.link_up = true;
+        }
+
+        let offset = dec14(wire[4], wire[5]);
+        let seq_id = wire[6] & 0x7F;
+        let chunk = &wire[8..];
+        if !(8..=BT_MSG_BUF_MAX).contains(&total_len) || offset + chunk.len() > total_len {
+            return false;
+        }
+
+        if offset == 0 || seq_id != self.rx_msg_seq || total_len != self.rx_msg_expected {
+            self.rx_msg_expected = total_len;
+            self.rx_msg_received = 0;
+            self.rx_msg_seq = seq_id;
+        }
+
+        self.rx_msg_buf[offset..offset + chunk.len()].copy_from_slice(chunk);
+        self.rx_msg_received = (offset + chunk.len()).max(self.rx_msg_received);
+
+        if self.rx_msg_received < self.rx_msg_expected {
+            return true;
+        }
+
+        let flags = self.rx_msg_buf[0];
+        let inner_crc = self.rx_msg_buf[1];
+        let declared_len = u16::from_le_bytes([self.rx_msg_buf[2], self.rx_msg_buf[3]]) as usize;
+        // Inner CRC covers the entire wire body `[4..total_len]` (`0x1cc64`); on CRC mismatch, request resend (`0x1cc7a`).
+        if (flags & 1) != 0 && crc8(&self.rx_msg_buf[4..total_len]) != inner_crc {
+            self.rx_crc_err = self.rx_crc_err.saturating_add(1);
+            let resend = build_resend_req_wire(seq_id, total_len);
+            self.queue_ctrl_wire(&resend);
+            return false;
+        }
+
+        // Valid Data message -> send 8-byte `ctrl_type = 0` Data Ack (`0x1cc8a`)
+        let data_ack = build_data_ack_wire(seq_id);
+        self.queue_ctrl_wire(&data_ack);
+
+        let body_len = if (flags & 2) != 0 {
+            let Some(dec_len) = lzo1x_decompress_slice(
+                &self.rx_msg_buf[4..total_len],
+                &mut self.rx_decomp_buf,
+            ) else {
+                return false;
+            };
+            if dec_len < 4 || (declared_len > 0 && dec_len != declared_len) {
+                return false;
+            }
+            dec_len
+        } else {
+            if 4 + declared_len > total_len || declared_len < 4 {
+                return false;
+            }
+            self.rx_decomp_buf[..declared_len].copy_from_slice(&self.rx_msg_buf[4..4 + declared_len]);
+            declared_len
+        };
+
+        let rmt_flags = self.rx_decomp_buf[0];
+        if (rmt_flags & 0x08) == 0 || self.last_rx_rmt[0] == 0 || (self.last_rx_rmt[0] & 0x08) != 0 {
+            let rmt_n = body_len.min(8);
+            self.last_rx_rmt = [0; 8];
+            self.last_rx_rmt[..rmt_n].copy_from_slice(&self.rx_decomp_buf[..rmt_n]);
+        }
+        let channel = self.rx_decomp_buf[1];
+        let cmd = u16::from_le_bytes([self.rx_decomp_buf[2], self.rx_decomp_buf[3]]);
+        self.rx_rmt_packets = self.rx_rmt_packets.wrapping_add(1);
+        self.last_rx_cmd = ((channel as u16) << 8) | (cmd & 0xFF);
+
+        // If RMT packet requests an RMT-level ACK (`(rmt_flags & 0x0B) == 0x01`), queue 4-byte RMT ACK (`0x0A`, `0x800162ec`).
+        if (rmt_flags & 0x0B) == 0x01 {
+            self.queue_small_rmt((rmt_flags & !0x07) | 0x0A, channel, cmd, &[]);
+        }
+        // Ignore pure RMT ACK replies (`(rmt_flags & 0x08) != 0 && body_len == 4`)
+        if (rmt_flags & 0x08) != 0 && body_len == 4 {
+            return true;
+        }
+
+        match channel {
+            RMT_SYS => {
+                let payload = &self.rx_decomp_buf[4..body_len];
+                match cmd {
+                    0x0003 if !payload.is_empty() => {
+                        let prev = self.bt_audio_status;
+                        self.bt_audio_status = payload[0];
+                        self.bt_audio_connected = payload[0] != 0;
+                        if (self.bt_audio_status != 0) == self.bt_enabled {
+                            self.sync_retry_cnt = 0;
+                        }
+                        if prev == 0 && payload[0] != 0 {
+                            let trrs = u8::from(self.trrs_mic_active);
+                            self.queue_sys_u8_padded(0x001D, trrs);
+                        }
+                    }
+                    0x0004 if payload.len() >= 4 => {
+                        self.bt_fw_ver.copy_from_slice(&payload[..4]);
+                    }
+                    0x0006 if !payload.is_empty() => {
+                        self.ble_status = payload[0];
+                        self.ble_connected = self.ble_status >= 2 || self.ble_client_status >= 8;
+                        if (self.ble_status != 0) == self.bt_enabled {
+                            self.sync_retry_cnt = 0;
+                        }
+                    }
+                    0x000B if !payload.is_empty() => {
+                        self.ble_client_status = payload[0];
+                        self.ble_connected = self.ble_status >= 2 || self.ble_client_status >= 8;
+                    }
+                    _ => {}
+                }
+            }
+            RMT_MIDI | RMT_TRSMIT => {
+                self.active_midi_channel = channel;
+                self.active_midi_cmd = if cmd == 1 { 1 } else { 2 };
+                let payload = &self.rx_decomp_buf[4..body_len];
+                let midi_slice = if payload.len() >= 4 {
+                    let declared =
+                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                    if declared > 0 && 4 + declared <= payload.len() {
+                        &payload[4..4 + declared]
+                    } else {
+                        payload
+                    }
+                } else {
+                    payload
+                };
+                self.ble_midi.feed_bytes(midi_slice, on_short, on_sysex);
+            }
+            _ => {}
+        }
+
+        true
+    }
+
+    /// Encodes a 32-byte live Bluetooth / JieLi U12 protocol diagnostic snapshot for `CMD_CUSTOM_BT_DIAG`.
+    pub fn bt_diag_bytes(&self, gpio1_10: bool, rx_to: u16, tx_to: u16) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0] = self.init_step;
+        out[1] = self.bt_audio_status;
+        out[2] = self.ble_status;
+        out[3] = self.ble_client_status;
+        out[4] = (u8::from(self.link_up))
+            | (u8::from(self.bt_enabled) << 1)
+            | (u8::from(gpio1_10) << 2)
+            | (u8::from(self.tx_waiting_ack) << 3)
+            | (u8::from(self.rmt_q_count > 0) << 4)
+            | (u8::from(self.tx_msg_len > 0) << 5);
+        out[5] = (self.rx_crc_err.min(15) as u8)
+            | (((rx_to.saturating_add(tx_to)).min(15) as u8) << 4);
+        out[6..8].copy_from_slice(&self.last_rx_cmd.to_le_bytes());
+        out[8..12].copy_from_slice(&self.bt_fw_ver);
+        out[12..14].copy_from_slice(&self.rx_data_acks.to_le_bytes());
+        out[14..16].copy_from_slice(&(self.rx_rmt_packets.min(65535) as u16).to_le_bytes());
+        out[16..24].copy_from_slice(&self.last_rx_wire);
+        out[24..32].copy_from_slice(&self.last_rx_rmt);
+        out
+    }
+}

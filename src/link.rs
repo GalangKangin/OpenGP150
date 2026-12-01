@@ -1,0 +1,1418 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150 — Unified hardware USB-MIDI & OpenGP150-FW virtual engine transport.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use opengp150_core::fw_node::{FwNode, FwSysExReceiver};
+
+use crate::firmware::FirmwarePackage;
+use crate::model::{Preset, SlotEntry, create_import_record, parse_slot_entries};
+use crate::protocol::{
+    AudioEngineConfig, CMD_CHAIN_ORDER, CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG,
+    CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
+    CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
+    CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
+    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
+    CMD_CUSTOM_TUNER,
+    CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
+    CMD_MODE2_FW_BLOCK,
+    CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_FINISH, CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC,
+    CMD_MODE2_FW_VERIFY, CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN,
+    ControlFrame, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
+    DrumState,
+    FRAME_SIZE_DEFAULT, FwUpdateStatus, GlobalSettings, HTFW_MAX_RETRIES, HTFW_NIBBLE_CHUNK,
+    LibraryKind, MODE2_FW_BLOCK_SIZE, OWBX_WIRE_LEN, Packet, Parser, PresetControlMap, RxEvent,
+    TunerState, WhiteboxSpec, ack_sysex, build_chain_order, build_custom_dsp_test, build_fx_param,
+    build_fx_power, build_fx_select, build_htfw_region_start, build_mode2_fw_block,
+    build_mode2_fw_head, build_mode2_region_spec, build_preset_read, build_preset_rename,
+    build_preset_save, build_slots_read, build_syn_ack_sysex, build_syn_sysex, crc16_modbus,
+    validate_mode2_step_reply,
+    encode_custom_write, encode_ht_midi_frame, frames, parse_ht_midi_ack, to_sysex,
+};
+
+#[derive(Debug, Clone)]
+pub struct PortPair {
+    pub display_name: String,
+    pub in_index: usize,
+    pub out_index: usize,
+    pub is_gp150: bool,
+}
+
+/// True for any port name the stock Valeton or OpenGP150 firmware can enumerate under
+/// (case-insensitive: "GP-150", "GP150", "OpenGP150", "Valeton GP-150 MIDI" ...).
+pub fn looks_like_gp150(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["gp-1", "gp1", "valeton", "opengp", "open gp"].iter().any(|k| n.contains(k))
+}
+
+/// Normalizes CoreMIDI/ALSA/WinMM port names so that "GP-150 MIDI In" and "GP-150 MIDI Out" match.
+fn port_key(name: &str) -> String {
+    let mut n = name.to_ascii_lowercase();
+    for w in [" midi input", " midi output", " midi in", " midi out", " input", " output", " in", " out"] {
+        if let Some(stripped) = n.strip_suffix(w) {
+            n = stripped.to_string();
+        }
+    }
+    n.trim().to_string()
+}
+
+pub fn discover_ports() -> Result<Vec<PortPair>, String> {
+    let mut midi_in =
+        MidiInput::new("opengp150-scan-in").map_err(|e| format!("MIDI input init failed: {e}"))?;
+    midi_in.ignore(Ignore::None);
+    let midi_out =
+        MidiOutput::new("opengp150-scan-out").map_err(|e| format!("MIDI output init failed: {e}"))?;
+
+    let in_ports = midi_in.ports();
+    let out_ports = midi_out.ports();
+
+    let in_names: Vec<String> = in_ports
+        .iter()
+        .map(|p| midi_in.port_name(p).unwrap_or_default())
+        .collect();
+    let mut pairs = Vec::new();
+    for (out_idx, out_port) in out_ports.iter().enumerate() {
+        let out_name = midi_out.port_name(out_port).unwrap_or_default();
+        let out_key = port_key(&out_name);
+        let in_idx = in_names
+            .iter()
+            .position(|n| *n == out_name)
+            .or_else(|| in_names.iter().position(|n| port_key(n) == out_key && !out_key.is_empty()))
+            .or_else(|| {
+                in_names
+                    .iter()
+                    .position(|n| looks_like_gp150(n) && looks_like_gp150(&out_name))
+            })
+            // A lone input + lone output is unambiguously the same device.
+            .or_else(|| (in_ports.len() == 1 && out_ports.len() == 1).then_some(0));
+        if let Some(in_idx) = in_idx {
+            pairs.push(PortPair {
+                is_gp150: looks_like_gp150(&out_name) || looks_like_gp150(&in_names[in_idx]),
+                display_name: out_name,
+                in_index: in_idx,
+                out_index: out_idx,
+            });
+        }
+    }
+    pairs.sort_by_key(|p| !p.is_gp150);
+    Ok(pairs)
+}
+
+fn send_syn_ack(out_conn: &mut MidiOutputConnection, trace_midi: bool) {
+    let syn_ack = build_syn_ack_sysex(0x02);
+    if trace_midi {
+        eprintln!("[MIDI TX SYN-ACK {}B] {:02x?}", syn_ack.len(), syn_ack);
+    }
+    let _ = out_conn.send(&syn_ack);
+}
+
+#[cfg(target_os = "macos")]
+fn pump_os_midi_events(wait: Duration) {
+    use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+    }
+    let end = Instant::now() + wait;
+    while Instant::now() < end {
+        let step = end.saturating_duration_since(Instant::now()).as_secs_f64().min(0.05);
+        if step <= 0.0 {
+            break;
+        }
+        unsafe {
+            let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, step, 0);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pump_os_midi_events(wait: Duration) {
+    std::thread::sleep(wait);
+}
+
+/// Encodes and transmits SysEx frames starting at `start_seq`, pacing multi-frame
+/// bursts so the GP-150 USB-MIDI RX ring buffer is not overrun during flash writes.
+fn send_sysex_frames(
+    out_conn: &mut MidiOutputConnection,
+    raw_frames: &[Vec<u8>],
+    start_seq: usize,
+    cmd: u32,
+    kind_tag: &str,
+    trace_midi: bool,
+) -> Result<(), String> {
+    let total = raw_frames.len();
+    for (offset, f) in raw_frames.iter().skip(start_seq).enumerate() {
+        let sysex = to_sysex(f)?;
+        if trace_midi {
+            eprintln!(
+                "[MIDI TX {kind_tag} cmd=0x{cmd:05x} seq={} {}B]",
+                start_seq + offset,
+                sysex.len()
+            );
+        }
+        out_conn
+            .send(&sysex)
+            .map_err(|e| format!("MIDI {kind_tag} send error: {e}"))?;
+        if total > 1 && start_seq + offset + 1 < total {
+            std::thread::sleep(Duration::from_micros(800));
+        }
+    }
+    if total > 1 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+/// Physical USB-MIDI hardware link to a GP-150 running original or OpenGP150 custom firmware.
+pub struct Link {
+    pub port_name: String,
+    /// Value returned in `CMD_SESSION_OPEN` reply byte 4 (`Some(0)` = Stock Bootloader, `Some(1)` = App).
+    pub session_mode: Option<u8>,
+    _in_conn: MidiInputConnection<()>,
+    out_conn: MidiOutputConnection,
+    rx: Receiver<Result<RxEvent, String>>,
+    next_tag: u8,
+    last_rx_tag: Arc<AtomicU8>,
+}
+
+impl Link {
+    pub fn connect(port_filter: Option<&str>) -> Result<Self, String> {
+        Self::connect_with_timeout(port_filter, Duration::from_millis(2000))
+    }
+
+    fn connect_with_timeout(port_filter: Option<&str>, session_timeout: Duration) -> Result<Self, String> {
+        let ports = discover_ports()?;
+        let chosen = if let Some(filter) = port_filter {
+            ports
+                .into_iter()
+                .find(|p| p.display_name == filter || p.display_name.contains(filter))
+                .ok_or_else(|| format!("no matching MIDI port for '{filter}'"))?
+        } else {
+            let mut ports = ports;
+            let pos = ports.iter().position(|p| p.is_gp150).or(if ports.len() == 1 { Some(0) } else { None });
+            match pos {
+                Some(i) => ports.swap_remove(i),
+                None => {
+                    return Err(format!(
+                        "no GP-150 / OpenGP150 USB-MIDI port detected (connect pedal via USB). Seen ports: {}",
+                        if ports.is_empty() { "none".to_string() } else { ports.iter().map(|p| p.display_name.clone()).collect::<Vec<_>>().join(", ") }
+                    ));
+                }
+            }
+        };
+
+        let mut midi_in =
+            MidiInput::new("opengp150-in").map_err(|e| format!("MIDI input init failed: {e}"))?;
+        midi_in.ignore(Ignore::None);
+        let midi_out =
+            MidiOutput::new("opengp150-out").map_err(|e| format!("MIDI output init failed: {e}"))?;
+
+        let in_port = midi_in
+            .ports()
+            .get(chosen.in_index)
+            .cloned()
+            .ok_or_else(|| "selected MIDI input port vanished".to_string())?;
+        let out_port = midi_out
+            .ports()
+            .get(chosen.out_index)
+            .cloned()
+            .ok_or_else(|| "selected MIDI output port vanished".to_string())?;
+
+        let (tx, rx) = mpsc::channel();
+        let mut parser = Parser::default();
+        let last_rx_tag = Arc::new(AtomicU8::new(0));
+        let last_rx_tag_cb = Arc::clone(&last_rx_tag);
+        let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
+        let in_conn = midi_in
+            .connect(
+                &in_port,
+                "opengp150-rx",
+                move |_stamp, msg, _| {
+                    if trace_midi {
+                        eprintln!("[MIDI RX {}B] {:02x?}", msg.len(), msg);
+                    }
+                    if msg.first() == Some(&0xF0) && msg.last() == Some(&0xF7) {
+                        match parser.receive(msg) {
+                            Ok(Some(ev)) => {
+                                if matches!(ev, RxEvent::Packet(_)) {
+                                    last_rx_tag_cb.store(parser.last_packet_tag, Ordering::Relaxed);
+                                }
+                                let _ = tx.send(Ok(ev));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                            }
+                        }
+                    }
+                },
+                (),
+            )
+            .map_err(|e| format!("MIDI input connect failed: {e}"))?;
+
+        let out_conn = midi_out
+            .connect(&out_port, "opengp150-tx")
+            .map_err(|e| format!("MIDI output connect failed: {e}"))?;
+
+        let mut link = Self {
+            port_name: chosen.display_name,
+            session_mode: None,
+            _in_conn: in_conn,
+            out_conn,
+            rx,
+            next_tag: 1,
+            last_rx_tag,
+        };
+        let syn = build_syn_sysex(0x02);
+        if trace_midi {
+            eprintln!("[MIDI TX SYN {}B] {:02x?}", syn.len(), syn);
+        }
+        let _ = link.out_conn.send(&syn);
+        let start = Instant::now();
+        let mut retried = false;
+        while start.elapsed() < Duration::from_millis(600) {
+            if !retried && start.elapsed() >= Duration::from_millis(250) {
+                if trace_midi {
+                    eprintln!("[MIDI TX SYN {}B] {:02x?}", syn.len(), syn);
+                }
+                let _ = link.out_conn.send(&syn);
+                retried = true;
+            }
+            match link.rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(Ok(RxEvent::Control(ControlFrame::SynAck { .. }))) => {
+                    std::thread::sleep(Duration::from_millis(15));
+                    while let Ok(ev) = link.rx.try_recv() {
+                        if matches!(ev, Ok(RxEvent::Control(ControlFrame::Syn { .. }))) {
+                            send_syn_ack(&mut link.out_conn, trace_midi);
+                        }
+                    }
+                    break;
+                }
+                Ok(Ok(RxEvent::Control(ControlFrame::Syn { .. }))) => {
+                    send_syn_ack(&mut link.out_conn, trace_midi);
+                    std::thread::sleep(Duration::from_millis(30));
+                    while let Ok(ev) = link.rx.try_recv() {
+                        if matches!(ev, Ok(RxEvent::Control(ControlFrame::Syn { .. }))) {
+                            send_syn_ack(&mut link.out_conn, trace_midi);
+                        }
+                    }
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // Valeton USB-MIDI mode-enable (`CMD_SESSION_OPEN`) unlocks device-to-host replies on stock firmware
+        // and reports whether the target is in Stock Bootloader (byte 4 == 0) or Application Mode (byte 4 == 1).
+        if let Ok(Some(pkt)) = link.command_with_timeout(3, CMD_SESSION_OPEN, &[], true, false, session_timeout) {
+            link.session_mode = pkt.body.get(4).copied();
+        }
+        Ok(link)
+    }
+
+    pub fn command(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+    ) -> Result<Option<Packet>, String> {
+        self.command_with_timeout(
+            sub,
+            cmd,
+            payload,
+            expect_reply,
+            false,
+            Duration::from_millis(2000),
+        )
+    }
+
+    pub fn command_with_timeout(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+        wait_ack: bool,
+        timeout: Duration,
+    ) -> Result<Option<Packet>, String> {
+        while self.rx.try_recv().is_ok() {}
+        let tag = self.next_tag;
+        self.next_tag = (self.next_tag % 127) + 1;
+
+        let raw_frames = frames(sub, cmd, payload, tag, FRAME_SIZE_DEFAULT)?;
+        let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
+        send_sysex_frames(&mut self.out_conn, &raw_frames, 0, cmd, "PKT", trace_midi)?;
+
+        if !expect_reply && !wait_ack {
+            return Ok(None);
+        }
+
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let retry_interval = Duration::from_millis(1200);
+        let mut got_ack = false;
+        let mut next_retry_at = start + retry_interval;
+        let mut retries_left = 2u8;
+        while Instant::now() < deadline {
+            if !got_ack && retries_left > 0 && Instant::now() >= next_retry_at {
+                retries_left -= 1;
+                next_retry_at = Instant::now() + retry_interval;
+                send_sysex_frames(&mut self.out_conn, &raw_frames, 0, cmd, "RETRY", trace_midi)?;
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remain.min(Duration::from_millis(100))) {
+                Ok(Ok(RxEvent::Packet(pkt))) => {
+                    let rx_tag = self.last_rx_tag.load(Ordering::Relaxed);
+                    let ack = ack_sysex(rx_tag);
+                    if trace_midi {
+                        eprintln!(
+                            "[MIDI RX PKT sub={} cmd=0x{:05x} {}B] {:02x?}",
+                            pkt.sub,
+                            pkt.cmd,
+                            pkt.body.len(),
+                            &pkt.body[..pkt.body.len().min(32)]
+                        );
+                        eprintln!("[MIDI TX ACK {}B] {:02x?}", ack.len(), ack);
+                    }
+                    let _ = self.out_conn.send(&ack);
+                    std::thread::sleep(Duration::from_millis(2));
+                    if (expect_reply && pkt.cmd == cmd)
+                        || (!expect_reply && wait_ack && pkt.cmd == cmd)
+                    {
+                        if trace_midi {
+                            eprintln!(
+                                "[MIDI CMD 0x{cmd:05x} reply in {}ms sub={} body_len={}]",
+                                start.elapsed().as_millis(),
+                                pkt.sub,
+                                pkt.body.len()
+                            );
+                        }
+                        return Ok(Some(pkt));
+                    }
+                }
+                Ok(Ok(RxEvent::Ack { tag: ack_tag, ok })) => {
+                    if trace_midi {
+                        eprintln!("[MIDI RX ACK tag={} ok={}]", ack_tag, ok);
+                    }
+                    if ack_tag == tag {
+                        if !ok {
+                            return Err(format!("device rejected command 0x{cmd:05x} (NACK)"));
+                        }
+                        got_ack = true;
+                        if !expect_reply {
+                            return Ok(None);
+                        }
+                    }
+                }
+                Ok(Ok(RxEvent::Control(ctrl))) => {
+                    if trace_midi {
+                        eprintln!("[MIDI RX CTRL {:?}]", ctrl);
+                    }
+                    match ctrl {
+                        ControlFrame::Syn { .. } => {
+                            send_syn_ack(&mut self.out_conn, trace_midi);
+                        }
+                        ControlFrame::SynAck { .. } => {}
+                        ControlFrame::Window { msg_id, start_seq, .. } => {
+                            if msg_id == 0 || msg_id == tag {
+                                send_sysex_frames(
+                                    &mut self.out_conn,
+                                    &raw_frames,
+                                    start_seq as usize,
+                                    cmd,
+                                    "WIN",
+                                    trace_midi,
+                                )?;
+                            }
+                        }
+                        ControlFrame::ResendReq { msg_id, .. } => {
+                            if msg_id == 0 || msg_id == tag {
+                                send_sysex_frames(
+                                    &mut self.out_conn,
+                                    &raw_frames,
+                                    0,
+                                    cmd,
+                                    "RESEND",
+                                    trace_midi,
+                                )?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Err(e)) => return Err(format!("SysEx receive error: {e}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("MIDI receive channel disconnected".to_string());
+                }
+            }
+        }
+        Err(format!("timed out waiting for GP-150 reply to 0x{cmd:05x}"))
+    }
+
+    pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
+        let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
+        let mut last_err = "timed out waiting for HTFW ACK".to_string();
+        for attempt in 0..=HTFW_MAX_RETRIES {
+            while self.rx.try_recv().is_ok() {}
+            if trace_midi {
+                eprintln!("[MIDI TX HTFW {}B attempt={}] {:02x?}", sysex.len(), attempt, sysex);
+            }
+            self.out_conn
+                .send(sysex)
+                .map_err(|e| format!("MIDI send error: {e}"))?;
+            let deadline = Instant::now() + Duration::from_millis(3000);
+            let mut retry_needed = false;
+            while Instant::now() < deadline {
+                let remain = deadline.saturating_duration_since(Instant::now());
+                match self.rx.recv_timeout(remain.min(Duration::from_millis(100))) {
+                    Ok(Ok(RxEvent::Ack { ok, .. })) => {
+                        if ok {
+                            return Ok(());
+                        }
+                        last_err = "device returned HTFW NACK".to_string();
+                        retry_needed = true;
+                        break;
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(e)) => return Err(format!("HTFW ACK parse error: {e}")),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("MIDI channel disconnected during HTFW transfer".to_string());
+                    }
+                }
+            }
+            if !retry_needed {
+                last_err = "timed out waiting for HTFW ACK".to_string();
+            }
+            if attempt == HTFW_MAX_RETRIES {
+                return Err(format!("{last_err} after {} retries", HTFW_MAX_RETRIES));
+            }
+        }
+        Err(last_err)
+    }
+}
+
+/// Live local instance of the clean-room `OpenGP150-FW` engine communicated with over real SysEx frames.
+pub struct VirtualFirmware {
+    pub node: Box<FwNode>,
+    rx: Box<FwSysExReceiver>,
+    host_parser: Parser,
+    next_tag: u8,
+}
+
+/// Allocates and initializes a [`FwNode`] directly on the heap without staging ~600 KiB on the stack.
+pub fn box_fw_node() -> Box<FwNode> {
+    const INIT: FwNode = FwNode::new();
+    let mut node = unsafe {
+        let layout = std::alloc::Layout::new::<FwNode>();
+        let ptr = std::alloc::alloc(layout) as *mut FwNode;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        std::ptr::copy_nonoverlapping(&INIT, ptr, 1);
+        Box::from_raw(ptr)
+    };
+    node.init_defaults();
+    node
+}
+
+impl Default for VirtualFirmware {
+    fn default() -> Self {
+        Self {
+            node: box_fw_node(),
+            rx: Box::default(),
+            host_parser: Parser::default(),
+            next_tag: 1,
+        }
+    }
+}
+
+impl VirtualFirmware {
+    pub fn command(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+    ) -> Result<Option<Packet>, String> {
+        let tag = self.next_tag;
+        self.next_tag = (self.next_tag % 127) + 1;
+
+        let raw_frames = frames(sub, cmd, payload, tag, FRAME_SIZE_DEFAULT)?;
+        let mut responses = Vec::new();
+        for f in &raw_frames {
+            let syx = to_sysex(f)?;
+            self.rx
+                .process_sysex(&mut self.node, &syx, |reply_syx| {
+                    responses.push(reply_syx.to_vec());
+                })
+                .map_err(|e| format!("Virtual OpenGP150-FW SysEx error: {e}"))?;
+        }
+
+        let mut reply_pkt = None;
+        for rep in responses {
+            if let Some(ev) = self.host_parser.receive(&rep)? {
+                match ev {
+                    RxEvent::Packet(p) => reply_pkt = Some(p),
+                    RxEvent::Ack { ok: false, .. } => {
+                        return Err(format!("OpenGP150-FW rejected command 0x{cmd:05x}"));
+                    }
+                    RxEvent::Ack { ok: true, .. } | RxEvent::Control(_) => {}
+                }
+            }
+        }
+        if expect_reply && reply_pkt.is_none() {
+            return Err(format!("missing OpenGP150-FW reply for 0x{cmd:05x}"));
+        }
+        Ok(reply_pkt)
+    }
+
+    pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
+        let mut ack_ok = None;
+        self.rx
+            .process_sysex(&mut self.node, sysex, |rep| {
+                if let Some(ok) = parse_ht_midi_ack(rep) {
+                    ack_ok = Some(ok);
+                }
+            })
+            .map_err(|e| format!("Virtual OpenGP150-FW HTFW error: {e}"))?;
+        match ack_ok {
+            Some(true) => Ok(()),
+            Some(false) => Err("Virtual OpenGP150-FW rejected HTFW packet".to_string()),
+            None => Err("missing Virtual OpenGP150-FW HTFW ACK".to_string()),
+        }
+    }
+}
+
+/// Unified controller transport over either physical USB-MIDI or OpenGP150-FW Virtual DSP.
+pub enum TargetLink {
+    Hardware(Link),
+    Virtual(VirtualFirmware),
+}
+
+impl TargetLink {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Hardware(l) => &l.port_name,
+            Self::Virtual(_) => "OpenGP150-FW Virtual Engine",
+        }
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        matches!(self, Self::Virtual(_))
+    }
+
+    pub fn session_mode(&self) -> Option<u8> {
+        match self {
+            Self::Hardware(l) => l.session_mode,
+            Self::Virtual(_) => Some(1),
+        }
+    }
+
+    pub fn command(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+    ) -> Result<Option<Packet>, String> {
+        match self {
+            Self::Hardware(l) => l.command(sub, cmd, payload, expect_reply),
+            Self::Virtual(v) => v.command(sub, cmd, payload, expect_reply),
+        }
+    }
+
+    pub fn command_with_timeout(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+        wait_ack: bool,
+        timeout: Duration,
+    ) -> Result<Option<Packet>, String> {
+        match self {
+            Self::Hardware(l) => {
+                l.command_with_timeout(sub, cmd, payload, expect_reply, wait_ack, timeout)
+            }
+            Self::Virtual(v) => v.command(sub, cmd, payload, expect_reply),
+        }
+    }
+
+    pub fn read_preset(&mut self, slot: Option<u16>) -> Result<Preset, String> {
+        let req = build_preset_read(slot);
+        let pkt = self
+            .command(3, CMD_PRESET_READ, &req, true)?
+            .ok_or_else(|| "missing preset reply packet".to_string())?;
+        Preset::parse(&pkt.body)
+    }
+
+    pub fn save_preset(&mut self, slot: u16, name: &str) -> Result<(), String> {
+        let req = build_preset_save(slot, name)?;
+        self.command(0, CMD_PRESET_SAVE, &req, false)?;
+        Ok(())
+    }
+
+    pub fn rename_preset(&mut self, slot: u16, name: &str) -> Result<(), String> {
+        let req = build_preset_rename(slot, name)?;
+        self.command(0, CMD_PRESET_RENAME, &req, false)?;
+        Ok(())
+    }
+
+    pub fn set_fx_power(&mut self, slot_idx: u8, enabled: bool) -> Result<(), String> {
+        let req = build_fx_power(slot_idx, enabled);
+        self.command(0, CMD_FX_POWER, &req, false)?;
+        Ok(())
+    }
+
+    pub fn select_fx(&mut self, slot_idx: u8, effect_id: u32) -> Result<(), String> {
+        let req = build_fx_select(slot_idx, effect_id);
+        self.command(0, CMD_FX_SELECT, &req, false)?;
+        Ok(())
+    }
+
+    pub fn set_fx_param(
+        &mut self,
+        slot_idx: u8,
+        effect_id: u32,
+        param_idx: u8,
+        value: f32,
+    ) -> Result<(), String> {
+        let req = build_fx_param(slot_idx, effect_id, param_idx, value);
+        self.command(0, CMD_FX_PARAM, &req, false)?;
+        Ok(())
+    }
+
+    pub fn set_chain_order(&mut self, order: &[u8; 12]) -> Result<(), String> {
+        let req = build_chain_order(order)?;
+        self.command(0, CMD_CHAIN_ORDER, &req, false)?;
+        Ok(())
+    }
+
+    pub fn set_slot_routes(&mut self, routes: &[u8; 12]) -> Result<[u8; 12], String> {
+        let req = encode_custom_write::<12>(|b| {
+            for i in 0..12 {
+                b[i] = routes[i].min(2);
+            }
+        });
+        self.custom_exchange(CMD_CUSTOM_SLOT_ROUTES, &req, |b| b.try_into().ok())
+    }
+
+    pub fn read_library_slots(&mut self, kind: LibraryKind) -> Result<Vec<SlotEntry>, String> {
+        let req = build_slots_read(kind);
+        let pkt = self
+            .command(3, kind.read_cmd(), &req, true)?
+            .ok_or_else(|| "missing library slot reply".to_string())?;
+        parse_slot_entries(&pkt.body)
+    }
+
+    pub fn upload_library_slot(
+        &mut self,
+        kind: LibraryKind,
+        slot: u16,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let req = create_import_record(kind, slot, name, payload)?;
+        self.command_with_timeout(
+            1,
+            kind.upload_cmd(),
+            &req,
+            false,
+            true,
+            Duration::from_millis(5000),
+        )?;
+        Ok(())
+    }
+
+    pub fn custom_info(&mut self) -> Result<CustomFwInfo, String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_INFO, &[], true)?
+            .ok_or_else(|| "missing custom FW info reply".to_string())?;
+        CustomFwInfo::decode(&pkt.body)
+            .ok_or_else(|| "invalid CustomFwInfo reply (target may run stock firmware)".to_string())
+    }
+
+    pub fn custom_telemetry(&mut self) -> Result<CustomTelemetry, String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_TELEMETRY, &[], true)?
+            .ok_or_else(|| "missing custom telemetry reply".to_string())?;
+        CustomTelemetry::decode(&pkt.body)
+            .ok_or_else(|| "invalid CustomTelemetry reply".to_string())
+    }
+
+    pub fn flash_diag(&mut self) -> Result<[u8; 16], String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_FL_INSPECT, &[], true)?
+            .ok_or_else(|| "missing flash diagnostic reply".to_string())?;
+        pkt.body
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("invalid flash diag length: {} bytes", pkt.body.len()))
+    }
+
+    pub fn audio_hw_diag(&mut self) -> Result<[u8; 32], String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_AUDIO_DIAG, &[], true)?
+            .ok_or_else(|| "missing audio HW diagnostic reply".to_string())?;
+        pkt.body
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("invalid audio HW diag length: {} bytes", pkt.body.len()))
+    }
+
+    pub fn bt_diag(&mut self) -> Result<[u8; 32], String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_BT_DIAG, &[], true)?
+            .ok_or_else(|| "missing BT diagnostic reply".to_string())?;
+        pkt.body
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("invalid BT diag length: {} bytes", pkt.body.len()))
+    }
+
+    pub fn set_bt_enabled(&mut self, enabled: bool) -> Result<[u8; 32], String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_BT_DIAG, &[1, u8::from(enabled)], true)?
+            .ok_or_else(|| "missing BT toggle reply".to_string())?;
+        pkt.body
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("invalid BT toggle reply length: {} bytes", pkt.body.len()))
+    }
+
+    pub fn read_nam_diag(&mut self) -> Result<CustomNamDiag, String> {
+        self.custom_exchange(CMD_CUSTOM_NAM_DIAG, &[], CustomNamDiag::decode)
+    }
+
+    pub fn read_ext_diag(&mut self) -> Result<CustomExtDiag, String> {
+        self.custom_exchange(CMD_CUSTOM_EXT_DIAG, &[], CustomExtDiag::decode)
+    }
+
+    /// Reads 48-byte display names + occupied flags for all 10 NAM and 10 Cab IR slots.
+    pub fn read_slot_long_names(&mut self) -> Result<(Vec<(bool, String)>, Vec<(bool, String)>), String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_SLOT_NAMES, &[0], true)?
+            .ok_or_else(|| "missing slot names reply".to_string())?;
+        if pkt.body.len() < opengp150_core::SLOT_NAMES_WIRE_LEN {
+            return Err(format!("invalid slot names reply length {}", pkt.body.len()));
+        }
+        let nam_mask = u16::from_le_bytes([pkt.body[0], pkt.body[1]]);
+        let cab_mask = u16::from_le_bytes([pkt.body[2], pkt.body[3]]);
+        let n_len = opengp150_core::SLOT_LONG_NAME_LEN;
+        let mut nam_out = Vec::with_capacity(opengp150_core::NAM_BANK);
+        for i in 0..opengp150_core::NAM_BANK {
+            let off = 4 + i * n_len;
+            let s = opengp150_core::decode_cstr(&pkt.body[off..off + n_len]).trim().to_string();
+            nam_out.push(((nam_mask & (1 << i)) != 0, s));
+        }
+        let mut cab_out = Vec::with_capacity(opengp150_core::CAB_IR_BANK);
+        for i in 0..opengp150_core::CAB_IR_BANK {
+            let off = 4 + opengp150_core::NAM_BANK * n_len + i * n_len;
+            let s = opengp150_core::decode_cstr(&pkt.body[off..off + n_len]).trim().to_string();
+            cab_out.push(((cab_mask & (1 << i)) != 0, s));
+        }
+        Ok((nam_out, cab_out))
+    }
+
+    /// Writes a sanitized 48-byte display name for NAM (`kind=0`) or Cab IR (`kind=1`) slot `0..10`.
+    pub fn write_slot_long_name(&mut self, kind: u8, slot: u8, name: &str) -> Result<(), String> {
+        let mut buf = [0u8; 3 + opengp150_core::SLOT_LONG_NAME_LEN];
+        buf[0] = 1;
+        buf[1] = kind;
+        buf[2] = slot;
+        let mut clean = [0u8; opengp150_core::SLOT_LONG_NAME_LEN];
+        opengp150_core::sanitize_model_display_name(name.as_bytes(), &mut clean);
+        buf[3..].copy_from_slice(&clean);
+        let _ = self.command(3, CMD_CUSTOM_SLOT_NAMES, &buf, true)?;
+        Ok(())
+    }
+
+    pub fn custom_dsp_test(
+        &mut self,
+        toggle_bypass: Option<bool>,
+        blocks: u16,
+    ) -> Result<CustomDspTestReport, String> {
+        let req = build_custom_dsp_test(toggle_bypass, blocks);
+        self.custom_exchange(CMD_CUSTOM_DSP_TEST, &req, CustomDspTestReport::decode)
+    }
+
+    fn custom_exchange<T>(
+        &mut self,
+        cmd: u32,
+        req: &[u8],
+        decode: fn(&[u8]) -> Option<T>,
+    ) -> Result<T, String> {
+        let pkt = self
+            .command(3, cmd, req, true)?
+            .ok_or_else(|| format!("missing reply for 0x{cmd:05x}"))?;
+        decode(&pkt.body)
+            .ok_or_else(|| format!("invalid reply payload for 0x{cmd:05x} ({} bytes)", pkt.body.len()))
+    }
+
+    pub fn get_global(&mut self) -> Result<GlobalSettings, String> {
+        self.custom_exchange(CMD_CUSTOM_GLOBAL, &[0], GlobalSettings::decode)
+    }
+
+    pub fn set_global(&mut self, g: &GlobalSettings) -> Result<GlobalSettings, String> {
+        let req = encode_custom_write::<{ GlobalSettings::WIRE_LEN }>(|b| g.encode(b));
+        self.custom_exchange(CMD_CUSTOM_GLOBAL, &req, GlobalSettings::decode)
+    }
+
+    pub fn get_tuner(&mut self) -> Result<TunerState, String> {
+        self.custom_exchange(CMD_CUSTOM_TUNER, &[0], TunerState::decode)
+    }
+
+    pub fn set_tuner(&mut self, t: &TunerState) -> Result<TunerState, String> {
+        let req = encode_custom_write::<{ TunerState::WIRE_LEN }>(|b| t.encode(b));
+        self.custom_exchange(CMD_CUSTOM_TUNER, &req, TunerState::decode)
+    }
+
+    pub fn get_drum(&mut self) -> Result<DrumState, String> {
+        self.custom_exchange(CMD_CUSTOM_DRUM, &[0], DrumState::decode)
+    }
+
+    pub fn set_drum(&mut self, d: &DrumState) -> Result<DrumState, String> {
+        let req = encode_custom_write::<{ DrumState::WIRE_LEN }>(|b| d.encode(b));
+        self.custom_exchange(CMD_CUSTOM_DRUM, &req, DrumState::decode)
+    }
+
+    pub fn get_ctrl_map(&mut self) -> Result<PresetControlMap, String> {
+        self.custom_exchange(CMD_CUSTOM_CTRL_MAP, &[0], PresetControlMap::decode)
+    }
+
+    pub fn set_ctrl_map(&mut self, m: &PresetControlMap) -> Result<PresetControlMap, String> {
+        let req = encode_custom_write::<{ PresetControlMap::WIRE_LEN }>(|b| m.encode(b));
+        self.custom_exchange(CMD_CUSTOM_CTRL_MAP, &req, PresetControlMap::decode)
+    }
+
+    pub fn factory_reset(&mut self, scope: u8) -> Result<(), String> {
+        self.command(0, CMD_CUSTOM_FACTORY_RESET, &[scope.min(2)], false)?;
+        Ok(())
+    }
+
+    pub fn fw_status(&mut self) -> Result<FwUpdateStatus, String> {
+        self.custom_exchange(CMD_CUSTOM_FW_STATUS, &[], FwUpdateStatus::decode)
+    }
+
+    pub fn get_audio_cfg(&mut self) -> Result<AudioEngineConfig, String> {
+        self.custom_exchange(CMD_CUSTOM_AUDIO_CFG, &[0], AudioEngineConfig::decode)
+    }
+
+    pub fn set_audio_cfg(&mut self, cfg: AudioEngineConfig) -> Result<AudioEngineConfig, String> {
+        let req = encode_custom_write::<{ AudioEngineConfig::WIRE_LEN }>(|b| cfg.encode(b));
+        self.custom_exchange(CMD_CUSTOM_AUDIO_CFG, &req, AudioEngineConfig::decode)
+    }
+
+    pub fn get_whitebox(&mut self) -> Result<WhiteboxSpec, String> {
+        self.custom_exchange(CMD_CUSTOM_WHITEBOX, &[0], WhiteboxSpec::decode)
+    }
+
+    pub fn set_whitebox(&mut self, spec: &WhiteboxSpec) -> Result<WhiteboxSpec, String> {
+        let req = encode_custom_write::<OWBX_WIRE_LEN>(|b| spec.encode(b));
+        self.custom_exchange(CMD_CUSTOM_WHITEBOX, &req, WhiteboxSpec::decode)
+    }
+
+    fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Hardware(l) => l.send_htfw_frame(sysex),
+            Self::Virtual(v) => v.send_htfw_frame(sysex),
+        }
+    }
+
+    fn command_mode2(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+        timeout: Duration,
+    ) -> Result<Option<Packet>, String> {
+        match self {
+            Self::Hardware(l) => l.command_with_timeout(sub, cmd, payload, expect_reply, true, timeout),
+            Self::Virtual(v) => v.command(sub, cmd, payload, expect_reply),
+        }
+    }
+
+    fn wait_reconnect_bootloader(&mut self, wait_before_poll: Duration) -> Result<(), String> {
+        // Release the old CoreMIDI handles before the device drops off USB to enter bootloader.
+        let dummy = Self::Virtual(VirtualFirmware::default());
+        let old = std::mem::replace(self, dummy);
+        drop(old);
+        pump_os_midi_events(wait_before_poll);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            pump_os_midi_events(Duration::from_millis(50));
+            if let Ok(ports) = discover_ports()
+                && ports.iter().any(|p| p.is_gp150)
+                && let Ok(new_link) = Link::connect_with_timeout(None, Duration::from_millis(800))
+            {
+                if new_link.session_mode == Some(0) {
+                    *self = Self::Hardware(new_link);
+                    return Ok(());
+                }
+                // Still tearing down App Mode or endpoint not yet ready for CMD_SESSION_OPEN.
+                drop(new_link);
+            }
+            pump_os_midi_events(Duration::from_millis(300));
+        }
+        Err("Timed out waiting for GP-150 USB Bootloader to re-enumerate".to_string())
+    }
+
+    /// Reboots a connected physical `OpenGP150-FW` pedal into the stock USB Bootloader (`0x84EF:0x0187`)
+    /// and waits for USB-MIDI to re-enumerate.
+    pub fn reboot_to_bootloader(&mut self) -> Result<(), String> {
+        if self.is_virtual() {
+            let _ = self.command_mode2(
+                0x02,
+                CMD_MODE2_FW_HEAD,
+                &[0u8; 0x38],
+                false,
+                Duration::from_millis(500),
+            )?;
+            return Ok(());
+        }
+        let _ = self.command_mode2(
+            0x02,
+            CMD_MODE2_FW_HEAD,
+            &[0u8; 0x38],
+            false,
+            Duration::from_millis(800),
+        );
+        self.wait_reconnect_bootloader(Duration::from_millis(2200))
+    }
+
+    /// Streams a verified `HTFW .bin` firmware package.
+    ///
+    /// Physical GP-150 USB Bootloader hardware (`0x84EF:0x0187`) uses Mode 2 framed updates
+    /// (`0x00070` -> per-region `0x00020` / `0x00030` / `0x00050`, plus `0x00040` only on abort -> `0x00060`);
+    /// `VirtualFirmware` preserves the `5868USB` nibble protocol path.
+    pub fn flash_firmware_htfw(
+        &mut self,
+        bin_bytes: &[u8],
+        mut on_progress: impl FnMut(f32, &str),
+    ) -> Result<FwUpdateStatus, String> {
+        let pkg = FirmwarePackage::parse(bin_bytes)?;
+        let report = pkg.preflight();
+        if !report.virtual_flash_allowed {
+            return Err(format!(
+                "HTFW package verification failed — refusing to flash: {}",
+                report.blocking_reasons.join("; ")
+            ));
+        }
+        if !self.is_virtual() && !report.hardware_flash_allowed {
+            return Err(format!(
+                "Refusing to flash {} onto physical GP-150 hardware (bricking guard): {}",
+                pkg.device_name,
+                report.blocking_reasons.join("; ")
+            ));
+        }
+
+        if !self.is_virtual() {
+            if self.session_mode().is_none()
+                && let Self::Hardware(l) = self
+                && let Ok(Some(pkt)) = l.command(3, CMD_SESSION_OPEN, &[], true)
+            {
+                l.session_mode = pkt.body.get(4).copied();
+            }
+            if self.session_mode() != Some(0)
+                && (self.session_mode() == Some(1) || self.custom_info().is_ok() || self.session_mode().is_none())
+            {
+                on_progress(0.005, "Rebooting GP-150 into USB Bootloader...");
+                self.reboot_to_bootloader()?;
+            }
+            return self.flash_firmware_mode2(bin_bytes, &pkg, &mut on_progress);
+        }
+
+        let _ = stream_htfw_package(&pkg, |syx| self.send_htfw_frame(syx), &mut on_progress)?;
+        self.fw_status()
+    }
+
+    fn flash_firmware_mode2(
+        &mut self,
+        bin_bytes: &[u8],
+        pkg: &FirmwarePackage,
+        on_progress: &mut impl FnMut(f32, &str),
+    ) -> Result<FwUpdateStatus, String> {
+        let head = build_mode2_fw_head(bin_bytes)?;
+        on_progress(0.01, "Sending HTFW package header (Mode 2 0x00070)...");
+        let send_head = |link: &mut Self| -> Result<(), String> {
+            let pkt = link.command_mode2(
+                0,
+                CMD_MODE2_FW_HEAD,
+                &head,
+                false,
+                Duration::from_millis(5000),
+            )?;
+            validate_mode2_step_reply("package header", CMD_MODE2_FW_HEAD, pkt.as_ref(), false)
+        };
+        if let Err(first_err) = send_head(self) {
+            // Clear any stale aborted bootloader update state and retry header once cleanly.
+            let _ = self.command_mode2(
+                0,
+                CMD_MODE2_FW_CLOSE,
+                &[0x40, 0x00, 0x02, 0x00],
+                false,
+                Duration::from_millis(400),
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            on_progress(0.015, "Retrying HTFW package header (Mode 2 0x00070)...");
+            if send_head(self).is_err() {
+                return Err(first_err);
+            }
+        }
+        if self.session_mode() == Some(1) {
+            on_progress(
+                0.02,
+                "Target was in Application Mode; waiting for Bootloader re-enumeration...",
+            );
+            self.wait_reconnect_bootloader(Duration::from_millis(2200))?;
+            on_progress(0.03, "Re-sending HTFW package header (Mode 2 0x00070)...");
+            send_head(self)?;
+        }
+
+        let mut reboot_retried = false;
+        run_mode2_flash_sequence_checked(
+            bin_bytes,
+            pkg,
+            |sub, cmd, payload, expect_reply, timeout| {
+                let res = self.command_mode2(sub, cmd, payload, expect_reply, timeout);
+                if let Err(ref e) = res
+                    && !reboot_retried
+                    && cmd == CMD_MODE2_FW_SPEC
+                    && e.contains("timed out")
+                {
+                    reboot_retried = true;
+                    self.wait_reconnect_bootloader(Duration::from_millis(2200))?;
+                    send_head(self)?;
+                    return self.command_mode2(sub, cmd, payload, expect_reply, timeout);
+                }
+                res
+            },
+            false,
+            Some(18),
+            on_progress,
+        )
+    }
+}
+
+/// Runs the Mode 2 region-programming command sequence (`0x00020` -> `0x00030`* -> `0x00050`, sending
+/// `0x00040` ONLY on error to abort, and ending with `0x00060`) against any Mode 2 transport closure.
+pub fn run_mode2_flash_sequence<F>(
+    bin_bytes: &[u8],
+    pkg: &FirmwarePackage,
+    send_cmd: F,
+    send_head_first: bool,
+    on_progress: &mut impl FnMut(f32, &str),
+) -> Result<FwUpdateStatus, String>
+where
+    F: FnMut(u8, u32, &[u8], bool, Duration) -> Result<Option<Packet>, String>,
+{
+    run_mode2_flash_sequence_checked(bin_bytes, pkg, send_cmd, send_head_first, None, on_progress)
+}
+
+/// Same as `run_mode2_flash_sequence`, with optional `min_erase_ms` hardware write-protect detection
+/// (if every full 4 KiB erase+program block finishes faster than physical NOR flash allowably can,
+/// aborts cleanly with `CMD_MODE2_FW_CLOSE` and directs the user to SDP flash inspection/unlock).
+pub fn run_mode2_flash_sequence_checked<F>(
+    bin_bytes: &[u8],
+    pkg: &FirmwarePackage,
+    mut send_cmd: F,
+    send_head_first: bool,
+    min_erase_ms: Option<u64>,
+    on_progress: &mut impl FnMut(f32, &str),
+) -> Result<FwUpdateStatus, String>
+where
+    F: FnMut(u8, u32, &[u8], bool, Duration) -> Result<Option<Packet>, String>,
+{
+    let total_bytes: usize = pkg.regions.iter().map(|r| r.data.len()).sum();
+    let total_blocks: usize = pkg
+        .regions
+        .iter()
+        .map(|r| r.data.len().div_ceil(MODE2_FW_BLOCK_SIZE))
+        .sum();
+
+    if send_head_first {
+        on_progress(0.01, "Sending HTFW package header (Mode 2 0x00070)...");
+        let head = build_mode2_fw_head(bin_bytes)?;
+        let head_pkt = send_cmd(
+            0,
+            CMD_MODE2_FW_HEAD,
+            &head,
+            false,
+            Duration::from_millis(5000),
+        )?;
+        validate_mode2_step_reply("package header", CMD_MODE2_FW_HEAD, head_pkt.as_ref(), false)?;
+    }
+
+    let mut sent_bytes = 0usize;
+    let mut combined_crc_buf = Vec::with_capacity(total_bytes);
+    let mut full_4k_blocks = 0usize;
+    let mut fast_4k_blocks = 0usize;
+    let mut total_4k_ms = 0u64;
+    let mut max_spec_ms = 0u64;
+    let mut max_verify_ms = 0u64;
+    for (ri, r) in pkg.regions.iter().enumerate() {
+        let pct_base = if total_bytes == 0 {
+            0.05
+        } else {
+            0.05 + 0.90 * (sent_bytes as f32 / total_bytes as f32)
+        };
+        on_progress(
+            pct_base,
+            &format!(
+                "Region {}/{}: preparing/erasing ({} bytes @ 0x{:08x})...",
+                ri + 1,
+                pkg.regions.len(),
+                r.data.len(),
+                r.load_addr
+            ),
+        );
+
+        let region_res: Result<(), String> = (|| {
+            let spec = build_mode2_region_spec(
+                u16::from(r.kind),
+                r.crc16_expected,
+                u16::from(r.pad),
+                r.load_addr,
+                r.data.len() as u32,
+            );
+            let t_spec = Instant::now();
+            let spec_pkt = send_cmd(
+                1,
+                CMD_MODE2_FW_SPEC,
+                &spec,
+                true,
+                Duration::from_millis(15000),
+            )?;
+            let spec_ms = t_spec.elapsed().as_millis() as u64;
+            max_spec_ms = max_spec_ms.max(spec_ms);
+            validate_mode2_step_reply(
+                &format!("region {}/{} spec", ri + 1, pkg.regions.len()),
+                CMD_MODE2_FW_SPEC,
+                spec_pkt.as_ref(),
+                true,
+            )?;
+
+            let reg_blocks = r.data.len().div_ceil(MODE2_FW_BLOCK_SIZE);
+            for (bi, chunk) in r.data.chunks(MODE2_FW_BLOCK_SIZE).enumerate() {
+                let block_idx = u16::try_from(bi + 1)
+                    .map_err(|_| format!("region block index {} overflows u16", bi + 1))?;
+                let payload = build_mode2_fw_block(block_idx, chunk);
+                let mut block_res = Ok(None);
+                let t0 = Instant::now();
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    block_res = send_cmd(
+                        1,
+                        CMD_MODE2_FW_BLOCK,
+                        &payload,
+                        true,
+                        Duration::from_millis(8000),
+                    );
+                    match &block_res {
+                        Ok(_) => break,
+                        Err(e) if attempt < 2 && (e.contains("timed out") || e.contains("NACK")) => {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let block_pkt = block_res?;
+                validate_mode2_step_reply(
+                    &format!(
+                        "region {}/{} block {}/{}",
+                        ri + 1,
+                        pkg.regions.len(),
+                        bi + 1,
+                        reg_blocks
+                    ),
+                    CMD_MODE2_FW_BLOCK,
+                    block_pkt.as_ref(),
+                    true,
+                )?;
+                if chunk.len() == MODE2_FW_BLOCK_SIZE {
+                    full_4k_blocks += 1;
+                    total_4k_ms += elapsed_ms;
+                    if let Some(thresh) = min_erase_ms
+                        && elapsed_ms < thresh
+                    {
+                        fast_4k_blocks += 1;
+                    }
+                }
+                sent_bytes += chunk.len();
+                combined_crc_buf.extend_from_slice(chunk);
+                let pct = if total_bytes == 0 {
+                    0.95
+                } else {
+                    0.05 + 0.90 * (sent_bytes as f32 / total_bytes as f32)
+                };
+                on_progress(
+                    pct,
+                    &format!(
+                        "Flashing region {}/{} block {}/{} ({}/{} B)",
+                        ri + 1,
+                        pkg.regions.len(),
+                        bi + 1,
+                        reg_blocks,
+                        sent_bytes,
+                        total_bytes
+                    ),
+                );
+            }
+
+            on_progress(
+                0.96,
+                &format!("Verifying region {}/{}...", ri + 1, pkg.regions.len()),
+            );
+            let t_verify = Instant::now();
+            let verify_pkt = send_cmd(
+                1,
+                CMD_MODE2_FW_VERIFY,
+                &[0x50, 0x00, 0x02, 0x00],
+                true,
+                Duration::from_millis(10000),
+            )?;
+            let verify_ms = t_verify.elapsed().as_millis() as u64;
+            max_verify_ms = max_verify_ms.max(verify_ms);
+            validate_mode2_step_reply(
+                &format!("region {}/{} verification", ri + 1, pkg.regions.len()),
+                CMD_MODE2_FW_VERIFY,
+                verify_pkt.as_ref(),
+                true,
+            )?;
+            Ok(())
+        })();
+
+        if let Err(err) = region_res {
+            // Valeton Suite (0x2047c4..0x204838) sends CMD_MODE2_FW_CLOSE (0x00040) ONLY on failure to abort.
+            let _ = send_cmd(
+                0,
+                CMD_MODE2_FW_CLOSE,
+                &[0x40, 0x00, 0x02, 0x00],
+                false,
+                Duration::from_millis(500),
+            );
+            return Err(err);
+        }
+    }
+
+    if let Some(thresh) = min_erase_ms
+        && max_spec_ms < 100
+        && max_verify_ms < 100
+        && full_4k_blocks >= 4
+        && fast_4k_blocks == full_4k_blocks
+    {
+        let avg_ms = total_4k_ms / full_4k_blocks.max(1) as u64;
+        let _ = send_cmd(
+            0,
+            CMD_MODE2_FW_CLOSE,
+            &[0x40, 0x00, 0x02, 0x00],
+            false,
+            Duration::from_millis(500),
+        );
+        return Err(format!(
+            "Hardware SPI NOR flash appears write-protected: all {full_4k_blocks} 4 KiB erase+program blocks completed in avg {avg_ms} ms (< {thresh} ms physical NOR minimum), so flash was not modified. Inspect/unlock SR1/SR2 via SDP (`opengp150 --sdp-flash-inspect`, then `--sdp-flash-unlock`) before flashing."
+        ));
+    }
+
+    on_progress(0.99, "Finalizing Mode 2 firmware update (0x00060)...");
+    let _ = send_cmd(
+        0,
+        CMD_MODE2_FW_FINISH,
+        &[0x60, 0x00, 0x02, 0x00],
+        false,
+        Duration::from_millis(5000),
+    )?;
+    on_progress(1.0, "Flash complete");
+
+    Ok(FwUpdateStatus {
+        state: 3,
+        region_kind: pkg.regions.last().map(|r| r.kind).unwrap_or(0),
+        regions_done: pkg.regions.len() as u8,
+        ok: true,
+        expected_len: total_bytes as u32,
+        received_len: total_bytes as u32,
+        crc16: crc16_modbus(&combined_crc_buf),
+        chunks_rx: (total_blocks & 0xFFFF) as u16,
+    })
+}
+
+/// Encodes and streams a verified `FirmwarePackage` using the `5868USB` SysEx HTFW framing:
+/// `0x11 0x60` -> per region: `0x11 0x61` (`[kind, 0, 0, 0, chunks, 2+len]`), `0xFF` 19-byte nibble
+/// chunks starting with `[0x11, kind]`, `0x11 0x6E` region end -> `0x11 0x6E 0x6E 0x00` finish.
+pub fn stream_htfw_package(
+    pkg: &FirmwarePackage,
+    mut emit_frame: impl FnMut(&[u8]) -> Result<(), String>,
+    mut on_progress: impl FnMut(f32, &str),
+) -> Result<(usize, usize, u16), String> {
+    let total_payload_bytes: usize = pkg.regions.iter().map(|r| r.data.len()).sum::<usize>().max(1);
+    on_progress(0.0, "Entering HTFW update mode (0x11 0x60)...");
+    emit_frame(&encode_ht_midi_frame(0x01, 0x00, &[0x11, 0x60])?)?;
+
+    let mut sent_payload_bytes = 0usize;
+    let mut total_chunks = 0usize;
+    let mut payload_crc_stream = Vec::new();
+    for r in &pkg.regions {
+        let meta = build_htfw_region_start(r.kind, r.data.len());
+        on_progress(
+            sent_payload_bytes as f32 / total_payload_bytes as f32,
+            &format!(
+                "Staging region #{} (kind=0x{:02x}, {} B + 2 B hdr)...",
+                r.index,
+                r.kind,
+                r.data.len()
+            ),
+        );
+        emit_frame(&encode_ht_midi_frame(0x01, 0x00, &meta)?)?;
+
+        let mut region_wire = Vec::with_capacity(2 + r.data.len());
+        region_wire.push(0x11);
+        region_wire.push(r.kind);
+        region_wire.extend_from_slice(&r.data);
+        payload_crc_stream.extend_from_slice(&r.data);
+
+        for (seq, chunk) in region_wire.chunks(HTFW_NIBBLE_CHUNK).enumerate() {
+            emit_frame(&encode_ht_midi_frame(0xFF, (seq & 0xFF) as u8, chunk)?)?;
+            total_chunks += 1;
+            let payload_in_chunk = if seq == 0 {
+                chunk.len().saturating_sub(2)
+            } else {
+                chunk.len()
+            };
+            sent_payload_bytes += payload_in_chunk;
+            if seq % 32 == 0 || sent_payload_bytes == total_payload_bytes {
+                on_progress(
+                    sent_payload_bytes as f32 / total_payload_bytes as f32,
+                    &format!("Streaming {sent_payload_bytes}/{total_payload_bytes} B"),
+                );
+            }
+        }
+        emit_frame(&encode_ht_midi_frame(0x01, 0x00, &[0x11, 0x6E, r.kind, 0x00])?)?;
+    }
+
+    emit_frame(&encode_ht_midi_frame(0x01, 0x00, &[0x11, 0x6E, 0x6E, 0x00])?)?;
+    on_progress(1.0, "HTFW stream verified and committed.");
+    let actual_payload_bytes: usize = pkg.regions.iter().map(|r| r.data.len()).sum();
+    Ok((
+        total_chunks,
+        actual_payload_bytes,
+        crc16_modbus(&payload_crc_stream),
+    ))
+}

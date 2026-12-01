@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Build, Test & Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop & MIDI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libgtk-3-dev \
+            pkg-config \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev
+
+      - name: Install Rust toolchain & Cortex-M7F target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: clippy
+
+      - name: Run clippy
+        run: cargo clippy -p opengp150-core -p opengp150 --all-targets
+
+      - name: Run unit & integration tests
+        run: cargo test -p opengp150-core -p opengp150 --release
+
+      - name: Build ARM Cortex-M7F firmware & recovery payloads
+        run: cargo build --release -p opengp150-fw -p opengp150-recover --target thumbv7em-none-eabihf
+
+      - name: Build host CLI & Suite
+        run: cargo build --release -p opengp150
+
+      - name: Verify ARM ELF DTCM & OCRAM DMA budgets
+        run: |
+          python3 - << 'PYEOF'
+          import struct, sys
+
+          elf = "target/thumbv7em-none-eabihf/release/opengp150-fw"
+          with open(elf, "rb") as f:
+              data = f.read()
+
+          assert data[:4] == b"\x7fELF", "Invalid ELF magic"
+          e_shoff = struct.unpack_from("<I", data, 32)[0]
+          e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
+
+          def shdr(i):
+              return struct.unpack_from("<IIIIIIIIII", data, e_shoff + i * e_shentsize)
+
+          shstr_off = shdr(e_shstrndx)[4]
+          def sec_name(idx):
+              end = data.index(b"\x00", shstr_off + idx)
+              return data[shstr_off + idx:end].decode("ascii", errors="replace")
+
+          sizes = {}
+          for i in range(e_shnum):
+              s = shdr(i)
+              name = sec_name(s[0])
+              sizes[name] = s[5]
+
+          dtcm = sizes.get(".data", 0) + sizes.get(".bss", 0)
+          ocram_dma = sizes.get(".ocram_dma", 0)
+          print(f"DTCM (.data + .bss): {dtcm} / 16384 B")
+          print(f"OCRAM DMA (.ocram_dma): {ocram_dma} / 16384 B")
+
+          if dtcm > 16384 or ocram_dma > 16384:
+              sys.exit("ELF RAM budget exceeded!")
+          PYEOF
+
+      - name: Pack, verify & virtual-flash HTFW package
+        run: |
+          ./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw /tmp/opengp150-ci.bin
+          ./target/release/opengp150 --verify-fw /tmp/opengp150-ci.bin
+          ./target/release/opengp150 --flash-fw /tmp/opengp150-ci.bin --virtual

@@ -1,0 +1,2623 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150-FW — Clean-room LPSPI1 (slave comms), LPSPI4 (ST7789V 320x240 display) & FlexPWM2 backlight driver.
+// Extracted from GP-150 routines FUN_0002213c, FUN_000154c4, FUN_0002fa68, FUN_0002fbf0, FUN_0002fb88,
+// FUN_0002ead0, FUN_00020f98, FUN_0001c750, FUN_0001c9f0 and ROM tables 0x00033cb4 / 0x000337b0.
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+use crate::edma::{self, Tcd};
+use crate::hal::{
+    dsb, mmio_modify16, mmio_modify32, mmio_read16, mmio_read32, mmio_write16, mmio_write32,
+    nvic_enable_irq,
+};
+use crate::iomuxc::{gpio_enable_rising_irq, gpio_read_pin, gpio_write_pin, GPIO1_BASE, GPIO2_BASE};
+use opengp150_core::bt_proto::{BtLinkState, LPSPI1_DMA_FRAME_LEN};
+
+pub const LPSPI1_BASE: usize = 0x4039_4000;
+pub const LPSPI4_BASE: usize = 0x403A_0000;
+pub const FLEXPWM2_BASE: usize = 0x403E_0000;
+
+const LPSPI_CLK_SRC_HZ: u32 = 132_000_000;
+const LPSPI_PRESCALERS: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+// LPSPI register offsets
+const LPSPI_CR: usize = 0x10;
+const LPSPI_SR: usize = 0x14;
+const LPSPI_IER: usize = 0x18;
+const LPSPI_DER: usize = 0x1C;
+const LPSPI_CFGR1: usize = 0x24;
+const LPSPI_CCR: usize = 0x40;
+const LPSPI_FCR: usize = 0x58;
+const LPSPI_TCR: usize = 0x60;
+const LPSPI_TDR: usize = 0x64;
+const LPSPI_RSR: usize = 0x70;
+const LPSPI_RDR: usize = 0x74;
+
+// DMAMUX channels & sources observed in FUN_00005c04 (LPSPI1) & FUN_0002fa68 (LPSPI4)
+pub const LPSPI1_RX_CH: u8 = 24;
+pub const LPSPI1_TX_CH: u8 = 8;
+const LPSPI1_DMAMUX_RX: u32 = 13; // 0x0D
+const LPSPI1_DMAMUX_TX: u32 = 14; // 0x0E
+const DMA8_DMA24_IRQ: u8 = 8;
+
+const LPSPI4_RX_CH: u8 = 23;
+const LPSPI4_TX_CH: u8 = 7;
+const LPSPI4_DMAMUX_RX: u32 = 79; // 0x4F
+const LPSPI4_DMAMUX_TX: u32 = 80; // 0x50
+
+// ST7789V pins (`FUN_0002fa68` & `FUN_0002ead0`)
+const LCD_DC_PIN: u8 = 1;    // GPIO2[1]
+const LCD_RESET_PIN: u8 = 7; // GPIO2[7]
+const LCD_TE_PIN: u8 = 9;    // GPIO1[9]
+const GPIO1_COMBINED_0_15_IRQ: u8 = 80;
+
+pub const LCD_WIDTH: u16 = 320;
+pub const LCD_HEIGHT: u16 = 240;
+
+/// Busy-wait in milliseconds scaled dynamically by `clocks::current_cpu_hz()`.
+pub fn delay_ms(ms: u32) {
+    let cpu_hz = crate::clocks::current_cpu_hz().max(24_000_000);
+    let cyc_per_ms = cpu_hz / 1_000;
+    let dwt_on = unsafe { (mmio_read32(0xE000_1000) & 1) != 0 };
+    if dwt_on {
+        let mut rem = ms;
+        while rem > 0 {
+            let chunk = rem.min(1000);
+            let wait_cyc = chunk.saturating_mul(cyc_per_ms);
+            let start = unsafe { crate::hal::dwt_cyccnt() };
+            while unsafe { crate::hal::dwt_cyccnt() }.wrapping_sub(start) < wait_cyc {
+                core::hint::spin_loop();
+            }
+            rem -= chunk;
+        }
+    } else {
+        let iter_per_ms = (cpu_hz / 4_000).max(6_000);
+        let total = ms.saturating_mul(iter_per_ms);
+        for _ in 0..total {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Initializes an LPSPI instance (`0x4039_4000` / `0x403A_0000`) in master or slave mode (`FUN_000154c4`).
+pub unsafe fn lpspi_init(base: usize, master: bool, baud_hz: u32, frame_bits: u16, cpol: bool, cpha: bool) {
+    let mut best_err = u32::MAX;
+    let mut best_psc_idx = 0u32;
+    let mut best_sckdiv = 0u32;
+
+    if master && baud_hz > 0 {
+        for (psc_idx, &psc) in LPSPI_PRESCALERS.iter().enumerate() {
+            for sckdiv in 0..256u32 {
+                let actual = LPSPI_CLK_SRC_HZ / (psc * (sckdiv + 2));
+                if actual <= baud_hz {
+                    let err = baud_hz - actual;
+                    if err < best_err {
+                        best_err = err;
+                        best_psc_idx = psc_idx as u32;
+                        best_sckdiv = sckdiv;
+                        if err == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if best_err == 0 {
+                break;
+            }
+        }
+    }
+
+    unsafe {
+        // Software reset (`CR[RST] = 1` then clear)
+        mmio_write32(base + LPSPI_CR, 1 << 1);
+        mmio_write32(base + LPSPI_CR, 0);
+
+        let cfgr1 = if master { 1 } else { 0 };
+        mmio_write32(base + LPSPI_CFGR1, cfgr1);
+        if master {
+            mmio_write32(base + LPSPI_CCR, best_sckdiv & 0xFF);
+        }
+        mmio_write32(base + LPSPI_FCR, 0);
+
+        let framesz = frame_bits.saturating_sub(1) as u32 & 0xFFF;
+        let tcr = ((best_psc_idx & 7) << 27)
+            | (if cpha { 1 << 30 } else { 0 })
+            | (if cpol { 1 << 31 } else { 0 })
+            | framesz;
+        mmio_write32(base + LPSPI_TCR, tcr);
+        mmio_write32(base + LPSPI_CR, 1); // MEN
+        mmio_write32(base + LPSPI_TCR, tcr);
+    }
+}
+
+unsafe fn lpspi_wait_idle(base: usize) {
+    for _ in 0..200_000 {
+        if unsafe { (mmio_read32(base + LPSPI_SR) & (1 << 24)) == 0 } {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+unsafe fn lpspi_transfer_word(base: usize, word: u32) -> u32 {
+    unsafe {
+        for _ in 0..200_000 {
+            if (mmio_read32(base + LPSPI_SR) & (1 << 0)) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        mmio_write32(base + LPSPI_TDR, word);
+        for _ in 0..200_000 {
+            if (mmio_read32(base + LPSPI_RSR) & (1 << 1)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        mmio_read32(base + LPSPI_RDR)
+    }
+}
+
+unsafe fn lpspi_set_frame_bits(base: usize, bits: u16) {
+    unsafe {
+        lpspi_wait_idle(base);
+        mmio_modify32(base + LPSPI_TCR, |tcr| {
+            (tcr & !0xFFF) | (bits.saturating_sub(1) as u32 & 0xFFF)
+        });
+    }
+}
+
+#[repr(C, align(32))]
+struct AlignedSpiDmaBuf([u8; LPSPI1_DMA_FRAME_LEN]);
+
+struct SpiSyncCell<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SpiSyncCell<T> {}
+impl<T> SpiSyncCell<T> {
+    const fn new(val: T) -> Self {
+        Self(UnsafeCell::new(val))
+    }
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get_mut(&self) -> &mut T {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+#[unsafe(link_section = ".ocram_dma")]
+static LPSPI1_TX_DMA_BUF: SpiSyncCell<AlignedSpiDmaBuf> =
+    SpiSyncCell::new(AlignedSpiDmaBuf([0; LPSPI1_DMA_FRAME_LEN]));
+#[unsafe(link_section = ".ocram_dma")]
+static LPSPI1_RX_DMA_BUF: SpiSyncCell<AlignedSpiDmaBuf> =
+    SpiSyncCell::new(AlignedSpiDmaBuf([0; LPSPI1_DMA_FRAME_LEN]));
+
+// 0 = Idle, 1 = ArmedRx, 2 = ArmedTx, 3 = CompletedRx, 4 = CompletedTx
+static LPSPI1_STATE: AtomicU8 = AtomicU8::new(0);
+static LPSPI1_ARMED_MS: AtomicU32 = AtomicU32::new(0);
+static LPSPI1_LAST_KICK_MS: AtomicU32 = AtomicU32::new(0);
+static LPSPI1_RX_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static LPSPI1_TX_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+/// Live GPIO1[10] level and LPSPI1 DMA timeout counters for host diagnostics.
+pub fn lpspi1_diag_state() -> (bool, u16, u16) {
+    let gpio1_10 = unsafe { gpio_read_pin(GPIO1_BASE, 10) };
+    let rx_to = LPSPI1_RX_TIMEOUTS.load(Ordering::Relaxed).min(u16::MAX as u32) as u16;
+    let tx_to = LPSPI1_TX_TIMEOUTS.load(Ordering::Relaxed).min(u16::MAX as u32) as u16;
+    (gpio1_10, rx_to, tx_to)
+}
+
+/// Initializes LPSPI1 slave (`FUN_00005c04` / `FUN_000160cc`, SPI Mode 3 `CPOL=1, CPHA=1`, 8-bit) + DMAMUX routes & 3-pin handshake GPIOs.
+pub unsafe fn init_lpspi1_slave() {
+    unsafe {
+        lpspi_init(LPSPI1_BASE, false, 0, 8, true, true);
+        edma::route_channel(LPSPI1_RX_CH, LPSPI1_DMAMUX_RX, false);
+        edma::route_channel(LPSPI1_TX_CH, LPSPI1_DMAMUX_TX, false);
+        nvic_enable_irq(DMA8_DMA24_IRQ, 2, 2);
+        LPSPI1_STATE.store(0, Ordering::Release);
+        // Stock `0x5c6c..0x5c7c`: both GPIO2[8] and GPIO2[9] start LOW (`0`).
+        gpio_write_pin(GPIO2_BASE, 8, false);
+        gpio_write_pin(GPIO2_BASE, 9, false);
+    }
+}
+
+unsafe fn arm_lpspi1_dma_transfer(state_code: u8, now_ms: u32) {
+    let tx_ptr = unsafe { LPSPI1_TX_DMA_BUF.get_mut().0.as_ptr() as u32 };
+    let rx_ptr = unsafe { LPSPI1_RX_DMA_BUF.get_mut().0.as_mut_ptr() as u32 };
+
+    let tx_tcd = Tcd {
+        saddr: tx_ptr,
+        soff: 1,
+        attr: Tcd::attr_sizes(0, 0),
+        nbytes_mloffno: 1,
+        slast: 0,
+        daddr: (LPSPI1_BASE + LPSPI_TDR + 3) as u32,
+        doff: 0,
+        citer_elinkno: LPSPI1_DMA_FRAME_LEN as u16,
+        dlast_sga: 0,
+        csr: Tcd::CSR_DREQ,
+        biter_elinkno: LPSPI1_DMA_FRAME_LEN as u16,
+    };
+    let rx_tcd = Tcd {
+        saddr: (LPSPI1_BASE + LPSPI_RDR + 3) as u32,
+        soff: 0,
+        attr: Tcd::attr_sizes(0, 0),
+        nbytes_mloffno: 1,
+        slast: 0,
+        daddr: rx_ptr,
+        doff: 1,
+        citer_elinkno: LPSPI1_DMA_FRAME_LEN as u16,
+        dlast_sga: 0,
+        csr: Tcd::CSR_DREQ | Tcd::CSR_INTMAJOR,
+        biter_elinkno: LPSPI1_DMA_FRAME_LEN as u16,
+    };
+
+    unsafe {
+        mmio_write32(LPSPI1_BASE + LPSPI_DER, 0);
+        edma::disable_request(LPSPI1_TX_CH);
+        edma::disable_request(LPSPI1_RX_CH);
+        edma::clear_interrupt(LPSPI1_TX_CH);
+        edma::clear_interrupt(LPSPI1_RX_CH);
+        edma::clear_done(LPSPI1_TX_CH);
+        edma::clear_done(LPSPI1_RX_CH);
+
+        // Exact stock `LPSPI_SlaveTransferEDMA` (`0x162fc..0x1638c`) sequence:
+        // 1) FCR = 4 (TXWATER = 4 so TDF stays asserted after pushing TCR into TX FIFO!), disable MEN while updating CFGR1
+        mmio_write32(LPSPI1_BASE + LPSPI_FCR, 4);
+        mmio_modify32(LPSPI1_BASE + LPSPI_CR, |cr| cr & !1);
+        mmio_modify32(LPSPI1_BASE + LPSPI_CFGR1, |cfg| {
+            let base_cfg = cfg & !((1 << 3) | (1 << 26)); // NOSTALL = 0
+            if state_code == 1 {
+                base_cfg | (1 << 26) // OUTCFG = 1 when RX-only (`0x16334`)
+            } else {
+                base_cfg
+            }
+        });
+        // 2) Enable MEN = 1, then reset TX/RX FIFOs (`RTF | RRF = 0x300`), clear SR, and push TCR (`0xC040_0007`)
+        //    AFTER `RTF | RRF` so the 8-bit Mode 3 command word is not flushed from the TX FIFO!
+        mmio_modify32(LPSPI1_BASE + LPSPI_CR, |cr| cr | 1);
+        mmio_modify32(LPSPI1_BASE + LPSPI_CR, |cr| cr | (1 << 8) | (1 << 9));
+        mmio_write32(LPSPI1_BASE + LPSPI_SR, 0x0100_3F03);
+        mmio_modify32(LPSPI1_BASE + LPSPI_IER, |ier| ier & !0x3F03);
+        mmio_write32(LPSPI1_BASE + LPSPI_TCR, 0xC040_0007);
+
+        edma::write_tcd(LPSPI1_RX_CH, &rx_tcd);
+        edma::write_tcd(LPSPI1_TX_CH, &tx_tcd);
+        LPSPI1_ARMED_MS.store(now_ms, Ordering::Relaxed);
+        LPSPI1_STATE.store(state_code, Ordering::Release);
+        dsb();
+        edma::enable_request(LPSPI1_RX_CH);
+        edma::enable_request(LPSPI1_TX_CH);
+        mmio_write32(LPSPI1_BASE + LPSPI_DER, 0x03); // TDDE | RDDE
+        dsb();
+        // Assert GPIO2[9] HIGH (`0x5d70` / `0x5dac`) to trigger JieLi U12 SPI Master to clock 172 bytes.
+        gpio_write_pin(GPIO2_BASE, 9, true);
+
+        // Wait up to ~600 us (`0x5d80` / `0x5dbc`) for the 172-byte SPI burst to complete.
+        for _ in 0..80_000u32 {
+            let cur = LPSPI1_STATE.load(Ordering::Acquire);
+            if cur == 3 || cur == 4 || cur == 0 {
+                break;
+            }
+            if edma::channel_done(LPSPI1_RX_CH) {
+                handle_lpspi1_dma_irq();
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// ISR for `DMA8_DMA24_IRQHandler` (Vector 24 / NVIC IRQ 8): completes a 172-byte LPSPI1 Slave DMA transaction (`0x5de0`).
+pub unsafe fn handle_lpspi1_dma_irq() {
+    unsafe {
+        mmio_write32(LPSPI1_BASE + LPSPI_DER, 0);
+        edma::disable_request(LPSPI1_TX_CH);
+        edma::disable_request(LPSPI1_RX_CH);
+        edma::clear_interrupt(LPSPI1_TX_CH);
+        edma::clear_interrupt(LPSPI1_RX_CH);
+        edma::clear_done(LPSPI1_TX_CH);
+        edma::clear_done(LPSPI1_RX_CH);
+        gpio_write_pin(GPIO2_BASE, 9, false);
+        if LPSPI1_STATE
+            .compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // Stock `0x5e1c..0x5e34`: on RX completion, clear GPIO2[9]=0 and GPIO2[8]=0.
+            gpio_write_pin(GPIO2_BASE, 8, false);
+        } else {
+            // Stock `0x5dfa..0x5e18`: on TX completion, clear GPIO2[9]=0.
+            let _ = LPSPI1_STATE.compare_exchange(2, 4, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
+/// Non-blocking main-loop service for JieLi (`U12`) Bluetooth Audio + BLE MIDI over `LPSPI1` Slave DMA.
+/// If a 172-byte RX DMA frame completed, copies it into `out_rx_dma` and returns `true`.
+pub unsafe fn lpspi1_service(
+    now_ms: u32,
+    bt: &mut BtLinkState,
+    out_rx_dma: &mut [u8; LPSPI1_DMA_FRAME_LEN],
+) -> bool {
+    let mut st = LPSPI1_STATE.load(Ordering::Acquire);
+    let mut got_rx = false;
+
+    if (st == 1 || st == 2) && unsafe { edma::channel_done(LPSPI1_RX_CH) } {
+        unsafe { handle_lpspi1_dma_irq() };
+        st = LPSPI1_STATE.load(Ordering::Acquire);
+    }
+
+    if st == 3 {
+        let rx_buf = unsafe { &mut LPSPI1_RX_DMA_BUF.get_mut().0 };
+        out_rx_dma.copy_from_slice(rx_buf);
+        rx_buf.fill(0);
+        LPSPI1_STATE.store(0, Ordering::Release);
+        return true;
+    } else if st == 4 {
+        let tx_buf = unsafe { &mut LPSPI1_TX_DMA_BUF.get_mut().0 };
+        tx_buf.fill(0);
+        LPSPI1_STATE.store(0, Ordering::Release);
+        st = 0;
+    }
+
+    if st == 1 || st == 2 {
+        let armed_ms = LPSPI1_ARMED_MS.load(Ordering::Relaxed);
+        let elapsed = now_ms.wrapping_sub(armed_ms);
+        let citer = unsafe { edma::channel_citer(LPSPI1_RX_CH) };
+        let untouched = citer == LPSPI1_DMA_FRAME_LEN as u16;
+        if (untouched && elapsed >= 20) || elapsed >= 50 {
+            if st == 1 {
+                let prev = LPSPI1_RX_TIMEOUTS.load(Ordering::Relaxed);
+                LPSPI1_RX_TIMEOUTS.store(prev.wrapping_add(1), Ordering::Relaxed);
+            } else {
+                let prev = LPSPI1_TX_TIMEOUTS.load(Ordering::Relaxed);
+                LPSPI1_TX_TIMEOUTS.store(prev.wrapping_add(1), Ordering::Relaxed);
+            }
+            unsafe {
+                mmio_write32(LPSPI1_BASE + LPSPI_DER, 0);
+                edma::disable_request(LPSPI1_TX_CH);
+                edma::disable_request(LPSPI1_RX_CH);
+                edma::clear_interrupt(LPSPI1_TX_CH);
+                edma::clear_interrupt(LPSPI1_RX_CH);
+                edma::clear_done(LPSPI1_TX_CH);
+                edma::clear_done(LPSPI1_RX_CH);
+                gpio_write_pin(GPIO2_BASE, 9, false);
+                gpio_write_pin(GPIO2_BASE, 8, false);
+            }
+            LPSPI1_STATE.store(0, Ordering::Release);
+            return false;
+        }
+    }
+
+    if st == 0 {
+        let last_kick = LPSPI1_LAST_KICK_MS.load(Ordering::Relaxed);
+        let idle_high = unsafe { gpio_read_pin(GPIO1_BASE, 10) };
+        if bt.is_idle_off() && idle_high && now_ms.wrapping_sub(last_kick) < 20 {
+            return got_rx;
+        }
+        if !bt.has_pending_tx() && idle_high && now_ms == last_kick {
+            return got_rx;
+        }
+
+        unsafe {
+            // Stock `0x5d36..0x5d4c`: assert GPIO2[8] HIGH, brief settle, then sample GPIO1[10].
+            gpio_write_pin(GPIO2_BASE, 8, true);
+            for _ in 0..200u32 {
+                core::hint::spin_loop();
+            }
+            let req_high = gpio_read_pin(GPIO1_BASE, 10);
+            LPSPI1_LAST_KICK_MS.store(now_ms, Ordering::Relaxed);
+            if !req_high {
+                // JieLi pulled GPIO1[10] LOW requesting to transmit a 172-byte packet to RT1062 (`0x5d8c`).
+                let tx_buf = &mut LPSPI1_TX_DMA_BUF.get_mut().0;
+                tx_buf.fill(0);
+                let rx_buf = &mut LPSPI1_RX_DMA_BUF.get_mut().0;
+                rx_buf.fill(0);
+                arm_lpspi1_dma_transfer(1, now_ms);
+            } else if bt.has_pending_tx() {
+                // GPIO1[10] is HIGH (JieLi idle) and RT1062 has a TX frame queued (`0x5d4e`).
+                let tx_buf = &mut LPSPI1_TX_DMA_BUF.get_mut().0;
+                if bt.poll_next_tx_frame(now_ms, tx_buf) {
+                    let rx_buf = &mut LPSPI1_RX_DMA_BUF.get_mut().0;
+                    rx_buf.fill(0);
+                    arm_lpspi1_dma_transfer(2, now_ms);
+                }
+            }
+        }
+
+        // If the synchronous wait inside `arm_lpspi1_dma_transfer` already completed RX (`st == 3`) or TX (`st == 4`),
+        // harvest it immediately on this tick just like stock `0x17e68 -> 0x17e6c`!
+        let post_st = LPSPI1_STATE.load(Ordering::Acquire);
+        if post_st == 3 {
+            let rx_buf = unsafe { &mut LPSPI1_RX_DMA_BUF.get_mut().0 };
+            out_rx_dma.copy_from_slice(rx_buf);
+            got_rx = true;
+            rx_buf.fill(0);
+            LPSPI1_STATE.store(0, Ordering::Release);
+        } else if post_st == 4 {
+            let tx_buf = unsafe { &mut LPSPI1_TX_DMA_BUF.get_mut().0 };
+            tx_buf.fill(0);
+            LPSPI1_STATE.store(0, Ordering::Release);
+        }
+    }
+    got_rx
+}
+
+unsafe fn lcd_send(data: &[u8], is_data: bool) {
+    unsafe {
+        gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, is_data);
+        if is_data && data.len() >= 16 {
+            lpspi_set_frame_bits(LPSPI4_BASE, 16);
+            for pair in data.chunks_exact(2) {
+                let w = u16::from_le_bytes([pair[0], pair[1]]) as u32;
+                let _ = lpspi_transfer_word(LPSPI4_BASE, w);
+            }
+            if data.len() % 2 != 0 {
+                lpspi_set_frame_bits(LPSPI4_BASE, 8);
+                let _ = lpspi_transfer_word(LPSPI4_BASE, data[data.len() - 1] as u32);
+            } else {
+                lpspi_set_frame_bits(LPSPI4_BASE, 8);
+            }
+        } else {
+            lpspi_set_frame_bits(LPSPI4_BASE, 8);
+            for &b in data {
+                let _ = lpspi_transfer_word(LPSPI4_BASE, b as u32);
+            }
+        }
+        lpspi_wait_idle(LPSPI4_BASE);
+    }
+}
+
+#[inline]
+unsafe fn lcd_cmd(cmd: u8) {
+    unsafe { lcd_send(&[cmd], false) };
+}
+
+#[inline]
+unsafe fn lcd_cmd_data(cmd: u8, payload: &[u8]) {
+    unsafe {
+        lcd_send(&[cmd], false);
+        if !payload.is_empty() {
+            lcd_send(payload, true);
+        }
+    }
+}
+
+/// Initializes ST7789V 320x240 display over `LPSPI4` (66 MHz), `GPIO2[7]` reset, `GPIO2[1]` DC & `GPIO1[9]` TE (`FUN_0002fa68` + `FUN_0002fbf0`).
+pub unsafe fn init_st7789v_display() {
+    // ROM gamma & porch tables from `0x0003_37B0`
+    const PORCH_B2: [u8; 5] = [0x0C, 0x0C, 0x00, 0x33, 0x33];
+    const GAMMA_E0: [u8; 14] = [
+        0xD0, 0x0C, 0x12, 0x0E, 0x0D, 0x08, 0x36, 0x44, 0x4B, 0x39, 0x15, 0x15, 0x2C, 0x2F,
+    ];
+    const GAMMA_E1: [u8; 14] = [
+        0xD0, 0x09, 0x0E, 0x08, 0x07, 0x14, 0x35, 0x43, 0x4B, 0x36, 0x12, 0x13, 0x29, 0x2D,
+    ];
+
+    unsafe {
+        lpspi_init(LPSPI4_BASE, true, 66_000_000, 8, false, false);
+        edma::route_channel(LPSPI4_RX_CH, LPSPI4_DMAMUX_RX, false);
+        edma::route_channel(LPSPI4_TX_CH, LPSPI4_DMAMUX_TX, false);
+
+        // TE IRQ on `GPIO1[9]` rising edge (`NVIC IRQ 80`)
+        gpio_enable_rising_irq(GPIO1_BASE, LCD_TE_PIN);
+        nvic_enable_irq(GPIO1_COMBINED_0_15_IRQ, 2, 0);
+
+        // Reset pulse (`FUN_0002fb88`)
+        gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, true);
+        delay_ms(1);
+        gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, false);
+        delay_ms(10);
+        gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, true);
+        delay_ms(20);
+
+        lcd_cmd(0x11); // SLPOUT
+        lcd_cmd(0x38); // IDMOFF
+        lcd_cmd(0x13); // NORON
+        lcd_cmd(0x21); // INVON
+        lcd_cmd_data(0x36, &[0x60]);
+        lcd_cmd_data(0x3A, &[0x55]);
+        lcd_cmd_data(0x51, &[0xFF]);
+        lcd_cmd_data(0xB0, &[0x00, 0xF8]);
+        lcd_cmd_data(0xB2, &PORCH_B2);
+        lcd_cmd_data(0xB7, &[0x75]);
+        lcd_cmd_data(0xBB, &[0x1C]);
+        lcd_cmd_data(0xC0, &[0x2C]);
+        lcd_cmd_data(0xC2, &[0x01]);
+        lcd_cmd_data(0xC3, &[0x13]);
+        lcd_cmd_data(0xC4, &[0x20]);
+        lcd_cmd_data(0xC6, &[0x1F]);
+        lcd_cmd_data(0xD0, &[0xA4, 0xA1]);
+        lcd_cmd_data(0xD6, &[0xA1]);
+        lcd_cmd_data(0xE0, &GAMMA_E0);
+        lcd_cmd_data(0xE1, &GAMMA_E1);
+        lcd_cmd_data(0xC6, &[0x1F]);
+        lcd_cmd_data(0x35, &[0x00]); // TEON
+        lcd_cmd_data(0x44, &[0x00, 0x00]); // TESCAN
+
+        lcd_fill_solid(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, 0x0000);
+        delay_ms(50);
+        lcd_cmd(0x29); // DISPON
+    }
+}
+
+/// Sets ST7789V active pixel window (`0x2A` CASET, `0x2B` RASET) (`FUN_0002f928`).
+pub unsafe fn lcd_set_window(x0: u16, y0: u16, x1: u16, y1: u16) {
+    let caset = [(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8];
+    let raset = [(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8];
+    unsafe {
+        lcd_cmd_data(0x2A, &caset);
+        lcd_cmd_data(0x2B, &raset);
+    }
+}
+
+/// Fills rectangle `[x0..=x1, y0..=y1]` with solid RGB565 pixel `color`.
+pub unsafe fn lcd_fill_solid(x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
+    let w = (x1.saturating_sub(x0) as u32) + 1;
+    let h = (y1.saturating_sub(y0) as u32) + 1;
+    let count = w * h;
+    unsafe {
+        lcd_set_window(x0, y0, x1, y1);
+        lcd_cmd(0x2C);
+        gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, true);
+        lpspi_set_frame_bits(LPSPI4_BASE, 16);
+        let wire_color = color.swap_bytes() as u32;
+        for _ in 0..count {
+            let _ = lpspi_transfer_word(LPSPI4_BASE, wire_color);
+        }
+        lpspi_wait_idle(LPSPI4_BASE);
+        lpspi_set_frame_bits(LPSPI4_BASE, 8);
+    }
+}
+
+static BACKLIGHT_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const BACKLIGHT_PWM_PERIOD: u16 = 18_750; // 150 MHz / 4 / 2000 Hz = 18_750 (<= i16::MAX)
+
+/// Initializes FlexPWM2 (`0x403E_0000`) SM0 ChA at 2 kHz (`150 MHz` IPG clock / 4) and sets `duty_percent` (`10..=100`).
+pub unsafe fn init_backlight_pwm(duty_percent: u8) {
+    // Submodule 0 register offsets relative to FLEXPWM2_BASE
+    const SM0_INIT: usize = FLEXPWM2_BASE + 0x02;
+    const SM0_CTRL: usize = FLEXPWM2_BASE + 0x06;
+    const SM0_VAL0: usize = FLEXPWM2_BASE + 0x0A;
+    const SM0_VAL1: usize = FLEXPWM2_BASE + 0x0E;
+    const SM0_VAL2: usize = FLEXPWM2_BASE + 0x12;
+    const SM0_VAL3: usize = FLEXPWM2_BASE + 0x16;
+    const SM0_OCTRL: usize = FLEXPWM2_BASE + 0x22;
+    const SM0_DTCNT0: usize = FLEXPWM2_BASE + 0x2C;
+    const OUTEN: usize = FLEXPWM2_BASE + 0x180;
+    const MCTRL: usize = FLEXPWM2_BASE + 0x188;
+
+    let period: u16 = BACKLIGHT_PWM_PERIOD;
+    let half = period / 2;
+    let pct = duty_percent.clamp(10, 100) as u32;
+
+    unsafe {
+        mmio_modify16(MCTRL, |m| m | (1 << 4)); // CLDOK(0)
+        mmio_write16(SM0_CTRL, (2 << 4) | (1 << 10)); // PRSC = /4, LDFQ = 0, FULL = 1
+        mmio_write16(SM0_DTCNT0, mmio_read16(SM0_DTCNT0) & 0xFFF0);
+        mmio_write16(SM0_INIT, 0);
+        mmio_write16(SM0_VAL0, half);
+        mmio_write16(SM0_VAL1, period - 1);
+        mmio_write16(SM0_OCTRL, mmio_read16(SM0_OCTRL) & 0xFFCF);
+        mmio_modify16(OUTEN, |v| v | (1 << 8)); // PWMA_EN(0)
+        mmio_write16(SM0_VAL2, 0);
+        mmio_write16(SM0_VAL3, ((period as u32 * pct) / 100) as u16);
+        mmio_modify16(MCTRL, |m| m | 0x0101); // RUN(0) | LDOK(0)
+    }
+    BACKLIGHT_READY.store(true, Ordering::Release);
+}
+
+/// Updates FlexPWM2 SM0 ChA LCD backlight duty cycle (`10..=100%`) safely after PWM init.
+pub unsafe fn set_backlight_brightness(duty_percent: u8) {
+    if !BACKLIGHT_READY.load(Ordering::Acquire) {
+        return;
+    }
+    const SM0_VAL3: usize = FLEXPWM2_BASE + 0x16;
+    const MCTRL: usize = FLEXPWM2_BASE + 0x188;
+    let pct = duty_percent.clamp(10, 100) as u32;
+    let val3 = ((BACKLIGHT_PWM_PERIOD as u32 * pct) / 100) as u16;
+    unsafe {
+        mmio_modify16(MCTRL, |m| m | (1 << 4)); // CLDOK(0)
+        mmio_write16(SM0_VAL3, val3);
+        mmio_modify16(MCTRL, |m| m | 0x0101); // RUN(0) | LDOK(0)
+    }
+}
+
+/// Converts 8-bit R, G, B channels into RGB565.
+pub const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
+}
+
+/// Bounds-checked rectangle fill (`w`x`h` pixels at `(x, y)`).
+pub unsafe fn lcd_draw_rect(x: u16, y: u16, w: u16, h: u16, color: u16) {
+    if w == 0 || h == 0 || x >= LCD_WIDTH || y >= LCD_HEIGHT {
+        return;
+    }
+    let x1 = x.saturating_add(w - 1).min(LCD_WIDTH - 1);
+    let y1 = y.saturating_add(h - 1).min(LCD_HEIGHT - 1);
+    unsafe { lcd_fill_solid(x, y, x1, y1, color) };
+}
+
+/// 5x7 column-major bitmap font for printable ASCII `0x20..=0x7E` (LSB = top row).
+#[rustfmt::skip]
+static FONT_5X7: [[u8; 5]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+    [0x00, 0x00, 0x5F, 0x00, 0x00], // '!'
+    [0x00, 0x07, 0x00, 0x07, 0x00], // '"'
+    [0x14, 0x7F, 0x14, 0x7F, 0x14], // '#'
+    [0x24, 0x2A, 0x7F, 0x2A, 0x12], // '$'
+    [0x23, 0x13, 0x08, 0x64, 0x62], // '%'
+    [0x36, 0x49, 0x55, 0x22, 0x50], // '&'
+    [0x00, 0x05, 0x03, 0x00, 0x00], // '\''
+    [0x00, 0x1C, 0x22, 0x41, 0x00], // '('
+    [0x00, 0x41, 0x22, 0x1C, 0x00], // ')'
+    [0x14, 0x08, 0x3E, 0x08, 0x14], // '*'
+    [0x08, 0x08, 0x3E, 0x08, 0x08], // '+'
+    [0x00, 0x50, 0x30, 0x00, 0x00], // ','
+    [0x08, 0x08, 0x08, 0x08, 0x08], // '-'
+    [0x00, 0x60, 0x60, 0x00, 0x00], // '.'
+    [0x20, 0x10, 0x08, 0x04, 0x02], // '/'
+    [0x3E, 0x51, 0x49, 0x45, 0x3E], // '0'
+    [0x00, 0x42, 0x7F, 0x40, 0x00], // '1'
+    [0x42, 0x61, 0x51, 0x49, 0x46], // '2'
+    [0x21, 0x41, 0x45, 0x4B, 0x31], // '3'
+    [0x18, 0x14, 0x12, 0x7F, 0x10], // '4'
+    [0x27, 0x45, 0x45, 0x45, 0x39], // '5'
+    [0x3C, 0x4A, 0x49, 0x49, 0x30], // '6'
+    [0x01, 0x71, 0x09, 0x05, 0x03], // '7'
+    [0x36, 0x49, 0x49, 0x49, 0x36], // '8'
+    [0x06, 0x49, 0x49, 0x29, 0x1E], // '9'
+    [0x00, 0x36, 0x36, 0x00, 0x00], // ':'
+    [0x00, 0x56, 0x36, 0x00, 0x00], // ';'
+    [0x08, 0x14, 0x22, 0x41, 0x00], // '<'
+    [0x14, 0x14, 0x14, 0x14, 0x14], // '='
+    [0x00, 0x41, 0x22, 0x14, 0x08], // '>'
+    [0x02, 0x01, 0x51, 0x09, 0x06], // '?'
+    [0x32, 0x49, 0x79, 0x41, 0x3E], // '@'
+    [0x7E, 0x11, 0x11, 0x11, 0x7E], // 'A'
+    [0x7F, 0x49, 0x49, 0x49, 0x36], // 'B'
+    [0x3E, 0x41, 0x41, 0x41, 0x22], // 'C'
+    [0x7F, 0x41, 0x41, 0x22, 0x1C], // 'D'
+    [0x7F, 0x49, 0x49, 0x49, 0x41], // 'E'
+    [0x7F, 0x09, 0x09, 0x09, 0x01], // 'F'
+    [0x3E, 0x41, 0x49, 0x49, 0x7A], // 'G'
+    [0x7F, 0x08, 0x08, 0x08, 0x7F], // 'H'
+    [0x00, 0x41, 0x7F, 0x41, 0x00], // 'I'
+    [0x20, 0x40, 0x41, 0x3F, 0x01], // 'J'
+    [0x7F, 0x08, 0x14, 0x22, 0x41], // 'K'
+    [0x7F, 0x40, 0x40, 0x40, 0x40], // 'L'
+    [0x7F, 0x02, 0x0C, 0x02, 0x7F], // 'M'
+    [0x7F, 0x04, 0x08, 0x10, 0x7F], // 'N'
+    [0x3E, 0x41, 0x41, 0x41, 0x3E], // 'O'
+    [0x7F, 0x09, 0x09, 0x09, 0x06], // 'P'
+    [0x3E, 0x41, 0x51, 0x21, 0x5E], // 'Q'
+    [0x7F, 0x09, 0x19, 0x29, 0x46], // 'R'
+    [0x46, 0x49, 0x49, 0x49, 0x31], // 'S'
+    [0x01, 0x01, 0x7F, 0x01, 0x01], // 'T'
+    [0x3F, 0x40, 0x40, 0x40, 0x3F], // 'U'
+    [0x1F, 0x20, 0x40, 0x20, 0x1F], // 'V'
+    [0x3F, 0x40, 0x38, 0x40, 0x3F], // 'W'
+    [0x63, 0x14, 0x08, 0x14, 0x63], // 'X'
+    [0x07, 0x08, 0x70, 0x08, 0x07], // 'Y'
+    [0x61, 0x51, 0x49, 0x45, 0x43], // 'Z'
+    [0x00, 0x7F, 0x41, 0x41, 0x00], // '['
+    [0x02, 0x04, 0x08, 0x10, 0x20], // '\\'
+    [0x00, 0x41, 0x41, 0x7F, 0x00], // ']'
+    [0x04, 0x02, 0x01, 0x02, 0x04], // '^'
+    [0x40, 0x40, 0x40, 0x40, 0x40], // '_'
+    [0x00, 0x01, 0x02, 0x04, 0x00], // '`'
+    [0x20, 0x54, 0x54, 0x54, 0x78], // 'a'
+    [0x7F, 0x48, 0x44, 0x44, 0x38], // 'b'
+    [0x38, 0x44, 0x44, 0x44, 0x20], // 'c'
+    [0x38, 0x44, 0x44, 0x48, 0x7F], // 'd'
+    [0x38, 0x54, 0x54, 0x54, 0x18], // 'e'
+    [0x08, 0x7E, 0x09, 0x01, 0x02], // 'f'
+    [0x0C, 0x52, 0x52, 0x52, 0x3E], // 'g'
+    [0x7F, 0x08, 0x04, 0x04, 0x78], // 'h'
+    [0x00, 0x44, 0x7D, 0x40, 0x00], // 'i'
+    [0x20, 0x40, 0x44, 0x3D, 0x00], // 'j'
+    [0x7F, 0x10, 0x28, 0x44, 0x00], // 'k'
+    [0x00, 0x41, 0x7F, 0x40, 0x00], // 'l'
+    [0x7C, 0x04, 0x18, 0x04, 0x78], // 'm'
+    [0x7C, 0x08, 0x04, 0x04, 0x78], // 'n'
+    [0x38, 0x44, 0x44, 0x44, 0x38], // 'o'
+    [0x7C, 0x14, 0x14, 0x14, 0x08], // 'p'
+    [0x08, 0x14, 0x14, 0x18, 0x7C], // 'q'
+    [0x7C, 0x08, 0x04, 0x04, 0x08], // 'r'
+    [0x48, 0x54, 0x54, 0x54, 0x20], // 's'
+    [0x04, 0x3F, 0x44, 0x40, 0x20], // 't'
+    [0x3C, 0x40, 0x40, 0x20, 0x7C], // 'u'
+    [0x1C, 0x20, 0x40, 0x20, 0x1C], // 'v'
+    [0x3C, 0x40, 0x30, 0x40, 0x3C], // 'w'
+    [0x44, 0x28, 0x10, 0x28, 0x44], // 'x'
+    [0x0C, 0x50, 0x50, 0x50, 0x3C], // 'y'
+    [0x44, 0x64, 0x54, 0x4C, 0x44], // 'z'
+    [0x00, 0x08, 0x36, 0x41, 0x00], // '{'
+    [0x00, 0x00, 0x7F, 0x00, 0x00], // '|'
+    [0x00, 0x41, 0x36, 0x08, 0x00], // '}'
+    [0x08, 0x04, 0x08, 0x10, 0x08], // '~'
+];
+
+/// Renders a single ASCII glyph at `(x, y)` in a `(6*scale) x (7*scale)` cell.
+pub unsafe fn lcd_draw_char(x: u16, y: u16, ch: u8, fg: u16, bg: u16, scale: u8) {
+    let s = scale.max(1) as u16;
+    let cell_w = 6 * s;
+    let cell_h = 7 * s;
+    if x + cell_w > LCD_WIDTH || y + cell_h > LCD_HEIGHT {
+        return;
+    }
+    let idx = if (0x20..=0x7E).contains(&ch) {
+        (ch - 0x20) as usize
+    } else {
+        0
+    };
+    let glyph = &FONT_5X7[idx];
+
+    unsafe {
+        lcd_set_window(x, y, x + cell_w - 1, y + cell_h - 1);
+        lcd_cmd(0x2C);
+        gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, true);
+        lpspi_set_frame_bits(LPSPI4_BASE, 16);
+        for row in 0..7u16 {
+            for _sy in 0..s {
+                for col in 0..6u16 {
+                    let on = col < 5 && ((glyph[col as usize] >> row) & 1) != 0;
+                    let pix = if on { fg } else { bg }.swap_bytes() as u32;
+                    for _sx in 0..s {
+                        let _ = lpspi_transfer_word(LPSPI4_BASE, pix);
+                    }
+                }
+            }
+        }
+        lpspi_wait_idle(LPSPI4_BASE);
+        lpspi_set_frame_bits(LPSPI4_BASE, 8);
+    }
+}
+
+/// Renders an ASCII byte slice starting at `(x, y)`, advancing `6*scale` pixels per char.
+pub unsafe fn lcd_draw_bytes(mut x: u16, y: u16, bytes: &[u8], fg: u16, bg: u16, scale: u8) {
+    let step = 6 * scale.max(1) as u16;
+    for &b in bytes {
+        if x + step > LCD_WIDTH {
+            break;
+        }
+        unsafe { lcd_draw_char(x, y, b, fg, bg, scale) };
+        x += step;
+    }
+}
+
+/// Active on-device LCD page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UiPage {
+    Home,
+    BlockParams,
+    EditChain,
+    GlobalMenu,
+    ExpMenu,
+    SavePrompt,
+}
+
+pub const GLOBAL_MENU_ITEMS: usize = 22;
+pub const EXP_MENU_ITEMS: usize = 13;
+
+/// Snapshot passed to the ST7789V status UI renderer.
+pub struct LcdUiState<'a> {
+    pub slot: u16,
+    pub preset_name: &'a [u8],
+    pub active_mask: u16,
+    pub empty_mask: u16,
+    pub amp_mix_mask: u16,
+    pub amp_mix_active: bool,
+    pub order: &'a [u8; 12],
+    pub block_categories: &'a [u8; 12],
+    pub block_routes: &'a [u8; 12],
+    pub sample_rate: u32,
+    pub usb_configured: bool,
+    pub cpu_pct: u8,
+    pub dsp_warn: u8, // 0=ok, 1=amber (high CPU), 2=red (critical CPU/overrun)
+    pub tuner_enabled: bool,
+    pub tuner_midi_note: u8,
+    pub tuner_octave: i8,
+    pub tuner_cents: i8,
+    pub drum_enabled: bool,
+    pub drum_bpm: u8,
+    pub bootloader_mode: bool,
+    pub page: UiPage,
+    pub selected_block: u8,
+    pub selected_effect_id: u32,
+    pub selected_model_label: &'a [u8; 24],
+    pub block_params: &'a [f32; 15],
+    pub param_cursor: u8,
+    pub param_scroll: u8,
+    pub param_editing: bool,
+    pub global: &'a opengp150_core::GlobalSettings,
+    pub global_cursor: u8,
+    pub exp_cursor: u8,
+    pub exp_pct: u8,
+    pub exp_raw: u16,
+    pub exp2_pct: u8,
+    pub exp2_raw: u16,
+    pub exp_cal_step: u8,
+    pub exp_cal_target: u8,
+    pub save_banner: bool,
+    pub bt_active: bool,
+    pub save_name: &'a [u8; 16],
+    pub save_cursor: u8,
+    pub meter_level: u8,
+    pub meter_clip: bool,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+}
+
+/// Dims an RGB565 color to ~37% brightness for bypassed block styling.
+pub const fn dim_rgb565(c: u16) -> u16 {
+    let r = (((c >> 11) & 0x1F) * 3) >> 3;
+    let g = (((c >> 5) & 0x3F) * 3) >> 3;
+    let b = ((c & 0x1F) * 3) >> 3;
+    (r << 11) | (g << 5) | b
+}
+
+/// Flash-resident 16x12 1-bit monochrome vector glyphs (`0..11` = PRE..VOL, `12` = Amp Mix, `13` = Empty).
+#[rustfmt::skip]
+const BLOCK_ICONS_16X12: [[u16; 12]; 14] = [
+    // 0: PRE / Comp (compression knee + threshold floor)
+    [0x000C, 0x001C, 0x0030, 0x0060, 0x00C0, 0x0380, 0x0400, 0x0800, 0x1000, 0x2000, 0x4000, 0x7FFE],
+    // 1: WAH (resonant rocker curve)
+    [0x07E0, 0x0FF0, 0x1818, 0x300C, 0x300C, 0x6006, 0x6006, 0x0000, 0x7FFE, 0x7FFE, 0x3FFC, 0x1FF8],
+    // 2: DST / Drive (stomp pedal + clipped square wave)
+    [0x3FFC, 0x4002, 0x40F2, 0x4092, 0x4E92, 0x489E, 0x4002, 0x4002, 0x4182, 0x4182, 0x4002, 0x3FFC],
+    // 3: NAM (neural amp head + core node)
+    [0x7FFE, 0x8001, 0x9999, 0x8001, 0xFFFF, 0x8181, 0x83C1, 0x87E1, 0x83C1, 0x8181, 0x8001, 0x7FFE],
+    // 4: AMP (tube amp head + knobs + grille)
+    [0x7FFE, 0x8001, 0xAD55, 0x8001, 0xFFFF, 0x8001, 0xBFFD, 0x8001, 0xBFFD, 0x8001, 0xBFFD, 0x7FFE],
+    // 5: NR / Gate (steep downward gate knee)
+    [0x0000, 0x003E, 0x0040, 0x0080, 0x0300, 0x0400, 0x0800, 0x1000, 0x7E00, 0x0000, 0x7FFE, 0x0000],
+    // 6: CAB / IR (speaker cab + concentric cone)
+    [0x7FFE, 0x8001, 0x83C1, 0x8421, 0x8991, 0x8991, 0x8991, 0x8421, 0x83C1, 0x8001, 0x4002, 0x7FFE],
+    // 7: EQ (3 vertical fader sliders)
+    [0x2108, 0x7108, 0x211C, 0x2108, 0x2388, 0x2108, 0x2108, 0x211C, 0x7108, 0x2108, 0x2108, 0x2108],
+    // 8: MOD (sine wave)
+    [0x0000, 0x0E00, 0x1100, 0x2080, 0x2080, 0x4040, 0x8020, 0x0021, 0x0012, 0x000C, 0x0000, 0x0000],
+    // 9: DLY (overlapping echo circles)
+    [0x0000, 0x3C00, 0x4200, 0x81C0, 0x8220, 0x8418, 0x8424, 0x4224, 0x3C18, 0x0000, 0x0000, 0x0000],
+    // 10: RVB (3D wireframe room cube)
+    [0x0FF8, 0x1808, 0x2808, 0x7FF8, 0x4810, 0x4820, 0x4FE0, 0x4420, 0x4220, 0x7FE0, 0x0000, 0x0000],
+    // 11: VOL (ascending volume wedge)
+    [0x0000, 0x0006, 0x001E, 0x007E, 0x01FE, 0x07FE, 0x1FFE, 0x7FFE, 0x0000, 0x7FFE, 0x0000, 0x0000],
+    // 12: AMP MIX (dual parallel split/rejoin)
+    [0x0000, 0x07E0, 0x0810, 0x1008, 0xE007, 0x0000, 0xE007, 0x1008, 0x0810, 0x07E0, 0x0000, 0x0000],
+    // 13: EMPTY (+ subtle crosshair)
+    [0x0000, 0x0000, 0x0000, 0x0180, 0x0180, 0x07E0, 0x07E0, 0x0180, 0x0180, 0x0000, 0x0000, 0x0000],
+];
+
+unsafe fn lcd_draw_icon_16x12(x: u16, y: u16, icon: &[u16; 12], fg: u16, bg: u16) {
+    if x + 16 > LCD_WIDTH || y + 12 > LCD_HEIGHT {
+        return;
+    }
+    let fg_w = fg.swap_bytes() as u32;
+    let bg_w = bg.swap_bytes() as u32;
+    unsafe {
+        lcd_set_window(x, y, x + 15, y + 11);
+        lcd_cmd(0x2C);
+        gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, true);
+        lpspi_set_frame_bits(LPSPI4_BASE, 16);
+        for &row in icon {
+            for col in 0..16u16 {
+                let on = ((row >> (15 - col)) & 1) != 0;
+                let _ = lpspi_transfer_word(LPSPI4_BASE, if on { fg_w } else { bg_w });
+            }
+        }
+        lpspi_wait_idle(LPSPI4_BASE);
+        lpspi_set_frame_bits(LPSPI4_BASE, 8);
+    }
+}
+
+fn format_u16_pad(val: u16, buf: &mut [u8], digits: usize) {
+    let mut v = val;
+    for i in (0..digits).rev() {
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+}
+
+fn format_i32_right(val: i32, buf: &mut [u8]) {
+    buf.fill(b' ');
+    let neg = val < 0;
+    let mut v = val.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if neg && pos > 0 {
+        buf[pos - 1] = b'-';
+    }
+}
+
+fn copy_label(dst: &mut [u8], src: &[u8]) {
+    dst.fill(b' ');
+    let n = dst.len().min(src.len());
+    dst[..n].copy_from_slice(&src[..n]);
+}
+
+unsafe fn draw_box_outline(x: u16, y: u16, w: u16, h: u16, t: u16, col: u16) {
+    unsafe {
+        lcd_draw_rect(x, y, w, t, col);
+        lcd_draw_rect(x, y + h - t, w, t, col);
+        lcd_draw_rect(x, y, t, h, col);
+        lcd_draw_rect(x + w - t, y, t, h, col);
+    }
+}
+
+unsafe fn draw_h_bar(x: u16, y: u16, w: u16, h: u16, fill_w: u16, fill_col: u16, empty_col: u16) {
+    let fw = fill_w.min(w);
+    unsafe {
+        if fw > 0 {
+            lcd_draw_rect(x, y, fw, h, fill_col);
+        }
+        if fw < w {
+            lcd_draw_rect(x + fw, y, w - fw, h, empty_col);
+        }
+    }
+}
+
+/// Draws the live stereo audio meter bar (`x = 12..146`) and CLIP/LIVE badge inside the Home bottom deck.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_audio_meter_bar(
+    level: u8,
+    clip: bool,
+    draw_badge: bool,
+    green: u16,
+    amber: u16,
+    red: u16,
+    dim_pill: u16,
+    card_bg: u16,
+    white: u16,
+    muted: u16,
+) {
+    // Track span: x = 12..146 (134 px): 0..94 green, 94..122 amber, 122..134 red.
+    let fill = ((level.min(100) as u16) * 134) / 100;
+    let fill_green = fill.min(94);
+    let fill_amber = fill.saturating_sub(94).min(28);
+    let fill_red = if clip { 12 } else { fill.saturating_sub(122).min(12) };
+    unsafe {
+        draw_h_bar(12, 178, 94, 5, fill_green, green, dim_pill);
+        draw_h_bar(106, 178, 28, 5, fill_amber, amber, dim_pill);
+        draw_h_bar(134, 178, 12, 5, fill_red, red, dim_pill);
+        if draw_badge {
+            if clip {
+                lcd_draw_rect(152, 175, 36, 11, red);
+                lcd_draw_bytes(158, 177, b"CLIP", white, red, 1);
+            } else {
+                lcd_draw_rect(152, 175, 36, 11, card_bg);
+                lcd_draw_bytes(156, 177, b"LIVE", muted, card_bg, 1);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedUiState {
+    slot: u16,
+    preset_name: [u8; 13],
+    active_mask: u16,
+    empty_mask: u16,
+    amp_mix_mask: u16,
+    amp_mix_active: bool,
+    order: [u8; 12],
+    block_categories: [u8; 12],
+    block_routes: [u8; 12],
+    usb_configured: bool,
+    cpu_pct: u8,
+    dsp_warn: u8,
+    tuner_enabled: bool,
+    tuner_midi_note: u8,
+    tuner_octave: i8,
+    tuner_cents: i8,
+    drum_enabled: bool,
+    drum_bpm: u8,
+    bootloader_mode: bool,
+    page: UiPage,
+    selected_block: u8,
+    selected_effect_id: u32,
+    selected_model_label: [u8; 24],
+    preview_vals: [i32; 3],
+    block_params: [f32; 15],
+    param_cursor: u8,
+    param_scroll: u8,
+    param_editing: bool,
+    global: opengp150_core::GlobalSettings,
+    global_cursor: u8,
+    exp_cursor: u8,
+    exp_pct: u8,
+    exp_raw: u16,
+    exp2_pct: u8,
+    exp2_raw: u16,
+    exp_cal_step: u8,
+    exp_cal_target: u8,
+    save_banner: bool,
+    bt_active: bool,
+    save_name: [u8; 16],
+    save_cursor: u8,
+    meter_level: u8,
+    meter_clip: bool,
+    battery_pct: u8,
+    battery_charging: bool,
+}
+
+static mut PREV_UI: Option<CachedUiState> = None;
+
+fn extract_preset_name(src: &[u8]) -> [u8; 13] {
+    let mut out = [b' '; 13];
+    let n = src.len().min(13);
+    for i in 0..n {
+        let c = src[i];
+        out[i] = if (0x20..=0x7E).contains(&c) { c } else { b' ' };
+    }
+    out
+}
+
+fn extract_preview_vals(effect_id: u32, cat: usize, params: &[f32; 15]) -> [i32; 3] {
+    let descs = opengp150_core::effect_param_descs(effect_id, cat);
+    let mut out = [0i32; 3];
+    for k in 0..3.min(descs.len()) {
+        out[k] = (params[descs[k].param_idx as usize] * 100.0) as i32;
+    }
+    out
+}
+
+fn format_param_right(
+    desc: &opengp150_core::BlockParamDesc,
+    val: f32,
+    cat: usize,
+    dst: &mut [u8],
+) {
+    dst.fill(b' ');
+    let mut tmp = [0u8; 16];
+    let n = opengp150_core::format_param_value(desc, val, cat, &mut tmp);
+    let take = n.min(dst.len());
+    let start = dst.len() - take;
+    dst[start..].copy_from_slice(&tmp[..take]);
+}
+
+fn route_badge_3(route: u8) -> &'static [u8; 3] {
+    match route {
+        1 => b"L  ",
+        2 => b"  R",
+        _ => b"L+R",
+    }
+}
+
+fn tuner_marker_x(cents: i8) -> u16 {
+    let clamped = (cents as i32).clamp(-50, 50);
+    (100 + 98 + (clamped * 90) / 50 - 3) as u16
+}
+
+fn global_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_core::GlobalSettings) -> bool {
+    match idx {
+        0 => a.input_level_db == b.input_level_db,
+        1 => a.output_vol == b.output_vol,
+        2 => a.no_cab_left == b.no_cab_left,
+        3 => a.no_cab_right == b.no_cab_right,
+        4 => a.usb_mode == b.usb_mode,
+        5 => a.usb_audio_vol == b.usb_audio_vol,
+        6 => a.usb_rec_vol == b.usb_rec_vol,
+        7 => true,
+        8 => a.bt_vol == b.bt_vol,
+        9 => a.midi_channel == b.midi_channel,
+        10 => a.midi_in_source == b.midi_in_source,
+        11 => a.eq_enabled == b.eq_enabled,
+        12 => a.eq_post == b.eq_post,
+        13 => a.eq_low_db == b.eq_low_db,
+        14 => a.eq_mid_db == b.eq_mid_db,
+        15 => a.eq_high_db == b.eq_high_db,
+        16 => true,
+        17 => a.hp_mode == b.hp_mode,
+        18 => a.usb_charge == b.usb_charge,
+        19 => a.cpu_mode == b.cpu_mode,
+        20 => a.lcd_brightness == b.lcd_brightness,
+        _ => true,
+    }
+}
+
+fn exp_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_core::GlobalSettings) -> bool {
+    match idx {
+        0 => a.exp_source == b.exp_source,
+        1 => a.ext_jack_mode == b.ext_jack_mode,
+        2 => a.exp_target == b.exp_target,
+        3 => a.exp_cal_min == b.exp_cal_min,
+        4 => a.exp_cal_max == b.exp_cal_max,
+        6 => a.exp2_target == b.exp2_target,
+        7 => a.exp2_cal_min == b.exp2_cal_min,
+        8 => a.exp2_cal_max == b.exp2_cal_max,
+        10 => a.exp_curve == b.exp_curve,
+        11 => a.exp_invert == b.exp_invert,
+        12 => a.exp_auto_engage == b.exp_auto_engage,
+        _ => true,
+    }
+}
+
+fn is_discrete_param_unit(unit: opengp150_core::ParamUnit) -> bool {
+    use opengp150_core::ParamUnit;
+    !matches!(
+        unit,
+        ParamUnit::Percent
+            | ParamUnit::Ms
+            | ParamUnit::Hz
+            | ParamUnit::Db
+            | ParamUnit::Ratio
+            | ParamUnit::Degrees
+            | ParamUnit::Q
+            | ParamUnit::Plain
+    )
+}
+
+unsafe fn draw_mini_global_eq_curve(
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    g: &opengp150_core::GlobalSettings,
+    bg: u16,
+    border: u16,
+    curve_col: u16,
+    muted: u16,
+) {
+    unsafe {
+        lcd_draw_rect(x, y, w, h, bg);
+        draw_box_outline(x, y, w, h, 1, border);
+        let mid_y = y + h / 2;
+        lcd_draw_rect(x + 2, mid_y, w - 4, 1, border);
+        let col = if g.eq_enabled { curve_col } else { muted };
+        let lo = g.eq_low_db as f32;
+        let md = g.eq_mid_db as f32;
+        let hi = g.eq_high_db as f32;
+        let inner_w = (w - 4) as usize;
+        let half_h = ((h as i32) / 2 - 2).max(1) as f32;
+        for i in 0..inner_w {
+            let t = (i as f32) / (inner_w.saturating_sub(1).max(1) as f32);
+            // Smooth 3-band approximation across log-frequency axis (Low ~0.22, Mid ~0.55, High ~0.82)
+            let d_lo = ((t - 0.12) * 5.0).max(0.0);
+            let w_lo = 1.0 / (1.0 + d_lo * d_lo);
+            let d_md = (t - 0.52) * 3.8;
+            let w_md = 1.0 / (1.0 + d_md * d_md);
+            let d_hi = ((0.85 - t) * 5.0).max(0.0);
+            let w_hi = 1.0 / (1.0 + d_hi * d_hi);
+            let db = (lo * w_lo + md * w_md + hi * w_hi).clamp(-12.0, 12.0);
+            let dy = ((db / 12.0) * half_h) as i32;
+            let py = ((mid_y as i32) - dy).clamp((y + 1) as i32, (y + h - 3) as i32) as u16;
+            lcd_draw_rect(x + 2 + i as u16, py, 1, 2, col);
+        }
+    }
+}
+
+unsafe fn draw_mini_exp_curve(
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    g: &opengp150_core::GlobalSettings,
+    live_pct: u8,
+    bg: u16,
+    border: u16,
+    curve_col: u16,
+    dot_col: u16,
+    thr_col: u16,
+) {
+    unsafe {
+        lcd_draw_rect(x, y, w, h, bg);
+        draw_box_outline(x, y, w, h, 1, border);
+        let inner_w = (w - 4) as usize;
+        let inner_h = (h - 4) as usize;
+        if g.exp_auto_engage > 0 {
+            let tx = x + 2 + (((g.exp_auto_engage.min(100) as usize) * inner_w) / 100) as u16;
+            lcd_draw_rect(tx.min(x + w - 2), y + 2, 1, h - 4, thr_col);
+        }
+        for i in 0..inner_w {
+            let xn = (i as f32) / (inner_w.saturating_sub(1).max(1) as f32);
+            let yn = opengp150_core::apply_exp_curve(xn, g.exp_curve, g.exp_invert);
+            let px = x + 2 + i as u16;
+            let py = y + h - 3 - ((yn * (inner_h.saturating_sub(1) as f32)) as u16);
+            lcd_draw_rect(px, py, 1, 1, curve_col);
+        }
+        let lx = (live_pct.min(100) as f32) * 0.01;
+        let ly = opengp150_core::apply_exp_curve(lx, g.exp_curve, g.exp_invert);
+        let dx = x + 1 + ((lx * (inner_w.saturating_sub(1) as f32)) as u16);
+        let dy = y + h - 4 - ((ly * (inner_h.saturating_sub(1) as f32)) as u16);
+        lcd_draw_rect(dx.min(x + w - 4), dy.max(y + 1), 3, 3, dot_col);
+    }
+}
+
+fn fmt_auto_eng_8(v: u8) -> [u8; 8] {
+    if v == 0 {
+        *b"OFF     "
+    } else {
+        let mut b = [b' '; 8];
+        format_i32_right(v.min(100) as i32, &mut b[..5]);
+        b[5] = b'%';
+        b
+    }
+}
+
+fn fmt_pct_8(v: u8) -> [u8; 8] {
+    let mut b = [b' '; 8];
+    format_i32_right(v.clamp(10, 100) as i32, &mut b[..5]);
+    b[5] = b'%';
+    b
+}
+
+/// Draws the OpenGP150 Helix / Quad Cortex inspired UI on the 320x240 ST7789V LCD using
+/// differential updates so changing values never clears/flickers the screen or stalls audio ISR.
+pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
+    const BG: u16 = rgb565(8, 8, 10);            // #08080A Signal canvas obsidian
+    const TOP_BG: u16 = rgb565(20, 21, 24);      // #141518 Matte header/chrome
+    const CARD_BG: u16 = rgb565(28, 30, 34);     // #1C1E22 Card surface
+    const ROW_SEL_BG: u16 = rgb565(38, 42, 50);
+    const EDIT_BG: u16 = rgb565(56, 38, 16);
+    const BORDER: u16 = rgb565(42, 45, 52);      // #2A2D34 Hairline
+    const WIRE: u16 = rgb565(108, 112, 122);     // #6C707A Signal wire
+    const EMPTY_COL: u16 = rgb565(74, 78, 88);   // #4A4E58 Empty outline
+    const TILE_BG: u16 = rgb565(18, 20, 24);
+    const TILE_BYP_BG: u16 = rgb565(12, 13, 16);
+    const AMP_MIX_COL: u16 = rgb565(236, 64, 122); // #EC407A Dual parallel Amp Mix
+    const WHITE: u16 = rgb565(242, 244, 248);
+    const MUTED: u16 = rgb565(138, 144, 156);
+    const CYAN: u16 = rgb565(41, 182, 246);      // #29B6F6 Modulation / Accent
+    const BLUE: u16 = rgb565(41, 182, 246);
+    const GREEN: u16 = rgb565(67, 209, 88);      // #43D158 Delay / OK
+    const AMBER: u16 = rgb565(232, 197, 71);     // #E8C547 Comp / Preset / Warn
+    const RED: u16 = rgb565(229, 57, 53);        // #E53935 Amp / Critical
+    const DIM_PILL: u16 = rgb565(16, 18, 22);
+
+    // Order MUST match DSP slots 0..11 (`PRE..VOL`) & Suite category palette.
+    const BLOCK_NAMES: [&[u8; 3]; 12] = [
+        b"PRE", b"WAH", b"DST", b"NAM", b"AMP", b"NR ", b"CAB", b"EQ ", b"MOD", b"DLY", b"RVB",
+        b"VOL",
+    ];
+    const BLOCK_COLORS: [u16; 12] = [
+        rgb565(232, 197, 71),  // PRE/Comp  #E8C547
+        rgb565(232, 197, 71),  // WAH       #E8C547
+        rgb565(245, 130, 32),  // DST/Drive #F58220
+        rgb565(229, 57, 53),   // NAM       #E53935
+        rgb565(229, 57, 53),   // AMP       #E53935
+        rgb565(232, 197, 71),  // NR/Gate   #E8C547
+        rgb565(216, 67, 57),   // CAB/IR    #D84339
+        rgb565(38, 166, 154),  // EQ        #26A69A
+        rgb565(41, 182, 246),  // MOD       #29B6F6
+        rgb565(67, 209, 88),   // DLY       #43D158
+        rgb565(255, 112, 67),  // RVB       #FF7043
+        rgb565(156, 163, 175), // VOL       #9CA3AF
+    ];
+    const NOTE_NAMES: [&[u8; 2]; 12] = [
+        b"C ", b"C#", b"D ", b"D#", b"E ", b"F ", b"F#", b"G ", b"G#", b"A ", b"A#", b"B ",
+    ];
+
+    let sel = (state.selected_block as usize).min(11);
+    let sel_cat = (state.block_categories[sel] as usize).min(11);
+    let preset_name = extract_preset_name(state.preset_name);
+    let preview_vals = extract_preview_vals(state.selected_effect_id, sel_cat, state.block_params);
+    let cur_snap = CachedUiState {
+        slot: state.slot,
+        preset_name,
+        active_mask: state.active_mask,
+        empty_mask: state.empty_mask,
+        amp_mix_mask: state.amp_mix_mask,
+        amp_mix_active: state.amp_mix_active,
+        order: *state.order,
+        block_categories: *state.block_categories,
+        block_routes: *state.block_routes,
+        usb_configured: state.usb_configured,
+        cpu_pct: state.cpu_pct,
+        dsp_warn: state.dsp_warn,
+        tuner_enabled: state.tuner_enabled,
+        tuner_midi_note: state.tuner_midi_note,
+        tuner_octave: state.tuner_octave,
+        tuner_cents: state.tuner_cents,
+        drum_enabled: state.drum_enabled,
+        drum_bpm: state.drum_bpm,
+        bootloader_mode: state.bootloader_mode,
+        page: state.page,
+        selected_block: sel as u8,
+        selected_effect_id: state.selected_effect_id,
+        selected_model_label: *state.selected_model_label,
+        preview_vals,
+        block_params: *state.block_params,
+        param_cursor: state.param_cursor,
+        param_scroll: state.param_scroll,
+        param_editing: state.param_editing,
+        global: *state.global,
+        global_cursor: state.global_cursor,
+        exp_cursor: state.exp_cursor,
+        exp_pct: state.exp_pct,
+        exp_raw: state.exp_raw,
+        exp2_pct: state.exp2_pct,
+        exp2_raw: state.exp2_raw,
+        exp_cal_step: state.exp_cal_step,
+        exp_cal_target: state.exp_cal_target,
+        save_banner: state.save_banner,
+        bt_active: state.bt_active,
+        save_name: *state.save_name,
+        save_cursor: state.save_cursor,
+        meter_level: state.meter_level.min(100),
+        meter_clip: state.meter_clip,
+        battery_pct: state.battery_pct,
+        battery_charging: state.battery_charging,
+    };
+
+    unsafe {
+        let prev_opt = PREV_UI;
+        let page_changed = prev_opt.map(|p| p.page != state.page).unwrap_or(true);
+        let cal_mode_changed = prev_opt
+            .map(|p| {
+                state.page == UiPage::ExpMenu && ((p.exp_cal_step == 0) != (state.exp_cal_step == 0))
+            })
+            .unwrap_or(false);
+        let redraw_all = full_clear
+            || prev_opt.is_none()
+            || page_changed
+            || cal_mode_changed
+            || prev_opt.map(|p| p.bootloader_mode != state.bootloader_mode).unwrap_or(false);
+
+        let prev = prev_opt.unwrap_or(cur_snap);
+
+        if redraw_all {
+            if full_clear || prev_opt.is_none() || page_changed || prev.bootloader_mode != state.bootloader_mode {
+                lcd_draw_rect(0, 0, LCD_WIDTH, LCD_HEIGHT, BG);
+                lcd_draw_rect(0, 0, LCD_WIDTH, 26, TOP_BG);
+                lcd_draw_rect(0, 26, LCD_WIDTH, 1, BORDER);
+            } else if cal_mode_changed {
+                lcd_draw_rect(0, 62, LCD_WIDTH, LCD_HEIGHT - 62, BG);
+            }
+        }
+
+        // Top bar (0..26) - non-overlapping HX/QC layout:
+        // Left (6..180): P001 + Preset Name on Home, or page title on subpages.
+        // Right (184..314): BT | USB | CPU mini bar | Battery icon + %
+        if redraw_all
+            || state.save_banner != prev.save_banner
+            || page_changed
+            || (state.page == UiPage::Home && (state.slot != prev.slot || preset_name != prev.preset_name))
+        {
+            lcd_draw_rect(4, 4, 178, 18, TOP_BG);
+            if state.save_banner {
+                lcd_draw_bytes(6, 6, b"SAVED FLASH!", GREEN, TOP_BG, 2);
+            } else if state.page == UiPage::Home {
+                let mut slot_buf = [b'P', b'0', b'0', b'1'];
+                format_u16_pad(
+                    opengp150_core::normalize_preset_slot(state.slot),
+                    &mut slot_buf[1..4],
+                    3,
+                );
+                lcd_draw_bytes(6, 6, &slot_buf, AMBER, TOP_BG, 2);
+                lcd_draw_bytes(58, 6, &preset_name[..10], WHITE, TOP_BG, 2);
+            } else {
+                let title: &[u8] = match state.page {
+                    UiPage::Home => b"OPENGP150   ",
+                    UiPage::BlockParams => b"BLOCK PARAMS",
+                    UiPage::EditChain => b"CHAIN EDITOR",
+                    UiPage::GlobalMenu => b"GLOBAL SETUP",
+                    UiPage::ExpMenu => b"EXP PEDAL   ",
+                    UiPage::SavePrompt => b"SAVE PRESET ",
+                };
+                lcd_draw_bytes(6, 6, title, CYAN, TOP_BG, 2);
+            }
+        }
+
+        if redraw_all || state.bt_active != prev.bt_active {
+            let (bt_txt, bt_col) = if state.bt_active {
+                (b"BT", BLUE)
+            } else {
+                (b"BT", EMPTY_COL)
+            };
+            lcd_draw_bytes(185, 9, bt_txt, bt_col, TOP_BG, 1);
+        }
+        if redraw_all || state.usb_configured != prev.usb_configured {
+            let usb_fg = if state.usb_configured { GREEN } else { MUTED };
+            lcd_draw_bytes(202, 9, b"USB", usb_fg, TOP_BG, 1);
+        }
+        // Compact CPU mini bar (x=226..254, y=8..17) — auto-clears cleanly when load drops.
+        let cpu_quant = (state.cpu_pct.min(100) / 4) * 4;
+        let prev_cpu_quant = (prev.cpu_pct.min(100) / 4) * 4;
+        if redraw_all || cpu_quant != prev_cpu_quant || state.dsp_warn != prev.dsp_warn {
+            let border_col = if state.dsp_warn >= 2 { RED } else { BORDER };
+            draw_box_outline(226, 8, 28, 9, 1, border_col);
+            let bar_col = if state.dsp_warn >= 2 || state.cpu_pct >= 85 {
+                RED
+            } else if state.dsp_warn == 1 || state.cpu_pct >= 65 {
+                AMBER
+            } else {
+                GREEN
+            };
+            let fill_w = (((state.cpu_pct.min(100) as u16) * 24) / 100).max(1);
+            draw_h_bar(228, 10, 24, 5, fill_w, bar_col, BG);
+        }
+
+        let bat_style = |pct_val: u8, chg: bool| -> (bool, u8, u16) {
+            let valid = pct_val <= 100;
+            let p = if valid { pct_val } else { 0 };
+            let col = if chg {
+                CYAN
+            } else if !valid {
+                MUTED
+            } else if p <= 20 {
+                RED
+            } else if p <= 50 {
+                AMBER
+            } else {
+                GREEN
+            };
+            (valid, p, col)
+        };
+        let (pct_valid, pct, bat_col) = bat_style(state.battery_pct, state.battery_charging);
+        let (_, _, prev_bat_col) = bat_style(prev.battery_pct, prev.battery_charging);
+        if redraw_all
+            || state.battery_pct != prev.battery_pct
+            || state.battery_charging != prev.battery_charging
+        {
+            if redraw_all || bat_col != prev_bat_col {
+                draw_box_outline(260, 8, 13, 9, 1, bat_col);
+                lcd_draw_rect(273, 10, 2, 5, bat_col);
+            }
+            let fill_w = if pct_valid {
+                (((pct as u16) * 9 + 50) / 100).clamp(1, 9)
+            } else {
+                0
+            };
+            draw_h_bar(262, 10, 9, 5, fill_w, bat_col, TOP_BG);
+            let mut text = *b"     ";
+            if pct_valid {
+                let mut nbuf = [b' '; 3];
+                format_i32_right(pct as i32, &mut nbuf);
+                let mut pos = 0usize;
+                for &ch in &nbuf {
+                    if ch != b' ' {
+                        text[pos] = ch;
+                        pos += 1;
+                    }
+                }
+                text[pos] = b'%';
+                pos += 1;
+                if state.battery_charging && pos < text.len() {
+                    text[pos] = b'+';
+                }
+            } else {
+                text[..3].copy_from_slice(b"--%");
+            }
+            lcd_draw_bytes(278, 9, &text, bat_col, TOP_BG, 1);
+        }
+
+        if state.bootloader_mode {
+            if redraw_all {
+                lcd_draw_rect(0, 27, LCD_WIDTH, LCD_HEIGHT - 27, BG);
+                lcd_draw_rect(8, 84, 304, 72, CARD_BG);
+                lcd_draw_bytes(28, 112, b"BOOTLOADER / DFU...", AMBER, CARD_BG, 2);
+            }
+            PREV_UI = Some(cur_snap);
+            return;
+        }
+
+        match state.page {
+            UiPage::Home => {
+                // Signal chain canvas wires (drawn once + restored cleanly around selection)
+                if redraw_all {
+                    // IN terminal + row 0 trunk
+                    lcd_draw_rect(4, 48, 6, 8, CYAN);
+                    lcd_draw_rect(10, 51, 6, 2, WIRE);
+                    // Right-turn serpentine wire -> mid line -> left-turn -> row 1 -> OUT terminal
+                    lcd_draw_rect(305, 51, 9, 2, WIRE);
+                    lcd_draw_rect(312, 51, 2, 30, WIRE);
+                    lcd_draw_rect(6, 79, 308, 2, WIRE);
+                    lcd_draw_rect(6, 79, 2, 30, WIRE);
+                    lcd_draw_rect(6, 107, 10, 2, WIRE);
+                    lcd_draw_rect(305, 107, 7, 2, WIRE);
+                    lcd_draw_rect(310, 104, 6, 8, GREEN);
+                }
+
+                // Dual parallel `A/B DUAL` indicator on the mid serpentine wire when Amp Mix is active
+                if redraw_all || state.amp_mix_active != prev.amp_mix_active {
+                    if state.amp_mix_active {
+                        lcd_draw_rect(120, 74, 80, 12, TILE_BG);
+                        draw_box_outline(120, 74, 80, 12, 1, AMP_MIX_COL);
+                        lcd_draw_bytes(130, 77, b"AMP MIX A/B", AMP_MIX_COL, TILE_BG, 1);
+                    } else {
+                        lcd_draw_rect(120, 74, 80, 12, BG);
+                        lcd_draw_rect(120, 79, 80, 2, WIRE);
+                    }
+                }
+
+                // 12 chain icon tiles in 2x6 serpentine order (`bx = 16 + col*49`, row0 `y=34`, row1 `y=90`, tile `44x38`)
+                let prev_sel = (prev.selected_block as usize).min(11);
+                for pos in 0..12usize {
+                    let col = (pos % 6) as u16;
+                    let row = (pos / 6) as u16;
+                    let bx = 16 + col * 49;
+                    let by = 34 + row * 56;
+
+                    let slot = (state.order[pos] as usize).min(11);
+                    let cat = (state.block_categories[slot] as usize).min(11);
+                    let route = state.block_routes[slot].min(2);
+                    let is_empty = ((state.empty_mask >> slot) & 1) != 0;
+                    let is_mix = !is_empty && ((state.amp_mix_mask >> slot) & 1) != 0;
+                    let on = !is_empty && ((state.active_mask >> slot) & 1) != 0;
+                    let is_sel = slot == sel;
+
+                    let p_slot = (prev.order[pos] as usize).min(11);
+                    let p_cat = (prev.block_categories[p_slot] as usize).min(11);
+                    let p_route = prev.block_routes[p_slot].min(2);
+                    let was_empty = ((prev.empty_mask >> p_slot) & 1) != 0;
+                    let was_mix = !was_empty && ((prev.amp_mix_mask >> p_slot) & 1) != 0;
+                    let was_on = !was_empty && ((prev.active_mask >> p_slot) & 1) != 0;
+                    let was_sel = p_slot == prev_sel;
+
+                    let tile_changed = redraw_all
+                        || slot != p_slot
+                        || cat != p_cat
+                        || route != p_route
+                        || on != was_on
+                        || is_empty != was_empty
+                        || is_mix != was_mix;
+                    if tile_changed {
+                        if is_empty {
+                            lcd_draw_rect(bx, by, 44, 38, BG);
+                            draw_box_outline(bx, by, 44, 38, 1, EMPTY_COL);
+                            lcd_draw_icon_16x12(bx + 14, by + 10, &BLOCK_ICONS_16X12[13], EMPTY_COL, BG);
+                            lcd_draw_bytes(bx + 13, by + 26, b"---", EMPTY_COL, BG, 1);
+                        } else {
+                            let base_col = if is_mix { AMP_MIX_COL } else { BLOCK_COLORS[cat] };
+                            let col_fg = if on { base_col } else { dim_rgb565(base_col) };
+                            let tbg = if on { TILE_BG } else { TILE_BYP_BG };
+                            lcd_draw_rect(bx, by, 44, 38, tbg);
+                            draw_box_outline(bx, by, 44, 38, 1, col_fg);
+                            lcd_draw_rect(bx + 1, by + 1, 42, 3, col_fg);
+                            let icon_idx = if is_mix { 12 } else { cat };
+                            lcd_draw_icon_16x12(bx + 14, by + 7, &BLOCK_ICONS_16X12[icon_idx], col_fg, tbg);
+                            let tag = if is_mix { b"MIX" } else { BLOCK_NAMES[cat] };
+                            lcd_draw_bytes(
+                                bx + 13,
+                                by + 24,
+                                tag,
+                                if on { WHITE } else { MUTED },
+                                tbg,
+                                1,
+                            );
+                            if route == 1 {
+                                lcd_draw_rect(bx + 2, by + 34, 18, 2, CYAN);
+                            } else if route == 2 {
+                                lcd_draw_rect(bx + 24, by + 34, 18, 2, AMBER);
+                            }
+                        }
+                    }
+                    if redraw_all || tile_changed || is_sel != was_sel {
+                        draw_box_outline(
+                            bx - 2,
+                            by - 2,
+                            48,
+                            42,
+                            2,
+                            if is_sel { WHITE } else { BG },
+                        );
+                        // Keep adjacent 2px signal wire flush against either the tile or white selection frame
+                        let l_start = bx.saturating_sub(if col == 0 { 6 } else { 5 });
+                        let l_end = if is_sel { bx - 2 } else { bx };
+                        if l_end > l_start {
+                            lcd_draw_rect(l_start, by + 17, l_end - l_start, 2, WIRE);
+                        }
+                        if col == 5 {
+                            let r_start = if is_sel { bx + 46 } else { bx + 44 };
+                            let r_end = bx + 49;
+                            if r_end > r_start {
+                                lcd_draw_rect(r_start, by + 17, r_end - r_start, 2, WIRE);
+                            }
+                        }
+                    }
+                }
+
+                // Focused block model subtitle banner (y = 136..164)
+                let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
+                let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
+                let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
+                let prev_sel_on = !prev_sel_empty && ((prev.active_mask >> prev_sel) & 1) != 0;
+                let sel_route = state.block_routes[sel].min(2);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(11);
+                let prev_sel_route = prev.block_routes[prev_sel].min(2);
+                let sel_is_mix = !sel_empty && ((state.amp_mix_mask >> sel) & 1) != 0;
+                let sel_accent = if sel_empty {
+                    EMPTY_COL
+                } else if sel_is_mix {
+                    AMP_MIX_COL
+                } else {
+                    BLOCK_COLORS[sel_cat]
+                };
+
+                if redraw_all
+                    || sel != prev_sel
+                    || sel_cat != prev_sel_cat
+                    || sel_on != prev_sel_on
+                    || sel_route != prev_sel_route
+                    || sel_empty != prev_sel_empty
+                    || state.selected_effect_id != prev.selected_effect_id
+                    || *state.selected_model_label != prev.selected_model_label
+                {
+                    lcd_draw_rect(8, 136, 304, 27, CARD_BG);
+                    draw_box_outline(8, 136, 304, 27, 1, BORDER);
+                    lcd_draw_rect(8, 136, 4, 27, sel_accent);
+                    if sel_empty {
+                        lcd_draw_bytes(18, 143, b"Empty Slot        ", MUTED, CARD_BG, 2);
+                        lcd_draw_bytes(246, 146, b"[EMPTY]", EMPTY_COL, CARD_BG, 1);
+                    } else {
+                        let lbl_str = opengp150_core::decode_cstr(state.selected_model_label).trim();
+                        let fallback = opengp150_core::model_name(
+                            sel_cat,
+                            opengp150_core::effect_model_from_id(state.selected_effect_id, sel),
+                        ).1;
+                        let full_name = if !lbl_str.is_empty() { lbl_str } else { fallback };
+                        let mut m_buf = [b' '; 18];
+                        copy_label(&mut m_buf, full_name.as_bytes());
+                        lcd_draw_bytes(18, 143, &m_buf, WHITE, CARD_BG, 2);
+                        let mut st = *b"[ON ] L+R";
+                        if !sel_on {
+                            st[1..4].copy_from_slice(b"BYP");
+                        }
+                        st[6..9].copy_from_slice(route_badge_3(sel_route));
+                        lcd_draw_bytes(246, 146, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
+                    }
+                }
+
+                // Bottom quick strip (y = 169..240)
+                let tuner_toggled = !redraw_all && (state.tuner_enabled != prev.tuner_enabled);
+                let panel_fresh = redraw_all || tuner_toggled;
+                if panel_fresh {
+                    lcd_draw_rect(0, 168, LCD_WIDTH, 1, BORDER);
+                    lcd_draw_rect(0, 169, LCD_WIDTH, 71, TOP_BG);
+                }
+
+                if state.tuner_enabled {
+                    let has_note = state.tuner_midi_note < 12;
+                    let prev_has_note = prev.tuner_midi_note < 12;
+                    let in_tune = has_note && state.tuner_cents.abs() <= 5;
+                    let was_in_tune = prev_has_note && prev.tuner_cents.abs() <= 5;
+                    if panel_fresh
+                        || state.tuner_midi_note != prev.tuner_midi_note
+                        || state.tuner_octave != prev.tuner_octave
+                        || in_tune != was_in_tune
+                    {
+                        let (note_str, note_col) = if has_note {
+                            let note = NOTE_NAMES[state.tuner_midi_note as usize];
+                            let oct = b'0' + (state.tuner_octave.clamp(0, 9) as u8);
+                            ([note[0], note[1], oct], if in_tune { GREEN } else { CYAN })
+                        } else {
+                            (*b"-- ", MUTED)
+                        };
+                        lcd_draw_bytes(16, 188, &note_str, note_col, TOP_BG, 3);
+                    }
+
+                    const BAR_X: u16 = 100;
+                    const BAR_W: u16 = 196;
+                    const CENTER_X: u16 = BAR_X + BAR_W / 2 - 1;
+                    let marker_x = tuner_marker_x(if has_note { state.tuner_cents } else { 0 });
+                    let prev_mx = tuner_marker_x(if prev_has_note { prev.tuner_cents } else { 0 });
+                    let m_col = if !has_note {
+                        MUTED
+                    } else if in_tune {
+                        GREEN
+                    } else {
+                        AMBER
+                    };
+                    if panel_fresh {
+                        lcd_draw_rect(BAR_X, 196, BAR_W, 12, DIM_PILL);
+                        lcd_draw_rect(CENTER_X, 192, 3, 20, WHITE);
+                        lcd_draw_rect(marker_x, 194, 7, 16, m_col);
+                    } else if marker_x != prev_mx || in_tune != was_in_tune || has_note != prev_has_note {
+                        lcd_draw_rect(prev_mx, 194, 7, 2, TOP_BG);
+                        lcd_draw_rect(prev_mx, 196, 7, 12, DIM_PILL);
+                        lcd_draw_rect(prev_mx, 208, 7, 2, TOP_BG);
+                        if prev_mx < CENTER_X + 3 && prev_mx + 7 > CENTER_X {
+                            lcd_draw_rect(CENTER_X, 192, 3, 20, WHITE);
+                        }
+                        lcd_draw_rect(marker_x, 194, 7, 16, m_col);
+                    }
+                    // Strobe tick ribbon above and below precision needle
+                    if panel_fresh
+                        || state.tuner_cents != prev.tuner_cents
+                        || has_note != prev_has_note
+                        || in_tune != was_in_tune
+                    {
+                        let strobe_shift = if has_note {
+                            ((state.tuner_cents as i32 * 3) / 4).rem_euclid(14) as u16
+                        } else {
+                            0
+                        };
+                        let tick_col = if !has_note {
+                            BORDER
+                        } else if in_tune {
+                            GREEN
+                        } else {
+                            CYAN
+                        };
+                        lcd_draw_rect(BAR_X, 184, BAR_W, 4, TOP_BG);
+                        lcd_draw_rect(BAR_X, 215, BAR_W, 4, TOP_BG);
+                        let mut sx = BAR_X + strobe_shift;
+                        while sx + 6 <= BAR_X + BAR_W {
+                            lcd_draw_rect(sx, 184, 6, 4, tick_col);
+                            lcd_draw_rect(sx, 215, 6, 4, tick_col);
+                            sx += 14;
+                        }
+                    }
+                } else {
+                    let meter_lvl = state.meter_level.min(100);
+                    let prev_meter_lvl = prev.meter_level.min(100);
+                    if panel_fresh || meter_lvl != prev_meter_lvl || state.meter_clip != prev.meter_clip {
+                        draw_audio_meter_bar(
+                            meter_lvl,
+                            state.meter_clip,
+                            panel_fresh || state.meter_clip != prev.meter_clip,
+                            GREEN,
+                            AMBER,
+                            RED,
+                            DIM_PILL,
+                            TOP_BG,
+                            WHITE,
+                            MUTED,
+                        );
+                    }
+
+                    if panel_fresh
+                        || state.exp_pct != prev.exp_pct
+                        || state.exp2_pct != prev.exp2_pct
+                        || state.global.exp_source != prev.global.exp_source
+                        || state.global.ext_jack_mode != prev.global.ext_jack_mode
+                    {
+                        let home_pct = if state.global.exp_source == 1 && state.global.ext_jack_mode != 0 {
+                            state.exp2_pct
+                        } else {
+                            state.exp_pct
+                        };
+                        let mut exp_buf = *b"EXP:000%";
+                        format_u16_pad(home_pct.min(100) as u16, &mut exp_buf[4..7], 3);
+                        lcd_draw_bytes(198, 177, &exp_buf, CYAN, TOP_BG, 1);
+                    }
+
+                    let vol = state.global.output_vol.min(100);
+                    if panel_fresh || vol != prev.global.output_vol.min(100) {
+                        let mut vol_buf = *b"VOL:000%";
+                        format_u16_pad(vol as u16, &mut vol_buf[4..7], 3);
+                        lcd_draw_bytes(256, 177, &vol_buf, WHITE, TOP_BG, 1);
+                    }
+
+                    if panel_fresh
+                        || sel != prev_sel
+                        || state.selected_effect_id != prev.selected_effect_id
+                        || sel_empty != prev_sel_empty
+                        || preview_vals != prev.preview_vals
+                    {
+                        if sel_empty {
+                            lcd_draw_bytes(12, 197, b"EMPTY SLOT - Hold EDIT to insert FX   ", MUTED, TOP_BG, 1);
+                        } else {
+                            let descs = opengp150_core::effect_param_descs(state.selected_effect_id, sel_cat);
+                            let mut p_line = [b' '; 48];
+                            for k in 0..3.min(descs.len()) {
+                                let base = k * 16;
+                                let n = descs[k].name.as_bytes();
+                                let len = n.len().min(6);
+                                p_line[base..base + len].copy_from_slice(&n[..len]);
+                                p_line[base + len] = b':';
+                                let val = state.block_params[descs[k].param_idx as usize];
+                                format_param_right(
+                                    &descs[k],
+                                    val,
+                                    sel_cat,
+                                    &mut p_line[base + len + 1..base + 15],
+                                );
+                            }
+                            lcd_draw_bytes(12, 197, &p_line, CYAN, TOP_BG, 1);
+                        }
+                    }
+
+                    if panel_fresh {
+                        lcd_draw_bytes(12, 219, b"PARA:Ed EDIT:On Hold:Chn", MUTED, TOP_BG, 1);
+                        lcd_draw_bytes(
+                            214,
+                            219,
+                            if state.sample_rate >= 46_000 { b"48k" } else { b"44k" },
+                            MUTED,
+                            TOP_BG,
+                            1,
+                        );
+                        lcd_draw_bytes(266, 219, opengp150_core::FW_VERSION_BYTES, AMBER, TOP_BG, 1);
+                    }
+                    if panel_fresh
+                        || state.drum_enabled != prev.drum_enabled
+                        || state.drum_bpm != prev.drum_bpm
+                    {
+                        let mut dbuf = *b"DR:---";
+                        if state.drum_enabled {
+                            format_u16_pad(state.drum_bpm as u16, &mut dbuf[3..6], 3);
+                        }
+                        lcd_draw_bytes(
+                            162,
+                            219,
+                            &dbuf,
+                            if state.drum_enabled { GREEN } else { EMPTY_COL },
+                            TOP_BG,
+                            1,
+                        );
+                    }
+                }
+            }
+            UiPage::BlockParams => {
+                let prev_sel = (prev.selected_block as usize).min(11);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(11);
+                let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
+                let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
+                let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
+                let prev_sel_on = !prev_sel_empty && ((prev.active_mask >> prev_sel) & 1) != 0;
+                let sel_route = state.block_routes[sel].min(2);
+                let prev_sel_route = prev.block_routes[prev_sel].min(2);
+                let sel_is_mix = !sel_empty && ((state.amp_mix_mask >> sel) & 1) != 0;
+                let block_col = if sel_empty {
+                    EMPTY_COL
+                } else if sel_is_mix {
+                    AMP_MIX_COL
+                } else {
+                    BLOCK_COLORS[sel_cat]
+                };
+
+                let descs = opengp150_core::effect_param_descs(state.selected_effect_id, sel_cat);
+                let count = descs.len();
+                let cursor = (state.param_cursor as usize).min(count.saturating_sub(1));
+                let visible = 5usize;
+                let max_scroll = count.saturating_sub(visible);
+                let scroll = (state.param_scroll as usize).min(max_scroll);
+
+                let prev_count = opengp150_core::effect_param_descs(prev.selected_effect_id, prev_sel_cat).len();
+                let prev_cursor = (prev.param_cursor as usize).min(prev_count.saturating_sub(1));
+                let prev_scroll = (prev.param_scroll as usize).min(prev_count.saturating_sub(visible));
+
+                if redraw_all {
+                    lcd_draw_rect(8, 32, 304, 30, CARD_BG);
+                    draw_box_outline(8, 32, 304, 30, 1, BORDER);
+                }
+                if redraw_all
+                    || sel != prev_sel
+                    || sel_cat != prev_sel_cat
+                    || sel_empty != prev_sel_empty
+                    || state.selected_effect_id != prev.selected_effect_id
+                    || *state.selected_model_label != prev.selected_model_label
+                {
+                    lcd_draw_rect(8, 32, 4, 30, block_col);
+                    let icon_idx = if sel_empty { 13 } else if sel_is_mix { 12 } else { sel_cat };
+                    lcd_draw_icon_16x12(16, 41, &BLOCK_ICONS_16X12[icon_idx], block_col, CARD_BG);
+                    if sel_empty {
+                        lcd_draw_bytes(38, 40, b"Empty Slot    ", MUTED, CARD_BG, 2);
+                    } else {
+                        let lbl_str = opengp150_core::decode_cstr(state.selected_model_label).trim();
+                        let fallback = opengp150_core::model_name(
+                            sel_cat,
+                            opengp150_core::effect_model_from_id(state.selected_effect_id, sel),
+                        ).1;
+                        let full_name = if !lbl_str.is_empty() { lbl_str } else { fallback };
+                        let mut m_buf = [b' '; 14];
+                        copy_label(&mut m_buf, full_name.as_bytes());
+                        lcd_draw_bytes(38, 40, &m_buf, WHITE, CARD_BG, 2);
+                    }
+                }
+                if redraw_all
+                    || sel != prev_sel
+                    || sel_on != prev_sel_on
+                    || sel_route != prev_sel_route
+                    || sel_empty != prev_sel_empty
+                {
+                    if sel_empty {
+                        lcd_draw_bytes(212, 43, b"[EMPTY]     ", MUTED, CARD_BG, 1);
+                    } else {
+                        let mut st = *b"[ON ] L+R ";
+                        if !sel_on {
+                            st[1..4].copy_from_slice(b"BYP");
+                        }
+                        st[6..9].copy_from_slice(route_badge_3(sel_route));
+                        lcd_draw_bytes(212, 43, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
+                    }
+                }
+                if redraw_all || cursor != prev_cursor || count != prev_count || state.param_editing != prev.param_editing {
+                    let mut cbuf = *b"01/01";
+                    if count == 0 {
+                        cbuf.copy_from_slice(b"--/--");
+                    } else {
+                        format_u16_pad((cursor + 1) as u16, &mut cbuf[0..2], 2);
+                        format_u16_pad(count as u16, &mut cbuf[3..5], 2);
+                    }
+                    lcd_draw_bytes(
+                        276,
+                        43,
+                        &cbuf,
+                        if state.param_editing { AMBER } else { MUTED },
+                        CARD_BG,
+                        1,
+                    );
+                }
+
+                let effect_changed = !redraw_all
+                    && (sel != prev_sel
+                        || sel_cat != prev_sel_cat
+                        || state.selected_effect_id != prev.selected_effect_id
+                        || sel_empty != prev_sel_empty);
+                if effect_changed {
+                    lcd_draw_rect(8, 68, 304, 166, BG);
+                }
+
+                if sel_empty || count == 0 {
+                    if redraw_all || effect_changed {
+                        lcd_draw_bytes(100, 124, b"EMPTY SLOT", MUTED, BG, 2);
+                        lcd_draw_bytes(88, 150, b"Hold EDIT to assign FX", MUTED, BG, 1);
+                    }
+                } else {
+                    for row in 0..visible {
+                        let y = 68 + (row as u16) * 33;
+                        let idx = scroll + row;
+                        let prev_idx = prev_scroll + row;
+                        if idx >= count {
+                            if redraw_all || effect_changed || prev_idx < prev_count {
+                                lcd_draw_rect(8, y, 304, 30, BG);
+                            }
+                            continue;
+                        }
+                        let d = descs[idx];
+                        let is_cur = idx == cursor;
+                        let was_cur = !redraw_all && !effect_changed && idx == prev_cursor;
+                        let row_bg = if is_cur && state.param_editing {
+                            EDIT_BG
+                        } else if is_cur {
+                            ROW_SEL_BG
+                        } else {
+                            CARD_BG
+                        };
+
+                        let row_bg_changed = redraw_all
+                            || effect_changed
+                            || scroll != prev_scroll
+                            || prev_idx >= prev_count
+                            || (is_cur != was_cur)
+                            || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
+
+                        if row_bg_changed {
+                            lcd_draw_rect(8, y, 304, 30, row_bg);
+                            if is_cur {
+                                draw_box_outline(
+                                    8,
+                                    y,
+                                    304,
+                                    30,
+                                    1,
+                                    if state.param_editing { AMBER } else { WHITE },
+                                );
+                            }
+                            if row < 3 {
+                                let ktag = [b'K', b'1' + (row as u8)];
+                                lcd_draw_bytes(14, y + 11, &ktag, AMBER, row_bg, 1);
+                            }
+                            let mut lbl = [b' '; 9];
+                            copy_label(&mut lbl, d.name.as_bytes());
+                            lcd_draw_bytes(36, y + 8, &lbl, WHITE, row_bg, 2);
+                        }
+
+                        let val = state.block_params[d.param_idx as usize];
+                        if row_bg_changed || val.to_bits() != prev.block_params[d.param_idx as usize].to_bits() {
+                            if is_discrete_param_unit(d.unit) {
+                                // Discrete hardware toggle/selector: render crisp Helix/QC pill badge
+                                let mut vbuf = [b' '; 11];
+                                format_param_right(&d, val, sel_cat, &mut vbuf);
+                                let pill_bg = if state.param_editing && is_cur {
+                                    EDIT_BG
+                                } else {
+                                    DIM_PILL
+                                };
+                                let pill_border = if state.param_editing && is_cur {
+                                    AMBER
+                                } else if is_cur {
+                                    CYAN
+                                } else {
+                                    block_col
+                                };
+                                lcd_draw_rect(152, y + 4, 154, 22, pill_bg);
+                                draw_box_outline(152, y + 4, 154, 22, 1, pill_border);
+                                lcd_draw_bytes(
+                                    160,
+                                    y + 8,
+                                    &vbuf,
+                                    if state.param_editing && is_cur { AMBER } else { WHITE },
+                                    pill_bg,
+                                    2,
+                                );
+                            } else {
+                                let mut vbuf = [b' '; 7];
+                                format_param_right(&d, val, sel_cat, &mut vbuf);
+                                lcd_draw_bytes(
+                                    150,
+                                    y + 8,
+                                    &vbuf,
+                                    if state.param_editing && is_cur { AMBER } else if is_cur { WHITE } else { CYAN },
+                                    row_bg,
+                                    2,
+                                );
+
+                                let pct = (opengp150_core::param_to_norm(&d, val) * 62.0) as u16;
+                                draw_h_bar(
+                                    242,
+                                    y + 11,
+                                    62,
+                                    8,
+                                    pct,
+                                    if state.param_editing && is_cur { AMBER } else { block_col },
+                                    DIM_PILL,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            UiPage::EditChain => {
+                let prev_sel = (prev.selected_block as usize).min(11);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(11);
+                let prev_sel_route = prev.block_routes[prev_sel].min(2);
+                let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
+                let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
+                let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
+                let prev_sel_on = !prev_sel_empty && ((prev.active_mask >> prev_sel) & 1) != 0;
+                let sel_route = state.block_routes[sel].min(2);
+                let sel_pos = state.order.iter().position(|&s| (s as usize).min(11) == sel).unwrap_or(0);
+                let prev_pos = prev.order.iter().position(|&s| (s as usize).min(11) == prev_sel).unwrap_or(0);
+                let sel_is_mix = !sel_empty && ((state.amp_mix_mask >> sel) & 1) != 0;
+                let sel_accent = if sel_empty {
+                    EMPTY_COL
+                } else if sel_is_mix {
+                    AMP_MIX_COL
+                } else {
+                    BLOCK_COLORS[sel_cat]
+                };
+
+                if redraw_all {
+                    lcd_draw_rect(8, 32, 304, 22, CARD_BG);
+                    lcd_draw_bytes(14, 39, b"PARA:Sel  Push/EDIT:On  BACK:Exit", MUTED, CARD_BG, 1);
+                    lcd_draw_rect(8, 138, 304, 94, CARD_BG);
+                    draw_box_outline(8, 138, 304, 94, 1, BORDER);
+                }
+
+                // 12 chain icon tiles in `state.order` (y=60..130)
+                for pos in 0..12usize {
+                    let col = (pos % 6) as u16;
+                    let row = (pos / 6) as u16;
+                    let bx = 16 + col * 49;
+                    let by = 60 + row * 36;
+
+                    let slot = (state.order[pos] as usize).min(11);
+                    let cat = (state.block_categories[slot] as usize).min(11);
+                    let route = state.block_routes[slot].min(2);
+                    let is_empty = ((state.empty_mask >> slot) & 1) != 0;
+                    let is_mix = !is_empty && ((state.amp_mix_mask >> slot) & 1) != 0;
+                    let on = !is_empty && ((state.active_mask >> slot) & 1) != 0;
+                    let is_sel = slot == sel;
+
+                    let p_slot = (prev.order[pos] as usize).min(11);
+                    let p_cat = (prev.block_categories[p_slot] as usize).min(11);
+                    let p_route = prev.block_routes[p_slot].min(2);
+                    let was_empty = ((prev.empty_mask >> p_slot) & 1) != 0;
+                    let was_mix = !was_empty && ((prev.amp_mix_mask >> p_slot) & 1) != 0;
+                    let was_on = !was_empty && ((prev.active_mask >> p_slot) & 1) != 0;
+                    let was_sel = p_slot == prev_sel;
+
+                    let pill_changed = redraw_all
+                        || slot != p_slot
+                        || cat != p_cat
+                        || route != p_route
+                        || on != was_on
+                        || is_empty != was_empty
+                        || is_mix != was_mix;
+                    if pill_changed {
+                        if is_empty {
+                            lcd_draw_rect(bx, by, 44, 30, BG);
+                            draw_box_outline(bx, by, 44, 30, 1, EMPTY_COL);
+                            lcd_draw_bytes(bx + 13, by + 11, b"---", EMPTY_COL, BG, 1);
+                        } else {
+                            let base_col = if is_mix { AMP_MIX_COL } else { BLOCK_COLORS[cat] };
+                            let col_fg = if on { base_col } else { dim_rgb565(base_col) };
+                            let tbg = if on { TILE_BG } else { TILE_BYP_BG };
+                            lcd_draw_rect(bx, by, 44, 30, tbg);
+                            draw_box_outline(bx, by, 44, 30, 1, col_fg);
+                            lcd_draw_rect(bx + 1, by + 1, 42, 2, col_fg);
+                            let icon_idx = if is_mix { 12 } else { cat };
+                            lcd_draw_icon_16x12(bx + 14, by + 5, &BLOCK_ICONS_16X12[icon_idx], col_fg, tbg);
+                            let tag = if is_mix { b"MIX" } else { BLOCK_NAMES[cat] };
+                            lcd_draw_bytes(bx + 13, by + 19, tag, if on { WHITE } else { MUTED }, tbg, 1);
+                            if route == 1 {
+                                lcd_draw_rect(bx + 2, by + 27, 18, 2, CYAN);
+                            } else if route == 2 {
+                                lcd_draw_rect(bx + 24, by + 27, 18, 2, AMBER);
+                            }
+                        }
+                    }
+                    if redraw_all || pill_changed || is_sel != was_sel {
+                        draw_box_outline(bx - 2, by - 2, 48, 34, 2, if is_sel { WHITE } else { BG });
+                        if col > 0 {
+                            lcd_draw_rect(bx - 5, by + 14, 3, 2, WIRE);
+                        }
+                    }
+                }
+
+                if redraw_all
+                    || sel != prev_sel
+                    || sel_cat != prev_sel_cat
+                    || sel_on != prev_sel_on
+                    || sel_pos != prev_pos
+                    || sel_empty != prev_sel_empty
+                {
+                    let icon_idx = if sel_empty { 13 } else if sel_is_mix { 12 } else { sel_cat };
+                    lcd_draw_icon_16x12(16, 146, &BLOCK_ICONS_16X12[icon_idx], sel_accent, CARD_BG);
+                    let mut hdr = *b"POS:01/12  SLOT:01  [ON ]  ";
+                    format_u16_pad((sel_pos + 1) as u16, &mut hdr[4..6], 2);
+                    format_u16_pad((sel + 1) as u16, &mut hdr[16..18], 2);
+                    if sel_empty {
+                        hdr[20..27].copy_from_slice(b"[EMPTY]");
+                    } else if !sel_on {
+                        hdr[21..24].copy_from_slice(b"OFF");
+                    }
+                    let hdr_col = if sel_empty { MUTED } else if sel_on { GREEN } else { AMBER };
+                    lcd_draw_bytes(42, 148, &hdr, hdr_col, CARD_BG, 1);
+                }
+                if redraw_all || sel_pos != prev_pos {
+                    let mut ord_line = *b"K1 ORDER : Pos 01/12 (Swap L/R)   ";
+                    format_u16_pad((sel_pos + 1) as u16, &mut ord_line[15..17], 2);
+                    lcd_draw_bytes(18, 174, &ord_line, WHITE, CARD_BG, 1);
+                }
+                if redraw_all || sel != prev_sel || sel_cat != prev_sel_cat || sel_empty != prev_sel_empty {
+                    if sel_empty {
+                        lcd_draw_bytes(18, 192, b"K2 TYPE  : EMPTY (None - 0% DSP)  ", MUTED, CARD_BG, 1);
+                    } else {
+                        let mut typ_line = *b"K2 TYPE  : NAM  (Stack Any Type)  ";
+                        typ_line[11..14].copy_from_slice(if sel_is_mix { b"MIX" } else { BLOCK_NAMES[sel_cat] });
+                        lcd_draw_bytes(18, 192, &typ_line, CYAN, CARD_BG, 1);
+                    }
+                }
+                if redraw_all || sel != prev_sel || sel_route != prev_sel_route {
+                    let r_desc: &[u8; 22] = match sel_route {
+                        1 => b"L Only  (Left Out)    ",
+                        2 => b"R Only  (Right Out)   ",
+                        _ => b"L+R     (Stereo/Both) ",
+                    };
+                    let mut rt_line = *b"K3 ROUTE : L+R     (Stereo/Both)  ";
+                    rt_line[11..33].copy_from_slice(r_desc);
+                    lcd_draw_bytes(
+                        18,
+                        210,
+                        &rt_line,
+                        match sel_route {
+                            1 => CYAN,
+                            2 => AMBER,
+                            _ => GREEN,
+                        },
+                        CARD_BG,
+                        1,
+                    );
+                }
+            }
+            UiPage::GlobalMenu => {
+                if redraw_all {
+                    lcd_draw_rect(8, 34, 304, 26, CARD_BG);
+                }
+                let g = state.global;
+                let cursor = (state.global_cursor as usize).min(GLOBAL_MENU_ITEMS - 1);
+                let prev_cursor = (prev.global_cursor as usize).min(GLOBAL_MENU_ITEMS - 1);
+                let show_eq_plot = (11..=15).contains(&cursor);
+                let prev_show_eq_plot = !redraw_all && (11..=15).contains(&prev_cursor);
+
+                if redraw_all || state.param_editing != prev.param_editing || show_eq_plot != prev_show_eq_plot {
+                    lcd_draw_rect(12, 36, 200, 22, CARD_BG);
+                    let (hint, col): (&[u8; 32], u16) = if state.param_editing {
+                        (b"EDITING VALUE (PARA/KNOB, Push) ", AMBER)
+                    } else if show_eq_plot {
+                        (b"GLOBAL EQ (250Hz / 1.1k / 2.2k) ", CYAN)
+                    } else {
+                        (b"GLOBAL MENU (PARA:Sel Push:Edit)", MUTED)
+                    };
+                    lcd_draw_bytes(14, 43, hint, col, CARD_BG, 1);
+                }
+
+                if show_eq_plot {
+                    if redraw_all
+                        || !prev_show_eq_plot
+                        || g.eq_enabled != prev.global.eq_enabled
+                        || g.eq_low_db != prev.global.eq_low_db
+                        || g.eq_mid_db != prev.global.eq_mid_db
+                        || g.eq_high_db != prev.global.eq_high_db
+                    {
+                        draw_mini_global_eq_curve(214, 36, 94, 22, g, DIM_PILL, BORDER, CYAN, MUTED);
+                    }
+                } else if redraw_all
+                    || prev_show_eq_plot
+                    || state.exp_raw != prev.exp_raw
+                    || state.exp_pct != prev.exp_pct
+                {
+                    lcd_draw_rect(214, 36, 94, 22, CARD_BG);
+                    let mut exp_hdr = *b"EXP:0000 000%";
+                    format_u16_pad(state.exp_raw.min(4095), &mut exp_hdr[4..8], 4);
+                    format_u16_pad(state.exp_pct.min(100) as u16, &mut exp_hdr[9..12], 3);
+                    lcd_draw_bytes(222, 43, &exp_hdr, CYAN, CARD_BG, 1);
+                }
+
+                let visible = 5usize;
+                let scroll = cursor.saturating_sub(visible - 1);
+                let prev_scroll = prev_cursor.saturating_sub(visible - 1);
+
+                for row in 0..visible {
+                    let y = 66 + (row as u16) * 33;
+                    let idx = scroll + row;
+                    let is_cur = idx == cursor;
+                    let was_cur = !redraw_all && idx == prev_cursor;
+                    let row_bg = if is_cur && state.param_editing {
+                        EDIT_BG
+                    } else if is_cur {
+                        ROW_SEL_BG
+                    } else {
+                        CARD_BG
+                    };
+
+                    let row_bg_changed = redraw_all
+                        || scroll != prev_scroll
+                        || (is_cur != was_cur)
+                        || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
+
+                    let (name, val_txt): (&[u8], [u8; 8]) = match idx {
+                        0 => (b"Input dB  ", fmt_i32_8(g.input_level_db as i32)),
+                        1 => (b"Output Vol", fmt_i32_8(g.output_vol as i32)),
+                        2 => (b"No-Cab L  ", fmt_bool_8(g.no_cab_left)),
+                        3 => (b"No-Cab R  ", fmt_bool_8(g.no_cab_right)),
+                        4 => (b"USB Mode  ", match g.usb_mode { 0 => *b"Normal  ", 1 => *b"DryOut  ", _ => *b"Reamp   " }),
+                        5 => (b"USB Play  ", fmt_i32_8(g.usb_audio_vol as i32)),
+                        6 => (b"USB Rec   ", fmt_i32_8(g.usb_rec_vol as i32)),
+                        7 => (b"Bluetooth ", fmt_bool_8(state.bt_active)),
+                        8 => (b"BT Vol    ", fmt_i32_8(g.bt_vol as i32)),
+                        9 => (b"MIDI Ch   ", if g.midi_channel == 0 { *b"Omni    " } else { fmt_i32_8(g.midi_channel as i32) }),
+                        10 => (b"MIDI Src  ", match g.midi_in_source { 0 => *b"USB     ", 1 => *b"MIDI IN ", _ => *b"BT MIDI " }),
+                        11 => (b"Global EQ ", fmt_bool_8(g.eq_enabled)),
+                        12 => (b"EQ Pos    ", if g.eq_post { *b"Post    " } else { *b"Pre     " }),
+                        13 => (b"EQ Low dB ", fmt_i32_8(g.eq_low_db as i32)),
+                        14 => (b"EQ Mid dB ", fmt_i32_8(g.eq_mid_db as i32)),
+                        15 => (b"EQ Hi dB  ", fmt_i32_8(g.eq_high_db as i32)),
+                        16 => (b"EXP Pedal ", *b"OPEN >  "),
+                        17 => (b"HP Out    ", if g.hp_mode == 0 { *b"TRS     " } else { *b"TRRS    " }),
+                        18 => (b"USB Chrg  ", match g.usb_charge { 0 => *b"Charge  ", 1 => *b"NoPower ", _ => *b"Reverse " }),
+                        19 => (b"CPU Mode  ", match g.cpu_mode {
+                            0 => *b"AUTO    ",
+                            1 => *b"ECO 528 ",
+                            2 => *b"STK 600 ",
+                            3 => *b"BST 720 ",
+                            _ => *b"TRB 792 ",
+                        }),
+                        20 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
+                        _ => (b"DFU Mode  ", *b"REBOOT >"),
+                    };
+
+                    if row_bg_changed {
+                        lcd_draw_rect(8, y, 304, 30, row_bg);
+                        if is_cur {
+                            draw_box_outline(
+                                8,
+                                y,
+                                304,
+                                30,
+                                1,
+                                if state.param_editing { AMBER } else { CYAN },
+                            );
+                        }
+                        if row < 3 {
+                            let ktag = [b'K', b'1' + (row as u8)];
+                            lcd_draw_bytes(14, y + 11, &ktag, AMBER, row_bg, 1);
+                        }
+                        lcd_draw_bytes(38, y + 8, name, WHITE, row_bg, 2);
+                    }
+
+                    let val_changed = if idx == 7 {
+                        state.bt_active != prev.bt_active
+                    } else {
+                        !global_item_eq(idx, g, &prev.global)
+                    };
+                    if row_bg_changed || val_changed {
+                        let val_col = if idx == 16 || idx >= 21 {
+                            AMBER
+                        } else if is_cur {
+                            CYAN
+                        } else {
+                            GREEN
+                        };
+                        lcd_draw_bytes(204, y + 8, &val_txt, val_col, row_bg, 2);
+                    }
+                }
+            }
+            UiPage::ExpMenu => {
+                if redraw_all || cal_mode_changed {
+                    lcd_draw_rect(8, 34, 304, 26, CARD_BG);
+                }
+                let in_cal = state.exp_cal_step != 0;
+                let was_in_cal = !redraw_all && prev.exp_cal_step != 0;
+                let g = state.global;
+                if redraw_all
+                    || cal_mode_changed
+                    || state.param_editing != prev.param_editing
+                    || in_cal != was_in_cal
+                {
+                    let (hint, col): (&[u8; 32], u16) = if in_cal {
+                        (b"EXP CALIBRATION  BACK:Cancel    ", AMBER)
+                    } else if state.param_editing {
+                        (b"EDITING VALUE  (PARA/KNOB, Push)", AMBER)
+                    } else {
+                        (b"EXP PEDAL (PARA:Sel Push:Open)  ", MUTED)
+                    };
+                    lcd_draw_bytes(14, 43, hint, col, CARD_BG, 1);
+                }
+
+                let cal_tgt = state.exp_cal_target.min(1);
+                let cal_raw = if cal_tgt == 0 { state.exp_raw } else { state.exp2_raw };
+                let cal_pct = if cal_tgt == 0 { state.exp_pct } else { state.exp2_pct };
+                if in_cal {
+                    if redraw_all
+                        || cal_mode_changed
+                        || cal_raw != (if prev.exp_cal_target == 0 { prev.exp_raw } else { prev.exp2_raw })
+                        || cal_pct != (if prev.exp_cal_target == 0 { prev.exp_pct } else { prev.exp2_pct })
+                        || state.exp_cal_target != prev.exp_cal_target
+                    {
+                        let mut exp_hdr = *b"EXP:0000 000%";
+                        format_u16_pad(cal_raw.min(4095), &mut exp_hdr[4..8], 4);
+                        format_u16_pad(cal_pct.min(100) as u16, &mut exp_hdr[9..12], 3);
+                        lcd_draw_bytes(222, 43, &exp_hdr, CYAN, CARD_BG, 1);
+                    }
+                } else if redraw_all
+                    || cal_mode_changed
+                    || state.exp_pct != prev.exp_pct
+                    || state.exp2_pct != prev.exp2_pct
+                    || g.ext_jack_mode != prev.global.ext_jack_mode
+                    || g.exp_curve != prev.global.exp_curve
+                    || g.exp_invert != prev.global.exp_invert
+                    || g.exp_auto_engage != prev.global.exp_auto_engage
+                {
+                    let mut exp_hdr = *b"E1:000%";
+                    format_u16_pad(state.exp_pct.min(100) as u16, &mut exp_hdr[3..6], 3);
+                    lcd_draw_bytes(204, 43, &exp_hdr, CYAN, CARD_BG, 1);
+                    let live_pct = if g.exp_source == 1 && g.ext_jack_mode != 0 {
+                        state.exp2_pct
+                    } else {
+                        state.exp_pct
+                    };
+                    draw_mini_exp_curve(250, 36, 58, 22, g, live_pct, DIM_PILL, BORDER, CYAN, AMBER, GREEN);
+                }
+
+                if in_cal {
+                    if redraw_all {
+                        lcd_draw_rect(8, 66, 304, 162, CARD_BG);
+                        draw_box_outline(8, 66, 304, 162, 1, AMBER);
+                        lcd_draw_bytes(212, 138, b"RANGE: 0..4095", MUTED, CARD_BG, 1);
+                        lcd_draw_bytes(18, 206, b"PARA/EDIT/SAVE: Capture  BACK:Exit", GREEN, CARD_BG, 1);
+                    }
+                    if redraw_all
+                        || state.exp_cal_step != prev.exp_cal_step
+                        || state.exp_cal_target != prev.exp_cal_target
+                    {
+                        let (title, instr): (&[u8; 20], &[u8; 36]) = match (cal_tgt, state.exp_cal_step) {
+                            (0, 1) => (
+                                b"STEP 1/2: EXP1 HEEL ",
+                                b"Move BUILT-IN EXP ALL THE WAY DOWN  ",
+                            ),
+                            (0, _) => (
+                                b"STEP 2/2: EXP1 TOE  ",
+                                b"Move BUILT-IN EXP ALL THE WAY FWD   ",
+                            ),
+                            (_, 1) => (
+                                b"STEP 1/2: EXP2 HEEL ",
+                                b"Move EXT EXP2 ALL THE WAY DOWN      ",
+                            ),
+                            (_, _) => (
+                                b"STEP 2/2: EXP2 TOE  ",
+                                b"Move EXT EXP2 ALL THE WAY FORWARD   ",
+                            ),
+                        };
+                        lcd_draw_bytes(18, 78, title, AMBER, CARD_BG, 2);
+                        lcd_draw_bytes(18, 108, instr, WHITE, CARD_BG, 1);
+                    }
+                    let prev_cal_raw = if prev.exp_cal_target == 0 { prev.exp_raw } else { prev.exp2_raw };
+                    if redraw_all || cal_raw != prev_cal_raw || state.exp_cal_target != prev.exp_cal_target {
+                        let mut raw_buf = *b"RAW ADC: 0000";
+                        format_u16_pad(cal_raw.min(4095), &mut raw_buf[9..13], 4);
+                        lcd_draw_bytes(18, 132, &raw_buf, CYAN, CARD_BG, 2);
+
+                        let fill_w = ((cal_raw.min(4095) as u32 * 284) / 4095) as u16;
+                        draw_h_bar(18, 160, 284, 14, fill_w, BLUE, DIM_PILL);
+                    }
+                    let cal_min = if cal_tgt == 0 { g.exp_cal_min } else { g.exp2_cal_min };
+                    let cal_max = if cal_tgt == 0 { g.exp_cal_max } else { g.exp2_cal_max };
+                    let prev_min = if prev.exp_cal_target == 0 {
+                        prev.global.exp_cal_min
+                    } else {
+                        prev.global.exp2_cal_min
+                    };
+                    let prev_max = if prev.exp_cal_target == 0 {
+                        prev.global.exp_cal_max
+                    } else {
+                        prev.global.exp2_cal_max
+                    };
+                    if redraw_all
+                        || cal_min != prev_min
+                        || cal_max != prev_max
+                        || state.exp_cal_step != prev.exp_cal_step
+                        || state.exp_cal_target != prev.exp_cal_target
+                    {
+                        let mut cal_line = *b"CAL MIN: 0000    MAX: 0000  ";
+                        format_u16_pad(cal_min.min(4095), &mut cal_line[9..13], 4);
+                        format_u16_pad(cal_max.min(4095), &mut cal_line[22..26], 4);
+                        lcd_draw_bytes(18, 184, &cal_line, WHITE, CARD_BG, 1);
+                    }
+                } else {
+                    let cursor = (state.exp_cursor as usize).min(EXP_MENU_ITEMS - 1);
+                    let visible = 5usize;
+                    let scroll = cursor.saturating_sub(visible - 1);
+
+                    let prev_cursor = (prev.exp_cursor as usize).min(EXP_MENU_ITEMS - 1);
+                    let prev_scroll = prev_cursor.saturating_sub(visible - 1);
+
+                    let fmt_target = |tgt: u8| -> [u8; 8] {
+                        match tgt {
+                            0 => *b"Preset  ",
+                            1 => *b"Wah Pos ",
+                            2 => *b"Vol Blk ",
+                            3 => *b"Out Vol ",
+                            4 => *b"AmpGain ",
+                            5 => *b"Dly Mix ",
+                            _ => *b"Off     ",
+                        }
+                    };
+
+                    for row in 0..visible {
+                        let y = 66 + (row as u16) * 33;
+                        let idx = scroll + row;
+                        let is_cur = idx == cursor;
+                        let was_cur = !redraw_all && idx == prev_cursor;
+                        let row_bg = if is_cur && state.param_editing {
+                            EDIT_BG
+                        } else if is_cur {
+                            ROW_SEL_BG
+                        } else {
+                            CARD_BG
+                        };
+
+                        let row_bg_changed = redraw_all
+                            || scroll != prev_scroll
+                            || (is_cur != was_cur)
+                            || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
+
+                        let (name, val_txt): (&[u8], [u8; 8]) = match idx {
+                            0 => (
+                                b"EXP Source",
+                                match g.exp_source {
+                                    0 => *b"BuiltIn ",
+                                    1 => *b"Ext EXP ",
+                                    _ => *b"Both    ",
+                                },
+                            ),
+                            1 => (
+                                b"EXP/FS IN ",
+                                if g.ext_jack_mode == 0 { *b"Ext FS  " } else { *b"Ext EXP " },
+                            ),
+                            2 => (b"EXP1 Tgt  ", fmt_target(g.exp_target)),
+                            3 => (b"EXP1 Min  ", fmt_i32_8(g.exp_cal_min as i32)),
+                            4 => (b"EXP1 Max  ", fmt_i32_8(g.exp_cal_max as i32)),
+                            5 => (b"EXP1 Cal  ", *b"CALIB > "),
+                            6 => (b"EXP2 Tgt  ", fmt_target(g.exp2_target)),
+                            7 => (b"EXP2 Min  ", fmt_i32_8(g.exp2_cal_min as i32)),
+                            8 => (b"EXP2 Max  ", fmt_i32_8(g.exp2_cal_max as i32)),
+                            9 => (b"EXP2 Cal  ", *b"CALIB > "),
+                            10 => (
+                                b"EXP Curve ",
+                                match g.exp_curve {
+                                    1 => *b"Log     ",
+                                    2 => *b"Exp     ",
+                                    3 => *b"S-Curve ",
+                                    _ => *b"Linear  ",
+                                },
+                            ),
+                            11 => (b"EXP Inv   ", fmt_bool_8(g.exp_invert)),
+                            _ => (b"AutoEng   ", fmt_auto_eng_8(g.exp_auto_engage)),
+                        };
+
+                        if row_bg_changed {
+                            lcd_draw_rect(8, y, 304, 30, row_bg);
+                            if is_cur {
+                                draw_box_outline(
+                                    8,
+                                    y,
+                                    304,
+                                    30,
+                                    1,
+                                    if state.param_editing { AMBER } else { CYAN },
+                                );
+                            }
+                            if row < 3 {
+                                let ktag = [b'K', b'1' + (row as u8)];
+                                lcd_draw_bytes(14, y + 11, &ktag, AMBER, row_bg, 1);
+                            }
+                            lcd_draw_bytes(38, y + 8, name, WHITE, row_bg, 2);
+                        }
+
+                        if row_bg_changed || !exp_item_eq(idx, g, &prev.global) {
+                            let val_col = if idx == 5 || idx == 9 {
+                                AMBER
+                            } else if is_cur {
+                                CYAN
+                            } else {
+                                GREEN
+                            };
+                            lcd_draw_bytes(204, y + 8, &val_txt, val_col, row_bg, 2);
+                        }
+                    }
+                }
+            }
+            UiPage::SavePrompt => {
+                if redraw_all {
+                    lcd_draw_rect(8, 36, 304, 196, CARD_BG);
+                    draw_box_outline(8, 36, 304, 196, 1, CYAN);
+                    lcd_draw_bytes(16, 46, b"SAVE / RENAME PRESET", AMBER, CARD_BG, 2);
+                    lcd_draw_bytes(176, 78, b"(K2:Slot)", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(16, 156, b"PARA Turn / K3 : Change Character", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(16, 172, b"PARA Push / K1 : Move Cursor", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(16, 188, b"K2             : Target Slot", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(16, 208, b"SAVE:Confirm Save     BACK:Cancel", GREEN, CARD_BG, 1);
+                }
+
+                if redraw_all || state.slot != prev.slot {
+                    let mut slot_line = *b"SLOT: P001";
+                    format_u16_pad(opengp150_core::normalize_preset_slot(state.slot), &mut slot_line[7..10], 3);
+                    lcd_draw_bytes(16, 74, &slot_line, CYAN, CARD_BG, 2);
+                }
+
+                let cur = (state.save_cursor as usize).min(15);
+                let prev_cur = (prev.save_cursor as usize).min(15);
+                for i in 0..16usize {
+                    let active = i == cur;
+                    let was_active = !redraw_all && i == prev_cur;
+                    if redraw_all || active != was_active || state.save_name[i] != prev.save_name[i] {
+                        let cx = 16 + (i as u16) * 18;
+                        let cy = 106u16;
+                        let cell_bg = if active { EDIT_BG } else { ROW_SEL_BG };
+                        lcd_draw_rect(cx, cy, 17, 30, cell_bg);
+                        if active {
+                            draw_box_outline(cx, cy, 17, 30, 1, AMBER);
+                        }
+                        let raw = state.save_name[i];
+                        let ch = if (0x20..=0x7E).contains(&raw) { raw } else { b' ' };
+                        lcd_draw_bytes(
+                            cx + 3,
+                            cy + 7,
+                            &[ch],
+                            if active { AMBER } else { WHITE },
+                            cell_bg,
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+
+        PREV_UI = Some(cur_snap);
+    }
+}
+
+fn fmt_bool_8(v: bool) -> [u8; 8] {
+    if v { *b"ON      " } else { *b"OFF     " }
+}
+
+fn fmt_i32_8(v: i32) -> [u8; 8] {
+    let mut b = [b' '; 8];
+    format_i32_right(v, &mut b[..6]);
+    b
+}

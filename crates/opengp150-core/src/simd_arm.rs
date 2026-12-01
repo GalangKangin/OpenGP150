@@ -1,0 +1,2121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150-Core — ARMv7E-M SIMD / VFPv5-SP assembly DSP kernels with portable Rust fallbacks.
+
+/// 4-byte-aligned 8-element `i16` vector for single-instruction ARM `SMLAD` paired MACs.
+#[repr(C, align(4))]
+#[derive(Clone, Copy)]
+pub struct AlignedI16x8(pub [i16; 8]);
+
+impl AlignedI16x8 {
+    pub const fn zeroed() -> Self {
+        Self([0; 8])
+    }
+}
+
+/// Computes an 8-tap `i16 x i16 -> i32` dot product.
+///
+/// On ARM Cortex-M7F (`target_arch = "arm"`), executes in 4 `SMLAD` SIMD dual-MAC instructions
+/// placed in zero-wait-state `.text.itcm_dsp`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(always)]
+pub fn dot_q10_8(x: &AlignedI16x8, w: &AlignedI16x8) -> i32 {
+    #[cfg(target_arch = "arm")]
+    {
+        let mut acc: i32 = 0;
+        // Safety: `AlignedI16x8` is 4-byte aligned, 16 bytes long; four word loads are in bounds.
+        unsafe {
+            core::arch::asm!(
+                "ldr {a}, [{xp}, #0]",
+                "ldr {b}, [{wp}, #0]",
+                "smlad {acc}, {a}, {b}, {acc}",
+                "ldr {a}, [{xp}, #4]",
+                "ldr {b}, [{wp}, #4]",
+                "smlad {acc}, {a}, {b}, {acc}",
+                "ldr {a}, [{xp}, #8]",
+                "ldr {b}, [{wp}, #8]",
+                "smlad {acc}, {a}, {b}, {acc}",
+                "ldr {a}, [{xp}, #12]",
+                "ldr {b}, [{wp}, #12]",
+                "smlad {acc}, {a}, {b}, {acc}",
+                xp = in(reg) x.0.as_ptr(),
+                wp = in(reg) w.0.as_ptr(),
+                a = out(reg) _,
+                b = out(reg) _,
+                acc = inout(reg) acc,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        acc
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let mut acc: i32 = 0;
+        let mut i = 0usize;
+        while i < 8 {
+            acc += (x.0[i] as i32) * (w.0[i] as i32);
+            i += 1;
+        }
+        acc
+    }
+}
+
+/// Computes a contiguous FIR tap dot product (`coeffs.len()` multiple of 4).
+///
+/// On ARM Cortex-M7F (`target_arch = "arm"`), runs 4-way unrolled `vldmia` + `vfma.f32`
+/// accumulators from `.text.itcm_dsp` to keep the dual-issue FPU pipeline saturated.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline]
+pub fn fir_dot_f32(hist: &[f32], coeffs: &[f32]) -> f32 {
+    let n = hist.len().min(coeffs.len());
+    let quads = n / 4;
+    if quads == 0 {
+        return 0.0;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut hp = hist.as_ptr();
+        let mut cp = coeffs.as_ptr();
+        let mut cnt = quads;
+        // Safety: `quads * 4 <= hist.len().min(coeffs.len())`, both pointers 4-byte aligned `f32`.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "vldmia {hp}!, {{s4, s5, s6, s7}}",
+                "vldmia {cp}!, {{s8, s9, s10, s11}}",
+                "vfma.f32 s0, s4, s8",
+                "vfma.f32 s1, s5, s9",
+                "vfma.f32 s2, s6, s10",
+                "vfma.f32 s3, s7, s11",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                "vadd.f32 s0, s0, s1",
+                "vadd.f32 s2, s2, s3",
+                "vadd.f32 s0, s0, s2",
+                hp = inout(reg) hp,
+                cp = inout(reg) cp,
+                cnt = inout(reg) cnt,
+                inout("s0") a0,
+                inout("s1") a1,
+                inout("s2") a2,
+                inout("s3") a3,
+                out("s4") _,
+                out("s5") _,
+                out("s6") _,
+                out("s7") _,
+                out("s8") _,
+                out("s9") _,
+                out("s10") _,
+                out("s11") _,
+                options(readonly, nostack),
+            );
+        }
+        let _ = (hp, cp, cnt, a1, a2, a3);
+        let mut sum = a0;
+        for i in (quads * 4)..n {
+            sum += hist[i] * coeffs[i];
+        }
+        sum
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let h = &hist[..quads * 4];
+        let c = &coeffs[..quads * 4];
+        let mut i = 0usize;
+        while i < quads * 4 {
+            a0 += h[i] * c[i];
+            a1 += h[i + 1] * c[i + 1];
+            a2 += h[i + 2] * c[i + 2];
+            a3 += h[i + 3] * c[i + 3];
+            i += 4;
+        }
+        let mut sum = (a0 + a1) + (a2 + a3);
+        for i in (quads * 4)..n {
+            sum += hist[i] * coeffs[i];
+        }
+        sum
+    }
+}
+
+/// Evaluates an 8-channel causal conv1d (`k = 3`: `p0`, `p1`, `p2`) across `dst.len()` frames,
+/// accumulating into pre-seeded `dst` (`conv_b + mixin * x_in`) in 4-way FMA lanes on Cortex-M7F.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_conv1d_ch8_block(
+    p0: &[[f32; 8]],
+    p1: &[[f32; 8]],
+    p2: &[[f32; 8]],
+    w0: &[f32; 8],
+    w1: &[f32; 8],
+    w2: &[f32; 8],
+    dst: &mut [f32],
+) {
+    let n = dst.len().min(p0.len()).min(p1.len()).min(p2.len());
+    if n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut p0_ptr = p0.as_ptr();
+        let mut p1_ptr = p1.as_ptr();
+        let mut p2_ptr = p2.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr();
+        let mut cnt = n;
+        // Safety: `n <= min(p0.len(), p1.len(), p2.len(), dst.len())`; every `[f32; 8]` is 4-byte aligned.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {w0}, {{s8, s9, s10, s11, s12, s13, s14, s15}}",
+                "vldmia {w1}, {{s16, s17, s18, s19, s20, s21, s22, s23}}",
+                "vldmia {w2}, {{s24, s25, s26, s27, s28, s29, s30, s31}}",
+                "2:",
+                "vldr s0, [{dst}]",
+                "vldmia {p0}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s8",
+                "vmul.f32 s1, s5, s9",
+                "vmul.f32 s2, s6, s10",
+                "vmul.f32 s3, s7, s11",
+                "vldmia {p0}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s12",
+                "vfma.f32 s1, s5, s13",
+                "vfma.f32 s2, s6, s14",
+                "vfma.f32 s3, s7, s15",
+                "vldmia {p1}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s16",
+                "vfma.f32 s1, s5, s17",
+                "vfma.f32 s2, s6, s18",
+                "vfma.f32 s3, s7, s19",
+                "vldmia {p1}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s20",
+                "vfma.f32 s1, s5, s21",
+                "vfma.f32 s2, s6, s22",
+                "vfma.f32 s3, s7, s23",
+                "vldmia {p2}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s24",
+                "vfma.f32 s1, s5, s25",
+                "vfma.f32 s2, s6, s26",
+                "vfma.f32 s3, s7, s27",
+                "vldmia {p2}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s28",
+                "vfma.f32 s1, s5, s29",
+                "vfma.f32 s2, s6, s30",
+                "vfma.f32 s3, s7, s31",
+                "vadd.f32 s0, s0, s1",
+                "vadd.f32 s2, s2, s3",
+                "vadd.f32 s0, s0, s2",
+                "vstmia {dst}!, {{s0}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                p0 = inout(reg) p0_ptr,
+                p1 = inout(reg) p1_ptr,
+                p2 = inout(reg) p2_ptr,
+                w0 = in(reg) w0.as_ptr(),
+                w1 = in(reg) w1.as_ptr(),
+                w2 = in(reg) w2.as_ptr(),
+                dst = inout(reg) dst_ptr,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+        let _ = (p0_ptr, p1_ptr, p2_ptr, dst_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let mut sum = dst[s];
+            for ic in 0..8 {
+                sum += p0[s][ic] * w0[ic] + p1[s][ic] * w1[ic] + p2[s][ic] * w2[ic];
+            }
+            dst[s] = sum;
+        }
+    }
+}
+
+/// Evaluates up to 4 active channels of causal conv1d (`k = 3`) over `[f32; 8]` frame storage.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_conv1d_ch4_block(
+    p0: &[[f32; 8]],
+    p1: &[[f32; 8]],
+    p2: &[[f32; 8]],
+    w0: &[f32; 8],
+    w1: &[f32; 8],
+    w2: &[f32; 8],
+    dst: &mut [f32],
+) {
+    let n = dst.len().min(p0.len()).min(p1.len()).min(p2.len());
+    if n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut p0_ptr = p0.as_ptr();
+        let mut p1_ptr = p1.as_ptr();
+        let mut p2_ptr = p2.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr();
+        let mut cnt = n;
+        // Safety: `n <= min(p0.len(), p1.len(), p2.len(), dst.len())`; advancing pointers by 32 B matches `[f32; 8]`.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {w0}, {{s8, s9, s10, s11}}",
+                "vldmia {w1}, {{s12, s13, s14, s15}}",
+                "vldmia {w2}, {{s16, s17, s18, s19}}",
+                "2:",
+                "vldr s0, [{dst}]",
+                "vldmia {p0}, {{s4, s5, s6, s7}}",
+                "add {p0}, {p0}, #32",
+                "vfma.f32 s0, s4, s8",
+                "vmul.f32 s1, s5, s9",
+                "vmul.f32 s2, s6, s10",
+                "vmul.f32 s3, s7, s11",
+                "vldmia {p1}, {{s4, s5, s6, s7}}",
+                "add {p1}, {p1}, #32",
+                "vfma.f32 s0, s4, s12",
+                "vfma.f32 s1, s5, s13",
+                "vfma.f32 s2, s6, s14",
+                "vfma.f32 s3, s7, s15",
+                "vldmia {p2}, {{s4, s5, s6, s7}}",
+                "add {p2}, {p2}, #32",
+                "vfma.f32 s0, s4, s16",
+                "vfma.f32 s1, s5, s17",
+                "vfma.f32 s2, s6, s18",
+                "vfma.f32 s3, s7, s19",
+                "vadd.f32 s0, s0, s1",
+                "vadd.f32 s2, s2, s3",
+                "vadd.f32 s0, s0, s2",
+                "vstmia {dst}!, {{s0}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                p0 = inout(reg) p0_ptr,
+                p1 = inout(reg) p1_ptr,
+                p2 = inout(reg) p2_ptr,
+                w0 = in(reg) w0.as_ptr(),
+                w1 = in(reg) w1.as_ptr(),
+                w2 = in(reg) w2.as_ptr(),
+                dst = inout(reg) dst_ptr,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                options(nostack),
+            );
+        }
+        let _ = (p0_ptr, p1_ptr, p2_ptr, dst_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let mut sum = dst[s];
+            for ic in 0..4 {
+                sum += p0[s][ic] * w0[ic] + p1[s][ic] * w1[ic] + p2[s][ic] * w2[ic];
+            }
+            dst[s] = sum;
+        }
+    }
+}
+
+/// Evaluates an 8-channel 1x1 residual projection across `dst.len()` frames, accumulating into
+/// pre-seeded `dst` (`cur + res_b`) using caller-saved VFP registers only.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_res1x1_ch8_block(act: &[[f32; 8]], rw: &[f32; 8], dst: &mut [f32]) {
+    let n = dst.len().min(act.len());
+    if n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut act_ptr = act.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr();
+        let mut cnt = n;
+        // Safety: `n <= min(act.len(), dst.len())`; every `[f32; 8]` is 4-byte aligned.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {rw}, {{s8, s9, s10, s11, s12, s13, s14, s15}}",
+                "2:",
+                "vldr s0, [{dst}]",
+                "vldmia {act}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s8",
+                "vmul.f32 s1, s5, s9",
+                "vmul.f32 s2, s6, s10",
+                "vmul.f32 s3, s7, s11",
+                "vldmia {act}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s12",
+                "vfma.f32 s1, s5, s13",
+                "vfma.f32 s2, s6, s14",
+                "vfma.f32 s3, s7, s15",
+                "vadd.f32 s0, s0, s1",
+                "vadd.f32 s2, s2, s3",
+                "vadd.f32 s0, s0, s2",
+                "vstmia {dst}!, {{s0}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                act = inout(reg) act_ptr,
+                rw = in(reg) rw.as_ptr(),
+                dst = inout(reg) dst_ptr,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                options(nostack),
+            );
+        }
+        let _ = (act_ptr, dst_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let mut sum = dst[s];
+            for ic in 0..8 {
+                sum += act[s][ic] * rw[ic];
+            }
+            dst[s] = sum;
+        }
+    }
+}
+
+/// Evaluates up to 4 active channels of a 1x1 residual projection over `[f32; 8]` frames.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_res1x1_ch4_block(act: &[[f32; 8]], rw: &[f32; 8], dst: &mut [f32]) {
+    let n = dst.len().min(act.len());
+    if n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut act_ptr = act.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr();
+        let mut cnt = n;
+        // Safety: `n <= min(act.len(), dst.len())`; advancing `act` by 32 B matches `[f32; 8]`.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {rw}, {{s8, s9, s10, s11}}",
+                "2:",
+                "vldr s0, [{dst}]",
+                "vldmia {act}, {{s4, s5, s6, s7}}",
+                "add {act}, {act}, #32",
+                "vfma.f32 s0, s4, s8",
+                "vmul.f32 s1, s5, s9",
+                "vmul.f32 s2, s6, s10",
+                "vmul.f32 s3, s7, s11",
+                "vadd.f32 s0, s0, s1",
+                "vadd.f32 s2, s2, s3",
+                "vadd.f32 s0, s0, s2",
+                "vstmia {dst}!, {{s0}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                act = inout(reg) act_ptr,
+                rw = in(reg) rw.as_ptr(),
+                dst = inout(reg) dst_ptr,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                options(nostack),
+            );
+        }
+        let _ = (act_ptr, dst_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let mut sum = dst[s];
+            for ic in 0..4 {
+                sum += act[s][ic] * rw[ic];
+            }
+            dst[s] = sum;
+        }
+    }
+}
+
+/// Evaluates 2 output channels of a packed 4-channel causal conv1d (`k = 3`: `p0`, `p1`, `p2`)
+/// across `n` frames, accumulating into pre-seeded `dst0` and `dst1` (`conv_b + mixin * x_in`).
+///
+/// On Cortex-M7F (`target_arch = "arm"`), keeps all 24 filter weights in `s8..s31` and processes
+/// 2 output channels per single load of `(p0[s], p1[s], p2[s])`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_conv1d_ch4_2out_block(
+    p0: &[[f32; 4]],
+    p1: &[[f32; 4]],
+    p2: &[[f32; 4]],
+    w_pair: &[[[f32; 4]; 3]; 2],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+) {
+    let n = dst0.len().min(dst1.len()).min(p0.len()).min(p1.len()).min(p2.len());
+    if n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut p0_ptr = p0.as_ptr();
+        let mut p1_ptr = p1.as_ptr();
+        let mut p2_ptr = p2.as_ptr();
+        let mut w_ptr = w_pair.as_ptr() as *const f32;
+        let mut dst0_ptr = dst0.as_mut_ptr();
+        let mut dst1_ptr = dst1.as_mut_ptr();
+        let mut cnt = n;
+        // Safety: `n <= min(p0.len(), p1.len(), p2.len(), dst0.len(), dst1.len())`; `w_pair` holds 24 `f32`s.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {wp}!, {{s8, s9, s10, s11, s12, s13, s14, s15}}",
+                "vldmia {wp}!, {{s16, s17, s18, s19, s20, s21, s22, s23}}",
+                "vldmia {wp}, {{s24, s25, s26, s27, s28, s29, s30, s31}}",
+                "2:",
+                "vldr s0, [{dst0}]",
+                "vldr s2, [{dst1}]",
+                "vldmia {p0}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s8",
+                "vmul.f32 s1, s5, s9",
+                "vfma.f32 s0, s6, s10",
+                "vfma.f32 s1, s7, s11",
+                "vfma.f32 s2, s4, s20",
+                "vmul.f32 s3, s5, s21",
+                "vfma.f32 s2, s6, s22",
+                "vfma.f32 s3, s7, s23",
+                "vldmia {p1}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s12",
+                "vfma.f32 s1, s5, s13",
+                "vfma.f32 s0, s6, s14",
+                "vfma.f32 s1, s7, s15",
+                "vfma.f32 s2, s4, s24",
+                "vfma.f32 s3, s5, s25",
+                "vfma.f32 s2, s6, s26",
+                "vfma.f32 s3, s7, s27",
+                "vldmia {p2}!, {{s4, s5, s6, s7}}",
+                "vfma.f32 s0, s4, s16",
+                "vfma.f32 s1, s5, s17",
+                "vfma.f32 s0, s6, s18",
+                "vfma.f32 s1, s7, s19",
+                "vfma.f32 s2, s4, s28",
+                "vfma.f32 s3, s5, s29",
+                "vfma.f32 s2, s6, s30",
+                "vfma.f32 s3, s7, s31",
+                "vadd.f32 s0, s0, s1",
+                "vadd.f32 s2, s2, s3",
+                "vstmia {dst0}!, {{s0}}",
+                "vstmia {dst1}!, {{s2}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                p0 = inout(reg) p0_ptr,
+                p1 = inout(reg) p1_ptr,
+                p2 = inout(reg) p2_ptr,
+                wp = inout(reg) w_ptr,
+                dst0 = inout(reg) dst0_ptr,
+                dst1 = inout(reg) dst1_ptr,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+        let _ = (p0_ptr, p1_ptr, p2_ptr, w_ptr, dst0_ptr, dst1_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let mut sum0 = dst0[s];
+            let mut sum1 = dst1[s];
+            for ic in 0..4 {
+                let x0 = p0[s][ic];
+                let x1 = p1[s][ic];
+                let x2 = p2[s][ic];
+                sum0 += x0 * w_pair[0][0][ic] + x1 * w_pair[0][1][ic] + x2 * w_pair[0][2][ic];
+                sum1 += x0 * w_pair[1][0][ic] + x1 * w_pair[1][1][ic] + x2 * w_pair[1][2][ic];
+            }
+            dst0[s] = sum0;
+            dst1[s] = sum1;
+        }
+    }
+}
+
+/// Evaluates 4 consecutive FIR output samples `[y0, y1, y2, y3]` across `taps = coeffs.len() & !3`,
+/// loading each coefficient quad once across 4 independent accumulators (`hist.len() >= taps + 3`).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn fir_dot4_f32(hist: &[f32], coeffs: &[f32]) -> [f32; 4] {
+    let taps = coeffs.len() & !3;
+    if taps == 0 || hist.len() < taps + 3 {
+        return [0.0; 4];
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut hp = hist.as_ptr();
+        let mut cp = coeffs.as_ptr();
+        let mut cnt = taps / 4;
+        // Safety: `taps >= 4` is a multiple of 4, `hist.len() >= taps + 3`, `coeffs.len() >= taps`,
+        // and all reads stay strictly within `[0..taps + 3]` / `[0..taps]`.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {hp}!, {{s4, s5, s6}}",
+                "2:",
+                "vldmia {hp}!, {{s7, s8, s9, s10}}",
+                "vldmia {cp}!, {{s12, s13, s14, s15}}",
+                "vfma.f32 s0, s4, s12",
+                "vfma.f32 s1, s5, s12",
+                "vfma.f32 s2, s6, s12",
+                "vfma.f32 s3, s7, s12",
+                "vfma.f32 s0, s5, s13",
+                "vfma.f32 s1, s6, s13",
+                "vfma.f32 s2, s7, s13",
+                "vfma.f32 s3, s8, s13",
+                "vfma.f32 s0, s6, s14",
+                "vfma.f32 s1, s7, s14",
+                "vfma.f32 s2, s8, s14",
+                "vfma.f32 s3, s9, s14",
+                "vfma.f32 s0, s7, s15",
+                "vfma.f32 s1, s8, s15",
+                "vfma.f32 s2, s9, s15",
+                "vfma.f32 s3, s10, s15",
+                "vmov.f32 s4, s8",
+                "vmov.f32 s5, s9",
+                "vmov.f32 s6, s10",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                hp = inout(reg) hp,
+                cp = inout(reg) cp,
+                cnt = inout(reg) cnt,
+                inout("s0") a0,
+                inout("s1") a1,
+                inout("s2") a2,
+                inout("s3") a3,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                options(readonly, nostack),
+            );
+        }
+        let _ = (hp, cp, cnt);
+        [a0, a1, a2, a3]
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let h = &hist[..taps + 3];
+        let c = &coeffs[..taps];
+        let mut j = 0usize;
+        while j < taps {
+            let (c0, c1, c2, c3) = (c[j], c[j + 1], c[j + 2], c[j + 3]);
+            a0 += h[j] * c0 + h[j + 1] * c1 + h[j + 2] * c2 + h[j + 3] * c3;
+            a1 += h[j + 1] * c0 + h[j + 2] * c1 + h[j + 3] * c2 + h[j + 4] * c3;
+            a2 += h[j + 2] * c0 + h[j + 3] * c1 + h[j + 4] * c2 + h[j + 5] * c3;
+            a3 += h[j + 3] * c0 + h[j + 4] * c1 + h[j + 5] * c2 + h[j + 6] * c3;
+            j += 4;
+        }
+        [a0, a1, a2, a3]
+    }
+}
+
+/// Evaluates 8 consecutive FIR output samples `[y0..y7]` across `taps = coeffs.len() & !3`,
+/// amortizing every quad coefficient load across 8 output accumulators (`hist.len() >= taps + 7`).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn fir_dot8_f32(hist: &[f32], coeffs: &[f32]) -> [f32; 8] {
+    let taps = coeffs.len() & !3;
+    if taps == 0 || hist.len() < taps + 7 {
+        return [0.0; 8];
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut a4 = 0.0f32;
+        let mut a5 = 0.0f32;
+        let mut a6 = 0.0f32;
+        let mut a7 = 0.0f32;
+        let mut hp = hist.as_ptr();
+        let mut cp = coeffs.as_ptr();
+        let mut cnt = taps / 4;
+        // Safety: `taps >= 4` is a multiple of 4, `hist.len() >= taps + 7`, `coeffs.len() >= taps`.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {hp}!, {{s8, s9, s10, s11, s12, s13, s14}}",
+                "2:",
+                "vldmia {hp}!, {{s15, s16, s17, s18}}",
+                "vldmia {cp}!, {{s20, s21, s22, s23}}",
+                "vfma.f32 s0, s8, s20",
+                "vfma.f32 s1, s9, s20",
+                "vfma.f32 s2, s10, s20",
+                "vfma.f32 s3, s11, s20",
+                "vfma.f32 s4, s12, s20",
+                "vfma.f32 s5, s13, s20",
+                "vfma.f32 s6, s14, s20",
+                "vfma.f32 s7, s15, s20",
+                "vfma.f32 s0, s9, s21",
+                "vfma.f32 s1, s10, s21",
+                "vfma.f32 s2, s11, s21",
+                "vfma.f32 s3, s12, s21",
+                "vfma.f32 s4, s13, s21",
+                "vfma.f32 s5, s14, s21",
+                "vfma.f32 s6, s15, s21",
+                "vfma.f32 s7, s16, s21",
+                "vfma.f32 s0, s10, s22",
+                "vfma.f32 s1, s11, s22",
+                "vfma.f32 s2, s12, s22",
+                "vfma.f32 s3, s13, s22",
+                "vfma.f32 s4, s14, s22",
+                "vfma.f32 s5, s15, s22",
+                "vfma.f32 s6, s16, s22",
+                "vfma.f32 s7, s17, s22",
+                "vfma.f32 s0, s11, s23",
+                "vfma.f32 s1, s12, s23",
+                "vfma.f32 s2, s13, s23",
+                "vfma.f32 s3, s14, s23",
+                "vfma.f32 s4, s15, s23",
+                "vfma.f32 s5, s16, s23",
+                "vfma.f32 s6, s17, s23",
+                "vfma.f32 s7, s18, s23",
+                "vmov.f32 s8, s12",
+                "vmov.f32 s9, s13",
+                "vmov.f32 s10, s14",
+                "vmov.f32 s11, s15",
+                "vmov.f32 s12, s16",
+                "vmov.f32 s13, s17",
+                "vmov.f32 s14, s18",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                hp = inout(reg) hp,
+                cp = inout(reg) cp,
+                cnt = inout(reg) cnt,
+                inout("s0") a0,
+                inout("s1") a1,
+                inout("s2") a2,
+                inout("s3") a3,
+                inout("s4") a4,
+                inout("s5") a5,
+                inout("s6") a6,
+                inout("s7") a7,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                options(readonly, nostack),
+            );
+        }
+        let _ = (hp, cp, cnt);
+        [a0, a1, a2, a3, a4, a5, a6, a7]
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let h = &hist[..taps + 7];
+        let c = &coeffs[..taps];
+        let mut j = 0usize;
+        while j < taps {
+            let (c0, c1, c2, c3) = (c[j], c[j + 1], c[j + 2], c[j + 3]);
+            a0 += h[j] * c0 + h[j + 1] * c1 + h[j + 2] * c2 + h[j + 3] * c3;
+            a1 += h[j + 1] * c0 + h[j + 2] * c1 + h[j + 3] * c2 + h[j + 4] * c3;
+            a2 += h[j + 2] * c0 + h[j + 3] * c1 + h[j + 4] * c2 + h[j + 5] * c3;
+            a3 += h[j + 3] * c0 + h[j + 4] * c1 + h[j + 5] * c2 + h[j + 6] * c3;
+            a4 += h[j + 4] * c0 + h[j + 5] * c1 + h[j + 6] * c2 + h[j + 7] * c3;
+            a5 += h[j + 5] * c0 + h[j + 6] * c1 + h[j + 7] * c2 + h[j + 8] * c3;
+            a6 += h[j + 6] * c0 + h[j + 7] * c1 + h[j + 8] * c2 + h[j + 9] * c3;
+            a7 += h[j + 7] * c0 + h[j + 8] * c1 + h[j + 9] * c2 + h[j + 10] * c3;
+            j += 4;
+        }
+        [a0, a1, a2, a3, a4, a5, a6, a7]
+    }
+}
+
+/// Evaluates all 4 channels of a 1x1 residual projection in one pass over `act` and `cur` frames:
+/// `cur[s][oc] = (cur[s][oc] + rb[oc] + sum_ic rw[oc][ic] * act[s][ic]).clamp(-16.0, 16.0)`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_res1x1_ch4_4out_block(
+    act: &[[f32; 4]],
+    rw: &[[f32; 4]; 4],
+    rb: &[f32; 4],
+    cur: &mut [[f32; 4]],
+) {
+    let n = act.len().min(cur.len());
+    if n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut act_ptr = act.as_ptr();
+        let mut cur_ptr = cur.as_mut_ptr();
+        let mut rw_ptr = rw.as_ptr() as *const f32;
+        let mut cnt = n;
+        let neg_lim = -16.0f32;
+        let pos_lim = 16.0f32;
+        // Safety: `n <= min(act.len(), cur.len())`; `rw` holds 16 `f32`s and `rb` holds 4 `f32`s.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {rb}, {{s12, s13, s14, s15}}",
+                "vldmia {rw}!, {{s16, s17, s18, s19, s20, s21, s22, s23}}",
+                "vldmia {rw}, {{s24, s25, s26, s27, s28, s29, s30, s31}}",
+                "2:",
+                "vldmia {cur}, {{s0, s1, s2, s3}}",
+                "vldmia {act}!, {{s8, s9, s10, s11}}",
+                "vadd.f32 s0, s0, s12",
+                "vadd.f32 s1, s1, s13",
+                "vadd.f32 s2, s2, s14",
+                "vadd.f32 s3, s3, s15",
+                "vfma.f32 s0, s8, s16",
+                "vfma.f32 s1, s8, s20",
+                "vfma.f32 s2, s8, s24",
+                "vfma.f32 s3, s8, s28",
+                "vfma.f32 s0, s9, s17",
+                "vfma.f32 s1, s9, s21",
+                "vfma.f32 s2, s9, s25",
+                "vfma.f32 s3, s9, s29",
+                "vfma.f32 s0, s10, s18",
+                "vfma.f32 s1, s10, s22",
+                "vfma.f32 s2, s10, s26",
+                "vfma.f32 s3, s10, s30",
+                "vfma.f32 s0, s11, s19",
+                "vfma.f32 s1, s11, s23",
+                "vfma.f32 s2, s11, s27",
+                "vfma.f32 s3, s11, s31",
+                "vmaxnm.f32 s0, s0, s4",
+                "vmaxnm.f32 s1, s1, s4",
+                "vmaxnm.f32 s2, s2, s4",
+                "vmaxnm.f32 s3, s3, s4",
+                "vminnm.f32 s0, s0, s5",
+                "vminnm.f32 s1, s1, s5",
+                "vminnm.f32 s2, s2, s5",
+                "vminnm.f32 s3, s3, s5",
+                "vstmia {cur}!, {{s0, s1, s2, s3}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                act = inout(reg) act_ptr,
+                cur = inout(reg) cur_ptr,
+                rw = inout(reg) rw_ptr,
+                rb = in(reg) rb.as_ptr(),
+                cnt = inout(reg) cnt,
+                in("s4") neg_lim,
+                in("s5") pos_lim,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+        let _ = (act_ptr, cur_ptr, rw_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let a = &act[s];
+            for oc in 0..4 {
+                let sum = cur[s][oc]
+                    + rb[oc]
+                    + a[0] * rw[oc][0]
+                    + a[1] * rw[oc][1]
+                    + a[2] * rw[oc][2]
+                    + a[3] * rw[oc][3];
+                cur[s][oc] = sum.clamp(-16.0, 16.0);
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_os = "none", unsafe(link_section = ".rodata.itcm"))]
+static TANH_PADE_CONSTS: [f32; 9] = [
+    -4.97,
+    4.97,
+    1.0,
+    17_325.0 / 135_135.0,
+    378.0 / 135_135.0,
+    1.0 / 135_135.0,
+    62_370.0 / 135_135.0,
+    3_150.0 / 135_135.0,
+    28.0 / 135_135.0,
+];
+
+/// Evaluates Padé `[7/6]` `tanh` via 2-sample Montgomery batch reciprocal (`1 vdiv` per 2 samples),
+/// writing into strided channel `act` and accumulating `skip_acc[s] += hw * a`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+unsafe fn nam_tanh_skip_strided(
+    mut src_ptr: *const f32,
+    mut act_addr: usize,
+    stride_bytes: usize,
+    mut skip_ptr: *mut f32,
+    n: usize,
+    hw: f32,
+) {
+    #[cfg(target_arch = "arm")]
+    {
+        let mut cnt = n / 2;
+        if cnt > 0 {
+            let cp = TANH_PADE_CONSTS.as_ptr();
+            // Safety: Caller guarantees `src_ptr` holds `n` floats, `skip_ptr` holds `n` floats,
+            // and `act_addr + k * stride_bytes` is a valid 4-byte-aligned `*mut f32` for `0 <= k < n`.
+            unsafe {
+                core::arch::asm!(
+                    "vldmia {cp}, {{s20, s21, s22, s23, s24, s25, s26, s27, s28}}",
+                    "2:",
+                    "vldmia {src}!, {{s0, s1}}",
+                    "vmov.f32 s4, s1",
+                    "vmaxnm.f32 s0, s0, s20",
+                    "vmaxnm.f32 s4, s4, s20",
+                    "vminnm.f32 s0, s0, s21",
+                    "vminnm.f32 s4, s4, s21",
+                    "vmul.f32 s1, s0, s0",
+                    "vmul.f32 s5, s4, s4",
+                    "vmov.f32 s2, s24",
+                    "vmov.f32 s3, s27",
+                    "vmov.f32 s6, s24",
+                    "vmov.f32 s7, s27",
+                    "vfma.f32 s2, s1, s25",
+                    "vfma.f32 s3, s1, s28",
+                    "vfma.f32 s6, s5, s25",
+                    "vfma.f32 s7, s5, s28",
+                    "vmov.f32 s10, s23",
+                    "vmov.f32 s11, s26",
+                    "vmov.f32 s12, s23",
+                    "vmov.f32 s13, s26",
+                    "vfma.f32 s10, s1, s2",
+                    "vfma.f32 s11, s1, s3",
+                    "vfma.f32 s12, s5, s6",
+                    "vfma.f32 s13, s5, s7",
+                    "vmov.f32 s2, s22",
+                    "vmov.f32 s3, s22",
+                    "vmov.f32 s6, s22",
+                    "vmov.f32 s7, s22",
+                    "vfma.f32 s2, s1, s10",
+                    "vfma.f32 s3, s1, s11",
+                    "vfma.f32 s6, s5, s12",
+                    "vfma.f32 s7, s5, s13",
+                    "vmul.f32 s2, s0, s2",
+                    "vmul.f32 s6, s4, s6",
+                    "vmul.f32 s8, s3, s7",
+                    "vdiv.f32 s9, s22, s8",
+                    "vmul.f32 s2, s2, s7",
+                    "vmul.f32 s6, s6, s3",
+                    "vldmia {skip}, {{s14, s15}}",
+                    "vmul.f32 s2, s2, s9",
+                    "vmul.f32 s6, s6, s9",
+                    "vstr s2, [{act}]",
+                    "add {act}, {act}, {stride}",
+                    "vfma.f32 s14, s2, s29",
+                    "vstr s6, [{act}]",
+                    "add {act}, {act}, {stride}",
+                    "vfma.f32 s15, s6, s29",
+                    "vstmia {skip}!, {{s14, s15}}",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    src = inout(reg) src_ptr,
+                    act = inout(reg) act_addr,
+                    stride = in(reg) stride_bytes,
+                    skip = inout(reg) skip_ptr,
+                    cnt = inout(reg) cnt,
+                    cp = in(reg) cp,
+                    in("s29") hw,
+                    out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                    out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                    out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                    out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                    out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                    out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                    out("s28") _,
+                    options(nostack),
+                );
+            }
+        }
+        if (n & 1) != 0 {
+            unsafe {
+                let a = crate::nam::lut_tanh(*src_ptr);
+                *(act_addr as *mut f32) = a;
+                *skip_ptr += hw * a;
+            }
+        }
+        let _ = cnt;
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let [lo, hi, one, n1, n2, n3, d1, d2, d3] = TANH_PADE_CONSTS;
+        let pairs = n / 2;
+        for _ in 0..pairs {
+            unsafe {
+                let x0 = (*src_ptr).clamp(lo, hi);
+                let x1 = (*src_ptr.add(1)).clamp(lo, hi);
+                let x2_0 = x0 * x0;
+                let x2_1 = x1 * x1;
+                let num0 = x0 * (one + x2_0 * (n1 + x2_0 * (n2 + x2_0 * n3)));
+                let den0 = one + x2_0 * (d1 + x2_0 * (d2 + x2_0 * d3));
+                let num1 = x1 * (one + x2_1 * (n1 + x2_1 * (n2 + x2_1 * n3)));
+                let den1 = one + x2_1 * (d1 + x2_1 * (d2 + x2_1 * d3));
+                let inv01 = one / (den0 * den1);
+                let a0 = (num0 * den1) * inv01;
+                let a1 = (num1 * den0) * inv01;
+                *(act_addr as *mut f32) = a0;
+                act_addr += stride_bytes;
+                *(act_addr as *mut f32) = a1;
+                act_addr += stride_bytes;
+                *skip_ptr += hw * a0;
+                *skip_ptr.add(1) += hw * a1;
+                src_ptr = src_ptr.add(2);
+                skip_ptr = skip_ptr.add(2);
+            }
+        }
+        if (n & 1) != 0 {
+            unsafe {
+                let a = crate::nam::lut_tanh(*src_ptr);
+                *(act_addr as *mut f32) = a;
+                *skip_ptr += hw * a;
+            }
+        }
+    }
+}
+
+/// Applies Padé `[7/6]` `tanh` to `src`, writes channel `oc` of `act`, and accumulates `skip_acc[s] += hw * a`.
+pub fn nam_tanh_skip_ch4_block(
+    src: &[f32],
+    act: &mut [[f32; 4]],
+    oc: usize,
+    skip_acc: &mut [f32],
+    hw: f32,
+) {
+    let n = src.len().min(act.len()).min(skip_acc.len());
+    if n == 0 || oc >= 4 {
+        return;
+    }
+    // Safety: `n <= min(src.len(), act.len(), skip_acc.len())` and `oc < 4`.
+    unsafe {
+        let act_addr = act.as_mut_ptr().cast::<f32>().add(oc) as usize;
+        nam_tanh_skip_strided(
+            src.as_ptr(),
+            act_addr,
+            core::mem::size_of::<[f32; 4]>(),
+            skip_acc.as_mut_ptr(),
+            n,
+            hw,
+        );
+    }
+}
+
+/// Applies Padé `[7/6]` `tanh` to `src`, writes channel `oc` of `act`, and accumulates `skip_acc[s] += hw * a`.
+pub fn nam_tanh_skip_ch8_block(
+    src: &[f32],
+    act: &mut [[f32; 8]],
+    oc: usize,
+    skip_acc: &mut [f32],
+    hw: f32,
+) {
+    let n = src.len().min(act.len()).min(skip_acc.len());
+    if n == 0 || oc >= 8 {
+        return;
+    }
+    // Safety: `n <= min(src.len(), act.len(), skip_acc.len())` and `oc < 8`.
+    unsafe {
+        let act_addr = act.as_mut_ptr().cast::<f32>().add(oc) as usize;
+        nam_tanh_skip_strided(
+            src.as_ptr(),
+            act_addr,
+            core::mem::size_of::<[f32; 8]>(),
+            skip_acc.as_mut_ptr(),
+            n,
+            hw,
+        );
+    }
+}
+
+/// Evaluates 4 output channels (`oc_base..oc_base+4`) of an 8-channel causal conv1d tap 0 (`p0`),
+/// initializing `dst[s][0..4] = b4 + mx4 * x_in[s] + sum_{ic=0..4} p0[s][ic] * conv_w[oc][0][ic]`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_conv1d_ch8_4out_init_block(
+    p0: &[[f32; 8]],
+    x_in: &[f32],
+    b4: &[f32; 4],
+    mx4: &[f32; 4],
+    conv_w: &[[[f32; 8]; 3]; 8],
+    oc_base: usize,
+    dst: &mut [[f32; 4]],
+) {
+    let n = dst.len().min(p0.len()).min(x_in.len());
+    if n == 0 || oc_base > 4 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut p_ptr = p0.as_ptr();
+        let mut x_ptr = x_in.as_ptr();
+        let mut w_ptr = conv_w[oc_base][0].as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr();
+        let mut cnt = n;
+        // Safety: `n <= min(p0.len(), x_in.len(), dst.len())`; `oc_base <= 4` keeps 4 rows of `[[f32; 8]; 3]` (`96 B`) in bounds.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {wp}, {{s16, s17, s18, s19}}",
+                "add {wp}, {wp}, #96",
+                "vldmia {wp}, {{s20, s21, s22, s23}}",
+                "add {wp}, {wp}, #96",
+                "vldmia {wp}, {{s24, s25, s26, s27}}",
+                "add {wp}, {wp}, #96",
+                "vldmia {wp}, {{s28, s29, s30, s31}}",
+                "vldmia {b4}, {{s8, s9, s10, s11}}",
+                "vldmia {mx4}, {{s12, s13, s14, s15}}",
+                "2:",
+                "vldmia {xin}!, {{s4}}",
+                "vmov.f32 s0, s8",
+                "vmov.f32 s1, s9",
+                "vmov.f32 s2, s10",
+                "vmov.f32 s3, s11",
+                "vfma.f32 s0, s4, s12",
+                "vfma.f32 s1, s4, s13",
+                "vfma.f32 s2, s4, s14",
+                "vfma.f32 s3, s4, s15",
+                "vldmia {p}, {{s4, s5, s6, s7}}",
+                "add {p}, {p}, #32",
+                "vfma.f32 s0, s4, s16",
+                "vfma.f32 s1, s4, s20",
+                "vfma.f32 s2, s4, s24",
+                "vfma.f32 s3, s4, s28",
+                "vfma.f32 s0, s5, s17",
+                "vfma.f32 s1, s5, s21",
+                "vfma.f32 s2, s5, s25",
+                "vfma.f32 s3, s5, s29",
+                "vfma.f32 s0, s6, s18",
+                "vfma.f32 s1, s6, s22",
+                "vfma.f32 s2, s6, s26",
+                "vfma.f32 s3, s6, s30",
+                "vfma.f32 s0, s7, s19",
+                "vfma.f32 s1, s7, s23",
+                "vfma.f32 s2, s7, s27",
+                "vfma.f32 s3, s7, s31",
+                "vstmia {dst}!, {{s0, s1, s2, s3}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                p = inout(reg) p_ptr,
+                xin = inout(reg) x_ptr,
+                wp = inout(reg) w_ptr,
+                b4 = in(reg) b4.as_ptr(),
+                mx4 = in(reg) mx4.as_ptr(),
+                dst = inout(reg) dst_ptr,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+        let _ = (p_ptr, x_ptr, w_ptr, dst_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let x = x_in[s];
+            let ps = &p0[s];
+            for k in 0..4 {
+                let w = &conv_w[oc_base + k][0];
+                dst[s][k] = b4[k]
+                    + mx4[k] * x
+                    + ps[0] * w[0]
+                    + ps[1] * w[1]
+                    + ps[2] * w[2]
+                    + ps[3] * w[3];
+            }
+        }
+    }
+}
+
+/// Accumulates one 4-channel slice (`ch_half = 0 | 4`) of tap `tap` (`0..3`) for 4 output channels
+/// (`oc_base..oc_base+4`) into `dst[s][0..4]`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_conv1d_ch8_4out_acc_block(
+    p: &[[f32; 8]],
+    ch_half: usize,
+    conv_w: &[[[f32; 8]; 3]; 8],
+    oc_base: usize,
+    tap: usize,
+    dst: &mut [[f32; 4]],
+) {
+    let n = dst.len().min(p.len());
+    if n == 0 || oc_base > 4 || tap >= 3 || (ch_half != 0 && ch_half != 4) {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let pairs = n / 2;
+        if pairs > 0 {
+            let mut p_ptr = unsafe { p.as_ptr().cast::<f32>().add(ch_half) };
+            let mut w_ptr = conv_w[oc_base][tap][ch_half..].as_ptr();
+            let mut dst_ptr = dst.as_mut_ptr().cast::<f32>();
+            let mut cnt = pairs;
+            // Safety: `pairs * 2 <= n <= min(p.len(), dst.len())`; `+32` advances 1 `[f32; 8]` frame; `+96` advances 1 `[[f32; 8]; 3]` output row.
+            unsafe {
+                core::arch::asm!(
+                    "vldmia {wp}, {{s16, s17, s18, s19}}",
+                    "add {wp}, {wp}, #96",
+                    "vldmia {wp}, {{s20, s21, s22, s23}}",
+                    "add {wp}, {wp}, #96",
+                    "vldmia {wp}, {{s24, s25, s26, s27}}",
+                    "add {wp}, {wp}, #96",
+                    "vldmia {wp}, {{s28, s29, s30, s31}}",
+                    "2:",
+                    "vldmia {dst}, {{s0, s1, s2, s3, s4, s5, s6, s7}}",
+                    "vldmia {p}, {{s8, s9, s10, s11}}",
+                    "add {p}, {p}, #32",
+                    "vldmia {p}, {{s12, s13, s14, s15}}",
+                    "add {p}, {p}, #32",
+                    "vfma.f32 s0, s8, s16",
+                    "vfma.f32 s1, s8, s20",
+                    "vfma.f32 s2, s8, s24",
+                    "vfma.f32 s3, s8, s28",
+                    "vfma.f32 s0, s9, s17",
+                    "vfma.f32 s1, s9, s21",
+                    "vfma.f32 s2, s9, s25",
+                    "vfma.f32 s3, s9, s29",
+                    "vfma.f32 s0, s10, s18",
+                    "vfma.f32 s1, s10, s22",
+                    "vfma.f32 s2, s10, s26",
+                    "vfma.f32 s3, s10, s30",
+                    "vfma.f32 s0, s11, s19",
+                    "vfma.f32 s1, s11, s23",
+                    "vfma.f32 s2, s11, s27",
+                    "vfma.f32 s3, s11, s31",
+                    "vfma.f32 s4, s12, s16",
+                    "vfma.f32 s5, s12, s20",
+                    "vfma.f32 s6, s12, s24",
+                    "vfma.f32 s7, s12, s28",
+                    "vfma.f32 s4, s13, s17",
+                    "vfma.f32 s5, s13, s21",
+                    "vfma.f32 s6, s13, s25",
+                    "vfma.f32 s7, s13, s29",
+                    "vfma.f32 s4, s14, s18",
+                    "vfma.f32 s5, s14, s22",
+                    "vfma.f32 s6, s14, s26",
+                    "vfma.f32 s7, s14, s30",
+                    "vfma.f32 s4, s15, s19",
+                    "vfma.f32 s5, s15, s23",
+                    "vfma.f32 s6, s15, s27",
+                    "vfma.f32 s7, s15, s31",
+                    "vstmia {dst}!, {{s0, s1, s2, s3, s4, s5, s6, s7}}",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    p = inout(reg) p_ptr,
+                    wp = inout(reg) w_ptr,
+                    dst = inout(reg) dst_ptr,
+                    cnt = inout(reg) cnt,
+                    out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                    out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                    out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                    out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                    out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                    out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                    out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                    out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                    options(nostack),
+                );
+            }
+            let _ = (p_ptr, w_ptr, dst_ptr, cnt);
+        }
+        if (n & 1) != 0 {
+            let s = n - 1;
+            let ps = &p[s];
+            for k in 0..4 {
+                let w = &conv_w[oc_base + k][tap];
+                dst[s][k] += ps[ch_half] * w[ch_half]
+                    + ps[ch_half + 1] * w[ch_half + 1]
+                    + ps[ch_half + 2] * w[ch_half + 2]
+                    + ps[ch_half + 3] * w[ch_half + 3];
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let ps = &p[s];
+            for k in 0..4 {
+                let w = &conv_w[oc_base + k][tap];
+                dst[s][k] += ps[ch_half] * w[ch_half]
+                    + ps[ch_half + 1] * w[ch_half + 1]
+                    + ps[ch_half + 2] * w[ch_half + 2]
+                    + ps[ch_half + 3] * w[ch_half + 3];
+            }
+        }
+    }
+}
+
+/// Evaluates Padé `[7/6]` `tanh` for 4 channels per frame (`oc_base..oc_base+4`) using one
+/// `vdiv.f32` via 4-way Montgomery batch reciprocal, stores `act[s][oc_base..+4]`, and sums
+/// `skip_acc[s] += sum_{k=0..4} hw4[k] * a_k`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_tanh_skip_ch8_4ch_block(
+    src: &[[f32; 4]],
+    act: &mut [[f32; 8]],
+    oc_base: usize,
+    skip_acc: &mut [f32],
+    hw4: &[f32; 4],
+) {
+    let n = src.len().min(act.len()).min(skip_acc.len());
+    if n == 0 || oc_base > 4 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut src_ptr = src.as_ptr();
+        let mut act_ptr = unsafe { act.as_mut_ptr().cast::<f32>().add(oc_base) };
+        let mut skip_ptr = skip_acc.as_mut_ptr();
+        let mut cnt = n;
+        let cp = TANH_PADE_CONSTS.as_ptr();
+        let hp = hw4.as_ptr();
+        // Safety: `n <= min(src.len(), act.len(), skip_acc.len())` and `oc_base <= 4`.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {cp}, {{s20, s21, s22, s23, s24, s25, s26, s27, s28}}",
+                "vldmia {hp}, {{s16, s17, s18, s19}}",
+                "2:",
+                "vldmia {src}!, {{s0, s1, s2, s3}}",
+                "vmaxnm.f32 s0, s0, s20",
+                "vmaxnm.f32 s1, s1, s20",
+                "vmaxnm.f32 s2, s2, s20",
+                "vmaxnm.f32 s3, s3, s20",
+                "vminnm.f32 s0, s0, s21",
+                "vminnm.f32 s1, s1, s21",
+                "vminnm.f32 s2, s2, s21",
+                "vminnm.f32 s3, s3, s21",
+                // Channels 0 & 1 -> num in s0,s1, den in s4,s5
+                "vmul.f32 s8, s0, s0",
+                "vmul.f32 s9, s1, s1",
+                "vmov.f32 s10, s24",
+                "vmov.f32 s11, s27",
+                "vmov.f32 s12, s24",
+                "vmov.f32 s13, s27",
+                "vfma.f32 s10, s8, s25",
+                "vfma.f32 s11, s8, s28",
+                "vfma.f32 s12, s9, s25",
+                "vfma.f32 s13, s9, s28",
+                "vmov.f32 s14, s23",
+                "vmov.f32 s15, s26",
+                "vmov.f32 s29, s23",
+                "vmov.f32 s30, s26",
+                "vfma.f32 s14, s8, s10",
+                "vfma.f32 s15, s8, s11",
+                "vfma.f32 s29, s9, s12",
+                "vfma.f32 s30, s9, s13",
+                "vmov.f32 s10, s22",
+                "vmov.f32 s4, s22",
+                "vmov.f32 s12, s22",
+                "vmov.f32 s5, s22",
+                "vfma.f32 s10, s8, s14",
+                "vfma.f32 s4, s8, s15",
+                "vfma.f32 s12, s9, s29",
+                "vfma.f32 s5, s9, s30",
+                "vmul.f32 s0, s0, s10",
+                "vmul.f32 s1, s1, s12",
+                // Channels 2 & 3 -> num in s2,s3, den in s6,s7
+                "vmul.f32 s8, s2, s2",
+                "vmul.f32 s9, s3, s3",
+                "vmov.f32 s10, s24",
+                "vmov.f32 s11, s27",
+                "vmov.f32 s12, s24",
+                "vmov.f32 s13, s27",
+                "vfma.f32 s10, s8, s25",
+                "vfma.f32 s11, s8, s28",
+                "vfma.f32 s12, s9, s25",
+                "vfma.f32 s13, s9, s28",
+                "vmov.f32 s14, s23",
+                "vmov.f32 s15, s26",
+                "vmov.f32 s29, s23",
+                "vmov.f32 s30, s26",
+                "vfma.f32 s14, s8, s10",
+                "vfma.f32 s15, s8, s11",
+                "vfma.f32 s29, s9, s12",
+                "vfma.f32 s30, s9, s13",
+                "vmov.f32 s10, s22",
+                "vmov.f32 s6, s22",
+                "vmov.f32 s12, s22",
+                "vmov.f32 s7, s22",
+                "vfma.f32 s10, s8, s14",
+                "vfma.f32 s6, s8, s15",
+                "vfma.f32 s12, s9, s29",
+                "vfma.f32 s7, s9, s30",
+                "vmul.f32 s2, s2, s10",
+                "vmul.f32 s3, s3, s12",
+                // 4-way Montgomery batch reciprocal: 1 vdiv for all 4 channels
+                "vmul.f32 s8, s4, s5",
+                "vmul.f32 s9, s6, s7",
+                "vmul.f32 s10, s8, s9",
+                "vdiv.f32 s11, s22, s10",
+                "vmul.f32 s12, s11, s9",
+                "vmul.f32 s13, s11, s8",
+                "vmul.f32 s14, s5, s12",
+                "vmul.f32 s15, s4, s12",
+                "vmul.f32 s29, s7, s13",
+                "vmul.f32 s30, s6, s13",
+                "vmul.f32 s0, s0, s14",
+                "vmul.f32 s1, s1, s15",
+                "vmul.f32 s2, s2, s29",
+                "vmul.f32 s3, s3, s30",
+                // Store 4 activation channels & accumulate weighted skip sum
+                "vstmia {act}, {{s0, s1, s2, s3}}",
+                "add {act}, {act}, #32",
+                "vldr s8, [{skip}]",
+                "vfma.f32 s8, s0, s16",
+                "vmul.f32 s9, s1, s17",
+                "vfma.f32 s8, s2, s18",
+                "vfma.f32 s9, s3, s19",
+                "vadd.f32 s8, s8, s9",
+                "vstmia {skip}!, {{s8}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                src = inout(reg) src_ptr,
+                act = inout(reg) act_ptr,
+                skip = inout(reg) skip_ptr,
+                cnt = inout(reg) cnt,
+                cp = in(reg) cp,
+                hp = in(reg) hp,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _,
+                options(nostack),
+            );
+        }
+        let _ = (src_ptr, act_ptr, skip_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let mut sk = skip_acc[s];
+            for k in 0..4 {
+                let a = crate::nam::lut_tanh(src[s][k]);
+                act[s][oc_base + k] = a;
+                sk += hw4[k] * a;
+            }
+            skip_acc[s] = sk;
+        }
+    }
+}
+
+/// Evaluates 4 output channels (`oc_base..oc_base+4`) of an 8-channel 1x1 residual projection
+/// in two tight 4-channel FMA passes over DTCM, clamping output to `[-16.0, 16.0]`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn nam_res1x1_ch8_4out_block(
+    act: &[[f32; 8]],
+    rw: &[[f32; 8]; 8],
+    rb: &[f32; 8],
+    oc_base: usize,
+    cur: &mut [[f32; 8]],
+) {
+    let n = act.len().min(cur.len());
+    if n == 0 || oc_base > 4 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        // Pass 1: add `rb` + `ic = 0..4`
+        {
+            let mut act_ptr = act.as_ptr() as *const f32;
+            let mut cur_ptr = unsafe { cur.as_mut_ptr().cast::<f32>().add(oc_base) };
+            let mut rw_ptr = rw[oc_base].as_ptr();
+            let rb_ptr = unsafe { rb.as_ptr().add(oc_base) };
+            let mut cnt = n;
+            // Safety: `n <= min(act.len(), cur.len())`; `oc_base <= 4`; row stride `32 B`.
+            unsafe {
+                core::arch::asm!(
+                    "vldmia {rb}, {{s12, s13, s14, s15}}",
+                    "vldmia {rw}, {{s16, s17, s18, s19}}",
+                    "add {rw}, {rw}, #32",
+                    "vldmia {rw}, {{s20, s21, s22, s23}}",
+                    "add {rw}, {rw}, #32",
+                    "vldmia {rw}, {{s24, s25, s26, s27}}",
+                    "add {rw}, {rw}, #32",
+                    "vldmia {rw}, {{s28, s29, s30, s31}}",
+                    "2:",
+                    "vldmia {cur}, {{s0, s1, s2, s3}}",
+                    "vldmia {act}, {{s4, s5, s6, s7}}",
+                    "add {act}, {act}, #32",
+                    "vadd.f32 s0, s0, s12",
+                    "vadd.f32 s1, s1, s13",
+                    "vadd.f32 s2, s2, s14",
+                    "vadd.f32 s3, s3, s15",
+                    "vfma.f32 s0, s4, s16",
+                    "vfma.f32 s1, s4, s20",
+                    "vfma.f32 s2, s4, s24",
+                    "vfma.f32 s3, s4, s28",
+                    "vfma.f32 s0, s5, s17",
+                    "vfma.f32 s1, s5, s21",
+                    "vfma.f32 s2, s5, s25",
+                    "vfma.f32 s3, s5, s29",
+                    "vfma.f32 s0, s6, s18",
+                    "vfma.f32 s1, s6, s22",
+                    "vfma.f32 s2, s6, s26",
+                    "vfma.f32 s3, s6, s30",
+                    "vfma.f32 s0, s7, s19",
+                    "vfma.f32 s1, s7, s23",
+                    "vfma.f32 s2, s7, s27",
+                    "vfma.f32 s3, s7, s31",
+                    "vstmia {cur}, {{s0, s1, s2, s3}}",
+                    "add {cur}, {cur}, #32",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    act = inout(reg) act_ptr,
+                    cur = inout(reg) cur_ptr,
+                    rw = inout(reg) rw_ptr,
+                    rb = in(reg) rb_ptr,
+                    cnt = inout(reg) cnt,
+                    out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                    out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                    out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                    out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                    out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                    out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                    out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                    options(nostack),
+                );
+            }
+            let _ = (act_ptr, cur_ptr, rw_ptr, cnt);
+        }
+
+        // Pass 2: `ic = 4..8` + clamp `[-16.0, 16.0]`
+        {
+            let mut act_ptr = unsafe { act.as_ptr().cast::<f32>().add(4) };
+            let mut cur_ptr = unsafe { cur.as_mut_ptr().cast::<f32>().add(oc_base) };
+            let mut rw_ptr = rw[oc_base][4..].as_ptr();
+            let mut cnt = n;
+            let neg_lim = -16.0f32;
+            let pos_lim = 16.0f32;
+            // Safety: `n <= min(act.len(), cur.len())`; `oc_base <= 4`; row stride `32 B`.
+            unsafe {
+                core::arch::asm!(
+                    "vldmia {rw}, {{s16, s17, s18, s19}}",
+                    "add {rw}, {rw}, #32",
+                    "vldmia {rw}, {{s20, s21, s22, s23}}",
+                    "add {rw}, {rw}, #32",
+                    "vldmia {rw}, {{s24, s25, s26, s27}}",
+                    "add {rw}, {rw}, #32",
+                    "vldmia {rw}, {{s28, s29, s30, s31}}",
+                    "2:",
+                    "vldmia {cur}, {{s0, s1, s2, s3}}",
+                    "vldmia {act}, {{s4, s5, s6, s7}}",
+                    "add {act}, {act}, #32",
+                    "vfma.f32 s0, s4, s16",
+                    "vfma.f32 s1, s4, s20",
+                    "vfma.f32 s2, s4, s24",
+                    "vfma.f32 s3, s4, s28",
+                    "vfma.f32 s0, s5, s17",
+                    "vfma.f32 s1, s5, s21",
+                    "vfma.f32 s2, s5, s25",
+                    "vfma.f32 s3, s5, s29",
+                    "vfma.f32 s0, s6, s18",
+                    "vfma.f32 s1, s6, s22",
+                    "vfma.f32 s2, s6, s26",
+                    "vfma.f32 s3, s6, s30",
+                    "vfma.f32 s0, s7, s19",
+                    "vfma.f32 s1, s7, s23",
+                    "vfma.f32 s2, s7, s27",
+                    "vfma.f32 s3, s7, s31",
+                    "vmaxnm.f32 s0, s0, s12",
+                    "vmaxnm.f32 s1, s1, s12",
+                    "vmaxnm.f32 s2, s2, s12",
+                    "vmaxnm.f32 s3, s3, s12",
+                    "vminnm.f32 s0, s0, s13",
+                    "vminnm.f32 s1, s1, s13",
+                    "vminnm.f32 s2, s2, s13",
+                    "vminnm.f32 s3, s3, s13",
+                    "vstmia {cur}, {{s0, s1, s2, s3}}",
+                    "add {cur}, {cur}, #32",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    act = inout(reg) act_ptr,
+                    cur = inout(reg) cur_ptr,
+                    rw = inout(reg) rw_ptr,
+                    cnt = inout(reg) cnt,
+                    in("s12") neg_lim,
+                    in("s13") pos_lim,
+                    out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                    out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                    out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                    out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                    out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                    out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                    options(nostack),
+                );
+            }
+            let _ = (act_ptr, cur_ptr, rw_ptr, cnt);
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for s in 0..n {
+            let a = &act[s];
+            for k in 0..4 {
+                let oc = oc_base + k;
+                let mut sum = cur[s][oc] + rb[oc];
+                for ic in 0..8 {
+                    sum += a[ic] * rw[oc][ic];
+                }
+                cur[s][oc] = sum.clamp(-16.0, 16.0);
+            }
+        }
+    }
+}
+
+/// Evaluates an entire A2-Lite WaveNet layer (`K` dilated conv taps + bias + input mixin +
+/// branchless LeakyReLU + skip head accumulation) across `n_quads` 4-frame tiles (`nf >= n_quads * 4`).
+///
+/// Keeps all 12 frame accumulators, filter weights, and `cb/mx` constants in FPv5-SP registers on
+/// Cortex-M7F (`target_arch = "arm"`), executing once per layer from `.text.itcm_dsp`.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_conv_lrelu_head_quads(
+    w_conv: &[f32],
+    cb: &[f32; 3],
+    mx: &[f32; 3],
+    rb: &[f32],
+    tap_byte_offs: &[u32],
+    cond: &[f32],
+    head: &mut [f32],
+    act_out: &mut [f32],
+    n_quads: usize,
+) {
+    let n = n_quads * 4;
+    let n_taps = tap_byte_offs.len();
+    if n_quads == 0
+        || n_taps == 0
+        || w_conv.len() < n_taps * 9
+        || cond.len() < n
+        || head.len() < n * 3
+        || act_out.len() < n * 3
+    {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let cb_mx: [f32; 7] = [cb[0], cb[1], cb[2], mx[0], mx[1], mx[2], 0.01f32];
+        let mut rb_ptr = rb.as_ptr();
+        let mut cond_ptr = cond.as_ptr();
+        let mut head_ptr = head.as_mut_ptr();
+        let mut act_ptr = act_out.as_mut_ptr();
+        let act_end = unsafe { act_ptr.add(n * 3) } as u32;
+        let args: [u32; 5] = [
+            w_conv.as_ptr() as u32,
+            tap_byte_offs.as_ptr() as u32,
+            n_taps as u32,
+            cb_mx.as_ptr() as u32,
+            act_end,
+        ];
+        // Safety: caller sizes verified above; `tap_byte_offs` offsets keep `rb + byte_off + 12` in bounds.
+        unsafe {
+            core::arch::asm!(
+                "ldr {xp}, [{args}, #12]",
+                "add {xp}, {xp}, #24",
+                "vldr s30, [{xp}]",
+                "1:",
+                "vldmia {cond}!, {{s12, s13, s14, s15}}",
+                "ldr {xp}, [{args}, #12]",
+                "vldmia {xp}, {{s16, s17, s18, s19, s20, s21}}",
+                "vmov.f32 s0, s16",
+                "vmov.f32 s1, s16",
+                "vmov.f32 s2, s16",
+                "vmov.f32 s3, s16",
+                "vmov.f32 s4, s17",
+                "vmov.f32 s5, s17",
+                "vmov.f32 s6, s17",
+                "vmov.f32 s7, s17",
+                "vmov.f32 s8, s18",
+                "vmov.f32 s9, s18",
+                "vmov.f32 s10, s18",
+                "vmov.f32 s11, s18",
+                "vfma.f32 s0, s12, s19",
+                "vfma.f32 s1, s13, s19",
+                "vfma.f32 s2, s14, s19",
+                "vfma.f32 s3, s15, s19",
+                "vfma.f32 s4, s12, s20",
+                "vfma.f32 s5, s13, s20",
+                "vfma.f32 s6, s14, s20",
+                "vfma.f32 s7, s15, s20",
+                "vfma.f32 s8, s12, s21",
+                "vfma.f32 s9, s13, s21",
+                "vfma.f32 s10, s14, s21",
+                "vfma.f32 s11, s15, s21",
+                "ldr {wp}, [{args}, #0]",
+                "ldr {offs}, [{args}, #4]",
+                "ldr {cnt}, [{args}, #8]",
+                "2:",
+                "ldr {xp}, [{offs}], #4",
+                "add {xp}, {xp}, {rb}",
+                "vldmia {xp}, {{s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23}}",
+                "vldmia {wp}!, {{s24, s25, s26, s27, s28, s29}}",
+                "vfma.f32 s0, s12, s24",
+                "vfma.f32 s1, s15, s24",
+                "vfma.f32 s2, s18, s24",
+                "vfma.f32 s3, s21, s24",
+                "vfma.f32 s4, s12, s25",
+                "vfma.f32 s5, s15, s25",
+                "vfma.f32 s6, s18, s25",
+                "vfma.f32 s7, s21, s25",
+                "vfma.f32 s8, s12, s26",
+                "vfma.f32 s9, s15, s26",
+                "vfma.f32 s10, s18, s26",
+                "vfma.f32 s11, s21, s26",
+                "vfma.f32 s0, s13, s27",
+                "vfma.f32 s1, s16, s27",
+                "vfma.f32 s2, s19, s27",
+                "vfma.f32 s3, s22, s27",
+                "vfma.f32 s4, s13, s28",
+                "vfma.f32 s5, s16, s28",
+                "vfma.f32 s6, s19, s28",
+                "vfma.f32 s7, s22, s28",
+                "vfma.f32 s8, s13, s29",
+                "vfma.f32 s9, s16, s29",
+                "vfma.f32 s10, s19, s29",
+                "vfma.f32 s11, s22, s29",
+                "vldmia {wp}!, {{s24, s25, s26}}",
+                "vfma.f32 s0, s14, s24",
+                "vfma.f32 s1, s17, s24",
+                "vfma.f32 s2, s20, s24",
+                "vfma.f32 s3, s23, s24",
+                "vfma.f32 s4, s14, s25",
+                "vfma.f32 s5, s17, s25",
+                "vfma.f32 s6, s20, s25",
+                "vfma.f32 s7, s23, s25",
+                "vfma.f32 s8, s14, s26",
+                "vfma.f32 s9, s17, s26",
+                "vfma.f32 s10, s20, s26",
+                "vfma.f32 s11, s23, s26",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                // Branchless LeakyReLU (alpha = 0.01 in s30)
+                "vmul.f32 s12, s0, s30",
+                "vmul.f32 s13, s1, s30",
+                "vmul.f32 s14, s2, s30",
+                "vmul.f32 s15, s3, s30",
+                "vmul.f32 s16, s4, s30",
+                "vmul.f32 s17, s5, s30",
+                "vmul.f32 s18, s6, s30",
+                "vmul.f32 s19, s7, s30",
+                "vmul.f32 s20, s8, s30",
+                "vmul.f32 s21, s9, s30",
+                "vmul.f32 s22, s10, s30",
+                "vmul.f32 s23, s11, s30",
+                "vmaxnm.f32 s0, s0, s12",
+                "vmaxnm.f32 s1, s1, s13",
+                "vmaxnm.f32 s2, s2, s14",
+                "vmaxnm.f32 s3, s3, s15",
+                "vmaxnm.f32 s4, s4, s16",
+                "vmaxnm.f32 s5, s5, s17",
+                "vmaxnm.f32 s6, s6, s18",
+                "vmaxnm.f32 s7, s7, s19",
+                "vmaxnm.f32 s8, s8, s20",
+                "vmaxnm.f32 s9, s9, s21",
+                "vmaxnm.f32 s10, s10, s22",
+                "vmaxnm.f32 s11, s11, s23",
+                // Interleave [oc][f] -> [f][oc] in s12..s23, store act_out, accumulate head
+                "vmov.f32 s12, s0",
+                "vmov.f32 s13, s4",
+                "vmov.f32 s14, s8",
+                "vmov.f32 s15, s1",
+                "vmov.f32 s16, s5",
+                "vmov.f32 s17, s9",
+                "vmov.f32 s18, s2",
+                "vmov.f32 s19, s6",
+                "vmov.f32 s20, s10",
+                "vmov.f32 s21, s3",
+                "vmov.f32 s22, s7",
+                "vmov.f32 s23, s11",
+                "vstmia {act}!, {{s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23}}",
+                "vldmia {head}, {{s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11}}",
+                "vadd.f32 s0, s0, s12",
+                "vadd.f32 s1, s1, s13",
+                "vadd.f32 s2, s2, s14",
+                "vadd.f32 s3, s3, s15",
+                "vadd.f32 s4, s4, s16",
+                "vadd.f32 s5, s5, s17",
+                "vadd.f32 s6, s6, s18",
+                "vadd.f32 s7, s7, s19",
+                "vadd.f32 s8, s8, s20",
+                "vadd.f32 s9, s9, s21",
+                "vadd.f32 s10, s10, s22",
+                "vadd.f32 s11, s11, s23",
+                "vstmia {head}!, {{s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11}}",
+                "add {rb}, {rb}, #48",
+                "ldr {cnt}, [{args}, #16]",
+                "cmp {act}, {cnt}",
+                "bne 1b",
+                rb = inout(reg) rb_ptr,
+                cond = inout(reg) cond_ptr,
+                head = inout(reg) head_ptr,
+                act = inout(reg) act_ptr,
+                args = in(reg) args.as_ptr(),
+                wp = out(reg) _,
+                offs = out(reg) _,
+                cnt = out(reg) _,
+                xp = out(reg) _,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _,
+                options(nostack),
+            );
+        }
+        let _ = (rb_ptr, cond_ptr, head_ptr, act_ptr);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for q in 0..n_quads {
+            let f = q * 4;
+            let c0 = cond[f];
+            let c1 = cond[f + 1];
+            let c2 = cond[f + 2];
+            let c3 = cond[f + 3];
+            let mut a0_0 = cb[0] + mx[0] * c0;
+            let mut a0_1 = cb[1] + mx[1] * c0;
+            let mut a0_2 = cb[2] + mx[2] * c0;
+            let mut a1_0 = cb[0] + mx[0] * c1;
+            let mut a1_1 = cb[1] + mx[1] * c1;
+            let mut a1_2 = cb[2] + mx[2] * c1;
+            let mut a2_0 = cb[0] + mx[0] * c2;
+            let mut a2_1 = cb[1] + mx[1] * c2;
+            let mut a2_2 = cb[2] + mx[2] * c2;
+            let mut a3_0 = cb[0] + mx[0] * c3;
+            let mut a3_1 = cb[1] + mx[1] * c3;
+            let mut a3_2 = cb[2] + mx[2] * c3;
+            let mut wk = 0usize;
+            for &boff in tap_byte_offs {
+                let base = (boff as usize) / 4 + f * 3;
+                let xk = &rb[base..base + 12];
+                for ic in 0..3 {
+                    let x0 = xk[ic];
+                    let x1 = xk[3 + ic];
+                    let x2 = xk[6 + ic];
+                    let x3 = xk[9 + ic];
+                    let w0 = w_conv[wk];
+                    let w1 = w_conv[wk + 1];
+                    let w2 = w_conv[wk + 2];
+                    a0_0 += w0 * x0;
+                    a1_0 += w0 * x1;
+                    a2_0 += w0 * x2;
+                    a3_0 += w0 * x3;
+                    a0_1 += w1 * x0;
+                    a1_1 += w1 * x1;
+                    a2_1 += w1 * x2;
+                    a3_1 += w1 * x3;
+                    a0_2 += w2 * x0;
+                    a1_2 += w2 * x1;
+                    a2_2 += w2 * x2;
+                    a3_2 += w2 * x3;
+                    wk += 3;
+                }
+            }
+            let lrelu = |v: f32| if v >= 0.0 { v } else { 0.01 * v };
+            let act = [
+                lrelu(a0_0), lrelu(a0_1), lrelu(a0_2),
+                lrelu(a1_0), lrelu(a1_1), lrelu(a1_2),
+                lrelu(a2_0), lrelu(a2_1), lrelu(a2_2),
+                lrelu(a3_0), lrelu(a3_1), lrelu(a3_2),
+            ];
+            let ho = f * 3;
+            act_out[ho..ho + 12].copy_from_slice(&act);
+            for i in 0..12 {
+                head[ho + i] += act[i];
+            }
+        }
+    }
+}
+
+/// Evaluates an A2-Lite 3x3 residual projection + skip add linearly into `dst[..nf * 3]`:
+/// `dst[t][oc] = xin[t][oc] + lb[oc] + lw[oc]*act[t][0] + lw[3+oc]*act[t][1] + lw[6+oc]*act[t][2]`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_res3x3_block(
+    xin: &[f32],
+    act: &[f32],
+    lw: &[f32; 9],
+    lb: &[f32; 3],
+    dst: &mut [f32],
+    nf: usize,
+) {
+    let n3 = nf * 3;
+    if nf == 0 || xin.len() < n3 || act.len() < n3 || dst.len() < n3 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut xin_ptr = xin.as_ptr();
+        let mut act_ptr = act.as_ptr();
+        let mut dst_ptr = dst.as_mut_ptr();
+        let mut cnt = nf;
+        // Safety: `nf * 3 <= min(xin.len(), act.len(), dst.len())`; `lw` has 9 floats, `lb` has 3.
+        unsafe {
+            core::arch::asm!(
+                "vldmia {lw}, {{s16, s17, s18, s19, s20, s21, s22, s23, s24}}",
+                "vldmia {lb}, {{s25, s26, s27}}",
+                "2:",
+                "vldmia {xin}!, {{s0, s1, s2}}",
+                "vldmia {act}!, {{s4, s5, s6}}",
+                "vadd.f32 s0, s0, s25",
+                "vadd.f32 s1, s1, s26",
+                "vadd.f32 s2, s2, s27",
+                "vfma.f32 s0, s4, s16",
+                "vfma.f32 s1, s4, s17",
+                "vfma.f32 s2, s4, s18",
+                "vfma.f32 s0, s5, s19",
+                "vfma.f32 s1, s5, s20",
+                "vfma.f32 s2, s5, s21",
+                "vfma.f32 s0, s6, s22",
+                "vfma.f32 s1, s6, s23",
+                "vfma.f32 s2, s6, s24",
+                "vstmia {dst}!, {{s0, s1, s2}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                xin = inout(reg) xin_ptr,
+                act = inout(reg) act_ptr,
+                dst = inout(reg) dst_ptr,
+                cnt = inout(reg) cnt,
+                lw = in(reg) lw.as_ptr(),
+                lb = in(reg) lb.as_ptr(),
+                out("s0") _, out("s1") _, out("s2") _,
+                out("s4") _, out("s5") _, out("s6") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                options(nostack),
+            );
+        }
+        let _ = (xin_ptr, act_ptr, dst_ptr, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for t in 0..nf {
+            let b = t * 3;
+            let a0 = act[b];
+            let a1 = act[b + 1];
+            let a2 = act[b + 2];
+            dst[b] = xin[b] + lb[0] + lw[0] * a0 + lw[3] * a1 + lw[6] * a2;
+            dst[b + 1] = xin[b + 1] + lb[1] + lw[1] * a0 + lw[4] * a1 + lw[7] * a2;
+            dst[b + 2] = xin[b + 2] + lb[2] + lw[2] * a0 + lw[5] * a1 + lw[8] * a2;
+        }
+    }
+}
+
+/// Evaluates the 16-tap 3-to-1 A2-Lite Conv1d head stage across `n_quads` 4-frame tiles.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_head_k16_quads(
+    hw: &[f32],
+    hbias: f32,
+    hbuf: &[f32],
+    out: &mut [f32],
+    n_quads: usize,
+) {
+    let n = n_quads * 4;
+    if n_quads == 0 || hw.len() < 48 || out.len() < n || hbuf.len() < (n + 15) * 3 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut hq_ptr = hbuf.as_ptr();
+        let mut out_ptr = out.as_mut_ptr();
+        let mut q_cnt = n_quads;
+        let hw_base = hw.as_ptr();
+        // Safety: sizes checked above; `hp` reads 12 floats (`k = 0..16`, `+48 B`) per quad.
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "vmov.f32 s0, s19",
+                "vmov.f32 s1, s19",
+                "vmov.f32 s2, s19",
+                "vmov.f32 s3, s19",
+                "mov {hp}, {hq}",
+                "mov {wp}, {hw}",
+                "movs {cnt}, #16",
+                "2:",
+                "vldmia {hp}, {{s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15}}",
+                "add {hp}, {hp}, #12",
+                "vldmia {wp}!, {{s16, s17, s18}}",
+                "vfma.f32 s0, s4, s16",
+                "vfma.f32 s1, s7, s16",
+                "vfma.f32 s2, s10, s16",
+                "vfma.f32 s3, s13, s16",
+                "vfma.f32 s0, s5, s17",
+                "vfma.f32 s1, s8, s17",
+                "vfma.f32 s2, s11, s17",
+                "vfma.f32 s3, s14, s17",
+                "vfma.f32 s0, s6, s18",
+                "vfma.f32 s1, s9, s18",
+                "vfma.f32 s2, s12, s18",
+                "vfma.f32 s3, s15, s18",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                "vstmia {out}!, {{s0, s1, s2, s3}}",
+                "add {hq}, {hq}, #48",
+                "subs {qcnt}, {qcnt}, #1",
+                "bne 1b",
+                hq = inout(reg) hq_ptr,
+                out = inout(reg) out_ptr,
+                qcnt = inout(reg) q_cnt,
+                hw = in(reg) hw_base,
+                hp = out(reg) _,
+                wp = out(reg) _,
+                cnt = out(reg) _,
+                in("s19") hbias,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _,
+                options(nostack),
+            );
+        }
+        let _ = (hq_ptr, out_ptr, q_cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for q in 0..n_quads {
+            let f = q * 4;
+            let mut a0 = hbias;
+            let mut a1 = hbias;
+            let mut a2 = hbias;
+            let mut a3 = hbias;
+            for k in 0..16 {
+                let base = (f + k) * 3;
+                let xk = &hbuf[base..base + 12];
+                let wk = &hw[k * 3..k * 3 + 3];
+                a0 += wk[0] * xk[0] + wk[1] * xk[1] + wk[2] * xk[2];
+                a1 += wk[0] * xk[3] + wk[1] * xk[4] + wk[2] * xk[5];
+                a2 += wk[0] * xk[6] + wk[1] * xk[7] + wk[2] * xk[8];
+                a3 += wk[0] * xk[9] + wk[1] * xk[10] + wk[2] * xk[11];
+            }
+            out[f] = a0;
+            out[f + 1] = a1;
+            out[f + 2] = a2;
+            out[f + 3] = a3;
+        }
+    }
+}
+
+/// Complex-conjugate-free packed half-spectrum MAC across 64 complex bins (`[f32; 128]`),
+/// treating slot 0 as packed real `(DC, Nyquist)` and slots `1..64` as `(re, im)`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn fft_cmac_64_bins(x: &[f32; 128], h: &[f32; 128], acc: &mut [f32; 128]) {
+    acc[0] += x[0] * h[0];
+    acc[1] += x[1] * h[1];
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut xp = unsafe { x.as_ptr().add(2) };
+        let mut hp = unsafe { h.as_ptr().add(2) };
+        let mut ap = unsafe { acc.as_mut_ptr().add(2) };
+        let mut cnt = 63usize;
+        // Safety: `[2..128]` holds 63 `(re, im)` pairs.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "vldmia {xp}!, {{s0, s1}}",
+                "vldmia {hp}!, {{s2, s3}}",
+                "vldmia {ap}, {{s4, s5}}",
+                "vfma.f32 s4, s0, s2",
+                "vfms.f32 s4, s1, s3",
+                "vfma.f32 s5, s0, s3",
+                "vfma.f32 s5, s1, s2",
+                "vstmia {ap}!, {{s4, s5}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                xp = inout(reg) xp,
+                hp = inout(reg) hp,
+                ap = inout(reg) ap,
+                cnt = inout(reg) cnt,
+                out("s0") _, out("s1") _, out("s2") _,
+                out("s3") _, out("s4") _, out("s5") _,
+                options(nostack),
+            );
+        }
+        let _ = (xp, hp, ap, cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let mut b = 2usize;
+        while b < 128 {
+            let xr = x[b];
+            let xi = x[b + 1];
+            let hr = h[b];
+            let hi = h[b + 1];
+            acc[b] += xr * hr - xi * hi;
+            acc[b + 1] += xr * hi + xi * hr;
+            b += 2;
+        }
+    }
+}

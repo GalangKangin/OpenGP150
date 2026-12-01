@@ -1,0 +1,5086 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150-Core — Clean-room no_std 12-block guitar multi-effects DSP engine.
+
+use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_2, PI, TAU};
+use crate::nam::NamA2LiteEngine;
+use crate::simd_arm::{fft_cmac_64_bins, fir_dot4_f32, fir_dot8_f32, fir_dot_f32};
+use crate::whitebox::{WhiteboxEngine, WhiteboxSpec, adaa1_asym, adaa1_softclip};
+use crate::{
+    BLOCK_COUNT, CustomDspTestReport, DrumState, GlobalSettings, SAMPLE_RATE,
+    default_effect_id_for_category, effect_category_from_id, effect_model_from_id,
+};
+
+/// Exact full-scale unity reference from stock GP-150 V1.1.1 (`0x1e1fc` = `980_586_112.0`, ~`-6.8 dBFS`).
+pub const STOCK_AUDIO_SCALE: f32 = 980_586_112.0;
+
+/// Glitch-free preset-switch fade-out / fade-in length in samples (`384` samples = 8.0 ms @ 48 kHz).
+pub const SWITCH_FADE_SAMPLES: u16 = 384;
+
+/// Dual-gain ADC input front-end matching GP-150 hardware (`ES7243`/`ES7243E` Left `0 dB`, Right `+20 dB`).
+/// DC-blocks both channels and smoothly crossfades from `Right / 10.01` (low noise floor) to
+/// `Left` (high headroom) based on `env(|Left|)` with a hard clip guard on `Right`.
+#[derive(Debug, Clone, Copy)]
+pub struct DualAdcInput {
+    dc_l: f32,
+    dc_r: f32,
+    env_l: f32,
+    w_smooth: f32,
+    hold_samples: u16,
+}
+
+impl Default for DualAdcInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DualAdcInput {
+    pub const fn new() -> Self {
+        Self {
+            dc_l: 0.0,
+            dc_r: 0.0,
+            env_l: 0.0,
+            w_smooth: 0.0,
+            hold_samples: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.dc_l = 0.0;
+        self.dc_r = 0.0;
+        self.env_l = 0.0;
+        self.w_smooth = 0.0;
+        self.hold_samples = 0;
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(always)]
+    pub fn process_sample(&mut self, raw_l: i32, raw_r: i32) -> f32 {
+        const RIGHT_GAIN_RATIO: f32 = 10.01;
+        const HOLD_SAMPLES: u16 = 1920; // 40 ms @ 48 kHz eliminates Low-E 164 Hz ripple chatter
+        const ENV_DECAY: f32 = 0.99985;
+        const XFADE_LO: f32 = 95_000_000.0;
+        const XFADE_SPAN: f32 = 65_000_000.0;
+        const RIGHT_CLIP_GUARD: f32 = 1_750_000_000.0;
+        const DC_ALPHA: f32 = 0.0008;
+        const INV_SCALE: f32 = 1.0 / STOCK_AUDIO_SCALE;
+        const INV_RIGHT_RATIO: f32 = 1.0 / RIGHT_GAIN_RATIO;
+        const INV_XFADE_SPAN: f32 = 1.0 / XFADE_SPAN;
+
+        let rl = raw_l as f32;
+        let rr = raw_r as f32;
+        if !rl.is_finite() || !rr.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        self.dc_l += DC_ALPHA * (rl - self.dc_l);
+        self.dc_r += DC_ALPHA * (rr - self.dc_r);
+        if !self.dc_l.is_finite() || !self.dc_r.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        let l_ac = rl - self.dc_l;
+        let r_ac = rr - self.dc_r;
+
+        let abs_l = l_ac.abs();
+        if abs_l >= self.env_l {
+            self.env_l = abs_l;
+            self.hold_samples = HOLD_SAMPLES;
+        } else if self.hold_samples > 0 {
+            self.hold_samples -= 1;
+        } else {
+            self.env_l *= ENV_DECAY;
+        }
+        let mut w_tgt = ((self.env_l - XFADE_LO) * INV_XFADE_SPAN).clamp(0.0, 1.0);
+        if r_ac.abs() >= RIGHT_CLIP_GUARD {
+            self.env_l = self.env_l.max(XFADE_LO + XFADE_SPAN);
+            self.hold_samples = HOLD_SAMPLES;
+            w_tgt = 1.0;
+            self.w_smooth = 1.0;
+        } else if w_tgt > self.w_smooth {
+            self.w_smooth += 0.08 * (w_tgt - self.w_smooth);
+        } else {
+            self.w_smooth += 0.00025 * (w_tgt - self.w_smooth);
+        }
+        let _ = w_tgt;
+        let combined = (r_ac * INV_RIGHT_RATIO) * (1.0 - self.w_smooth) + l_ac * self.w_smooth;
+        if combined.is_finite() {
+            combined * INV_SCALE
+        } else {
+            0.0
+        }
+    }
+}
+
+pub const IR_TAPS: usize = 512;
+pub const MAX_IR_TAPS: usize = 2048;
+const IR_HIST_LEN: usize = MAX_IR_TAPS + 64;
+pub const IR_PART_LEN: usize = 64;
+pub const IR_FFT_LEN: usize = 128;
+pub const IR_MAX_PARTS: usize = MAX_IR_TAPS / IR_PART_LEN; // 32 partitions x 64 = 2048 taps
+
+#[cfg_attr(target_os = "none", unsafe(link_section = ".rodata.itcm"))]
+static FFT64_REV4: [u8; 64] = [
+    0, 16, 32, 48, 4, 20, 36, 52, 8, 24, 40, 56, 12, 28, 44, 60,
+    1, 17, 33, 49, 5, 21, 37, 53, 9, 25, 41, 57, 13, 29, 45, 61,
+    2, 18, 34, 50, 6, 22, 38, 54, 10, 26, 42, 58, 14, 30, 46, 62,
+    3, 19, 35, 51, 7, 23, 39, 55, 11, 27, 43, 59, 15, 31, 47, 63,
+];
+
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".rodata.itcm"))]
+static TWIDDLE_128_COS: [f32; 64] = [
+    1.000000000, 0.998795456, 0.995184727, 0.989176510, 0.980785280, 0.970031253, 0.956940336, 0.941544065,
+    0.923879533, 0.903989293, 0.881921264, 0.857728610, 0.831469612, 0.803207531, 0.773010453, 0.740951125,
+    0.707106781, 0.671558955, 0.634393284, 0.595699304, 0.555570233, 0.514102744, 0.471396737, 0.427555093,
+    0.382683432, 0.336889853, 0.290284677, 0.242980180, 0.195090322, 0.146730474, 0.098017140, 0.049067674,
+    0.000000000, -0.049067674, -0.098017140, -0.146730474, -0.195090322, -0.242980180, -0.290284677, -0.336889853,
+    -0.382683432, -0.427555093, -0.471396737, -0.514102744, -0.555570233, -0.595699304, -0.634393284, -0.671558955,
+    -0.707106781, -0.740951125, -0.773010453, -0.803207531, -0.831469612, -0.857728610, -0.881921264, -0.903989293,
+    -0.923879533, -0.941544065, -0.956940336, -0.970031253, -0.980785280, -0.989176510, -0.995184727, -0.998795456,
+];
+
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".rodata.itcm"))]
+static TWIDDLE_128_SIN: [f32; 64] = [
+    0.000000000, 0.049067674, 0.098017140, 0.146730474, 0.195090322, 0.242980180, 0.290284677, 0.336889853,
+    0.382683432, 0.427555093, 0.471396737, 0.514102744, 0.555570233, 0.595699304, 0.634393284, 0.671558955,
+    0.707106781, 0.740951125, 0.773010453, 0.803207531, 0.831469612, 0.857728610, 0.881921264, 0.903989293,
+    0.923879533, 0.941544065, 0.956940336, 0.970031253, 0.980785280, 0.989176510, 0.995184727, 0.998795456,
+    1.000000000, 0.998795456, 0.995184727, 0.989176510, 0.980785280, 0.970031253, 0.956940336, 0.941544065,
+    0.923879533, 0.903989293, 0.881921264, 0.857728610, 0.831469612, 0.803207531, 0.773010453, 0.740951125,
+    0.707106781, 0.671558955, 0.634393284, 0.595699304, 0.555570233, 0.514102744, 0.471396737, 0.427555093,
+    0.382683432, 0.336889853, 0.290284677, 0.242980180, 0.195090322, 0.146730474, 0.098017140, 0.049067674,
+];
+
+#[inline(always)]
+fn twiddle_128(idx: usize, inverse: bool) -> (f32, f32) {
+    let k = idx & 127;
+    let (c, s) = if k < 64 {
+        (TWIDDLE_128_COS[k], TWIDDLE_128_SIN[k])
+    } else {
+        (-TWIDDLE_128_COS[k - 64], -TWIDDLE_128_SIN[k - 64])
+    };
+    (c, if inverse { s } else { -s })
+}
+
+/// In-place 64-point Radix-4 DIT complex FFT (3 stages) on interleaved `(re, im)` pairs.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+fn cfft_64(buf: &mut [f32; IR_FFT_LEN], inverse: bool) {
+    // Base-4 digit-reversal permutation
+    for (i, &rev_u8) in FFT64_REV4.iter().enumerate() {
+        let j = rev_u8 as usize;
+        if i < j {
+            let a = i * 2;
+            let b = j * 2;
+            buf.swap(a, b);
+            buf.swap(a + 1, b + 1);
+        }
+    }
+
+    let s_j = if inverse { 1.0f32 } else { -1.0f32 };
+
+    // Stage 1: radix-4 butterflies at distance 1 (twiddles = 1)
+    let mut base = 0usize;
+    while base < IR_FFT_LEN {
+        let r0 = buf[base];
+        let i0 = buf[base + 1];
+        let r1 = buf[base + 2];
+        let i1 = buf[base + 3];
+        let r2 = buf[base + 4];
+        let i2 = buf[base + 5];
+        let r3 = buf[base + 6];
+        let i3 = buf[base + 7];
+
+        let t0r = r0 + r2;
+        let t0i = i0 + i2;
+        let t1r = r0 - r2;
+        let t1i = i0 - i2;
+        let t2r = r1 + r3;
+        let t2i = i1 + i3;
+        let t3r = r1 - r3;
+        let t3i = i1 - i3;
+
+        buf[base] = t0r + t2r;
+        buf[base + 1] = t0i + t2i;
+        buf[base + 4] = t0r - t2r;
+        buf[base + 5] = t0i - t2i;
+        buf[base + 2] = t1r - s_j * t3i;
+        buf[base + 3] = t1i + s_j * t3r;
+        buf[base + 6] = t1r + s_j * t3i;
+        buf[base + 7] = t1i - s_j * t3r;
+        base += 8;
+    }
+
+    // Stage 2 (sub=4, step=8 in 128-pt table) & Stage 3 (sub=16, step=2 in 128-pt table)
+    for (sub, tw_step) in [(4usize, 8usize), (16usize, 2usize)] {
+        let q_step = sub * 2;
+        let grp_stride = sub * 8;
+        let mut grp = 0usize;
+        while grp < IR_FFT_LEN {
+            for j in 0..sub {
+                let p0 = grp + j * 2;
+                let p1 = p0 + q_step;
+                let p2 = p1 + q_step;
+                let p3 = p2 + q_step;
+
+                let r0 = buf[p0];
+                let i0 = buf[p0 + 1];
+
+                let (r1, i1, r2, i2, r3, i3) = if j == 0 {
+                    (buf[p1], buf[p1 + 1], buf[p2], buf[p2 + 1], buf[p3], buf[p3 + 1])
+                } else {
+                    let tw1_idx = j * tw_step;
+                    let (c1, s1) = twiddle_128(tw1_idx, inverse);
+                    let (c2, s2) = twiddle_128(tw1_idx * 2, inverse);
+                    let (c3, s3) = twiddle_128(tw1_idx * 3, inverse);
+                    let x1r = buf[p1];
+                    let x1i = buf[p1 + 1];
+                    let x2r = buf[p2];
+                    let x2i = buf[p2 + 1];
+                    let x3r = buf[p3];
+                    let x3i = buf[p3 + 1];
+                    (
+                        x1r * c1 - x1i * s1,
+                        x1r * s1 + x1i * c1,
+                        x2r * c2 - x2i * s2,
+                        x2r * s2 + x2i * c2,
+                        x3r * c3 - x3i * s3,
+                        x3r * s3 + x3i * c3,
+                    )
+                };
+
+                let t0r = r0 + r2;
+                let t0i = i0 + i2;
+                let t1r = r0 - r2;
+                let t1i = i0 - i2;
+                let t2r = r1 + r3;
+                let t2i = i1 + i3;
+                let t3r = r1 - r3;
+                let t3i = i1 - i3;
+
+                buf[p0] = t0r + t2r;
+                buf[p0 + 1] = t0i + t2i;
+                buf[p2] = t0r - t2r;
+                buf[p2 + 1] = t0i - t2i;
+                buf[p1] = t1r - s_j * t3i;
+                buf[p1 + 1] = t1i + s_j * t3r;
+                buf[p3] = t1r + s_j * t3i;
+                buf[p3 + 1] = t1i - s_j * t3r;
+            }
+            grp += grp_stride;
+        }
+    }
+}
+
+/// Computes a 128-point real-input FFT into packed half-complex layout (`spec_out[0] = DC`,
+/// `spec_out[1] = Nyquist`, `spec_out[2*k..+2] = (re, im)` for bins `k = 1..64`).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn rfft_128(time_in: &[f32; IR_FFT_LEN], spec_out: &mut [f32; IR_FFT_LEN]) {
+    *spec_out = *time_in;
+    cfft_64(spec_out, false);
+    let z0r = spec_out[0];
+    let z0i = spec_out[1];
+    spec_out[0] = z0r + z0i;
+    spec_out[1] = z0r - z0i;
+    for k in 1..32usize {
+        let kc = 64 - k;
+        let p1 = k * 2;
+        let p2 = kc * 2;
+        let r1 = spec_out[p1];
+        let i1 = spec_out[p1 + 1];
+        let r2 = spec_out[p2];
+        let i2 = spec_out[p2 + 1];
+        let er = 0.5 * (r1 + r2);
+        let ei = 0.5 * (i1 - i2);
+        let or = 0.5 * (i1 + i2);
+        let oi = -0.5 * (r1 - r2);
+        let c = TWIDDLE_128_COS[k];
+        let s = TWIDDLE_128_SIN[k];
+        let tr = c * or + s * oi;
+        let ti = c * oi - s * or;
+        spec_out[p1] = er + tr;
+        spec_out[p1 + 1] = ei + ti;
+        spec_out[p2] = er - tr;
+        spec_out[p2 + 1] = -(ei - ti);
+    }
+    spec_out[65] = -spec_out[65];
+}
+
+/// Computes the 128-point inverse real FFT from packed half-complex `spec_in`, multiplying by
+/// `scale` (`1.0 / 64.0` recovers `time_in` after `rfft_128`; `1.0` matches `H / 64.0`).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn irfft_128(spec_in: &[f32; IR_FFT_LEN], time_out: &mut [f32; IR_FFT_LEN], scale: f32) {
+    let dc = spec_in[0];
+    let nyq = spec_in[1];
+    time_out[0] = 0.5 * (dc + nyq);
+    time_out[1] = 0.5 * (dc - nyq);
+    for k in 1..32usize {
+        let kc = 64 - k;
+        let p1 = k * 2;
+        let p2 = kc * 2;
+        let xr = spec_in[p1];
+        let xi = spec_in[p1 + 1];
+        let yr = spec_in[p2];
+        let yi = spec_in[p2 + 1];
+        let sr = xr + yr;
+        let si = xi - yi;
+        let dr = xr - yr;
+        let di = xi + yi;
+        let c = TWIDDLE_128_COS[k];
+        let s = TWIDDLE_128_SIN[k];
+        let or = -(c * di + s * dr);
+        let oi = c * dr - s * di;
+        time_out[p1] = 0.5 * (sr + or);
+        time_out[p1 + 1] = 0.5 * (si + oi);
+        time_out[p2] = 0.5 * (sr - or);
+        time_out[p2 + 1] = -0.5 * (si - oi);
+    }
+    time_out[64] = spec_in[64];
+    time_out[65] = -spec_in[65];
+    cfft_64(time_out, true);
+    if (scale - 1.0).abs() > 1e-6 {
+        for v in time_out.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+const FX_BANKS: usize = 2;
+pub const DELAY_BUF_LEN: usize = 131_072; // ~2730 ms @ 48 kHz
+const DELAY_BUF_MASK: usize = DELAY_BUF_LEN - 1;
+const RVB_PD_LEN: usize = 16_384; // ~341 ms pre-delay @ 48 kHz
+const RVB_PD_MASK: usize = RVB_PD_LEN - 1;
+const RVB_DIFF_LEN: usize = 1024;
+const RVB_DIFF_MASK: usize = RVB_DIFF_LEN - 1;
+const RVB_FDN_LEN: usize = 8192;
+const RVB_FDN_MASK: usize = RVB_FDN_LEN - 1;
+const RVB_SHIM_LEN: usize = 4096;
+const RVB_SHIM_MASK: usize = RVB_SHIM_LEN - 1;
+const MOD_BUF_LEN: usize = 4096; // ~85 ms @ 48 kHz
+const MOD_BUF_MASK: usize = MOD_BUF_LEN - 1;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BiquadState {
+    pub z1: f32,
+    pub z2: f32,
+}
+
+impl BiquadState {
+    pub const fn zeroed() -> Self {
+        Self { z1: 0.0, z2: 0.0 }
+    }
+
+    #[inline(always)]
+    pub fn process(&mut self, x: f32, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> f32 {
+        let y = b0 * x + self.z1;
+        self.z1 = flush_denorm(b1 * x - a1 * y + self.z2);
+        self.z2 = flush_denorm(b2 * x - a2 * y);
+        y
+    }
+}
+
+/// Large 32-bit `f32` delay, reverb FDN/diffuser/pre-delay/shimmer, and stereo modulation lines.
+/// On ARM bare-metal (`target_os = "none"`), resides in cacheable `.sdram_bss` (`~1.52 MiB`), freeing `~176 KiB` of OCRAM.
+/// Each ring line includes `+64` floats (`+256 B` = 8 L1 D-cache sets) staggering to eliminate 4-way set-conflict thrashing.
+const RING_CACHE_STAGGER: usize = 64;
+
+const CAB_DELAY_LEN: usize = 1024; // ~21.3 ms @ 48 kHz for Cab Phase/Delay alignment
+const CAB_DELAY_MASK: usize = CAB_DELAY_LEN - 1;
+
+/// Per-channel auxiliary filter / ADAA1 / slew-rate state for exact pedal schematics.
+#[derive(Debug, Clone, Copy)]
+pub struct DstAuxCh {
+    pub adaa_u: f32,
+    pub adaa_f1: f32,
+    pub adaa2_u: f32,
+    pub adaa2_f1: f32,
+    pub slew: f32,
+    pub f1: f32,
+    pub f2: f32,
+    pub f3: f32,
+    pub bq0: BiquadState,
+    pub bq1: BiquadState,
+}
+
+impl DstAuxCh {
+    pub const fn zeroed() -> Self {
+        Self {
+            adaa_u: 0.0,
+            adaa_f1: 0.0,
+            adaa2_u: 0.0,
+            adaa2_f1: 0.0,
+            slew: 0.0,
+            f1: 0.0,
+            f2: 0.0,
+            f3: 0.0,
+            bq0: BiquadState::zeroed(),
+            bq1: BiquadState::zeroed(),
+        }
+    }
+}
+
+#[repr(C, align(32))]
+pub struct FxLineMemory {
+    pub delay_l: [f32; DELAY_BUF_LEN + RING_CACHE_STAGGER],
+    pub delay_r: [f32; DELAY_BUF_LEN + RING_CACHE_STAGGER],
+    pub rvb_predelay_l: [f32; RVB_PD_LEN + RING_CACHE_STAGGER],
+    pub rvb_predelay_r: [f32; RVB_PD_LEN + RING_CACHE_STAGGER],
+    pub rvb_diff_l: [[f32; RVB_DIFF_LEN + RING_CACHE_STAGGER]; 4],
+    pub rvb_diff_r: [[f32; RVB_DIFF_LEN + RING_CACHE_STAGGER]; 4],
+    pub rvb_fdn: [[f32; RVB_FDN_LEN + RING_CACHE_STAGGER]; 8],
+    pub rvb_shim_l: [f32; RVB_SHIM_LEN + RING_CACHE_STAGGER],
+    pub rvb_shim_r: [f32; RVB_SHIM_LEN + RING_CACHE_STAGGER],
+    pub mod_l: [[f32; MOD_BUF_LEN + RING_CACHE_STAGGER]; FX_BANKS],
+    pub mod_r: [[f32; MOD_BUF_LEN + RING_CACHE_STAGGER]; FX_BANKS],
+    pub ir_part_fft: [[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    pub _pad_ir0: [f32; RING_CACHE_STAGGER],
+    pub ir_fdl_l: [[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    pub _pad_ir1: [f32; RING_CACHE_STAGGER],
+    pub ir_fdl_r: [[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    pub _pad_ir2: [f32; RING_CACHE_STAGGER],
+    pub ir_b_part_fft: [[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    pub _pad_irb0: [f32; RING_CACHE_STAGGER],
+    pub ir_b_fdl: [[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    pub _pad_irb1: [f32; RING_CACHE_STAGGER],
+    pub ir_b_coeffs_rev: [f32; MAX_IR_TAPS],
+    pub ir_b_hist: [f32; IR_HIST_LEN],
+    pub amp_mix_align_buf: [f32; 256],
+    pub cab_delay_l: [f32; CAB_DELAY_LEN],
+    pub cab_delay_r: [f32; CAB_DELAY_LEN],
+}
+
+impl FxLineMemory {
+    #[cfg(target_os = "none")]
+    pub const fn zeroed() -> Self {
+        Self {
+            delay_l: [0.0; DELAY_BUF_LEN + RING_CACHE_STAGGER],
+            delay_r: [0.0; DELAY_BUF_LEN + RING_CACHE_STAGGER],
+            rvb_predelay_l: [0.0; RVB_PD_LEN + RING_CACHE_STAGGER],
+            rvb_predelay_r: [0.0; RVB_PD_LEN + RING_CACHE_STAGGER],
+            rvb_diff_l: [[0.0; RVB_DIFF_LEN + RING_CACHE_STAGGER]; 4],
+            rvb_diff_r: [[0.0; RVB_DIFF_LEN + RING_CACHE_STAGGER]; 4],
+            rvb_fdn: [[0.0; RVB_FDN_LEN + RING_CACHE_STAGGER]; 8],
+            rvb_shim_l: [0.0; RVB_SHIM_LEN + RING_CACHE_STAGGER],
+            rvb_shim_r: [0.0; RVB_SHIM_LEN + RING_CACHE_STAGGER],
+            mod_l: [[0.0; MOD_BUF_LEN + RING_CACHE_STAGGER]; FX_BANKS],
+            mod_r: [[0.0; MOD_BUF_LEN + RING_CACHE_STAGGER]; FX_BANKS],
+            ir_part_fft: [[0.0; IR_FFT_LEN]; IR_MAX_PARTS],
+            _pad_ir0: [0.0; RING_CACHE_STAGGER],
+            ir_fdl_l: [[0.0; IR_FFT_LEN]; IR_MAX_PARTS],
+            _pad_ir1: [0.0; RING_CACHE_STAGGER],
+            ir_fdl_r: [[0.0; IR_FFT_LEN]; IR_MAX_PARTS],
+            _pad_ir2: [0.0; RING_CACHE_STAGGER],
+            ir_b_part_fft: [[0.0; IR_FFT_LEN]; IR_MAX_PARTS],
+            _pad_irb0: [0.0; RING_CACHE_STAGGER],
+            ir_b_fdl: [[0.0; IR_FFT_LEN]; IR_MAX_PARTS],
+            _pad_irb1: [0.0; RING_CACHE_STAGGER],
+            ir_b_coeffs_rev: [0.0; MAX_IR_TAPS],
+            ir_b_hist: [0.0; IR_HIST_LEN],
+            amp_mix_align_buf: [0.0; 256],
+            cab_delay_l: [0.0; CAB_DELAY_LEN],
+            cab_delay_r: [0.0; CAB_DELAY_LEN],
+        }
+    }
+
+    pub fn clear_cab_delay(&mut self) {
+        self.cab_delay_l.fill(0.0);
+        self.cab_delay_r.fill(0.0);
+    }
+
+    pub fn clear_ir_fdl(&mut self) {
+        for p in &mut self.ir_fdl_l {
+            p.fill(0.0);
+        }
+        for p in &mut self.ir_fdl_r {
+            p.fill(0.0);
+        }
+    }
+
+    pub fn clear_ir_b_fdl(&mut self) {
+        for p in &mut self.ir_b_fdl {
+            p.fill(0.0);
+        }
+    }
+
+    pub fn clear_amp_mix(&mut self) {
+        self.clear_ir_b_fdl();
+        self.ir_b_hist.fill(0.0);
+        self.amp_mix_align_buf.fill(0.0);
+    }
+
+    pub fn clear_delay(&mut self) {
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+    }
+
+    pub fn clear_reverb(&mut self) {
+        self.rvb_predelay_l.fill(0.0);
+        self.rvb_predelay_r.fill(0.0);
+        for b in &mut self.rvb_diff_l {
+            b.fill(0.0);
+        }
+        for b in &mut self.rvb_diff_r {
+            b.fill(0.0);
+        }
+        for b in &mut self.rvb_fdn {
+            b.fill(0.0);
+        }
+        self.rvb_shim_l.fill(0.0);
+        self.rvb_shim_r.fill(0.0);
+    }
+
+    pub fn clear_mod(&mut self) {
+        for b in &mut self.mod_l {
+            b.fill(0.0);
+        }
+        for b in &mut self.mod_r {
+            b.fill(0.0);
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.clear_delay();
+        self.clear_reverb();
+        self.clear_mod();
+        self.clear_ir_fdl();
+        self.clear_amp_mix();
+        self.clear_cab_delay();
+    }
+}
+
+#[cfg(target_os = "none")]
+struct SdramFxLines(core::cell::UnsafeCell<FxLineMemory>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramFxLines {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_FX_LINES: SdramFxLines =
+    SdramFxLines(core::cell::UnsafeCell::new(FxLineMemory::zeroed()));
+
+struct FxLinesHandle {
+    #[cfg(not(target_os = "none"))]
+    inner: Option<alloc::boxed::Box<FxLineMemory>>,
+}
+
+impl FxLinesHandle {
+    const fn zeroed() -> Self {
+        Self {
+            #[cfg(not(target_os = "none"))]
+            inner: None,
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut FxLineMemory {
+        #[cfg(target_os = "none")]
+        {
+            unsafe { &mut *SDRAM_FX_LINES.0.get() }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.inner.get_or_insert_with(|| {
+                let layout = core::alloc::Layout::new::<FxLineMemory>();
+                let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut FxLineMemory };
+                if ptr.is_null() {
+                    alloc::alloc::handle_alloc_error(layout);
+                }
+                unsafe { alloc::boxed::Box::from_raw(ptr) }
+            })
+        }
+    }
+
+    #[inline]
+    fn try_get_mut(&mut self) -> Option<&mut FxLineMemory> {
+        #[cfg(target_os = "none")]
+        {
+            Some(unsafe { &mut *SDRAM_FX_LINES.0.get() })
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.inner.as_deref_mut()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DspSlot {
+    pub enabled: bool,
+    pub effect_id: u32,
+    pub params: [f32; 15],
+}
+
+impl DspSlot {
+    pub const fn zeroed() -> Self {
+        Self {
+            enabled: false,
+            effect_id: 0,
+            params: [0.0; 15],
+        }
+    }
+}
+
+impl Default for DspSlot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            effect_id: 0,
+            params: [50.0; 15],
+        }
+    }
+}
+
+/// Pure clean-room fixed-memory 12-slot stereo guitar signal processor + NAM + 2048-tap IR + Pro FDN/Delay/Mod.
+/// Zero-initialized at link time (`.bss`, zero flash `.data` overhead) via `zeroed()`.
+#[repr(C, align(32))]
+pub struct DspEngine {
+    pub order: [u8; BLOCK_COUNT],
+    pub routes: [u8; BLOCK_COUNT], // 0=L+R, 1=L Only, 2=R Only
+    pub slots: [DspSlot; BLOCK_COUNT],
+    pub global_bypass: bool,
+    pub no_cab_left: bool,
+    pub no_cab_right: bool,
+    pub sample_rate: u32,
+    pub tempo_bpm: u16,
+    pub input_peak: f32,
+    pub input_rms: f32,
+    pub amp_in_peak: f32,
+    pub amp_stage_peaks: [f32; 4],
+    pub amp_out_peak: f32,
+    pub output_peak: f32,
+    pub output_clip: bool,
+    pub blocks_processed: u32,
+    pub measured_cpu_pct: f32,
+    pub nam_frames: u32,
+    pub nam_peak_l: f32,
+    pub nam_peak_r: f32,
+    pub nam_cycles: u32,
+    pub cab_cycles: u32,
+    pub isr_cycles: u32,
+    pub overrun_skips: u16,
+    pub cab_last_deduped: bool,
+    pub cpu_mhz: u16,
+    pub die_temp_c: i8,
+
+    pub nam: NamA2LiteEngine,
+    pub whitebox: WhiteboxEngine,
+    pub ir_taps: u16,
+    pub ir_dyn_taps: u16,
+    ir_dyn_hi_streak: u8,
+    ir_dyn_lo_streak: u8,
+    ir_dyn_prev_parts: u8,
+    ir_fdl_head_l: u8,
+    ir_fdl_head_r: u8,
+    ir_fdl_r_synced: bool,
+    ir_fft_ready: bool,
+    ir_prev_in_l: [f32; IR_PART_LEN],
+    ir_prev_in_r: [f32; IR_PART_LEN],
+    ir_coeffs_rev: [f32; MAX_IR_TAPS],
+    ir_hist_l: [f32; IR_HIST_LEN],
+    ir_hist_r: [f32; IR_HIST_LEN],
+
+    pre_amp_tap_l: [f32; 64],
+    pre_amp_tap_r: [f32; 64],
+    pre_amp_tap_valid: bool,
+    ir_b_prev_in: [f32; IR_PART_LEN],
+    ir_b_fdl_head: u8,
+    ir_b_fft_ready: bool,
+    ir_b_lo: f32,
+    ir_b_hi: f32,
+    amp_mix_align_idx: usize,
+    amp_mix_blend_smooth: f32,
+    amp_mix_eq_lo: f32,
+    amp_mix_eq_hi: f32,
+    pub amp_mix_nam_guarded: bool,
+
+    pub switch_fade_mode: u8,
+    pub switch_fade_pos: u16,
+    wah_pos_smooth: [f32; BLOCK_COUNT],
+
+    comp_env_l: [f32; BLOCK_COUNT],
+    comp_env_r: [f32; BLOCK_COUNT],
+    comp_gain_smooth: f32,
+    comp_sc_hp_l: f32,
+    comp_sc_hp_r: f32,
+    gate_env: [f32; BLOCK_COUNT],
+    gate_gain_smooth: f32,
+    gate_hold_samples: u32,
+    wah_lp_l: [f32; BLOCK_COUNT],
+    wah_lp_r: [f32; BLOCK_COUNT],
+    wah_bp_l: [f32; BLOCK_COUNT],
+    wah_bp_r: [f32; BLOCK_COUNT],
+    cab_lp_l: [f32; BLOCK_COUNT],
+    cab_lp_r: [f32; BLOCK_COUNT],
+    eq_low_l: [f32; BLOCK_COUNT],
+    eq_low_r: [f32; BLOCK_COUNT],
+    eq_hi_l: [f32; BLOCK_COUNT],
+    eq_hi_r: [f32; BLOCK_COUNT],
+    peq_l: [BiquadState; 6],
+    peq_r: [BiquadState; 6],
+    nam_ts_l: [BiquadState; 3],
+    nam_ts_r: [BiquadState; 3],
+    amp_mix_nam_ts: [BiquadState; 3],
+    prev_in_l: [f32; BLOCK_COUNT],
+    prev_in_r: [f32; BLOCK_COUNT],
+    dc_in_l: [f32; BLOCK_COUNT],
+    dc_in_r: [f32; BLOCK_COUNT],
+    dc_out_l: [f32; BLOCK_COUNT],
+    dc_out_r: [f32; BLOCK_COUNT],
+    cab_lo_l: f32,
+    cab_lo_r: f32,
+    cab_hi_l: f32,
+    cab_hi_r: f32,
+    cab_delay_idx: usize,
+    dst_aux_l: [DstAuxCh; BLOCK_COUNT],
+    dst_aux_r: [DstAuxCh; BLOCK_COUNT],
+    vol_smooth: f32,
+    g_eq_low_l: f32,
+    g_eq_low_r: f32,
+    g_eq_hi_l: f32,
+    g_eq_hi_r: f32,
+
+    delay_tap_smooth: f32,
+    delay_tap_target: f32,
+    delay_tap_alt: f32,
+    delay_xfade: f32,
+    delay_lfo_phase: f32,
+    delay_flutter_phase: f32,
+    delay_hpf_l: f32,
+    delay_hpf_r: f32,
+    delay_lpf_l: f32,
+    delay_lpf_r: f32,
+    delay_mix_smooth: f32,
+    delay_fb_smooth: f32,
+    delay_tail_energy: f32,
+    delay_idx: usize,
+    dly_duck_env: f32,
+    dly_ep3_hp_l: f32,
+    dly_ep3_hp_r: f32,
+
+    rvb_pd_idx: usize,
+    rvb_diff_idx: [usize; 4],
+    rvb_fdn_idx: [usize; 8],
+    rvb_shim_idx: usize,
+    rvb_pd_smooth: f32,
+    rvb_lfo_phase: f32,
+    rvb_shim_phase: f32,
+    rvb_shim_phase2: f32,
+    rvb_damp_lp: [f32; 8],
+    rvb_locut_l: f32,
+    rvb_locut_r: f32,
+    rvb_hicut_l: f32,
+    rvb_hicut_r: f32,
+    rvb_dc_x_l: f32,
+    rvb_dc_y_l: f32,
+    rvb_dc_x_r: f32,
+    rvb_dc_y_r: f32,
+    rvb_shim_lp_l: f32,
+    rvb_shim_lp_r: f32,
+    rvb_tail_energy: f32,
+
+    mod_phase: [f32; BLOCK_COUNT],
+    mod_phase2: [f32; FX_BANKS],
+    mod_idx: [usize; FX_BANKS],
+    mod_lpf_l: [f32; FX_BANKS],
+    mod_lpf_r: [f32; FX_BANKS],
+    mod_hp_l: [f32; FX_BANKS],
+    mod_hp_r: [f32; FX_BANKS],
+    phaser_ap_l: [[f32; 8]; FX_BANKS],
+    phaser_ap_r: [[f32; 8]; FX_BANKS],
+    phaser_fb_l: [f32; FX_BANKS],
+    phaser_fb_r: [f32; FX_BANKS],
+    rotary_horn_hz: [f32; FX_BANKS],
+    rotary_drum_hz: [f32; FX_BANKS],
+    rotary_drum_phase: [f32; FX_BANKS],
+    mod_mix_smooth: [f32; FX_BANKS],
+    mod_rate_smooth: [f32; FX_BANKS],
+    mod_depth_smooth: [f32; FX_BANKS],
+
+    drum_sample_pos: u32,
+    drum_lfsr: u32,
+    tuner_idx: usize,
+    tuner_buf: [f32; 1024],
+    fx_lines: FxLinesHandle,
+}
+
+impl Default for DspEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DspEngine {
+    /// All-zero `const` constructor so static firmware instances reside strictly in `.bss`.
+    pub const fn zeroed() -> Self {
+        Self {
+            order: [0; BLOCK_COUNT],
+            routes: [0; BLOCK_COUNT],
+            slots: [DspSlot::zeroed(); BLOCK_COUNT],
+            global_bypass: false,
+            no_cab_left: false,
+            no_cab_right: false,
+            sample_rate: 0,
+            tempo_bpm: 120,
+            input_peak: 0.0,
+            input_rms: 0.0,
+            amp_in_peak: 0.0,
+            amp_stage_peaks: [0.0; 4],
+            amp_out_peak: 0.0,
+            output_peak: 0.0,
+            output_clip: false,
+            blocks_processed: 0,
+            measured_cpu_pct: 0.0,
+            nam_frames: 0,
+            nam_peak_l: 0.0,
+            nam_peak_r: 0.0,
+            nam_cycles: 0,
+            cab_cycles: 0,
+            isr_cycles: 0,
+            overrun_skips: 0,
+            cab_last_deduped: false,
+            cpu_mhz: 600,
+            die_temp_c: 0,
+            nam: NamA2LiteEngine::zeroed(),
+            whitebox: WhiteboxEngine::zeroed(),
+            ir_taps: 0,
+            ir_dyn_taps: 0,
+            ir_dyn_hi_streak: 0,
+            ir_dyn_lo_streak: 0,
+            ir_dyn_prev_parts: 0,
+            ir_fdl_head_l: 0,
+            ir_fdl_head_r: 0,
+            ir_fdl_r_synced: false,
+            ir_fft_ready: false,
+            ir_prev_in_l: [0.0; IR_PART_LEN],
+            ir_prev_in_r: [0.0; IR_PART_LEN],
+            ir_coeffs_rev: [0.0; MAX_IR_TAPS],
+            ir_hist_l: [0.0; IR_HIST_LEN],
+            ir_hist_r: [0.0; IR_HIST_LEN],
+            pre_amp_tap_l: [0.0; 64],
+            pre_amp_tap_r: [0.0; 64],
+            pre_amp_tap_valid: false,
+            ir_b_prev_in: [0.0; IR_PART_LEN],
+            ir_b_fdl_head: 0,
+            ir_b_fft_ready: false,
+            ir_b_lo: 0.0,
+            ir_b_hi: 0.0,
+            amp_mix_align_idx: 0,
+            amp_mix_blend_smooth: -1.0,
+            amp_mix_eq_lo: 0.0,
+            amp_mix_eq_hi: 0.0,
+            amp_mix_nam_guarded: false,
+            switch_fade_mode: 0,
+            switch_fade_pos: 0,
+            wah_pos_smooth: [-1.0; BLOCK_COUNT],
+            comp_env_l: [0.0; BLOCK_COUNT],
+            comp_env_r: [0.0; BLOCK_COUNT],
+            comp_gain_smooth: 1.0,
+            comp_sc_hp_l: 0.0,
+            comp_sc_hp_r: 0.0,
+            gate_env: [0.0; BLOCK_COUNT],
+            gate_gain_smooth: 1.0,
+            gate_hold_samples: 0,
+            wah_lp_l: [0.0; BLOCK_COUNT],
+            wah_lp_r: [0.0; BLOCK_COUNT],
+            wah_bp_l: [0.0; BLOCK_COUNT],
+            wah_bp_r: [0.0; BLOCK_COUNT],
+            cab_lp_l: [0.0; BLOCK_COUNT],
+            cab_lp_r: [0.0; BLOCK_COUNT],
+            eq_low_l: [0.0; BLOCK_COUNT],
+            eq_low_r: [0.0; BLOCK_COUNT],
+            eq_hi_l: [0.0; BLOCK_COUNT],
+            eq_hi_r: [0.0; BLOCK_COUNT],
+            peq_l: [BiquadState::zeroed(); 6],
+            peq_r: [BiquadState::zeroed(); 6],
+            nam_ts_l: [BiquadState::zeroed(); 3],
+            nam_ts_r: [BiquadState::zeroed(); 3],
+            amp_mix_nam_ts: [BiquadState::zeroed(); 3],
+            prev_in_l: [0.0; BLOCK_COUNT],
+            prev_in_r: [0.0; BLOCK_COUNT],
+            dc_in_l: [0.0; BLOCK_COUNT],
+            dc_in_r: [0.0; BLOCK_COUNT],
+            dc_out_l: [0.0; BLOCK_COUNT],
+            dc_out_r: [0.0; BLOCK_COUNT],
+            cab_lo_l: 0.0,
+            cab_lo_r: 0.0,
+            cab_hi_l: 0.0,
+            cab_hi_r: 0.0,
+            cab_delay_idx: 0,
+            dst_aux_l: [DstAuxCh::zeroed(); BLOCK_COUNT],
+            dst_aux_r: [DstAuxCh::zeroed(); BLOCK_COUNT],
+            vol_smooth: 0.0,
+            g_eq_low_l: 0.0,
+            g_eq_low_r: 0.0,
+            g_eq_hi_l: 0.0,
+            g_eq_hi_r: 0.0,
+            delay_tap_smooth: 0.0,
+            delay_tap_target: 0.0,
+            delay_tap_alt: 0.0,
+            delay_xfade: 1.0,
+            delay_lfo_phase: 0.0,
+            delay_flutter_phase: 0.0,
+            delay_hpf_l: 0.0,
+            delay_hpf_r: 0.0,
+            delay_lpf_l: 0.0,
+            delay_lpf_r: 0.0,
+            delay_mix_smooth: 0.0,
+            delay_fb_smooth: 0.0,
+            delay_tail_energy: 0.0,
+            delay_idx: 0,
+            dly_duck_env: 0.0,
+            dly_ep3_hp_l: 0.0,
+            dly_ep3_hp_r: 0.0,
+            rvb_pd_idx: 0,
+            rvb_diff_idx: [0; 4],
+            rvb_fdn_idx: [0; 8],
+            rvb_shim_idx: 0,
+            rvb_pd_smooth: -1.0,
+            rvb_lfo_phase: 0.0,
+            rvb_shim_phase: 0.0,
+            rvb_shim_phase2: 0.0,
+            rvb_damp_lp: [0.0; 8],
+            rvb_locut_l: 0.0,
+            rvb_locut_r: 0.0,
+            rvb_hicut_l: 0.0,
+            rvb_hicut_r: 0.0,
+            rvb_dc_x_l: 0.0,
+            rvb_dc_y_l: 0.0,
+            rvb_dc_x_r: 0.0,
+            rvb_dc_y_r: 0.0,
+            rvb_shim_lp_l: 0.0,
+            rvb_shim_lp_r: 0.0,
+            rvb_tail_energy: 0.0,
+            mod_phase: [0.0; BLOCK_COUNT],
+            mod_phase2: [0.0; FX_BANKS],
+            mod_idx: [0; FX_BANKS],
+            mod_lpf_l: [0.0; FX_BANKS],
+            mod_lpf_r: [0.0; FX_BANKS],
+            mod_hp_l: [0.0; FX_BANKS],
+            mod_hp_r: [0.0; FX_BANKS],
+            phaser_ap_l: [[0.0; 8]; FX_BANKS],
+            phaser_ap_r: [[0.0; 8]; FX_BANKS],
+            phaser_fb_l: [0.0; FX_BANKS],
+            phaser_fb_r: [0.0; FX_BANKS],
+            rotary_horn_hz: [0.8; FX_BANKS],
+            rotary_drum_hz: [0.6; FX_BANKS],
+            rotary_drum_phase: [0.0; FX_BANKS],
+            mod_mix_smooth: [-1.0; FX_BANKS],
+            mod_rate_smooth: [-1.0; FX_BANKS],
+            mod_depth_smooth: [-1.0; FX_BANKS],
+            drum_sample_pos: 0,
+            drum_lfsr: 0,
+            tuner_idx: 0,
+            tuner_buf: [0.0; 1024],
+            fx_lines: FxLinesHandle::zeroed(),
+        }
+    }
+
+    pub fn new() -> Self {
+        let mut engine = Self::zeroed();
+        engine.reset_defaults();
+        engine
+    }
+
+    /// Initializes clean, calibrated GP-150 12-slot factory signal chain at boot (no unintended clipping).
+    pub fn reset_defaults(&mut self) {
+        self.slots = [DspSlot::default(); BLOCK_COUNT];
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            let id = default_effect_id_for_category(i);
+            slot.effect_id = id;
+            slot.params = crate::default_params_for_effect(id, i);
+        }
+        // Clean Twin Amp (4) + Cab IR (6) + subtle Room Reverb (10) + Master Volume (11).
+        for &active in &[4usize, 6, 10, 11] {
+            self.slots[active].enabled = true;
+        }
+        self.comp_gain_smooth = 1.0;
+        self.gate_gain_smooth = 1.0;
+        self.delay_xfade = 1.0;
+        self.rvb_pd_smooth = -1.0;
+        self.switch_fade_mode = 0;
+        self.switch_fade_pos = 0;
+        self.wah_pos_smooth = [-1.0; BLOCK_COUNT];
+        self.rotary_horn_hz = [0.8; FX_BANKS];
+        self.rotary_drum_hz = [0.6; FX_BANKS];
+        self.mod_mix_smooth = [-1.0; FX_BANKS];
+        self.mod_rate_smooth = [-1.0; FX_BANKS];
+        self.mod_depth_smooth = [-1.0; FX_BANKS];
+        self.vol_smooth = (75.0f32 / 100.0) * 1.4;
+
+        for (i, dst) in self.order.iter_mut().enumerate() {
+            *dst = i as u8;
+        }
+        self.routes = [0; BLOCK_COUNT];
+        self.global_bypass = false;
+        self.sample_rate = SAMPLE_RATE;
+        self.tempo_bpm = 120;
+        self.ir_taps = IR_TAPS as u16;
+        self.ir_dyn_taps = IR_TAPS as u16;
+        self.drum_lfsr = 0xACE1_u32;
+        self.nam.load_clean_tube_default();
+        self.whitebox.load_spec(WhiteboxSpec::preset(0));
+        self.load_default_ir();
+        self.load_cab_b_default_ir();
+    }
+
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        let normalized = if rate < 46_000 { 44_100 } else { 48_000 };
+        self.sample_rate = normalized;
+        self.whitebox.set_sample_rate(normalized);
+    }
+
+    pub fn set_ir_taps(&mut self, taps: u16) {
+        let norm = match taps {
+            0..=768 => 512,
+            769..=1536 => 1024,
+            _ => 2048,
+        };
+        self.ir_taps = norm;
+        self.ir_dyn_taps = norm;
+        self.ir_dyn_hi_streak = 0;
+        self.ir_dyn_lo_streak = 0;
+        self.ir_dyn_prev_parts = 0;
+    }
+
+    /// Starts an 8 ms sample-accurate fade-out to silence before switching presets/NAM slots.
+    pub fn start_switch_fade_out(&mut self) {
+        if self.switch_fade_mode != 2 {
+            self.switch_fade_mode = 1;
+            self.switch_fade_pos = 0;
+        }
+    }
+
+    /// Returns `true` once the preset-switch fade-out has reached silent hold (`HoldMute`).
+    #[inline]
+    pub fn is_switch_muted(&self) -> bool {
+        self.switch_fade_mode == 2
+    }
+
+    /// Starts an 8 ms fade-in after preset/NAM state load & prewarm complete.
+    pub fn start_switch_fade_in(&mut self) {
+        self.switch_fade_mode = 3;
+        self.switch_fade_pos = 0;
+    }
+
+    /// Eagerly pre-builds Cab A / Cab B 128-pt RFFT partitions outside the audio ISR during preset switches.
+    pub fn ensure_ir_partitions_ready(&mut self) {
+        if !self.ir_fft_ready && self.ir_taps > 0 {
+            self.rebuild_ir_partitions();
+        }
+        let amp_mix_cab_b = self.slots.iter().enumerate().any(|(i, s)| {
+            !crate::is_effect_empty(s.effect_id)
+                && s.enabled
+                && effect_category_from_id(s.effect_id, i) == 7
+                && effect_model_from_id(s.effect_id, i) == 4
+                && s.params[7] >= 0.5
+        });
+        if amp_mix_cab_b && !self.ir_b_fft_ready {
+            self.load_cab_b_default_ir();
+        }
+    }
+
+    /// Zeroes post-NAM tone-stack & Amp-Mix EQ states cleanly before unmuting after an async NAM prewarm.
+    pub fn reset_nam_post_eq(&mut self) {
+        self.eq_low_l[3] = 0.0;
+        self.eq_low_r[3] = 0.0;
+        self.eq_hi_l[3] = 0.0;
+        self.eq_hi_r[3] = 0.0;
+        self.nam_ts_l = [BiquadState::zeroed(); 3];
+        self.nam_ts_r = [BiquadState::zeroed(); 3];
+        self.amp_mix_eq_lo = 0.0;
+        self.amp_mix_eq_hi = 0.0;
+        self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
+    }
+
+    #[inline]
+    pub fn is_ir_fft_ready(&self) -> bool {
+        self.ir_fft_ready
+    }
+
+    /// Returns `true` when any active slot in the current chain executes Neural Amp Modeler inference.
+    pub fn preset_uses_nam(&self) -> bool {
+        self.slots.iter().enumerate().any(|(i, s)| {
+            if !s.enabled || crate::is_effect_empty(s.effect_id) {
+                return false;
+            }
+            let cat = effect_category_from_id(s.effect_id, i);
+            let model = effect_model_from_id(s.effect_id, i);
+            cat == 3 || (cat == 7 && model == 4 && s.params[0] >= 7.5)
+        })
+    }
+
+    /// Dynamic IR tap governor (600 MHz legacy helper): scales active partitioned FFT taps (`256..=ir_taps`).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn update_dynamic_ir_budget(&mut self, isr_cycles: u32) {
+        self.update_dynamic_ir_budget_for(isr_cycles, 800_000);
+    }
+
+    /// Clock-aware dynamic IR tap governor: scales active partitioned FFT taps (`256..=ir_taps`)
+    /// under sustained Cortex-M7F overload (`> 80%`) and restores user `ir_taps` once headroom returns (`< 67.5%`).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn update_dynamic_ir_budget_for(&mut self, isr_cycles: u32, block_budget_cycles: u32) {
+        if self.ir_taps <= 256 {
+            self.ir_dyn_taps = self.ir_taps;
+            return;
+        }
+        let cab_enabled = self.slots.iter().enumerate().any(|(idx, s)| {
+            !crate::is_effect_empty(s.effect_id)
+                && s.enabled
+                && effect_category_from_id(s.effect_id, idx) == 6
+        });
+        if !cab_enabled {
+            self.ir_dyn_hi_streak = 0;
+            self.ir_dyn_lo_streak = 0;
+            return;
+        }
+        if self.ir_dyn_taps == 0 || self.ir_dyn_taps > self.ir_taps {
+            self.ir_dyn_taps = self.ir_taps;
+        }
+        let budget = block_budget_cycles.max(100_000) as u64;
+        let hi_thresh = ((budget * 80) / 100) as u32;
+        let crit_thresh = ((budget * 875) / 1000) as u32;
+        let lo_thresh = ((budget * 675) / 1000) as u32;
+        if isr_cycles > hi_thresh {
+            self.ir_dyn_lo_streak = 0;
+            self.ir_dyn_hi_streak = self.ir_dyn_hi_streak.saturating_add(1);
+            if self.ir_dyn_hi_streak >= 4 {
+                self.ir_dyn_hi_streak = 0;
+                self.ir_dyn_taps = match self.ir_dyn_taps {
+                    1537..=u16::MAX => 1024,
+                    769..=1536 => 512,
+                    385..=768 if isr_cycles > crit_thresh => 256,
+                    _ => self.ir_dyn_taps,
+                };
+            }
+        } else if isr_cycles < lo_thresh && self.ir_dyn_taps < self.ir_taps {
+            self.ir_dyn_hi_streak = 0;
+            self.ir_dyn_lo_streak = self.ir_dyn_lo_streak.saturating_add(1);
+            if self.ir_dyn_lo_streak >= 180 {
+                self.ir_dyn_lo_streak = 0;
+                let stepped = match self.ir_dyn_taps {
+                    0..=384 => 512,
+                    385..=768 => 1024,
+                    _ => 2048,
+                };
+                self.ir_dyn_taps = stepped.min(self.ir_taps);
+            }
+        } else {
+            self.ir_dyn_hi_streak = 0;
+            self.ir_dyn_lo_streak = 0;
+        }
+    }
+
+    /// Rebuilds the 32 x 64-tap zero-padded 128-pt RFFT partitions from `ir_coeffs_rev`.
+    #[inline(never)]
+    pub fn rebuild_ir_partitions(&mut self) {
+        {
+            let coeffs_rev = &self.ir_coeffs_rev;
+            let lines = self.fx_lines.get_mut();
+            const INV_PART: f32 = 1.0 / (IR_PART_LEN as f32);
+            for p in 0..IR_MAX_PARTS {
+                let mut seg = [0.0f32; IR_FFT_LEN];
+                for i in 0..IR_PART_LEN {
+                    let tap_idx = p * IR_PART_LEN + i;
+                    seg[i] = coeffs_rev[MAX_IR_TAPS - 1 - tap_idx] * INV_PART;
+                }
+                rfft_128(&seg, &mut lines.ir_part_fft[p]);
+            }
+            lines.clear_ir_fdl();
+        }
+        self.ir_prev_in_l.fill(0.0);
+        self.ir_prev_in_r.fill(0.0);
+        self.ir_fdl_head_l = 0;
+        self.ir_fdl_head_r = 0;
+        self.ir_fdl_r_synced = true;
+        self.ir_fft_ready = true;
+        self.ir_dyn_prev_parts = 0;
+    }
+
+    /// Synthesizes a clean-room 2048-tap minimum-phase 2x12 speaker cabinet IR at boot (sliced by active `ir_taps`).
+    #[inline(never)]
+    pub fn load_default_ir(&mut self) {
+        for i in 0..MAX_IR_TAPS {
+            let n = i as f32;
+            // Minimum-phase damped multi-resonance cabinet envelope (peaked at n=0, fast decay)
+            let env = 1.0 / (1.0 + n * 0.055 + n * n * 0.0005);
+            let res = 0.65 * fast_sin((n * 0.042 + 0.25) % 1.0)
+                + 0.35 * fast_sin((n * 0.115 + 0.18) % 1.0);
+            let mut v = if i == 0 { 0.55 } else { env * res * 0.35 };
+            if i >= MAX_IR_TAPS - 64 {
+                let k = (i - (MAX_IR_TAPS - 64)) as f32 / 64.0;
+                v *= 1.0 - k;
+            }
+            self.ir_coeffs_rev[MAX_IR_TAPS - 1 - i] = v;
+        }
+        let scale = ir_scale(MAX_IR_TAPS, |i| self.ir_coeffs_rev[MAX_IR_TAPS - 1 - i]);
+        for c in &mut self.ir_coeffs_rev {
+            *c *= scale;
+        }
+        if self.ir_taps == 0 {
+            self.ir_taps = IR_TAPS as u16;
+        }
+        if self.ir_dyn_taps == 0 || self.ir_dyn_taps > self.ir_taps {
+            self.ir_dyn_taps = self.ir_taps;
+        }
+        self.ir_hist_l.fill(0.0);
+        self.ir_hist_r.fill(0.0);
+        self.cab_lo_l = 0.0;
+        self.cab_lo_r = 0.0;
+        self.cab_hi_l = 0.0;
+        self.cab_hi_r = 0.0;
+        self.rebuild_ir_partitions();
+    }
+
+    /// Loads up to 2048 24-bit `[i32]` WAV IR taps (`CMD_UPLOAD_CAB`); runtime `ir_taps` selects 512/1024/2048-sample FIR window.
+    #[inline(never)]
+    pub fn load_cab_ir_i32(&mut self, payload: &[u8]) {
+        let sample_count = (payload.len() / 4).min(MAX_IR_TAPS);
+        if sample_count == 0 {
+            return;
+        }
+        self.ir_coeffs_rev.fill(0.0);
+        for i in 0..sample_count {
+            let off = i * 4;
+            let s = i32::from_le_bytes([
+                payload[off],
+                payload[off + 1],
+                payload[off + 2],
+                payload[off + 3],
+            ]);
+            let mut v = (s as f32) / 8_388_608.0;
+            if i >= sample_count.saturating_sub(32) && sample_count > 32 {
+                v *= (sample_count - i) as f32 / 32.0;
+            }
+            self.ir_coeffs_rev[MAX_IR_TAPS - 1 - i] = v;
+        }
+        let scale = ir_scale(sample_count, |i| self.ir_coeffs_rev[MAX_IR_TAPS - 1 - i]);
+        for i in (MAX_IR_TAPS - sample_count)..MAX_IR_TAPS {
+            self.ir_coeffs_rev[i] *= scale;
+        }
+        if self.ir_taps == 0 {
+            self.ir_taps = IR_TAPS as u16;
+        }
+        if self.ir_dyn_taps == 0 || self.ir_dyn_taps > self.ir_taps {
+            self.ir_dyn_taps = self.ir_taps;
+        }
+        self.ir_hist_l.fill(0.0);
+        self.ir_hist_r.fill(0.0);
+        self.cab_lo_l = 0.0;
+        self.cab_lo_r = 0.0;
+        self.cab_hi_l = 0.0;
+        self.cab_hi_r = 0.0;
+        self.rebuild_ir_partitions();
+    }
+
+    /// Rebuilds the 32 x 64-tap zero-padded 128-pt RFFT partitions for Cab B from `lines.ir_b_coeffs_rev`.
+    #[inline(never)]
+    pub fn rebuild_cab_b_partitions(&mut self) {
+        {
+            let lines = self.fx_lines.get_mut();
+            const INV_PART: f32 = 1.0 / (IR_PART_LEN as f32);
+            for p in 0..IR_MAX_PARTS {
+                let mut seg = [0.0f32; IR_FFT_LEN];
+                for i in 0..IR_PART_LEN {
+                    let tap_idx = p * IR_PART_LEN + i;
+                    seg[i] = lines.ir_b_coeffs_rev[MAX_IR_TAPS - 1 - tap_idx] * INV_PART;
+                }
+                rfft_128(&seg, &mut lines.ir_b_part_fft[p]);
+            }
+            lines.clear_amp_mix();
+        }
+        self.ir_b_prev_in.fill(0.0);
+        self.ir_b_fdl_head = 0;
+        self.ir_b_fft_ready = true;
+        self.ir_b_lo = 0.0;
+        self.ir_b_hi = 0.0;
+    }
+
+    /// Loads default synthesized 2x12 cab IR into `Amp Mix` Cab B.
+    #[inline(never)]
+    pub fn load_cab_b_default_ir(&mut self) {
+        {
+            let lines = self.fx_lines.get_mut();
+            for i in 0..MAX_IR_TAPS {
+                let n = i as f32;
+                let env = 1.0 / (1.0 + n * 0.055 + n * n * 0.0005);
+                let res = 0.65 * fast_sin((n * 0.042 + 0.25) % 1.0)
+                    + 0.35 * fast_sin((n * 0.115 + 0.18) % 1.0);
+                let mut v = if i == 0 { 0.55 } else { env * res * 0.35 };
+                if i >= MAX_IR_TAPS - 64 {
+                    let k = (i - (MAX_IR_TAPS - 64)) as f32 / 64.0;
+                    v *= 1.0 - k;
+                }
+                lines.ir_b_coeffs_rev[MAX_IR_TAPS - 1 - i] = v;
+            }
+            let scale = ir_scale(MAX_IR_TAPS, |i| lines.ir_b_coeffs_rev[MAX_IR_TAPS - 1 - i]);
+            for c in &mut lines.ir_b_coeffs_rev {
+                *c *= scale;
+            }
+        }
+        self.rebuild_cab_b_partitions();
+    }
+
+    /// Loads Q15 user IR taps into `Amp Mix` Cab B.
+    #[inline(never)]
+    pub fn load_cab_b_ir_i16(&mut self, taps: &[i16]) {
+        let n = taps.len().min(MAX_IR_TAPS);
+        if n == 0 {
+            self.load_cab_b_default_ir();
+            return;
+        }
+        let fade = |i: usize| -> f32 {
+            if n > 32 && i >= n - 32 { (n - i) as f32 / 32.0 } else { 1.0 }
+        };
+        let scale = ir_scale(n, |i| taps[i] as f32 / 32768.0 * fade(i));
+        {
+            let lines = self.fx_lines.get_mut();
+            lines.ir_b_coeffs_rev.fill(0.0);
+            for (i, &t) in taps.iter().enumerate().take(n) {
+                lines.ir_b_coeffs_rev[MAX_IR_TAPS - 1 - i] = t as f32 / 32768.0 * fade(i) * scale;
+            }
+        }
+        self.rebuild_cab_b_partitions();
+    }
+
+    /// Loads a stored Q15 user IR (bank slot) without large stack temporaries.
+    #[inline(never)]
+    pub fn load_cab_ir_i16(&mut self, taps: &[i16]) {
+        let n = taps.len().min(MAX_IR_TAPS);
+        if n == 0 {
+            self.load_default_ir();
+            return;
+        }
+        let fade = |i: usize| -> f32 {
+            if n > 32 && i >= n - 32 { (n - i) as f32 / 32.0 } else { 1.0 }
+        };
+        let scale = ir_scale(n, |i| taps[i] as f32 / 32768.0 * fade(i));
+        self.ir_coeffs_rev.fill(0.0);
+        for (i, &t) in taps.iter().enumerate().take(n) {
+            self.ir_coeffs_rev[MAX_IR_TAPS - 1 - i] = t as f32 / 32768.0 * fade(i) * scale;
+        }
+        if self.ir_taps == 0 {
+            self.ir_taps = IR_TAPS as u16;
+        }
+        if self.ir_dyn_taps == 0 || self.ir_dyn_taps > self.ir_taps {
+            self.ir_dyn_taps = self.ir_taps;
+        }
+        self.ir_hist_l.fill(0.0);
+        self.ir_hist_r.fill(0.0);
+        self.cab_lo_l = 0.0;
+        self.cab_lo_r = 0.0;
+        self.cab_hi_l = 0.0;
+        self.cab_hi_r = 0.0;
+        self.rebuild_ir_partitions();
+    }
+
+    /// Clears transient filter, DC blocker, and delay/reverb tail state when switching presets.
+    pub fn clear_fx_states(&mut self) {
+        self.comp_env_l.fill(0.0);
+        self.comp_env_r.fill(0.0);
+        self.comp_gain_smooth = 1.0;
+        self.comp_sc_hp_l = 0.0;
+        self.comp_sc_hp_r = 0.0;
+        self.gate_env.fill(0.0);
+        self.gate_gain_smooth = 1.0;
+        self.gate_hold_samples = 0;
+        self.wah_lp_l.fill(0.0);
+        self.wah_lp_r.fill(0.0);
+        self.wah_bp_l.fill(0.0);
+        self.wah_bp_r.fill(0.0);
+        self.cab_lp_l.fill(0.0);
+        self.cab_lp_r.fill(0.0);
+        self.eq_low_l.fill(0.0);
+        self.eq_low_r.fill(0.0);
+        self.eq_hi_l.fill(0.0);
+        self.eq_hi_r.fill(0.0);
+        self.peq_l = [BiquadState::zeroed(); 6];
+        self.peq_r = [BiquadState::zeroed(); 6];
+        self.nam_ts_l = [BiquadState::zeroed(); 3];
+        self.nam_ts_r = [BiquadState::zeroed(); 3];
+        self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
+        self.prev_in_l.fill(0.0);
+        self.prev_in_r.fill(0.0);
+        self.dc_in_l.fill(0.0);
+        self.dc_in_r.fill(0.0);
+        self.dc_out_l.fill(0.0);
+        self.dc_out_r.fill(0.0);
+        self.cab_lo_l = 0.0;
+        self.cab_lo_r = 0.0;
+        self.cab_hi_l = 0.0;
+        self.cab_hi_r = 0.0;
+        self.cab_delay_idx = 0;
+        self.dst_aux_l = [DstAuxCh::zeroed(); BLOCK_COUNT];
+        self.dst_aux_r = [DstAuxCh::zeroed(); BLOCK_COUNT];
+        self.ir_prev_in_l.fill(0.0);
+        self.ir_prev_in_r.fill(0.0);
+        self.ir_fdl_head_l = 0;
+        self.ir_fdl_head_r = 0;
+        self.ir_fdl_r_synced = true;
+        self.ir_dyn_prev_parts = 0;
+        if let Some(lines) = self.fx_lines.try_get_mut() {
+            lines.clear_ir_fdl();
+            lines.clear_cab_delay();
+        }
+        self.g_eq_low_l = 0.0;
+        self.g_eq_low_r = 0.0;
+        self.g_eq_hi_l = 0.0;
+        self.g_eq_hi_r = 0.0;
+        self.delay_tap_smooth = 0.0;
+        self.delay_tap_target = 0.0;
+        self.delay_tap_alt = 0.0;
+        self.delay_xfade = 1.0;
+        self.delay_lfo_phase = 0.0;
+        self.delay_flutter_phase = 0.0;
+        self.delay_hpf_l = 0.0;
+        self.delay_hpf_r = 0.0;
+        self.delay_lpf_l = 0.0;
+        self.delay_lpf_r = 0.0;
+        self.delay_mix_smooth = 0.0;
+        self.delay_fb_smooth = 0.0;
+        self.delay_tail_energy = 0.0;
+        self.dly_duck_env = 0.0;
+        self.dly_ep3_hp_l = 0.0;
+        self.dly_ep3_hp_r = 0.0;
+        self.rvb_pd_smooth = -1.0;
+        self.rvb_lfo_phase = 0.0;
+        self.rvb_shim_phase = 0.0;
+        self.rvb_shim_phase2 = 0.0;
+        self.rvb_damp_lp.fill(0.0);
+        self.rvb_locut_l = 0.0;
+        self.rvb_locut_r = 0.0;
+        self.rvb_hicut_l = 0.0;
+        self.rvb_hicut_r = 0.0;
+        self.rvb_dc_x_l = 0.0;
+        self.rvb_dc_y_l = 0.0;
+        self.rvb_dc_x_r = 0.0;
+        self.rvb_dc_y_r = 0.0;
+        self.rvb_shim_lp_l = 0.0;
+        self.rvb_shim_lp_r = 0.0;
+        self.rvb_tail_energy = 0.0;
+        self.mod_phase.fill(0.0);
+        self.mod_phase2.fill(0.0);
+        self.mod_lpf_l.fill(0.0);
+        self.mod_lpf_r.fill(0.0);
+        self.mod_hp_l.fill(0.0);
+        self.mod_hp_r.fill(0.0);
+        for b in &mut self.phaser_ap_l {
+            b.fill(0.0);
+        }
+        for b in &mut self.phaser_ap_r {
+            b.fill(0.0);
+        }
+        self.phaser_fb_l.fill(0.0);
+        self.phaser_fb_r.fill(0.0);
+        self.rotary_horn_hz.fill(0.8);
+        self.rotary_drum_hz.fill(0.6);
+        self.rotary_drum_phase.fill(0.0);
+        self.mod_mix_smooth.fill(-1.0);
+        self.mod_rate_smooth.fill(-1.0);
+        self.mod_depth_smooth.fill(-1.0);
+        self.wah_pos_smooth.fill(-1.0);
+        self.ir_hist_l.fill(0.0);
+        self.ir_hist_r.fill(0.0);
+        self.pre_amp_tap_l.fill(0.0);
+        self.pre_amp_tap_r.fill(0.0);
+        self.pre_amp_tap_valid = false;
+        self.ir_b_prev_in.fill(0.0);
+        self.ir_b_fdl_head = 0;
+        self.ir_b_lo = 0.0;
+        self.ir_b_hi = 0.0;
+        self.amp_mix_align_idx = 0;
+        self.amp_mix_blend_smooth = -1.0;
+        self.amp_mix_eq_lo = 0.0;
+        self.amp_mix_eq_hi = 0.0;
+        self.amp_mix_nam_guarded = false;
+        self.nam.clear_state();
+        if let Some(lines) = self.fx_lines.try_get_mut() {
+            lines.clear_all();
+        }
+    }
+
+    /// Clears transient filter/delay/reverb state for a single slot when toggled off or switching models.
+    pub fn clear_slot_state(&mut self, slot: usize) {
+        let s = slot.min(BLOCK_COUNT - 1);
+        self.comp_env_l[s] = 0.0;
+        self.comp_env_r[s] = 0.0;
+        self.gate_env[s] = 0.0;
+        self.wah_lp_l[s] = 0.0;
+        self.wah_lp_r[s] = 0.0;
+        self.wah_bp_l[s] = 0.0;
+        self.wah_bp_r[s] = 0.0;
+        self.wah_pos_smooth[s] = -1.0;
+        self.cab_lp_l[s] = 0.0;
+        self.cab_lp_r[s] = 0.0;
+        self.eq_low_l[s] = 0.0;
+        self.eq_low_r[s] = 0.0;
+        self.eq_hi_l[s] = 0.0;
+        self.eq_hi_r[s] = 0.0;
+        self.prev_in_l[s] = 0.0;
+        self.prev_in_r[s] = 0.0;
+        self.dc_in_l[s] = 0.0;
+        self.dc_in_r[s] = 0.0;
+        self.dc_out_l[s] = 0.0;
+        self.dc_out_r[s] = 0.0;
+        self.dst_aux_l[s] = DstAuxCh::zeroed();
+        self.dst_aux_r[s] = DstAuxCh::zeroed();
+        self.mod_phase[s] = 0.0;
+        let cat = effect_category_from_id(self.slots[s].effect_id, s);
+        match cat {
+            0 => {
+                self.comp_gain_smooth = 1.0;
+                self.comp_sc_hp_l = 0.0;
+                self.comp_sc_hp_r = 0.0;
+            }
+            3 => {
+                self.nam.clear_state();
+                self.nam_ts_l = [BiquadState::zeroed(); 3];
+                self.nam_ts_r = [BiquadState::zeroed(); 3];
+            }
+            4 => self.whitebox.clear_state(),
+            5 => {
+                self.gate_gain_smooth = 1.0;
+                self.gate_hold_samples = 0;
+            }
+            6 => {
+                self.ir_hist_l.fill(0.0);
+                self.ir_hist_r.fill(0.0);
+                self.cab_lo_l = 0.0;
+                self.cab_lo_r = 0.0;
+                self.cab_hi_l = 0.0;
+                self.cab_hi_r = 0.0;
+                self.ir_prev_in_l.fill(0.0);
+                self.ir_prev_in_r.fill(0.0);
+                self.ir_fdl_head_l = 0;
+                self.ir_fdl_head_r = 0;
+                self.ir_fdl_r_synced = true;
+                self.ir_dyn_prev_parts = 0;
+                if let Some(lines) = self.fx_lines.try_get_mut() {
+                    lines.clear_ir_fdl();
+                }
+            }
+            7 => {
+                self.peq_l = [BiquadState::zeroed(); 6];
+                self.peq_r = [BiquadState::zeroed(); 6];
+                self.ir_b_prev_in.fill(0.0);
+                self.ir_b_fdl_head = 0;
+                self.ir_b_lo = 0.0;
+                self.ir_b_hi = 0.0;
+                self.amp_mix_align_idx = 0;
+                self.amp_mix_blend_smooth = -1.0;
+                self.amp_mix_eq_lo = 0.0;
+                self.amp_mix_eq_hi = 0.0;
+                self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
+                self.amp_mix_nam_guarded = false;
+                self.whitebox.banks[2].clear_state();
+                if let Some(lines) = self.fx_lines.try_get_mut() {
+                    lines.clear_amp_mix();
+                }
+            }
+            8 => {
+                self.mod_phase2.fill(0.0);
+                self.mod_lpf_l.fill(0.0);
+                self.mod_lpf_r.fill(0.0);
+                self.mod_hp_l.fill(0.0);
+                self.mod_hp_r.fill(0.0);
+                for b in &mut self.phaser_ap_l {
+                    b.fill(0.0);
+                }
+                for b in &mut self.phaser_ap_r {
+                    b.fill(0.0);
+                }
+                self.phaser_fb_l.fill(0.0);
+                self.phaser_fb_r.fill(0.0);
+                self.rotary_horn_hz.fill(0.8);
+                self.rotary_drum_hz.fill(0.6);
+                self.rotary_drum_phase.fill(0.0);
+                self.mod_mix_smooth.fill(-1.0);
+                self.mod_rate_smooth.fill(-1.0);
+                self.mod_depth_smooth.fill(-1.0);
+                if let Some(lines) = self.fx_lines.try_get_mut() {
+                    lines.clear_mod();
+                }
+            }
+            9 => {
+                self.delay_tap_smooth = 0.0;
+                self.delay_tap_target = 0.0;
+                self.delay_tap_alt = 0.0;
+                self.delay_xfade = 1.0;
+                self.delay_lfo_phase = 0.0;
+                self.delay_flutter_phase = 0.0;
+                self.delay_hpf_l = 0.0;
+                self.delay_hpf_r = 0.0;
+                self.delay_lpf_l = 0.0;
+                self.delay_lpf_r = 0.0;
+                self.delay_mix_smooth = 0.0;
+                self.delay_fb_smooth = 0.0;
+                self.delay_tail_energy = 0.0;
+                if let Some(lines) = self.fx_lines.try_get_mut() {
+                    lines.clear_delay();
+                }
+            }
+            10 => {
+                self.rvb_pd_smooth = -1.0;
+                self.rvb_lfo_phase = 0.0;
+                self.rvb_shim_phase = 0.0;
+                self.rvb_damp_lp.fill(0.0);
+                self.rvb_locut_l = 0.0;
+                self.rvb_locut_r = 0.0;
+                self.rvb_hicut_l = 0.0;
+                self.rvb_hicut_r = 0.0;
+                self.rvb_dc_x_l = 0.0;
+                self.rvb_dc_y_l = 0.0;
+                self.rvb_dc_x_r = 0.0;
+                self.rvb_dc_y_r = 0.0;
+                self.rvb_shim_lp_l = 0.0;
+                self.rvb_shim_lp_r = 0.0;
+                self.rvb_tail_energy = 0.0;
+                if let Some(lines) = self.fx_lines.try_get_mut() {
+                    lines.clear_reverb();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Estimates real Cortex-M7F @ 600 MHz CPU load (%) for telemetry & UI headroom display.
+    pub fn estimated_cpu_pct(&self) -> f32 {
+        let mut pct = 1.5f32;
+        let sr_scale = if self.sample_rate == 44_100 {
+            44_100.0 / 48_000.0
+        } else {
+            1.0
+        };
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.enabled || crate::is_effect_empty(slot.effect_id) {
+                continue;
+            }
+            let cat = effect_category_from_id(slot.effect_id, idx);
+            let model = effect_model_from_id(slot.effect_id, idx);
+            pct += match cat {
+                3 => self.nam.estimated_cpu_pct(),
+                4 if self.whitebox.spec.enabled => 1.8, // Custom physical analog whitebox model
+                4 => crate::whitebox::builtin_amp_meta(model).est_cpu_pct,
+                6 if self.ir_taps > 0 => {
+                    let eff_scale = (self.ir_dyn_taps.max(256).min(self.ir_taps) as f32) / 512.0;
+                    1.2 + 0.65 * eff_scale // UPOLS 128-pt RFFT overlap-save in ITCM
+                }
+                7 if model == 3 => 1.6,                // 4-band stereo RBJ Parametric EQ + cuts
+                7 if model == 4 => {
+                    let amp_b_sel = (slot.params[0].clamp(0.0, 17.0) + 0.5) as usize;
+                    let amp_b_cost = if amp_b_sel < 8 {
+                        crate::whitebox::builtin_amp_meta(amp_b_sel).est_cpu_pct
+                    } else if self.slots.iter().enumerate().any(|(i, s)| {
+                        !crate::is_effect_empty(s.effect_id)
+                            && s.enabled
+                            && effect_category_from_id(s.effect_id, i) == 3
+                    }) {
+                        crate::whitebox::builtin_amp_meta(2).est_cpu_pct
+                    } else {
+                        self.nam.estimated_cpu_pct()
+                    };
+                    let cab_b_on = slot.params[7] >= 0.5;
+                    let cab_b_cost = if cab_b_on { 1.3 } else { 0.0 };
+                    0.5 + amp_b_cost + cab_b_cost
+                }
+                8 => 1.5,                              // Pro stereo modulation (Tri-Chorus / Rotary / Phaser / TZF)
+                9 => 1.6,                              // Stereo cubic-Hermite delay + feedback EQ/sat
+                10 if model == 4 => 3.0,               // 8-ch FDN Reverb + Shimmer pitch
+                10 => 2.1,                             // 8-ch modulated Hadamard FDN Reverb
+                _ => 1.2,
+            };
+        }
+        (pct * sr_scale).min(99.5)
+    }
+
+    pub fn active_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.enabled && !crate::is_effect_empty(s.effect_id) {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    pub fn empty_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (i, s) in self.slots.iter().enumerate() {
+            if crate::is_effect_empty(s.effect_id) {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    /// Processes a mono audio block in-place through all active effects in `self.order`.
+    pub fn process_block(&mut self, samples: &mut [f32]) {
+        let mut scratch_r = [0.0f32; 64];
+        let n = samples.len().min(64);
+        scratch_r[..n].copy_from_slice(&samples[..n]);
+        self.process_stereo_block(&mut samples[..n], &mut scratch_r[..n]);
+    }
+
+    /// Processes stereo `(left, right)` blocks (`<= 64` samples) through the 12-slot signal chain.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn process_stereo_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len()).min(64);
+        let left = &mut left[..n];
+        let right = &mut right[..n];
+
+        let mut in_pk = 0.0f32;
+        let mut in_sq = 0.0f32;
+        for &s in left.iter() {
+            self.tuner_buf[self.tuner_idx] = s;
+            self.tuner_idx = (self.tuner_idx + 1) & 1023;
+            let a = s.abs();
+            if a > in_pk {
+                in_pk = a;
+            }
+            in_sq += s * s;
+        }
+        self.input_peak = in_pk.max(self.input_peak * 0.97);
+        let blk_rms = if n > 0 && in_sq > 1.0e-12 {
+            let mean = in_sq / (n as f32);
+            let mut y = f32::from_bits(0x1FBD_1DF5 + (mean.to_bits() >> 1));
+            y = 0.5 * (y + mean / y.max(1e-12));
+            y = 0.5 * (y + mean / y.max(1e-12));
+            y
+        } else {
+            0.0
+        };
+        self.input_rms = blk_rms.max(self.input_rms * 0.97);
+
+        if !self.global_bypass {
+            let mut has_amp_mix = false;
+            let mut primary_nam_on = false;
+            for (i, s) in self.slots.iter().enumerate() {
+                if !s.enabled || crate::is_effect_empty(s.effect_id) {
+                    continue;
+                }
+                let c = effect_category_from_id(s.effect_id, i);
+                if c == 3 {
+                    primary_nam_on = true;
+                } else if c == 7 && effect_model_from_id(s.effect_id, i) == 4 {
+                    has_amp_mix = true;
+                }
+            }
+            self.pre_amp_tap_valid = false;
+            let mut mod_bank = 0usize;
+            let mut amp_bank = 0usize;
+            for idx_pos in 0..BLOCK_COUNT {
+                let slot_idx = (self.order[idx_pos] as usize).min(BLOCK_COUNT - 1);
+                let slot = self.slots[slot_idx];
+                if crate::is_effect_empty(slot.effect_id) {
+                    continue;
+                }
+                let route = self.routes[slot_idx].min(2);
+                let cat = effect_category_from_id(slot.effect_id, slot_idx);
+                let model = effect_model_from_id(slot.effect_id, slot_idx);
+                if !slot.enabled {
+                    if cat == 9 && self.delay_tail_energy > 0.0 {
+                        if slot.params[10] >= 0.5 && self.delay_tail_energy > 3.16e-5 {
+                            self.run_stereo_delay(slot_idx, model, left, right, &slot.params, route, true);
+                        } else {
+                            self.delay_tail_energy = 0.0;
+                        }
+                    } else if cat == 10 && self.rvb_tail_energy > 0.0 {
+                        if slot.params[9] >= 0.5 && self.rvb_tail_energy > 3.16e-5 {
+                            self.run_stereo_reverb(model, left, right, &slot.params, route, true);
+                        } else {
+                            self.rvb_tail_energy = 0.0;
+                        }
+                    }
+                    continue;
+                }
+                if has_amp_mix && !self.pre_amp_tap_valid && (cat == 3 || cat == 4) {
+                    self.pre_amp_tap_l[..n].copy_from_slice(left);
+                    self.pre_amp_tap_r[..n].copy_from_slice(right);
+                    self.pre_amp_tap_valid = true;
+                }
+                match cat {
+                    0 if model == 0 => self.run_comp_stereo(slot_idx, left, right, &slot.params, route),
+                    0 | 1 | 2 => self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, route),
+                    3 => {
+                        let t0 = dwt_cyccnt_inline();
+                        self.run_nam_block(slot_idx, left, right, &slot.params, route);
+                        let cyc = dwt_cyccnt_inline().wrapping_sub(t0);
+                        self.nam_cycles = if self.nam_cycles == 0 {
+                            cyc
+                        } else {
+                            (self.nam_cycles * 7 + cyc) >> 3
+                        };
+                    }
+                    4 => {
+                        let b = amp_bank.min(FX_BANKS - 1);
+                        amp_bank += 1;
+                        if self.whitebox.spec.enabled {
+                            self.whitebox.process_stereo_routed(left, right, &slot.params, route);
+                        } else {
+                            self.whitebox.process_builtin_stereo_bank(b, model, left, right, &slot.params, route);
+                        }
+                        self.amp_in_peak = self.whitebox.last_in_peak;
+                        self.amp_stage_peaks = self.whitebox.last_stage_peaks;
+                        self.amp_out_peak = self.whitebox.last_out_peak;
+                    }
+                    5 => self.run_gate_stereo(slot_idx, model, left, right, &slot.params, route),
+                    6 => {
+                        let t0 = dwt_cyccnt_inline();
+                        self.run_cab_fir(left, right, &slot.params, route);
+                        let cyc = dwt_cyccnt_inline().wrapping_sub(t0);
+                        self.cab_cycles = if self.cab_cycles == 0 {
+                            cyc
+                        } else {
+                            (self.cab_cycles * 7 + cyc) >> 3
+                        };
+                    }
+                    7 if model == 3 => self.run_peq_stereo(left, right, &slot.params, route),
+                    7 if model == 4 => self.run_amp_mix_stereo(left, right, &slot.params, route, primary_nam_on),
+                    7 => self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, route),
+                    8 => {
+                        let b = mod_bank.min(FX_BANKS - 1);
+                        mod_bank += 1;
+                        self.run_stereo_mod(slot_idx, model, b, left, right, &slot.params, route);
+                    }
+                    9 => self.run_stereo_delay(slot_idx, model, left, right, &slot.params, route, false),
+                    10 => self.run_stereo_reverb(model, left, right, &slot.params, route, false),
+                    11 => run_volume_stereo(left, right, &slot.params, route, &mut self.vol_smooth),
+                    _ => {}
+                }
+            }
+        }
+
+        if self.switch_fade_mode != 0 {
+            const INV_FADE: f32 = 1.0 / (SWITCH_FADE_SAMPLES as f32);
+            let n = left.len().min(right.len());
+            for i in 0..n {
+                match self.switch_fade_mode {
+                    1 => {
+                        let g = (1.0 - (self.switch_fade_pos as f32) * INV_FADE).clamp(0.0, 1.0);
+                        left[i] *= g;
+                        right[i] *= g;
+                        self.switch_fade_pos = self.switch_fade_pos.saturating_add(1);
+                        if self.switch_fade_pos >= SWITCH_FADE_SAMPLES {
+                            self.switch_fade_mode = 2;
+                            self.switch_fade_pos = 0;
+                        }
+                    }
+                    2 => {
+                        left[i] = 0.0;
+                        right[i] = 0.0;
+                    }
+                    3 => {
+                        self.switch_fade_pos = self.switch_fade_pos.saturating_add(1);
+                        let g = ((self.switch_fade_pos as f32) * INV_FADE).clamp(0.0, 1.0);
+                        left[i] *= g;
+                        right[i] *= g;
+                        if self.switch_fade_pos >= SWITCH_FADE_SAMPLES {
+                            self.switch_fade_mode = 0;
+                            self.switch_fade_pos = 0;
+                        }
+                    }
+                    _ => {
+                        self.switch_fade_mode = 0;
+                        self.switch_fade_pos = 0;
+                    }
+                }
+            }
+        }
+
+        let mut out_pk = 0.0f32;
+        let mut clip = self.output_clip;
+        for s in left.iter_mut().chain(right.iter_mut()) {
+            if !s.is_finite() {
+                *s = 0.0;
+                clip = true;
+            }
+            // Keep intermediate headroom (+18 dBFS): the global Output stage owns the final
+            // level + soft limiter, so lowering master volume actually removes clipping.
+            *s = s.clamp(-8.0, 8.0);
+            let a = s.abs();
+            if a > out_pk {
+                out_pk = a;
+            }
+        }
+        self.output_peak = out_pk.max(self.output_peak * 0.97);
+        self.output_clip = clip;
+        self.blocks_processed = self.blocks_processed.wrapping_add(1);
+    }
+
+    /// Runs a deterministic stereo guitar test signal across `blocks` x 64 samples.
+    pub fn run_self_test(&mut self, blocks: u16) -> CustomDspTestReport {
+        let blocks = blocks.max(1);
+        let mut in_sq = 0.0f64;
+        let mut out_sq_l = 0.0f64;
+        let mut out_sq_r = 0.0f64;
+        let mut in_pk = 0.0f32;
+        let mut out_pk = 0.0f32;
+        let mut count = 0usize;
+        let mut buf_l = [0.0f32; 64];
+        let mut buf_r = [0.0f32; 64];
+
+        let sr = self.sample_rate.max(44_100) as f32;
+        for b in 0..blocks {
+            for i in 0..64 {
+                let n = (b as usize * 64 + i) as f32;
+                let phase = (n * 196.0 / sr) % 1.0;
+                let x = 0.45 * fast_sin(phase) + 0.15 * fast_sin((phase * 2.0) % 1.0);
+                buf_l[i] = x;
+                buf_r[i] = x;
+                in_sq += (x * x) as f64;
+                if x.abs() > in_pk {
+                    in_pk = x.abs();
+                }
+                count += 1;
+            }
+            self.process_stereo_block(&mut buf_l, &mut buf_r);
+            for i in 0..64 {
+                // Report what the Output stage would deliver (post soft-limiter), not the raw headroom bus.
+                let yl = soft_limit(buf_l[i]);
+                let yr = soft_limit(buf_r[i]);
+                out_sq_l += (yl * yl) as f64;
+                out_sq_r += (yr * yr) as f64;
+                let pk = yl.abs().max(yr.abs());
+                if pk > out_pk {
+                    out_pk = pk;
+                }
+            }
+        }
+
+        let inv_n = 1.0 / (count.max(1) as f64);
+        CustomDspTestReport {
+            blocks_processed: blocks,
+            active_blocks: self.active_mask().count_ones() as u16,
+            input_rms: sqrt_f32((in_sq * inv_n) as f32),
+            output_rms: sqrt_f32((out_sq_l * inv_n) as f32),
+            output_rms_r: sqrt_f32((out_sq_r * inv_n) as f32),
+            input_peak: in_pk,
+            output_peak: out_pk,
+        }
+    }
+
+    /// Official Desktop NAM BasicNamToneStack (Bass LowShelf 150Hz Q=0.707 +/-20dB, Mid Peaking 425Hz Q=0.7/1.5 +/-15dB, Treble HighShelf 1800Hz Q=0.707 +/-10dB).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn apply_nam_tonestack_ch(&mut self, buf: &mut [f32], ch: usize, bmt: [f32; 3]) {
+        let sr = self.sample_rate.max(44_100) as f32;
+        let st = match ch {
+            0 => &mut self.nam_ts_l,
+            1 => &mut self.nam_ts_r,
+            _ => &mut self.amp_mix_nam_ts,
+        };
+        let b_val = if bmt[0].is_finite() { bmt[0].clamp(0.0, 10.0) } else { 5.0 };
+        let m_val = if bmt[1].is_finite() { bmt[1].clamp(0.0, 10.0) } else { 5.0 };
+        let t_val = if bmt[2].is_finite() { bmt[2].clamp(0.0, 10.0) } else { 5.0 };
+        let bass_db = 4.0 * (b_val - 5.0);
+        let mid_db = 3.0 * (m_val - 5.0);
+        let treb_db = 2.0 * (t_val - 5.0);
+
+        let use_b = bass_db.abs() > 0.01;
+        let use_m = mid_db.abs() > 0.01;
+        let use_t = treb_db.abs() > 0.01;
+        if !use_b {
+            st[0] = BiquadState::zeroed();
+        }
+        if !use_m {
+            st[1] = BiquadState::zeroed();
+        }
+        if !use_t {
+            st[2] = BiquadState::zeroed();
+        }
+        if !use_b && !use_m && !use_t {
+            return;
+        }
+        let cb = if use_b {
+            biquad_low_shelf_q(150.0, bass_db, 0.707, sr)
+        } else {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        };
+        let cm = if use_m {
+            let q = if mid_db < 0.0 { 1.5 } else { 0.7 };
+            biquad_peaking(425.0, mid_db, q, sr)
+        } else {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        };
+        let ct = if use_t {
+            biquad_high_shelf_q(1800.0, treb_db, 0.707, sr)
+        } else {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        };
+        for s in buf.iter_mut() {
+            let mut x = *s;
+            if use_b {
+                x = st[0].process(x, cb[0], cb[1], cb[2], cb[3], cb[4]);
+            }
+            if use_m {
+                x = st[1].process(x, cm[0], cm[1], cm[2], cm[3], cm[4]);
+            }
+            if use_t {
+                x = st[2].process(x, ct[0], ct[1], ct[2], ct[3], ct[4]);
+            }
+            *s = x;
+        }
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_nam_block(
+        &mut self,
+        _slot: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+    ) {
+        if !self.nam.loaded {
+            return;
+        }
+        let n = left.len().min(right.len()).min(64);
+        let input_db = p[0];
+        let output_db = if p[1].is_finite() { p[1].clamp(-40.0, 40.0) } else { 0.0 };
+        let eq_on = !p[5].is_finite() || p[5] >= 0.5;
+        let norm_on = !p[7].is_finite() || p[7] >= 0.5;
+        let out_gain = exp10_db(output_db) * if norm_on { self.nam.output_gain } else { 1.0 };
+
+        if route == 2 {
+            let mut save_l = [0.0f32; 64];
+            save_l[..n].copy_from_slice(&left[..n]);
+            left[..n].copy_from_slice(&right[..n]);
+            self.nam.process_block_desktop(&mut left[..n], input_db);
+            if eq_on {
+                self.apply_nam_tonestack_ch(&mut left[..n], 1, [p[2], p[3], p[4]]);
+            } else {
+                self.nam_ts_r = [BiquadState::zeroed(); 3];
+            }
+            for s in &mut left[..n] {
+                *s *= out_gain;
+            }
+            right[..n].copy_from_slice(&left[..n]);
+            left[..n].copy_from_slice(&save_l[..n]);
+        } else {
+            self.nam.process_block_desktop(&mut left[..n], input_db);
+            if eq_on {
+                self.apply_nam_tonestack_ch(&mut left[..n], 0, [p[2], p[3], p[4]]);
+            } else {
+                self.nam_ts_l = [BiquadState::zeroed(); 3];
+            }
+            for s in &mut left[..n] {
+                *s *= out_gain;
+            }
+            if route == 0 {
+                right[..n].copy_from_slice(&left[..n]);
+            }
+        }
+        let mut pk_l = 0.0f32;
+        let mut pk_r = 0.0f32;
+        for i in 0..n {
+            let al = left[i].abs();
+            if al > pk_l {
+                pk_l = al;
+            }
+            let ar = right[i].abs();
+            if ar > pk_r {
+                pk_r = ar;
+            }
+        }
+        self.nam_peak_l = pk_l.max(self.nam_peak_l * 0.96);
+        self.nam_peak_r = pk_r.max(self.nam_peak_r * 0.96);
+        self.amp_in_peak = self.input_peak;
+        self.amp_out_peak = self.nam_peak_l.max(self.nam_peak_r);
+        self.nam_frames = self.nam_frames.wrapping_add(1);
+    }
+
+    /// Model-voiced PRE / WAH / DST / AMP / EQ processing (distinct circuits per model).
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_voiced_stereo(
+        &mut self,
+        slot: usize,
+        cat: usize,
+        model: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+    ) {
+        let sr = self.sample_rate.max(44_100) as f32;
+        if route == 0
+            && left.len() == right.len()
+            && left == right
+            && (self.comp_env_l[slot] - self.comp_env_r[slot]).abs() < 1e-6
+            && (self.cab_lp_l[slot] - self.cab_lp_r[slot]).abs() < 1e-6
+            && (self.eq_low_l[slot] - self.eq_low_r[slot]).abs() < 1e-6
+            && (self.wah_lp_l[slot] - self.wah_lp_r[slot]).abs() < 1e-6
+            && (self.wah_bp_l[slot] - self.wah_bp_r[slot]).abs() < 1e-6
+            && (self.prev_in_l[slot] - self.prev_in_r[slot]).abs() < 1e-6
+            && (self.dc_in_l[slot] - self.dc_in_r[slot]).abs() < 1e-6
+            && (self.dc_out_l[slot] - self.dc_out_r[slot]).abs() < 1e-6
+            && (self.dst_aux_l[slot].adaa_u - self.dst_aux_r[slot].adaa_u).abs() < 1e-6
+            && (self.dst_aux_l[slot].adaa2_u - self.dst_aux_r[slot].adaa2_u).abs() < 1e-6
+            && (self.dst_aux_l[slot].slew - self.dst_aux_r[slot].slew).abs() < 1e-6
+            && (self.dst_aux_l[slot].f1 - self.dst_aux_r[slot].f1).abs() < 1e-6
+            && (self.dst_aux_l[slot].bq0.z1 - self.dst_aux_r[slot].bq0.z1).abs() < 1e-6
+            && (self.dst_aux_l[slot].bq1.z1 - self.dst_aux_r[slot].bq1.z1).abs() < 1e-6
+        {
+            let mut st = [
+                self.comp_env_l[slot],
+                self.cab_lp_l[slot],
+                self.eq_low_l[slot],
+                self.wah_lp_l[slot],
+                self.wah_bp_l[slot],
+                self.prev_in_l[slot],
+                self.dc_in_l[slot],
+                self.dc_out_l[slot],
+            ];
+            let mut aux = self.dst_aux_l[slot];
+            let mut wah_s = self.wah_pos_smooth[slot];
+            voice_ch(cat, model, sr, p, &mut st, &mut aux, &mut wah_s, left);
+            self.wah_pos_smooth[slot] = wah_s;
+            self.comp_env_l[slot] = st[0];
+            self.comp_env_r[slot] = st[0];
+            self.cab_lp_l[slot] = st[1];
+            self.cab_lp_r[slot] = st[1];
+            self.eq_low_l[slot] = st[2];
+            self.eq_low_r[slot] = st[2];
+            self.wah_lp_l[slot] = st[3];
+            self.wah_lp_r[slot] = st[3];
+            self.wah_bp_l[slot] = st[4];
+            self.wah_bp_r[slot] = st[4];
+            self.prev_in_l[slot] = st[5];
+            self.prev_in_r[slot] = st[5];
+            self.dc_in_l[slot] = st[6];
+            self.dc_in_r[slot] = st[6];
+            self.dc_out_l[slot] = st[7];
+            self.dc_out_r[slot] = st[7];
+            self.dst_aux_l[slot] = aux;
+            self.dst_aux_r[slot] = aux;
+            right.copy_from_slice(left);
+            return;
+        }
+        let wah_start = self.wah_pos_smooth[slot];
+        let mut wah_s_l = wah_start;
+        let mut wah_s_r = wah_start;
+        if route != 2 {
+            let mut st = [
+                self.comp_env_l[slot],
+                self.cab_lp_l[slot],
+                self.eq_low_l[slot],
+                self.wah_lp_l[slot],
+                self.wah_bp_l[slot],
+                self.prev_in_l[slot],
+                self.dc_in_l[slot],
+                self.dc_out_l[slot],
+            ];
+            let mut aux = self.dst_aux_l[slot];
+            voice_ch(cat, model, sr, p, &mut st, &mut aux, &mut wah_s_l, left);
+            self.comp_env_l[slot] = st[0];
+            self.cab_lp_l[slot] = st[1];
+            self.eq_low_l[slot] = st[2];
+            self.wah_lp_l[slot] = st[3];
+            self.wah_bp_l[slot] = st[4];
+            self.prev_in_l[slot] = st[5];
+            self.dc_in_l[slot] = st[6];
+            self.dc_out_l[slot] = st[7];
+            self.dst_aux_l[slot] = aux;
+        }
+        if route != 1 {
+            let mut st = [
+                self.comp_env_r[slot],
+                self.cab_lp_r[slot],
+                self.eq_low_r[slot],
+                self.wah_lp_r[slot],
+                self.wah_bp_r[slot],
+                self.prev_in_r[slot],
+                self.dc_in_r[slot],
+                self.dc_out_r[slot],
+            ];
+            let mut aux = self.dst_aux_r[slot];
+            voice_ch(cat, model, sr, p, &mut st, &mut aux, &mut wah_s_r, right);
+            self.comp_env_r[slot] = st[0];
+            self.cab_lp_r[slot] = st[1];
+            self.eq_low_r[slot] = st[2];
+            self.wah_lp_r[slot] = st[3];
+            self.wah_bp_r[slot] = st[4];
+            self.prev_in_r[slot] = st[5];
+            self.dc_in_r[slot] = st[6];
+            self.dc_out_r[slot] = st[7];
+            self.dst_aux_r[slot] = aux;
+        }
+        self.wah_pos_smooth[slot] = if route != 2 { wah_s_l } else { wah_s_r };
+    }
+
+    /// Studio Compressor (`0=VCA`, `1=OPTO`, `2=FET`) with sidechain HPF, real dB Threshold, Ratio,
+    /// Attack/Release (ms), Makeup (dB), Parallel Mix (%), and All-Buttons / Limit (`p[8]`).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_comp_stereo(
+        &mut self,
+        slot: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+    ) {
+        let thresh_db = if p[0].is_finite() { p[0].clamp(-48.0, 0.0) } else { -18.0 };
+        let ratio_raw = if p[1].is_finite() { p[1].clamp(1.5, 20.0) } else { 4.0 };
+        let att_ms = if p[2].is_finite() { p[2].clamp(0.5, 100.0) } else { 10.0 };
+        let rel_ms = if p[3].is_finite() { p[3].clamp(10.0, 1000.0) } else { 120.0 };
+        let makeup_db = if p[4].is_finite() { p[4].clamp(0.0, 24.0) } else { 4.0 };
+        let sc_hz = if p[5].is_finite() { p[5].clamp(20.0, 250.0) } else { 60.0 };
+        let mix = norm_0_100(p[6]);
+        let mode = if p[7].is_finite() { (p[7].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+        let all_btn = p[8].is_finite() && p[8] >= 0.5;
+
+        let sr = self.sample_rate.max(44_100) as f32;
+        let sc_a = one_pole_hz_coeff(sc_hz, sr);
+        let ratio = match (mode, all_btn) {
+            (2, true) => 20.0,                // 1176 All-Buttons-In ("British Mode")
+            (1, true) => 12.0,                // LA-2A Limit switch
+            (0, true) => (ratio_raw * 1.8).min(20.0), // Dyna snappy punch
+            _ => ratio_raw,
+        };
+        let eff_att = match (mode, all_btn) {
+            (2, true) => 0.12,
+            (2, false) => (att_ms * 0.35).max(0.25),
+            (1, _) => (att_ms * 1.4).max(2.0),
+            (0, true) => (att_ms * 0.45).max(0.5),
+            _ => att_ms,
+        };
+        let eff_rel = match (mode, all_btn) {
+            (2, true) => (rel_ms * 0.45).max(25.0),
+            (1, true) => rel_ms.max(110.0) * 1.5,
+            (1, false) => rel_ms.max(85.0) * 1.35,
+            (0, true) => (rel_ms * 0.65).max(20.0),
+            _ => rel_ms,
+        };
+        let att_c = one_pole_ms_coeff(eff_att, sr);
+        let rel_c = one_pole_ms_coeff(eff_rel, sr);
+        let makeup_g = exp10_db(makeup_db + if all_btn && mode == 2 { 3.5 } else { 0.0 });
+        let knee = match (mode, all_btn) {
+            (2, true) => 0.6,
+            (2, false) => 1.5,
+            (1, true) => 2.5,
+            (1, false) => 6.0,
+            (0, true) => 1.2,
+            _ => 3.5,
+        };
+        let eff_thresh = if all_btn { (thresh_db - 4.5).max(-48.0) } else { thresh_db };
+        let slope = 1.0 - 1.0 / ratio;
+        let mut env = self.comp_env_l[slot];
+        let mut gain = self.comp_gain_smooth;
+        let mut sc_l = self.comp_sc_hp_l;
+        let mut sc_r = self.comp_sc_hp_r;
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let det = match route {
+                1 => {
+                    sc_l = flush_denorm(sc_l + sc_a * (*l - sc_l));
+                    (*l - sc_l).abs()
+                }
+                2 => {
+                    sc_r = flush_denorm(sc_r + sc_a * (*r - sc_r));
+                    (*r - sc_r).abs()
+                }
+                _ => {
+                    sc_l = flush_denorm(sc_l + sc_a * (*l - sc_l));
+                    sc_r = flush_denorm(sc_r + sc_a * (*r - sc_r));
+                    (*l - sc_l).abs().max((*r - sc_r).abs())
+                }
+            };
+            let env_c = if det > env { att_c } else { rel_c };
+            env = flush_denorm(env + env_c * (det - env));
+            let level_db = fast_log2(env.max(1e-6)) * 6.0206;
+            let diff_db = level_db - eff_thresh;
+            let over_db = if diff_db <= -knee * 0.5 {
+                0.0
+            } else if diff_db >= knee * 0.5 {
+                diff_db
+            } else {
+                let x = diff_db + knee * 0.5;
+                (x * x) / (2.0 * knee)
+            };
+            let target_g = exp10_db(-over_db * slope) * makeup_g;
+            let g_c = if target_g < gain { att_c } else { rel_c };
+            gain = flush_denorm(gain + g_c * (target_g - gain));
+
+            if route != 2 {
+                let dry = *l;
+                let mut wet = dry * gain;
+                if mode == 2 {
+                    let drv = if all_btn { 1.35 } else { 0.95 };
+                    wet = fast_tanh(wet * drv + 0.045 * wet * wet) * (1.02 / drv.max(0.95));
+                }
+                *l = dry * (1.0 - mix) + wet * mix;
+            }
+            if route != 1 {
+                let dry = *r;
+                let mut wet = dry * gain;
+                if mode == 2 {
+                    let drv = if all_btn { 1.35 } else { 0.95 };
+                    wet = fast_tanh(wet * drv + 0.045 * wet * wet) * (1.02 / drv.max(0.95));
+                }
+                *r = dry * (1.0 - mix) + wet * mix;
+            }
+        }
+        self.comp_env_l[slot] = env;
+        self.comp_gain_smooth = gain;
+        self.comp_sc_hp_l = sc_l;
+        self.comp_sc_hp_r = sc_r;
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_gate_stereo(&mut self, slot: usize, model: usize, left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8) {
+        let thresh_db = if p[0].is_finite() { p[0].clamp(-80.0, -10.0) } else { -52.0 };
+        if thresh_db <= -79.5 {
+            self.gate_gain_smooth = 1.0;
+            return;
+        }
+        let decay_ms = if p[1].is_finite() { p[1].clamp(5.0, 500.0) } else { 60.0 };
+        let hyst_db = if p[2].is_finite() { p[2].clamp(0.0, 18.0) } else { 4.0 };
+        let smooth_att = p[3].is_finite() && p[3] >= 0.5;
+        let range_db = if !p[4].is_finite() || p[4] >= -0.5 {
+            -60.0
+        } else {
+            p[4].clamp(-80.0, -6.0)
+        };
+        let floor_gain = exp10_db(range_db).clamp(0.0001, 0.5);
+        let thresh_open = exp10_db(thresh_db);
+        let thresh_close = exp10_db(thresh_db - hyst_db);
+        let expander = model == 1;
+        let sr = self.sample_rate.max(44_100) as f32;
+        let hold_max = (sr * 0.015) as u32; // 15 ms hold prevents rapid chatter
+        let att_env = one_pole_ms_coeff(0.5, sr);
+        let rel_env = one_pole_ms_coeff(8.0, sr);
+        let coef_open = one_pole_ms_coeff(if smooth_att { 12.0 } else { 1.2 }, sr);
+        let coef_close = one_pole_ms_coeff(decay_ms, sr);
+        let env = &mut self.gate_env[slot];
+        let g = &mut self.gate_gain_smooth;
+        let open_flag = &mut self.eq_low_l[slot];
+        let mut hold = self.gate_hold_samples;
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let a = match route {
+                1 => l.abs(),
+                2 => r.abs(),
+                _ => l.abs().max(r.abs()),
+            };
+            let c_env = if a > *env { att_env } else { rel_env };
+            *env = flush_denorm(*env + c_env * (a - *env));
+            let trig = if *open_flag > 0.5 { thresh_close } else { thresh_open };
+            let target = if *env >= trig {
+                *open_flag = 1.0;
+                hold = hold_max;
+                1.0
+            } else if hold > 0 {
+                hold -= 1;
+                1.0
+            } else {
+                *open_flag = 0.0;
+                let ratio = (*env / (thresh_open + 1e-7)).clamp(0.0, 1.0);
+                if expander {
+                    floor_gain + (1.0 - floor_gain) * ratio * ratio * 0.35
+                } else {
+                    floor_gain + (1.0 - floor_gain) * ratio * ratio * 0.02
+                }
+            };
+            let coef = if target > *g { coef_open } else { coef_close };
+            *g = flush_denorm(*g + coef * (target - *g));
+            if route != 2 {
+                *l *= *g;
+            }
+            if route != 1 {
+                *r *= *g;
+            }
+        }
+        self.gate_hold_samples = hold;
+    }
+
+    /// 4-Band RBJ Parametric EQ + 2nd-order Butterworth Low Cut / High Cut + Output Level.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_peq_stereo(&mut self, left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8) {
+        let cf = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        let lo_cut = cf(p[0], 20.0, 500.0, 20.0);
+        let lo_gain = cf(p[1], -12.0, 12.0, 0.0);
+        let lo_freq = cf(p[2], 40.0, 400.0, 120.0);
+        let m1_gain = cf(p[3], -12.0, 12.0, 0.0);
+        let m1_freq = cf(p[4], 150.0, 2500.0, 500.0);
+        let m1_q = cf(p[5], 0.3, 10.0, 1.4);
+        let m2_gain = cf(p[6], -12.0, 12.0, 0.0);
+        let m2_freq = cf(p[7], 600.0, 8000.0, 2200.0);
+        let m2_q = cf(p[8], 0.3, 10.0, 1.4);
+        let hi_gain = cf(p[9], -12.0, 12.0, 0.0);
+        let hi_freq = cf(p[10], 2000.0, 16000.0, 6000.0);
+        let hi_cut = cf(p[11], 1000.0, 20000.0, 20000.0);
+        let level_db = cf(p[12], -12.0, 12.0, 0.0);
+
+        let use_hpf = lo_cut > 22.0;
+        let use_ls = lo_gain.abs() > 0.05;
+        let use_m1 = m1_gain.abs() > 0.05;
+        let use_m2 = m2_gain.abs() > 0.05;
+        let use_hs = hi_gain.abs() > 0.05;
+        let use_lpf = hi_cut < 19_500.0;
+        let lvl_g = exp10_db(level_db);
+
+        if !use_hpf && !use_ls && !use_m1 && !use_m2 && !use_hs && !use_lpf && level_db.abs() <= 0.05 {
+            self.peq_l = [BiquadState::zeroed(); 6];
+            self.peq_r = [BiquadState::zeroed(); 6];
+            return;
+        }
+        let sr = self.sample_rate.max(44_100) as f32;
+        let c0 = if use_hpf { biquad_butterworth_hpf(lo_cut, sr) } else { [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let c1 = if use_ls { biquad_low_shelf(lo_freq, lo_gain, sr) } else { [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let c2 = if use_m1 { biquad_peaking(m1_freq, m1_gain, m1_q, sr) } else { [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let c3 = if use_m2 { biquad_peaking(m2_freq, m2_gain, m2_q, sr) } else { [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let c4 = if use_hs { biquad_high_shelf(hi_freq, hi_gain, sr) } else { [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let c5 = if use_lpf { biquad_butterworth_lpf(hi_cut, sr) } else { [1.0, 0.0, 0.0, 0.0, 0.0] };
+
+        let apply_ch = |buf: &mut [f32], st: &mut [BiquadState; 6]| {
+            for s in buf.iter_mut() {
+                let mut x = *s;
+                if use_hpf { x = st[0].process(x, c0[0], c0[1], c0[2], c0[3], c0[4]); }
+                if use_ls  { x = st[1].process(x, c1[0], c1[1], c1[2], c1[3], c1[4]); }
+                if use_m1  { x = st[2].process(x, c2[0], c2[1], c2[2], c2[3], c2[4]); }
+                if use_m2  { x = st[3].process(x, c3[0], c3[1], c3[2], c3[3], c3[4]); }
+                if use_hs  { x = st[4].process(x, c4[0], c4[1], c4[2], c4[3], c4[4]); }
+                if use_lpf { x = st[5].process(x, c5[0], c5[1], c5[2], c5[3], c5[4]); }
+                *s = x * lvl_g;
+            }
+        };
+        if route != 2 {
+            apply_ch(left, &mut self.peq_l);
+        }
+        if route != 1 {
+            apply_ch(right, &mut self.peq_r);
+        }
+    }
+
+    /// `Amp Mix`: runs a true parallel Amp B + optional Cab/IR B on the pre-amp tap buffer and blends/pans with Path A.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_amp_mix_stereo(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+        primary_nam_on: bool,
+    ) {
+        let n = left.len().min(right.len()).min(64);
+        if n == 0 {
+            return;
+        }
+        let amp_b_sel = if p[0].is_finite() { (p[0].clamp(0.0, 17.0) + 0.5) as usize } else { 2 };
+        let b_gain = if p[1].is_finite() { p[1].clamp(0.0, 100.0) } else { 55.0 };
+        let b_bass = if p[2].is_finite() { p[2].clamp(0.0, 100.0) } else { 50.0 };
+        let b_mid = if p[3].is_finite() { p[3].clamp(0.0, 100.0) } else { 50.0 };
+        let b_treb = if p[4].is_finite() { p[4].clamp(0.0, 100.0) } else { 50.0 };
+        let b_level = if p[5].is_finite() { p[5].clamp(0.0, 100.0) } else { 50.0 };
+        let b_voice = if p[6].is_finite() { p[6].clamp(0.0, 2.0) } else { 0.0 };
+        let cab_b_sel = if p[7].is_finite() { (p[7].clamp(0.0, 11.0) + 0.5) as usize } else { 1 };
+        let blend_tgt = norm_0_100(p[8]);
+        let spread = norm_0_100(p[9]);
+        let phase_inv = if p[10].is_finite() && p[10] >= 0.5 { -1.0f32 } else { 1.0f32 };
+        let align_ms = if p[11].is_finite() { p[11].clamp(0.0, 5.0) } else { 0.0 };
+        let lo_hz = if p[12].is_finite() { p[12].clamp(20.0, 500.0) } else { 80.0 };
+        let hi_hz = if p[13].is_finite() { p[13].clamp(2000.0, 16000.0) } else { 8500.0 };
+
+        if self.amp_mix_blend_smooth < 0.0 {
+            self.amp_mix_blend_smooth = blend_tgt;
+        }
+
+        let mut path_b = [0.0f32; 64];
+        if self.pre_amp_tap_valid {
+            for i in 0..n {
+                path_b[i] = 0.5 * (self.pre_amp_tap_l[i] + self.pre_amp_tap_r[i]);
+            }
+        } else {
+            for i in 0..n {
+                path_b[i] = 0.5 * (left[i] + right[i]);
+            }
+        }
+
+        let sr = self.sample_rate.max(44_100) as f32;
+        let mut amp_b_params = [50.0f32; 15];
+        amp_b_params[0] = b_gain;
+        amp_b_params[1] = b_level;
+        amp_b_params[2] = b_bass;
+        amp_b_params[3] = b_mid;
+        amp_b_params[4] = b_treb;
+        amp_b_params[5] = 50.0;
+        amp_b_params[6] = b_voice;
+
+        if amp_b_sel < 8 {
+            self.amp_mix_nam_guarded = false;
+            self.whitebox
+                .process_builtin_channel_block(2, amp_b_sel, 0, &mut path_b[..n], &amp_b_params);
+        } else if !primary_nam_on && self.nam.loaded {
+            self.amp_mix_nam_guarded = false;
+            let in_db = ((b_gain - 50.0) * 0.4).clamp(-20.0, 20.0);
+            let out_db = ((b_level - 50.0) * 0.4).clamp(-40.0, 40.0);
+            self.nam.process_block_desktop(&mut path_b[..n], in_db);
+            self.apply_nam_tonestack_ch(
+                &mut path_b[..n],
+                2,
+                [
+                    (b_bass * 0.1).clamp(0.0, 10.0),
+                    (b_mid * 0.1).clamp(0.0, 10.0),
+                    (b_treb * 0.1).clamp(0.0, 10.0),
+                ],
+            );
+            let g = exp10_db(out_db) * self.nam.output_gain;
+            for s in &mut path_b[..n] {
+                *s *= g;
+            }
+        } else {
+            // Smart CPU budget guard: never stack a 2nd full A2-Lite WaveNet if primary NAM is active;
+            // automatically route Path B through Whitebox JCM800 on isolated bank 2.
+            self.amp_mix_nam_guarded = true;
+            self.whitebox
+                .process_builtin_channel_block(2, 2, 0, &mut path_b[..n], &amp_b_params);
+        }
+
+        if cab_b_sel >= 1 {
+            if !self.ir_b_fft_ready {
+                self.load_cab_b_default_ir();
+            }
+            let max_parts = if primary_nam_on || self.ir_dyn_taps <= 512 {
+                8usize
+            } else {
+                16usize
+            };
+            let active_parts = (self.ir_taps as usize / IR_PART_LEN).clamp(4, max_parts);
+            let lines = self.fx_lines.get_mut();
+            if n == IR_PART_LEN {
+                let _ = upols_convolve_channel(
+                    &mut self.ir_b_prev_in,
+                    &mut lines.ir_b_fdl,
+                    &lines.ir_b_part_fft,
+                    &mut self.ir_b_fdl_head,
+                    active_parts,
+                    None,
+                    &mut path_b[..n],
+                    0.85,
+                );
+            } else {
+                convolve_fir_channel(
+                    &mut lines.ir_b_hist,
+                    &lines.ir_b_coeffs_rev,
+                    active_parts * IR_PART_LEN,
+                    &mut path_b[..n],
+                    0.85,
+                );
+            }
+            let lo_w = TAU * lo_hz / sr;
+            let hi_w = TAU * hi_hz / sr;
+            let lo_alpha = (lo_w / (1.0 + lo_w)).clamp(0.001, 0.35);
+            let hi_alpha = (hi_w / (1.0 + hi_w)).clamp(0.15, 0.99);
+            apply_cab_filters(&mut path_b[..n], &mut self.ir_b_lo, &mut self.ir_b_hi, lo_alpha, hi_alpha);
+        }
+
+        // Phase B & 0..5.0 ms sub-sample Time Align delay + Spread pan
+        let align_samples = (align_ms * 0.001 * sr).clamp(0.0, 248.0);
+        let lines = self.fx_lines.get_mut();
+        let mut a_idx = self.amp_mix_align_idx;
+        let mut bl = self.amp_mix_blend_smooth;
+        // Energy-preserving Spread: 0% => A+B centered in both L&R; 100% => A=Left, B=Right.
+        let pan_cross = 1.0 - spread;
+        let norm_g = 1.0 + 0.414_213_5 * spread;
+
+        for i in 0..n {
+            bl = flush_denorm(bl + 0.015 * (blend_tgt - bl));
+            let b_raw = path_b[i] * phase_inv;
+            lines.amp_mix_align_buf[a_idx] = b_raw;
+            let b_delayed = if align_samples < 0.01 {
+                b_raw
+            } else {
+                read_cubic_hermite_pow2(&lines.amp_mix_align_buf, a_idx, align_samples, 255)
+            };
+            a_idx = (a_idx + 1) & 255;
+
+            let a_wt = 1.0 - bl;
+            let b_wt = bl;
+            let al = left[i];
+            let ar = right[i];
+            let out_l = (al * a_wt + b_delayed * b_wt * pan_cross) * norm_g;
+            let out_r = (ar * a_wt * pan_cross + b_delayed * b_wt) * norm_g;
+            if route != 2 {
+                left[i] = out_l;
+            }
+            if route != 1 {
+                right[i] = out_r;
+            }
+        }
+        self.amp_mix_align_idx = a_idx;
+        self.amp_mix_blend_smooth = bl;
+    }
+
+    /// Zero-latency minimum-phase FIR cabinet IR loader (`512`, `1024`, or `2048` taps, 100% wet)
+    /// followed by calibrated Lo Cut (`p[1]` Hz), Hi Cut (`p[2]` Hz), Phase (`p[4]`), and Delay (`p[5]` 0..20 ms).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_cab_fir(&mut self, left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8) {
+        let phase_sign = if p[4].is_finite() && p[4] >= 0.5 { -1.0f32 } else { 1.0f32 };
+        let level = (p[0].clamp(0.0, 100.0) / 50.0) * 0.85 * phase_sign;
+        let delay_ms = if p[5].is_finite() { p[5].clamp(0.0, 20.0) } else { 0.0 };
+        let n = left.len().min(right.len()).min(64);
+        let active_taps = (self.ir_taps as usize).clamp(64, MAX_IR_TAPS);
+        if n == 0 || self.ir_taps == 0 {
+            return;
+        }
+        let sr = self.sample_rate.max(44_100) as f32;
+        let lo_hz = if p[1].is_finite() { p[1].clamp(20.0, 2000.0) } else { 80.0 };
+        // Guard old v0.1.5 presets where unused params[2] defaulted to 50.0 -> treat < 200 as 12 kHz open.
+        let hi_raw = if !p[2].is_finite() || p[2] < 200.0 { 12_000.0 } else { p[2] };
+        let hi_hz = hi_raw.clamp(2000.0, 20_000.0);
+        let lo_omega = TAU * lo_hz / sr;
+        let hi_omega = TAU * hi_hz / sr;
+        let lo_alpha = (lo_omega / (1.0 + lo_omega)).clamp(0.001, 0.35);
+        let hi_alpha = (hi_omega / (1.0 + hi_omega)).clamp(0.15, 0.99);
+
+        let do_l = route != 2 && !self.no_cab_left;
+        let do_r = route != 1 && !self.no_cab_right;
+
+        let mut did_upols = false;
+        if n == IR_PART_LEN {
+            did_upols = true;
+            if !self.ir_fft_ready {
+                self.rebuild_ir_partitions();
+            }
+            let eff_taps = if self.ir_dyn_taps >= 256 {
+                (self.ir_dyn_taps as usize).min(active_taps)
+            } else {
+                active_taps
+            };
+            let num_parts = (eff_taps / IR_PART_LEN).clamp(4, IR_MAX_PARTS);
+            let prev_parts = self.ir_dyn_prev_parts as usize;
+            let xfade_from = if prev_parts != 0 && prev_parts != num_parts {
+                Some(prev_parts.clamp(4, IR_MAX_PARTS))
+            } else {
+                None
+            };
+            self.ir_dyn_prev_parts = num_parts as u8;
+
+            if do_l
+                && do_r
+                && left[..n] == right[..n]
+                && self.ir_fdl_r_synced
+                && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
+                && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
+            {
+                let lines = self.fx_lines.get_mut();
+                let written_head = upols_convolve_channel(
+                    &mut self.ir_prev_in_l,
+                    &mut lines.ir_fdl_l,
+                    &lines.ir_part_fft,
+                    &mut self.ir_fdl_head_l,
+                    num_parts,
+                    xfade_from,
+                    &mut left[..n],
+                    level,
+                );
+                lines.ir_fdl_r[written_head] = lines.ir_fdl_l[written_head];
+                self.ir_prev_in_r = self.ir_prev_in_l;
+                self.ir_fdl_head_r = self.ir_fdl_head_l;
+                apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                self.cab_lo_r = self.cab_lo_l;
+                self.cab_hi_r = self.cab_hi_l;
+                right[..n].copy_from_slice(&left[..n]);
+                self.cab_last_deduped = true;
+            } else {
+                self.ir_fdl_r_synced = false;
+                self.cab_last_deduped = false;
+                if do_l {
+                    let lines = self.fx_lines.get_mut();
+                    let _ = upols_convolve_channel(
+                        &mut self.ir_prev_in_l,
+                        &mut lines.ir_fdl_l,
+                        &lines.ir_part_fft,
+                        &mut self.ir_fdl_head_l,
+                        num_parts,
+                        xfade_from,
+                        &mut left[..n],
+                        level,
+                    );
+                    apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                }
+                if do_r {
+                    let lines = self.fx_lines.get_mut();
+                    let _ = upols_convolve_channel(
+                        &mut self.ir_prev_in_r,
+                        &mut lines.ir_fdl_r,
+                        &lines.ir_part_fft,
+                        &mut self.ir_fdl_head_r,
+                        num_parts,
+                        xfade_from,
+                        &mut right[..n],
+                        level,
+                    );
+                    apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                }
+            }
+        }
+
+        if !did_upols {
+            let taps = active_taps & !3;
+            let start = MAX_IR_TAPS - taps;
+            if do_l
+                && do_r
+                && left[..n] == right[..n]
+                && self.ir_hist_l[start..MAX_IR_TAPS] == self.ir_hist_r[start..MAX_IR_TAPS]
+                && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
+                && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
+            {
+                convolve_fir_channel(
+                    &mut self.ir_hist_l,
+                    &self.ir_coeffs_rev,
+                    active_taps,
+                    &mut left[..n],
+                    level,
+                );
+                apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                self.ir_hist_r[start..MAX_IR_TAPS].copy_from_slice(&self.ir_hist_l[start..MAX_IR_TAPS]);
+                self.cab_lo_r = self.cab_lo_l;
+                self.cab_hi_r = self.cab_hi_l;
+                right[..n].copy_from_slice(&left[..n]);
+                self.cab_last_deduped = true;
+            } else {
+                self.cab_last_deduped = false;
+                if do_l {
+                    convolve_fir_channel(
+                        &mut self.ir_hist_l,
+                        &self.ir_coeffs_rev,
+                        active_taps,
+                        &mut left[..n],
+                        level,
+                    );
+                    apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                }
+                if do_r {
+                    convolve_fir_channel(
+                        &mut self.ir_hist_r,
+                        &self.ir_coeffs_rev,
+                        active_taps,
+                        &mut right[..n],
+                        level,
+                    );
+                    apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                }
+            }
+        }
+
+        if delay_ms > 0.05 {
+            let d_samp = (delay_ms * 0.001 * sr).clamp(0.0, (CAB_DELAY_LEN - 8) as f32);
+            let lines = self.fx_lines.get_mut();
+            let mut cidx = self.cab_delay_idx;
+            for i in 0..n {
+                lines.cab_delay_l[cidx] = left[i];
+                lines.cab_delay_r[cidx] = right[i];
+                if do_l {
+                    left[i] = read_cubic_hermite_pow2(&lines.cab_delay_l, cidx, d_samp, CAB_DELAY_MASK);
+                }
+                if do_r {
+                    right[i] = read_cubic_hermite_pow2(&lines.cab_delay_r, cidx, d_samp, CAB_DELAY_MASK);
+                }
+                cidx = (cidx + 1) & CAB_DELAY_MASK;
+            }
+            self.cab_delay_idx = cidx;
+        }
+    }
+
+    /// Pro Stereo Modulation Suite: `0=Tri-Chorus`, `1=Detune/Symphonic`, `2=Optical Tremolo`,
+    /// `3=Thru-Zero Flanger`, `4=Analog Phaser (4/6/8-stage)`, `5=Harmonic Tremolo`, `6=Leslie Rotary`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_stereo_mod(
+        &mut self,
+        slot: usize,
+        model: usize,
+        bank: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+    ) {
+        let sr = self.sample_rate.max(44_100) as f32;
+        let mix_tgt = norm_0_100(p[0]);
+        let rate_tgt = if p[1].is_finite() { p[1].clamp(0.05, 10.0) } else { 1.1 };
+        let depth_tgt = norm_0_100(p[2]);
+        let pre_ms = if p[3].is_finite() { p[3].clamp(0.0, 30.0) } else { 6.0 };
+        let regen = if p[4].is_finite() { p[4].clamp(-95.0, 95.0) * 0.01 } else { 0.4 };
+        let tone_hz = if p[5].is_finite() { p[5].clamp(800.0, 20000.0) } else { 9000.0 };
+        let spread_ph = if p[6].is_finite() { p[6].clamp(0.0, 180.0) / 360.0 } else { 0.25 };
+        let opt = if p[7].is_finite() { (p[7].clamp(0.0, 6.0) + 0.5) as usize } else { 0 };
+        let opt2 = if p[8].is_finite() { (p[8].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+
+        if self.mod_mix_smooth[bank] < 0.0 {
+            self.mod_mix_smooth[bank] = mix_tgt;
+            self.mod_rate_smooth[bank] = rate_tgt;
+            self.mod_depth_smooth[bank] = depth_tgt;
+        }
+        let tone_a = one_pole_hz_coeff(tone_hz, sr);
+        let xover_a = one_pole_hz_coeff(800.0, sr);
+
+        let lines = self.fx_lines.get_mut();
+        let buf_l = &mut lines.mod_l[bank];
+        let buf_r = &mut lines.mod_r[bank];
+        let mut idx = self.mod_idx[bank];
+        let mut ph = self.mod_phase[slot];
+        let mut ph2 = self.mod_phase2[bank];
+        let mut lpf_l = self.mod_lpf_l[bank];
+        let mut lpf_r = self.mod_lpf_r[bank];
+        let mut hp_l = self.mod_hp_l[bank];
+        let mut hp_r = self.mod_hp_r[bank];
+        let mut fb_l = self.phaser_fb_l[bank];
+        let mut fb_r = self.phaser_fb_r[bank];
+        let mut horn_hz = self.rotary_horn_hz[bank];
+        let mut drum_hz = self.rotary_drum_hz[bank];
+        let mut drum_ph = self.rotary_drum_phase[bank];
+        let mut mix_s = self.mod_mix_smooth[bank];
+        let mut rate_s = self.mod_rate_smooth[bank];
+        let mut depth_s = self.mod_depth_smooth[bank];
+
+        if model == 0 {
+            // 0: Vintage Chorus (`0=Tri`, `1=CE-1 Cho`, `2=CE-1 Vib`, `3..6=Dim I..IV`)
+            let is_ce1 = opt == 1 || opt == 2;
+            let is_dim = opt >= 3;
+            let ce1_vib = opt == 2;
+            let eff_rate = match opt {
+                3 => 0.25,
+                4 => 0.42,
+                5 => 0.62,
+                6 => 0.88,
+                _ => rate_tgt,
+            };
+            rate_s += 0.40 * (eff_rate - rate_s);
+            let mod_inc = rate_s / sr;
+            let step_s = fast_sin(mod_inc);
+            let step_c = fast_sin((mod_inc + 0.25) % 1.0);
+            let mut lfo_s = fast_sin(ph);
+            let mut lfo_c = fast_sin((ph + 0.25) % 1.0);
+            let sp_off = if is_dim { 0.5 } else { spread_ph * 0.5 };
+            let sp_s = fast_sin(sp_off);
+            let sp_c = fast_sin((sp_off + 0.25) % 1.0);
+            let base = if is_dim {
+                (5.0 + (opt - 3) as f32 * 1.6) * 0.001 * sr
+            } else if is_ce1 {
+                (pre_ms * 0.6 + 4.5) * 0.001 * sr
+            } else {
+                (pre_ms + 3.5) * 0.001 * sr
+            };
+            let r_base = base + spread_ph * 0.004 * sr;
+            let eff_tone_a = if is_ce1 { one_pole_hz_coeff(tone_hz.min(4800.0), sr) } else { tone_a };
+            const S120: f32 = 0.866_025_4;
+
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                mix_s += 0.01 * (mix_tgt - mix_s);
+                depth_s += 0.01 * (depth_tgt - depth_s);
+                let in_l = if route == 2 { 0.0 } else { *l };
+                let in_r = if route == 1 { 0.0 } else { *r };
+                let drv_l = if is_ce1 { fast_tanh(in_l * 1.15) * 0.92 } else { in_l };
+                let drv_r = if is_ce1 { fast_tanh(in_r * 1.15) * 0.92 } else { in_r };
+                buf_l[idx] = drv_l;
+                buf_r[idx] = drv_r;
+
+                let ns = lfo_s * step_c + lfo_c * step_s;
+                let nc = lfo_c * step_c - lfo_s * step_s;
+                lfo_s = ns;
+                lfo_c = nc;
+
+                let span = if is_dim {
+                    (0.0022 + (opt - 3) as f32 * 0.0012) * sr * (0.45 + 0.55 * depth_s)
+                } else if ce1_vib {
+                    depth_s * 0.0072 * sr
+                } else {
+                    depth_s * 0.0055 * sr
+                };
+                let a = mix_s * 1.15;
+                let a2 = a * a;
+                let dry_g = if ce1_vib {
+                    1.0 - mix_s
+                } else {
+                    1.0 - 0.5 * a2 + 0.041_666_7 * a2 * a2
+                };
+                let wet_g = mix_s;
+
+                if is_dim {
+                    let dl = read_cubic_hermite_pow2(buf_l, idx, base + span * (0.5 + 0.5 * lfo_s), MOD_BUF_MASK);
+                    let dr = read_cubic_hermite_pow2(buf_r, idx, base + span * (0.5 - 0.5 * lfo_s), MOD_BUF_MASK);
+                    let cross = 0.25 + (opt - 3) as f32 * 0.12;
+                    lpf_l = flush_denorm(lpf_l + eff_tone_a * (dl - cross * dr - lpf_l));
+                    lpf_r = flush_denorm(lpf_r + eff_tone_a * (dr - cross * dl - lpf_r));
+                    if route != 2 { *l = in_l * dry_g + lpf_l * wet_g; }
+                    if route != 1 { *r = in_r * dry_g + lpf_r * wet_g; }
+                } else if is_ce1 {
+                    if route != 2 {
+                        let wl = read_cubic_hermite_pow2(buf_l, idx, base + span * (0.5 + 0.5 * lfo_s), MOD_BUF_MASK);
+                        lpf_l = flush_denorm(lpf_l + eff_tone_a * (wl - lpf_l));
+                        *l = in_l * dry_g + lpf_l * wet_g;
+                    }
+                    if route != 1 {
+                        let sr0 = lfo_s * sp_c + lfo_c * sp_s;
+                        let wr = read_cubic_hermite_pow2(buf_r, idx, r_base + span * (0.5 - 0.5 * sr0), MOD_BUF_MASK);
+                        lpf_r = flush_denorm(lpf_r + eff_tone_a * (wr - lpf_r));
+                        *r = in_r * dry_g + lpf_r * wet_g;
+                    }
+                } else {
+                    if route != 2 {
+                        let v0 = 0.5 + 0.5 * lfo_s;
+                        let v1 = 0.5 + 0.5 * (-0.5 * lfo_s + S120 * lfo_c);
+                        let v2 = 0.5 + 0.5 * (-0.5 * lfo_s - S120 * lfo_c);
+                        let sum_l = read_cubic_hermite_pow2(buf_l, idx, base + span * v0, MOD_BUF_MASK)
+                            + read_cubic_hermite_pow2(buf_l, idx, base + span * v1, MOD_BUF_MASK)
+                            + read_cubic_hermite_pow2(buf_l, idx, base + span * v2, MOD_BUF_MASK);
+                        lpf_l = flush_denorm(lpf_l + eff_tone_a * (sum_l * (1.0 / 3.0) - lpf_l));
+                        *l = in_l * dry_g + lpf_l * wet_g;
+                    }
+                    if route != 1 {
+                        let sr0 = lfo_s * sp_c + lfo_c * sp_s;
+                        let cr0 = lfo_c * sp_c - lfo_s * sp_s;
+                        let v0 = 0.5 + 0.5 * sr0;
+                        let v1 = 0.5 + 0.5 * (-0.5 * sr0 + S120 * cr0);
+                        let v2 = 0.5 + 0.5 * (-0.5 * sr0 - S120 * cr0);
+                        let sum_r = read_cubic_hermite_pow2(buf_r, idx, r_base + span * v0, MOD_BUF_MASK)
+                            + read_cubic_hermite_pow2(buf_r, idx, r_base + span * v1, MOD_BUF_MASK)
+                            + read_cubic_hermite_pow2(buf_r, idx, r_base + span * v2, MOD_BUF_MASK);
+                        lpf_r = flush_denorm(lpf_r + eff_tone_a * (sum_r * (1.0 / 3.0) - lpf_r));
+                        *r = in_r * dry_g + lpf_r * wet_g;
+                    }
+                }
+                idx = (idx + 1) & MOD_BUF_MASK;
+            }
+            ph = (ph + mod_inc * (left.len() as f32)) % 1.0;
+        } else {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                mix_s += 0.01 * (mix_tgt - mix_s);
+                rate_s += 0.008 * (rate_tgt - rate_s);
+                depth_s += 0.01 * (depth_tgt - depth_s);
+
+                let in_l = if route == 2 { 0.0 } else { *l };
+                let in_r = if route == 1 { 0.0 } else { *r };
+
+                match model {
+                    // 1: Detune / Symphonic (`0=Dual ± micro-pitch`, `1=Symphonic 3-voice lush`)
+                    1 => {
+                        const GRAIN: f32 = 1536.0;
+                        const INV_GRAIN: f32 = 1.0 / GRAIN;
+                        let symph = opt != 0;
+                        buf_l[idx] = in_l;
+                        buf_r[idx] = in_r;
+                        ph = (ph + rate_s / sr) % 1.0;
+                        let cents_shift = (0.0015 + depth_s * if symph { 0.0185 } else { 0.0145 })
+                            * (1.0 + if symph { 0.35 } else { 0.12 } * fast_sin(ph));
+                        let adv = cents_shift.max(0.0005);
+                        ph2 = (ph2 + adv * INV_GRAIN) % 1.0;
+                        let pre_samp = pre_ms * 0.001 * sr + 24.0;
+                        let spread_k = 0.35 + 0.65 * (spread_ph * 2.0);
+                        let u_a = ph2;
+                        let u_b = (ph2 + 0.5) % 1.0;
+                        let w_a = 0.5 * (1.0 - fast_cos_rad(u_a * TAU));
+                        let w_b = 1.0 - w_a;
+                        let mut wl = read_cubic_hermite_pow2(buf_l, idx, pre_samp + u_a * GRAIN, MOD_BUF_MASK) * w_a
+                            + read_cubic_hermite_pow2(buf_l, idx, pre_samp + u_b * GRAIN, MOD_BUF_MASK) * w_b;
+                        let wr_up = read_cubic_hermite_pow2(buf_r, idx, pre_samp + (1.0 - u_a) * GRAIN, MOD_BUF_MASK) * w_a
+                            + read_cubic_hermite_pow2(buf_r, idx, pre_samp + (1.0 - u_b) * GRAIN, MOD_BUF_MASK) * w_b;
+                        let wr_dn = read_cubic_hermite_pow2(buf_r, idx, pre_samp + u_a * GRAIN, MOD_BUF_MASK) * w_a
+                            + read_cubic_hermite_pow2(buf_r, idx, pre_samp + u_b * GRAIN, MOD_BUF_MASK) * w_b;
+                        let mut wr = wr_dn * (1.0 - spread_k) + wr_up * spread_k;
+                        if symph {
+                            let c_tap = pre_samp + (sr * 0.0065) * (0.5 + 0.5 * fast_sin(ph + 0.33));
+                            let sym_c = read_cubic_hermite_pow2(buf_l, idx, c_tap, MOD_BUF_MASK);
+                            wl = wl * 0.68 + sym_c * 0.42;
+                            wr = wr * 0.68 + sym_c * 0.42;
+                        }
+                        lpf_l = flush_denorm(lpf_l + tone_a * (wl - lpf_l));
+                        lpf_r = flush_denorm(lpf_r + tone_a * (wr - lpf_r));
+                        let wet_g = mix_s;
+                        let dry_g = 1.0 - 0.35 * mix_s;
+                        if route != 2 { *l = in_l * dry_g + lpf_l * wet_g; }
+                        if route != 1 { *r = in_r * dry_g + lpf_r * wet_g; }
+                    }
+                    // 2: Optical / Bias Tremolo (`opt=Wave Sine/Tri/Square`, `opt2=0 Opto / 1 Bias`)
+                    2 => {
+                        ph = (ph + rate_s / sr) % 1.0;
+                        let lfo_l = trem_wave_01(ph, opt);
+                        let lfo_r = trem_wave_01((ph + spread_ph) % 1.0, opt);
+                        let bulb_l = if opt2 == 0 { lfo_l * (0.65 + 0.35 * lfo_l) } else { lfo_l };
+                        let bulb_r = if opt2 == 0 { lfo_r * (0.65 + 0.35 * lfo_r) } else { lfo_r };
+                        let d = (mix_s * depth_s).clamp(0.0, 1.0);
+                        let (yl, yr) = if opt2 != 0 {
+                            // Tube Bias Tremolo: modulated bias grid sag adds warm 2nd-harmonic shimmer
+                            let gl = 1.0 - d * bulb_l * 0.85;
+                            let gr = 1.0 - d * bulb_r * 0.85;
+                            let b_l = 0.14 * d * bulb_l;
+                            let b_r = 0.14 * d * bulb_r;
+                            (
+                                (fast_tanh(in_l * gl * 1.15 + b_l) - fast_tanh(b_l)) * 0.92,
+                                (fast_tanh(in_r * gr * 1.15 + b_r) - fast_tanh(b_r)) * 0.92,
+                            )
+                        } else {
+                            (in_l * (1.0 - d * bulb_l), in_r * (1.0 - d * bulb_r))
+                        };
+                        lpf_l = flush_denorm(lpf_l + tone_a * (yl - lpf_l));
+                        lpf_r = flush_denorm(lpf_r + tone_a * (yr - lpf_r));
+                        if route != 2 { *l = lpf_l; }
+                        if route != 1 { *r = lpf_r; }
+                    }
+                    // 3: Flanger (`opt=0 BBD`, `opt=1 Thru-Zero`, `opt=2 Filter Matrix`)
+                    3 => {
+                        ph = (ph + rate_s / sr) % 1.0;
+                        let is_matrix = opt == 2;
+                        let thru_zero = opt == 1;
+                        let lfo_l = if is_matrix { depth_s } else { 0.5 + 0.5 * fast_sin(ph) };
+                        let lfo_r = if is_matrix {
+                            (depth_s * (0.82 + 0.36 * spread_ph)).clamp(0.0, 1.0)
+                        } else {
+                            0.5 + 0.5 * fast_sin(ph + spread_ph)
+                        };
+                        let ref_d = (pre_ms * 0.001 * sr).max(sr * 0.0035);
+                        let sweep_span = if is_matrix { sr * 0.0055 } else { depth_s * (sr * 0.0045) };
+                        let dl_delay = (if thru_zero {
+                            ref_d + (lfo_l - 0.5) * 1.4 * sweep_span
+                        } else {
+                            12.0 + pre_ms * 0.001 * sr + lfo_l * sweep_span
+                        })
+                        .clamp(1.0, (MOD_BUF_LEN - 8) as f32);
+                        let dr_delay = (if thru_zero {
+                            ref_d + (lfo_r - 0.5) * 1.4 * sweep_span
+                        } else {
+                            12.0 + pre_ms * 0.001 * sr + lfo_r * sweep_span
+                        })
+                        .clamp(1.0, (MOD_BUF_LEN - 8) as f32);
+
+                        let wet_l = read_cubic_hermite_pow2(buf_l, idx, dl_delay, MOD_BUF_MASK);
+                        let wet_r = read_cubic_hermite_pow2(buf_r, idx, dr_delay, MOD_BUF_MASK);
+                        let dry_l_ref = if thru_zero { read_cubic_hermite_pow2(buf_l, idx, ref_d, MOD_BUF_MASK) } else { in_l };
+                        let dry_r_ref = if thru_zero { read_cubic_hermite_pow2(buf_r, idx, ref_d, MOD_BUF_MASK) } else { in_r };
+                        let reg_eff = if is_matrix { (regen.abs().max(0.55)).copysign(regen) } else { regen };
+                        buf_l[idx] = in_l + fast_tanh(wet_l * reg_eff * 1.1) * 0.92;
+                        buf_r[idx] = in_r + fast_tanh(wet_r * reg_eff * 1.1) * 0.92;
+                        lpf_l = flush_denorm(lpf_l + tone_a * (wet_l - lpf_l));
+                        lpf_r = flush_denorm(lpf_r + tone_a * (wet_r - lpf_r));
+                        let pol = if thru_zero && regen < 0.0 { -1.0 } else { 1.0 };
+                        if route != 2 { *l = dry_l_ref * (1.0 - 0.4 * mix_s) + lpf_l * mix_s * pol; }
+                        if route != 1 { *r = dry_r_ref * (1.0 - 0.4 * mix_s) + lpf_r * mix_s * pol; }
+                    }
+                    // 4: Analog Phaser (`opt=4/6/8 stages`, `opt2=0 Script R28-lifted / 1 Block R28 stage4->stage2 feedback`)
+                    4 => {
+                        ph = (ph + rate_s / sr) % 1.0;
+                        let stages = match opt { 1 => 6usize, 2 => 8, _ => 4 };
+                        let block_r28 = opt2 != 0;
+                        let sweep_l = 0.5 + 0.5 * fast_sin(ph);
+                        let sweep_r = 0.5 + 0.5 * fast_sin(ph + spread_ph);
+                        let base_hz = if block_r28 { 220.0 } else { 170.0 };
+                        let freq_l = base_hz * exp10_db(sweep_l * depth_s * 26.0);
+                        let freq_r = base_hz * exp10_db(sweep_r * depth_s * 26.0);
+                        let tl = (PI * freq_l / sr).clamp(0.005, 0.75);
+                        let tr = (PI * freq_r / sr).clamp(0.005, 0.75);
+                        let al = (1.0 - tl) / (1.0 + tl);
+                        let ar = (1.0 - tr) / (1.0 + tr);
+                        let fb_scale = if block_r28 { 0.92 } else { 0.42 };
+
+                        if route != 2 {
+                            let mut y = in_l + if !block_r28 { fast_tanh(fb_l * regen * fb_scale) } else { 0.0 };
+                            for st in 0..stages {
+                                if block_r28 && st == 1 {
+                                    // MXR Block Logo R28: feeds stage-4 output back into stage-2 summing node
+                                    y += fast_tanh(fb_l * (regen.abs().max(0.45) * 0.85 * regen.signum()));
+                                }
+                                let old = self.phaser_ap_l[bank][st];
+                                let out = -al * y + old;
+                                self.phaser_ap_l[bank][st] = flush_denorm(y + al * out);
+                                y = out;
+                            }
+                            fb_l = y;
+                            lpf_l = flush_denorm(lpf_l + tone_a * (y - lpf_l));
+                            *l = in_l * (1.0 - 0.45 * mix_s) + lpf_l * (0.65 * mix_s);
+                        }
+                        if route != 1 {
+                            let mut y = in_r + if !block_r28 { fast_tanh(fb_r * regen * fb_scale) } else { 0.0 };
+                            for st in 0..stages {
+                                if block_r28 && st == 1 {
+                                    y += fast_tanh(fb_r * (regen.abs().max(0.45) * 0.85 * regen.signum()));
+                                }
+                                let old = self.phaser_ap_r[bank][st];
+                                let out = -ar * y + old;
+                                self.phaser_ap_r[bank][st] = flush_denorm(y + ar * out);
+                                y = out;
+                            }
+                            fb_r = y;
+                            lpf_r = flush_denorm(lpf_r + tone_a * (y - lpf_r));
+                            *r = in_r * (1.0 - 0.45 * mix_s) + lpf_r * (0.65 * mix_s);
+                        }
+                    }
+                    // 5: Brownface Harmonic Tremolo (800 Hz LPF/HPF crossover modulated 180 deg out of phase, `opt=Wave`)
+                    5 => {
+                        ph = (ph + rate_s / sr) % 1.0;
+                        let w_l = trem_wave_01(ph, opt);
+                        let w_r = trem_wave_01((ph + spread_ph) % 1.0, opt);
+                        let d = (mix_s * depth_s).clamp(0.0, 1.0);
+                        let gl_lo = 1.0 - d * w_l;
+                        let gl_hi = 1.0 - d * (1.0 - w_l);
+                        let gr_lo = 1.0 - d * w_r;
+                        let gr_hi = 1.0 - d * (1.0 - w_r);
+                        if route != 2 {
+                            hp_l = flush_denorm(hp_l + xover_a * (in_l - hp_l));
+                            let y = hp_l * gl_lo + (in_l - hp_l) * gl_hi;
+                            lpf_l = flush_denorm(lpf_l + tone_a * (y - lpf_l));
+                            *l = lpf_l;
+                        }
+                        if route != 1 {
+                            hp_r = flush_denorm(hp_r + xover_a * (in_r - hp_r));
+                            let y = hp_r * gr_lo + (in_r - hp_r) * gr_hi;
+                            lpf_r = flush_denorm(lpf_r + tone_a * (y - lpf_r));
+                            *r = lpf_r;
+                        }
+                    }
+                    // 6: Leslie Rotary Speaker (`opt=0 Slow`, `opt=1 Fast`, `opt=2 Brake`)
+                    _ => {
+                        let (tgt_horn, tgt_drum) = match opt {
+                            1 => (rate_s.max(2.0), (rate_s * 0.78).max(1.5)),
+                            2 => (0.0, 0.0), // Brake: smooth inertia spin-down to stop
+                            _ => (0.85, 0.65),
+                        };
+                        horn_hz += 0.000085 * (tgt_horn - horn_hz);
+                        drum_hz += 0.000040 * (tgt_drum - drum_hz);
+                        ph = (ph + horn_hz / sr) % 1.0;
+                        drum_ph = (drum_ph + drum_hz / sr) % 1.0;
+                        let mono = match route {
+                            1 => in_l,
+                            2 => in_r,
+                            _ => 0.5 * (in_l + in_r),
+                        };
+                        buf_l[idx] = mono;
+                        hp_l = flush_denorm(hp_l + xover_a * (mono - hp_l));
+                        let horn_tap_l = 32.0 + depth_s * 34.0 * (0.5 + 0.5 * fast_sin(ph));
+                        let horn_tap_r = 32.0 + depth_s * 34.0 * (0.5 + 0.5 * fast_sin(ph + spread_ph));
+
+                        buf_r[idx] = mono - hp_l;
+                        let d_l = hp_l * (1.0 - 0.35 * depth_s * (0.5 + 0.5 * fast_sin(drum_ph)));
+                        let d_r = hp_l * (1.0 - 0.35 * depth_s * (0.5 + 0.5 * fast_sin(drum_ph + spread_ph * 0.5)));
+                        let h_l = read_cubic_hermite_pow2(buf_r, idx, horn_tap_l, MOD_BUF_MASK)
+                            * (1.0 - 0.55 * depth_s * (0.5 - 0.5 * fast_sin(ph)));
+                        let h_r = read_cubic_hermite_pow2(buf_r, idx, horn_tap_r, MOD_BUF_MASK)
+                            * (1.0 - 0.55 * depth_s * (0.5 - 0.5 * fast_sin(ph + spread_ph)));
+                        lpf_l = flush_denorm(lpf_l + tone_a * (d_l + h_l - lpf_l));
+                        lpf_r = flush_denorm(lpf_r + tone_a * (d_r + h_r - lpf_r));
+                        if route != 2 { *l = in_l * (1.0 - mix_s) + lpf_l * mix_s; }
+                        if route != 1 { *r = in_r * (1.0 - mix_s) + lpf_r * mix_s; }
+                    }
+                }
+                idx = (idx + 1) & MOD_BUF_MASK;
+            }
+        }
+
+        self.mod_idx[bank] = idx;
+        self.mod_phase[slot] = ph;
+        self.mod_phase2[bank] = ph2;
+        self.mod_lpf_l[bank] = lpf_l;
+        self.mod_lpf_r[bank] = lpf_r;
+        self.mod_hp_l[bank] = hp_l;
+        self.mod_hp_r[bank] = hp_r;
+        self.phaser_fb_l[bank] = fb_l;
+        self.phaser_fb_r[bank] = fb_r;
+        self.rotary_horn_hz[bank] = horn_hz;
+        self.rotary_drum_hz[bank] = drum_hz;
+        self.rotary_drum_phase[bank] = drum_ph;
+        self.mod_mix_smooth[bank] = mix_s;
+        self.mod_rate_smooth[bank] = rate_s;
+        self.mod_depth_smooth[bank] = depth_s;
+    }
+
+    /// Pro 1–2000 ms Cubic-Hermite Stereo Delay (`0=Digital`, `1=BBD`, `2=Dual/PingPong`, `3=Tape Echo`)
+    /// with Tempo Sync, click-free crossfade/tape-glide time changes, feedback HPF/LPF, Drive & Trails.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_stereo_delay(
+        &mut self,
+        _slot: usize,
+        model: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+        trails_mute_in: bool,
+    ) {
+        let mix_tgt = norm_0_100(p[0]);
+        let fb_tgt = (norm_0_100(p[1]) * 0.96).clamp(0.0, 0.96);
+        let sr = self.sample_rate.max(44_100) as f32;
+        let sync_div = if p[3].is_finite() { (p[3].clamp(0.0, 5.0) + 0.5) as usize } else { 0 };
+        let time_ms = sync_div_ms(sync_div, self.tempo_bpm)
+            .unwrap_or_else(|| if p[2].is_finite() { p[2].clamp(1.0, 2000.0) } else { 350.0 });
+        let locut_hz = if p[4].is_finite() { p[4].clamp(20.0, 1000.0) } else { 100.0 };
+        let hicut_hz = if p[5].is_finite() { p[5].clamp(800.0, 20000.0) } else { 6500.0 };
+        let mod_rate = if p[6].is_finite() { p[6].clamp(0.1, 6.0) } else { 1.2 };
+        let mod_depth = norm_0_100(p[7]);
+        let drive = norm_0_100(p[8]);
+        let spread = norm_0_100(p[9]);
+        let opt11 = if p[11].is_finite() { (p[11].clamp(0.0, 5.0) + 0.5) as usize } else { 0 };
+        let ep3_pre = model == 3 && p[12].is_finite() && p[12] >= 0.5;
+        let duck_on = model == 0 && opt11 != 0;
+        let bbd_mod_scale = if model == 1 {
+            match opt11 {
+                1 => 2.35f32, // Vibrato deep pitch warble
+                2 => 0.0,     // Off
+                _ => 1.0,     // Chorus
+            }
+        } else {
+            1.0
+        };
+        let dual_r_ratio = if model == 2 {
+            match opt11 {
+                1 => 1.0f32,     // 1:1
+                2 => 0.6667,     // 2:3 Triplet
+                3 => 0.618,      // Golden ratio
+                _ => 0.75,       // 3:4 Dotted
+            }
+        } else {
+            1.0
+        };
+
+        let max_tap = (DELAY_BUF_LEN - 16) as f32;
+        let tap_target = (time_ms * 0.001 * sr).clamp(4.0, max_tap);
+
+        let is_glide = model == 1 || model == 3;
+        if self.delay_tap_smooth < 1.0 {
+            self.delay_tap_smooth = tap_target;
+            self.delay_tap_target = tap_target;
+            self.delay_tap_alt = tap_target;
+            self.delay_xfade = 1.0;
+            self.delay_mix_smooth = mix_tgt;
+            self.delay_fb_smooth = fb_tgt;
+        } else if !is_glide && (tap_target - self.delay_tap_target).abs() > 12.0 {
+            self.delay_tap_alt = self.delay_tap_smooth;
+            self.delay_tap_target = tap_target;
+            self.delay_tap_smooth = tap_target;
+            self.delay_xfade = 0.0;
+        }
+
+        let hp_a = one_pole_hz_coeff(locut_hz, sr);
+        let lp_a = one_pole_hz_coeff(hicut_hz, sr);
+        let ep3_hp_a = one_pole_hz_coeff(320.0, sr);
+        let tape_sat = 1.0 + drive * 1.85;
+        let mod_inc = mod_rate / sr;
+        let flutter_inc = 7.3 / sr;
+        let dual_mode = model == 2;
+        let ping_amt = if dual_mode { 0.45 * spread } else { 0.35 * spread };
+
+        let lines = self.fx_lines.get_mut();
+        let buf_l = &mut lines.delay_l;
+        let buf_r = &mut lines.delay_r;
+        let mut idx = self.delay_idx;
+        let mut tap_s = self.delay_tap_smooth;
+        let tap_alt = self.delay_tap_alt;
+        let mut xfade = self.delay_xfade;
+        let mut lfo_ph = self.delay_lfo_phase;
+        let mut fl_ph = self.delay_flutter_phase;
+        let mut hpf_l = self.delay_hpf_l;
+        let mut hpf_r = self.delay_hpf_r;
+        let mut lpf_l = self.delay_lpf_l;
+        let mut lpf_r = self.delay_lpf_r;
+        let mut mix_s = self.delay_mix_smooth;
+        let mut fb_s = self.delay_fb_smooth;
+        let mut duck_env = self.dly_duck_env;
+        let mut ep3_l = self.dly_ep3_hp_l;
+        let mut ep3_r = self.dly_ep3_hp_r;
+        let mut blk_pk = 0.0f32;
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            mix_s += 0.015 * (mix_tgt - mix_s);
+            fb_s += 0.015 * (fb_tgt - fb_s);
+            if is_glide {
+                tap_s += 0.0012 * (tap_target - tap_s);
+            } else if xfade < 1.0 {
+                xfade = (xfade + 0.0011).min(1.0);
+            }
+
+            // Optional Echoplex EP-3 JFET preamp coloring on dry & send path
+            if ep3_pre && !trails_mute_in {
+                if route != 2 {
+                    ep3_l = flush_denorm(ep3_l + ep3_hp_a * (*l - ep3_l));
+                    let x = *l + (*l - ep3_l) * 0.14;
+                    *l = (fast_tanh(x * 1.18 + 0.04) - fast_tanh(0.04)) * 0.92;
+                }
+                if route != 1 {
+                    ep3_r = flush_denorm(ep3_r + ep3_hp_a * (*r - ep3_r));
+                    let x = *r + (*r - ep3_r) * 0.14;
+                    *r = (fast_tanh(x * 1.18 + 0.04) - fast_tanh(0.04)) * 0.92;
+                }
+            }
+
+            lfo_ph = (lfo_ph + mod_inc) % 1.0;
+            let mut lfo = fast_sin(lfo_ph) * (mod_depth * bbd_mod_scale * (sr * 0.0022));
+            if model == 3 {
+                fl_ph = (fl_ph + flutter_inc) % 1.0;
+                lfo += fast_sin(fl_ph) * (mod_depth * (sr * 0.00055));
+            }
+            let r_ratio = if dual_mode {
+                1.0 - (1.0 - dual_r_ratio) * spread.max(0.25)
+            } else {
+                1.0
+            };
+            let half_widen = if dual_mode || spread <= 0.05 {
+                0.0
+            } else {
+                spread * sr * 0.0020
+            };
+            let (mut dl, mut dr) = if model == 3 && opt11 > 0 {
+                // RE-201 Space Echo multi-head playback (Head 1=1.0, Head 2=0.67, Head 3=0.37)
+                let read_hd = |buf: &[f32; DELAY_BUF_LEN + RING_CACHE_STAGGER], scale: f32, off: f32| {
+                    let t = (tap_s * scale + off).clamp(1.0, max_tap);
+                    read_cubic_hermite_pow2(buf, idx, t, DELAY_BUF_MASK)
+                };
+                match opt11 {
+                    1 => (read_hd(buf_l, 0.67, -half_widen + lfo), read_hd(buf_r, 0.67, half_widen - lfo * 0.85)),
+                    2 => (read_hd(buf_l, 0.37, -half_widen + lfo), read_hd(buf_r, 0.37, half_widen - lfo * 0.85)),
+                    3 => (
+                        0.6 * (read_hd(buf_l, 1.0, -half_widen + lfo) + read_hd(buf_l, 0.67, -half_widen + lfo)),
+                        0.6 * (read_hd(buf_r, 1.0, half_widen - lfo * 0.85) + read_hd(buf_r, 0.67, half_widen - lfo * 0.85)),
+                    ),
+                    4 => (
+                        0.6 * (read_hd(buf_l, 0.67, -half_widen + lfo) + read_hd(buf_l, 0.37, -half_widen + lfo)),
+                        0.6 * (read_hd(buf_r, 0.67, half_widen - lfo * 0.85) + read_hd(buf_r, 0.37, half_widen - lfo * 0.85)),
+                    ),
+                    _ => (
+                        0.45 * (read_hd(buf_l, 1.0, -half_widen + lfo) + read_hd(buf_l, 0.67, -half_widen + lfo) + read_hd(buf_l, 0.37, -half_widen + lfo)),
+                        0.45 * (read_hd(buf_r, 1.0, half_widen - lfo * 0.85) + read_hd(buf_r, 0.67, half_widen - lfo * 0.85) + read_hd(buf_r, 0.37, half_widen - lfo * 0.85)),
+                    ),
+                }
+            } else {
+                let tap_l = (tap_s - half_widen + lfo).clamp(1.0, max_tap);
+                let tap_r = (tap_s * r_ratio + half_widen - lfo * 0.85).clamp(1.0, max_tap);
+                if xfade < 1.0 {
+                    let alt_l = (tap_alt - half_widen + lfo).clamp(1.0, max_tap);
+                    let alt_r = (tap_alt * r_ratio + half_widen - lfo * 0.85).clamp(1.0, max_tap);
+                    let nl = read_cubic_hermite_pow2(buf_l, idx, tap_l, DELAY_BUF_MASK);
+                    let nr = read_cubic_hermite_pow2(buf_r, idx, tap_r, DELAY_BUF_MASK);
+                    let ol = read_cubic_hermite_pow2(buf_l, idx, alt_l, DELAY_BUF_MASK);
+                    let or = read_cubic_hermite_pow2(buf_r, idx, alt_r, DELAY_BUF_MASK);
+                    (ol * (1.0 - xfade) + nl * xfade, or * (1.0 - xfade) + nr * xfade)
+                } else {
+                    (
+                        read_cubic_hermite_pow2(buf_l, idx, tap_l, DELAY_BUF_MASK),
+                        read_cubic_hermite_pow2(buf_r, idx, tap_r, DELAY_BUF_MASK),
+                    )
+                }
+            };
+
+            blk_pk = blk_pk.max(dl.abs().max(dr.abs()));
+            if !trails_mute_in {
+                let active_in = if route == 1 {
+                    l.abs()
+                } else if route == 2 {
+                    r.abs()
+                } else {
+                    l.abs().max(r.abs())
+                };
+                blk_pk = blk_pk.max(active_in);
+                if duck_on {
+                    let c = if active_in > duck_env { 0.015 } else { 0.00035 };
+                    duck_env = flush_denorm(duck_env + c * (active_in - duck_env));
+                }
+            }
+            // Feedback HPF -> LPF -> Tape/BBD soft saturation
+            hpf_l = flush_denorm(hpf_l + hp_a * (dl - hpf_l));
+            hpf_r = flush_denorm(hpf_r + hp_a * (dr - hpf_r));
+            let hp_l = dl - hpf_l;
+            let hp_r = dr - hpf_r;
+            lpf_l = flush_denorm(lpf_l + lp_a * (hp_l - lpf_l));
+            lpf_r = flush_denorm(lpf_r + lp_a * (hp_r - lpf_r));
+            let (fb_sig_l, fb_sig_r) = if model == 3 {
+                let bias = 0.09 * drive;
+                let sl = fast_tanh(lpf_l * tape_sat + bias) - fast_tanh(bias);
+                let sr_v = fast_tanh(lpf_r * tape_sat + bias) - fast_tanh(bias);
+                (sl, sr_v)
+            } else if model == 1 {
+                (soft_limit(lpf_l * (1.0 + 0.35 * drive)), soft_limit(lpf_r * (1.0 + 0.35 * drive)))
+            } else {
+                let sat = 1.0 + 0.28 * drive;
+                (soft_limit(lpf_l * sat), soft_limit(lpf_r * sat))
+            };
+
+            let in_l = if trails_mute_in || route == 2 { 0.0 } else { *l };
+            let in_r = if trails_mute_in || route == 1 { 0.0 } else { *r };
+            let self_g = 1.0 - ping_amt;
+            let (w_l, w_r) = if route == 0 {
+                (
+                    in_l + fb_s * (fb_sig_l * self_g + fb_sig_r * ping_amt),
+                    in_r + fb_s * (fb_sig_r * self_g + fb_sig_l * ping_amt),
+                )
+            } else {
+                (in_l + fb_s * fb_sig_l, in_r + fb_s * fb_sig_r)
+            };
+
+            buf_l[idx] = w_l.clamp(-3.5, 3.5);
+            buf_r[idx] = w_r.clamp(-3.5, 3.5);
+            idx = (idx + 1) & DELAY_BUF_MASK;
+
+            dl = lpf_l * 0.65 + dl * 0.35;
+            dr = lpf_r * 0.65 + dr * 0.35;
+            let duck_att = if duck_on { (1.0 / (1.0 + duck_env * 8.5)).clamp(0.18, 1.0) } else { 1.0 };
+            let wet_g = mix_s * duck_att;
+            if route != 2 {
+                *l += dl * wet_g;
+            }
+            if route != 1 {
+                *r += dr * wet_g;
+            }
+        }
+
+        self.delay_idx = idx;
+        self.delay_tap_smooth = tap_s;
+        self.delay_xfade = xfade;
+        self.delay_lfo_phase = lfo_ph;
+        self.delay_flutter_phase = fl_ph;
+        self.delay_hpf_l = hpf_l;
+        self.delay_hpf_r = hpf_r;
+        self.delay_lpf_l = lpf_l;
+        self.delay_lpf_r = lpf_r;
+        self.delay_mix_smooth = mix_s;
+        self.delay_fb_smooth = fb_s;
+        self.dly_duck_env = duck_env;
+        self.dly_ep3_hp_l = ep3_l;
+        self.dly_ep3_hp_r = ep3_r;
+        self.delay_tail_energy = blk_pk.max(self.delay_tail_energy * 0.985);
+    }
+
+    /// 8-Channel Modulated Hadamard FDN Reverb with Pre-Delay, 4-Stage Diffuser, RT60 Decay Math,
+    /// Tank Damping, Wet Lo/Hi Cut, Spring Drip, Ambient Shimmer (+12st), and Trails.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn run_stereo_reverb(
+        &mut self,
+        model: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32; 15],
+        route: u8,
+        trails_mute_in: bool,
+    ) {
+        const DIFF_LENS_L: [usize; 4] = [142, 211, 379, 521];
+        const DIFF_LENS_R: [usize; 4] = [157, 227, 397, 547];
+        const FDN_BASE_PRIMES: [usize; 8] = [1151, 1453, 1811, 2237, 2671, 3163, 3697, 4219];
+
+        let sr = self.sample_rate.max(44_100) as f32;
+        let mix = norm_0_100(p[0]);
+        let decay_ms = if p[1].is_finite() { p[1].clamp(100.0, 20000.0) } else { 1800.0 };
+        let pre_ms = if p[2].is_finite() { p[2].clamp(0.0, 250.0) } else { 20.0 };
+        let damp_hz = if p[3].is_finite() { p[3].clamp(500.0, 16000.0) } else { 5500.0 };
+        let diff = norm_0_100(p[4]);
+        let mod_rate = if p[5].is_finite() { p[5].clamp(0.1, 5.0) } else { 0.6 };
+        let mod_depth = norm_0_100(p[6]);
+        let locut_hz = if p[7].is_finite() { p[7].clamp(20.0, 600.0) } else { 120.0 };
+        let hicut_hz = if p[8].is_finite() { p[8].clamp(1000.0, 20000.0) } else { 9000.0 };
+        let spec_amt = norm_0_100(p[10]);
+        let rvb_modern = model <= 2 && p[10].is_finite() && p[10] >= 0.5;
+        let spring_2 = model == 3 && p[11].is_finite() && p[11] >= 0.5;
+        let shim_int = if model == 4 && p[11].is_finite() {
+            (p[11].clamp(0.0, 2.0) + 0.5) as usize
+        } else {
+            0
+        };
+
+        let pd_target = (pre_ms * 0.001 * sr).clamp(0.0, (RVB_PD_LEN - 8) as f32);
+        if self.rvb_pd_smooth < 0.0 {
+            self.rvb_pd_smooth = pd_target;
+        }
+        let room_scale = match model {
+            1 => if rvb_modern { 1.12 } else { 1.00 }, // Dynamic Hall
+            2 => if rvb_modern { 0.78 } else { 0.68 }, // Studio Plate
+            3 => if spring_2 { 0.44 } else { 0.56 },   // 2-Spring vs 3-Spring Tank
+            4 => 1.15,                                 // Ambient Shimmer
+            _ => if rvb_modern { 0.56 } else { 0.48 }, // Tight Room / Chamber
+        };
+        let mut fdn_lens = [0usize; 8];
+        let mut g_rt60 = [0.0f32; 8];
+        let rt60_s = decay_ms * 0.001;
+        for c in 0..8 {
+            let l_samp = ((FDN_BASE_PRIMES[c] as f32 * room_scale) as usize).clamp(256, RVB_FDN_LEN - 32);
+            fdn_lens[c] = l_samp;
+            let delay_s = (l_samp as f32) / sr;
+            g_rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, 0.9992);
+        }
+
+        let diff_g = match model {
+            3 => -(if spring_2 { 0.62 } else { 0.52 } * diff + 0.14 * spec_amt).clamp(0.0, 0.76),
+            _ => (0.58 * diff).clamp(0.0, 0.68),
+        };
+        let eff_damp_hz = if rvb_modern { (damp_hz * 1.45).min(16_000.0) } else { damp_hz };
+        let eff_hi_hz = if rvb_modern { (hicut_hz * 1.35).min(20_000.0) } else { hicut_hz };
+        let damp_a = one_pole_hz_coeff(eff_damp_hz, sr);
+        let lo_a = one_pole_hz_coeff(locut_hz, sr);
+        let hi_a = one_pole_hz_coeff(eff_hi_hz, sr);
+        let mod_inc = mod_rate / sr;
+        let mod_amp = mod_depth * (sr * 0.00022); // up to ~10.5 samples smooth pitch wander
+        let is_shimmer = model == 4 && spec_amt > 0.01;
+        let is_spring = model == 3;
+        let shimmer_mix = spec_amt * 0.42;
+        let dry_gain = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
+        let wet_gain = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
+
+        let lines = self.fx_lines.get_mut();
+        let mut pd_idx = self.rvb_pd_idx;
+        let mut pd_s = self.rvb_pd_smooth;
+        let mut lfo_ph = self.rvb_lfo_phase;
+        let mut shim_ph = self.rvb_shim_phase;
+        let mut shim_ph2 = self.rvb_shim_phase2;
+        let mut shim_idx = self.rvb_shim_idx;
+        let mut diff_idx = self.rvb_diff_idx;
+        let mut fdn_idx = self.rvb_fdn_idx;
+        let mut damp_lp = self.rvb_damp_lp;
+        let mut locut_l = self.rvb_locut_l;
+        let mut locut_r = self.rvb_locut_r;
+        let mut hicut_l = self.rvb_hicut_l;
+        let mut hicut_r = self.rvb_hicut_r;
+        let mut dc_xl = self.rvb_dc_x_l;
+        let mut dc_yl = self.rvb_dc_y_l;
+        let mut dc_xr = self.rvb_dc_x_r;
+        let mut dc_yr = self.rvb_dc_y_r;
+        let mut shim_lpl = self.rvb_shim_lp_l;
+        let mut shim_lpr = self.rvb_shim_lp_r;
+        let mut blk_pk = 0.0f32;
+        let mod_active = mod_amp > 0.02;
+        let step_s = fast_sin(mod_inc);
+        let step_c = fast_sin((mod_inc + 0.25) % 1.0);
+        let mut lfo_s = fast_sin(lfo_ph);
+        let mut lfo_c = fast_sin((lfo_ph + 0.25) % 1.0);
+        const S45: f32 = core::f32::consts::FRAC_1_SQRT_2;
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let in_l = if trails_mute_in || route == 2 { 0.0 } else { *l };
+            let in_r = if trails_mute_in || route == 1 { 0.0 } else { *r };
+            pd_s += 0.008 * (pd_target - pd_s);
+
+            lines.rvb_predelay_l[pd_idx] = in_l;
+            lines.rvb_predelay_r[pd_idx] = in_r;
+            let mut dl = if pd_s < 0.5 {
+                in_l
+            } else {
+                read_cubic_hermite_pow2(&lines.rvb_predelay_l, pd_idx, pd_s, RVB_PD_MASK)
+            };
+            let mut dr = if pd_s < 0.5 {
+                in_r
+            } else {
+                read_cubic_hermite_pow2(&lines.rvb_predelay_r, pd_idx, pd_s, RVB_PD_MASK)
+            };
+            pd_idx = (pd_idx + 1) & RVB_PD_MASK;
+
+            // 4-stage stereo all-pass diffuser (exact 0-sample early reflection path even at small diff)
+            if diff > 0.01 {
+                for a in 0..4 {
+                    let w = diff_idx[a];
+                    let rl = (w + RVB_DIFF_LEN - DIFF_LENS_L[a]) & RVB_DIFF_MASK;
+                    let rr = (w + RVB_DIFF_LEN - DIFF_LENS_R[a]) & RVB_DIFF_MASK;
+                    let ap_l = lines.rvb_diff_l[a][rl];
+                    let ap_r = lines.rvb_diff_r[a][rr];
+                    let vl = dl + diff_g * ap_l;
+                    let vr = dr + diff_g * ap_r;
+                    lines.rvb_diff_l[a][w] = vl.clamp(-3.5, 3.5);
+                    lines.rvb_diff_r[a][w] = vr.clamp(-3.5, 3.5);
+                    dl = ap_l - diff_g * vl;
+                    dr = ap_r - diff_g * vr;
+                    diff_idx[a] = (w + 1) & RVB_DIFF_MASK;
+                }
+            } else if is_spring {
+                // Spring drip splash pulse even with minimal diffusion (stereo symmetrical)
+                let w = diff_idx[0];
+                let ap_l = lines.rvb_diff_l[0][(w + RVB_DIFF_LEN - 97) & RVB_DIFF_MASK];
+                let ap_r = lines.rvb_diff_r[0][(w + RVB_DIFF_LEN - 103) & RVB_DIFF_MASK];
+                let drip = 0.52 * spec_amt;
+                let vl = dl - drip * ap_l;
+                let vr = dr - drip * ap_r;
+                lines.rvb_diff_l[0][w] = vl.clamp(-3.5, 3.5);
+                lines.rvb_diff_r[0][w] = vr.clamp(-3.5, 3.5);
+                dl = ap_l + drip * vl;
+                dr = ap_r + drip * vr;
+                diff_idx[0] = (w + 1) & RVB_DIFF_MASK;
+            }
+
+            // Read 8 modulated FDN delay taps using quadrature octant LFO + zero-bounds-check linear interp
+            let mut fdn_out = [0.0f32; 8];
+            if mod_active {
+                let ns = lfo_s * step_c + lfo_c * step_s;
+                let nc = lfo_c * step_c - lfo_s * step_s;
+                lfo_s = ns;
+                lfo_c = nc;
+                let sc0 = (lfo_s + lfo_c) * S45;
+                let sc1 = (lfo_c - lfo_s) * S45;
+                let lfo_8 = [lfo_s, sc0, lfo_c, sc1, -lfo_s, -sc0, -lfo_c, -sc1];
+                for c in 0..8 {
+                    let w = fdn_idx[c];
+                    let mod_d = fdn_lens[c] as f32 + mod_amp * lfo_8[c];
+                    let s = read_linear_pow2(&lines.rvb_fdn[c], w, mod_d, RVB_FDN_MASK);
+                    damp_lp[c] = flush_denorm(damp_lp[c] + damp_a * (s - damp_lp[c]));
+                    fdn_out[c] = damp_lp[c] * g_rt60[c];
+                }
+            } else {
+                for c in 0..8 {
+                    let w = fdn_idx[c];
+                    let r_pos = (w + RVB_FDN_LEN - fdn_lens[c]) & RVB_FDN_MASK;
+                    let s = lines.rvb_fdn[c][r_pos];
+                    damp_lp[c] = flush_denorm(damp_lp[c] + damp_a * (s - damp_lp[c]));
+                    fdn_out[c] = damp_lp[c] * g_rt60[c];
+                }
+            }
+
+            // 8x8 Walsh-Hadamard orthogonal feedback matrix (lossless factor 1/sqrt(8))
+            let a0 = fdn_out[0] + fdn_out[1];
+            let a1 = fdn_out[0] - fdn_out[1];
+            let a2 = fdn_out[2] + fdn_out[3];
+            let a3 = fdn_out[2] - fdn_out[3];
+            let a4 = fdn_out[4] + fdn_out[5];
+            let a5 = fdn_out[4] - fdn_out[5];
+            let a6 = fdn_out[6] + fdn_out[7];
+            let a7 = fdn_out[6] - fdn_out[7];
+            let b0 = a0 + a2;
+            let b1 = a1 + a3;
+            let b2 = a0 - a2;
+            let b3 = a1 - a3;
+            let b4 = a4 + a6;
+            let b5 = a5 + a7;
+            let b6 = a4 - a6;
+            let b7 = a5 - a7;
+            const HAD_NORM: f32 = 0.353_553_39;
+            let h = [
+                (b0 + b4) * HAD_NORM,
+                (b1 + b5) * HAD_NORM,
+                (b2 + b6) * HAD_NORM,
+                (b3 + b7) * HAD_NORM,
+                (b0 - b4) * HAD_NORM,
+                (b1 - b5) * HAD_NORM,
+                (b2 - b6) * HAD_NORM,
+                (b3 - b7) * HAD_NORM,
+            ];
+
+            // Optional Ambient Shimmer (`0=+12st`, `1=+12/+7`, `2=-12/+12`) dual-head grain shifter
+            let tank_l = (fdn_out[0] - fdn_out[2] + fdn_out[4] - fdn_out[6]) * 0.5;
+            let tank_r = (fdn_out[1] - fdn_out[3] + fdn_out[5] - fdn_out[7]) * 0.5;
+            let (shim_l, shim_r) = if is_shimmer {
+                const SG: f32 = 1024.0;
+                lines.rvb_shim_l[shim_idx] = tank_l;
+                lines.rvb_shim_r[shim_idx] = tank_r;
+                shim_ph = (shim_ph + 1.0 / SG) % 1.0;
+                let ua = shim_ph;
+                let ub = (shim_ph + 0.5) % 1.0;
+                let wa = 0.5 * (1.0 - fast_cos_rad(ua * TAU));
+                let wb = 1.0 - wa;
+                let mut sl = read_cubic_hermite_pow2(&lines.rvb_shim_l, shim_idx, 16.0 + (1.0 - ua) * SG, RVB_SHIM_MASK) * wa
+                    + read_cubic_hermite_pow2(&lines.rvb_shim_l, shim_idx, 16.0 + (1.0 - ub) * SG, RVB_SHIM_MASK) * wb;
+                let mut sr_v = read_cubic_hermite_pow2(&lines.rvb_shim_r, shim_idx, 16.0 + (1.0 - ua) * SG, RVB_SHIM_MASK) * wa
+                    + read_cubic_hermite_pow2(&lines.rvb_shim_r, shim_idx, 16.0 + (1.0 - ub) * SG, RVB_SHIM_MASK) * wb;
+                if shim_int == 1 {
+                    // +7 semitones (perfect 5th, ratio 1.498 -> speed delta +0.498)
+                    shim_ph2 = (shim_ph2 + 0.498 / SG) % 1.0;
+                    let u2a = shim_ph2;
+                    let u2b = (shim_ph2 + 0.5) % 1.0;
+                    let w2a = 0.5 * (1.0 - fast_cos_rad(u2a * TAU));
+                    let w2b = 1.0 - w2a;
+                    let f5l = read_cubic_hermite_pow2(&lines.rvb_shim_l, shim_idx, 16.0 + (1.0 - u2a) * SG, RVB_SHIM_MASK) * w2a
+                        + read_cubic_hermite_pow2(&lines.rvb_shim_l, shim_idx, 16.0 + (1.0 - u2b) * SG, RVB_SHIM_MASK) * w2b;
+                    let f5r = read_cubic_hermite_pow2(&lines.rvb_shim_r, shim_idx, 16.0 + (1.0 - u2a) * SG, RVB_SHIM_MASK) * w2a
+                        + read_cubic_hermite_pow2(&lines.rvb_shim_r, shim_idx, 16.0 + (1.0 - u2b) * SG, RVB_SHIM_MASK) * w2b;
+                    sl = sl * 0.58 + f5l * 0.52;
+                    sr_v = sr_v * 0.58 + f5r * 0.52;
+                } else if shim_int == 2 {
+                    // -12 semitones sub-octave (ratio 0.5 -> delay grows by +0.5/sample)
+                    shim_ph2 = (shim_ph2 + 0.5 / SG) % 1.0;
+                    let u2a = shim_ph2;
+                    let u2b = (shim_ph2 + 0.5) % 1.0;
+                    let w2a = 0.5 * (1.0 - fast_cos_rad(u2a * TAU));
+                    let w2b = 1.0 - w2a;
+                    let sub_l = read_cubic_hermite_pow2(&lines.rvb_shim_l, shim_idx, 16.0 + u2a * SG, RVB_SHIM_MASK) * w2a
+                        + read_cubic_hermite_pow2(&lines.rvb_shim_l, shim_idx, 16.0 + u2b * SG, RVB_SHIM_MASK) * w2b;
+                    let sub_r = read_cubic_hermite_pow2(&lines.rvb_shim_r, shim_idx, 16.0 + u2a * SG, RVB_SHIM_MASK) * w2a
+                        + read_cubic_hermite_pow2(&lines.rvb_shim_r, shim_idx, 16.0 + u2b * SG, RVB_SHIM_MASK) * w2b;
+                    sl = sl * 0.55 + sub_l * 0.55;
+                    sr_v = sr_v * 0.55 + sub_r * 0.55;
+                }
+                shim_idx = (shim_idx + 1) & RVB_SHIM_MASK;
+                shim_lpl = flush_denorm(shim_lpl + 0.32 * (sl - shim_lpl));
+                shim_lpr = flush_denorm(shim_lpr + 0.32 * (sr_v - shim_lpr));
+                (shim_lpl * shimmer_mix, shim_lpr * shimmer_mix)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let feed_l = dl * 0.25 + shim_l;
+            let feed_r = dr * 0.25 + shim_r;
+            for c in 0..8 {
+                let w = fdn_idx[c];
+                let inj = if (c & 1) == 0 { feed_l } else { feed_r };
+                lines.rvb_fdn[c][w] = (h[c] + inj).clamp(-3.5, 3.5);
+                fdn_idx[c] = (w + 1) & RVB_FDN_MASK;
+            }
+
+            let raw_wet_l = tank_l * 0.78 + dl * (0.22 * (0.35 + 0.65 * diff));
+            let raw_wet_r = tank_r * 0.78 + dr * (0.22 * (0.35 + 0.65 * diff));
+            blk_pk = blk_pk.max(raw_wet_l.abs().max(raw_wet_r.abs()));
+            if !trails_mute_in {
+                blk_pk = blk_pk.max(in_l.abs().max(in_r.abs()));
+            }
+
+            // Wet Output Low Cut -> High Cut -> DC blocker
+            locut_l = flush_denorm(locut_l + lo_a * (raw_wet_l - locut_l));
+            locut_r = flush_denorm(locut_r + lo_a * (raw_wet_r - locut_r));
+            let lc_l = raw_wet_l - locut_l;
+            let lc_r = raw_wet_r - locut_r;
+            hicut_l = flush_denorm(hicut_l + hi_a * (lc_l - hicut_l));
+            hicut_r = flush_denorm(hicut_r + hi_a * (lc_r - hicut_r));
+
+            let dc_ol = hicut_l - dc_xl + 0.9985 * dc_yl;
+            dc_xl = hicut_l;
+            dc_yl = flush_denorm(dc_ol);
+            let dc_or = hicut_r - dc_xr + 0.9985 * dc_yr;
+            dc_xr = hicut_r;
+            dc_yr = flush_denorm(dc_or);
+
+            if route != 2 {
+                *l = *l * dry_gain + dc_yl * wet_gain;
+            }
+            if route != 1 {
+                *r = *r * dry_gain + dc_yr * wet_gain;
+            }
+        }
+
+        lfo_ph = (lfo_ph + mod_inc * (left.len() as f32)) % 1.0;
+        self.rvb_pd_idx = pd_idx;
+        self.rvb_pd_smooth = pd_s;
+        self.rvb_lfo_phase = lfo_ph;
+        self.rvb_shim_phase = shim_ph;
+        self.rvb_shim_phase2 = shim_ph2;
+        self.rvb_shim_idx = shim_idx;
+        self.rvb_diff_idx = diff_idx;
+        self.rvb_fdn_idx = fdn_idx;
+        self.rvb_damp_lp = damp_lp;
+        self.rvb_locut_l = locut_l;
+        self.rvb_locut_r = locut_r;
+        self.rvb_hicut_l = hicut_l;
+        self.rvb_hicut_r = hicut_r;
+        self.rvb_dc_x_l = dc_xl;
+        self.rvb_dc_y_l = dc_yl;
+        self.rvb_dc_x_r = dc_xr;
+        self.rvb_dc_y_r = dc_yr;
+        self.rvb_shim_lp_l = shim_lpl;
+        self.rvb_shim_lp_r = shim_lpr;
+        self.rvb_tail_energy = blk_pk.max(self.rvb_tail_energy * 0.985);
+    }
+
+    /// Snapshots and 4x-decimates the 1024-sample circular tuner history buffer into 256 samples.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn snapshot_tuner_decimated4(&self, out: &mut [f32; 256]) {
+        let base = self.tuner_idx;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let idx = (base + (i << 2)) & 1023;
+            *slot = 0.25
+                * (self.tuner_buf[idx]
+                    + self.tuner_buf[(idx + 1) & 1023]
+                    + self.tuner_buf[(idx + 2) & 1023]
+                    + self.tuner_buf[(idx + 3) & 1023]);
+        }
+    }
+
+    /// Runs McLeod NSDF first-peak + parabolic interpolation on a 256-sample 4x-decimated buffer.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn detect_pitch_decimated4(
+        dec: &[f32; 256],
+        sample_rate: u32,
+        a4_hz: u16,
+    ) -> Option<(f32, u8, i8, i8)> {
+        const WIN: usize = 88;
+        const MIN_LAG: usize = 10; // ~1200 Hz @ 12 kHz effective rate
+        const MAX_LAG: usize = 166; // ~72.3 Hz @ 12 kHz effective rate (covers Drop D 73.4 Hz)
+        let mut energy = 0.0f32;
+        for &s in &dec[..WIN] {
+            energy += s * s;
+        }
+        if energy < 0.0045 {
+            return None;
+        }
+
+        let mut nsdf = [0.0f32; MAX_LAG + 1];
+        let mut global_max = 0.0f32;
+        for lag in MIN_LAG..=MAX_LAG {
+            let mut acf = 0.0f32;
+            let mut norm = 0.0f32;
+            for j in 0..WIN {
+                let a = dec[j];
+                let b = dec[j + lag];
+                acf += a * b;
+                norm += a * a + b * b;
+            }
+            let v = if norm > 1e-6 { 2.0 * acf / norm } else { 0.0 };
+            nsdf[lag] = v;
+            if v > global_max {
+                global_max = v;
+            }
+        }
+        if global_max < 0.45 {
+            return None;
+        }
+
+        let thresh = global_max * 0.85;
+        let mut best_lag = 0usize;
+        for lag in (MIN_LAG + 1)..MAX_LAG {
+            if nsdf[lag] >= thresh && nsdf[lag] >= nsdf[lag - 1] && nsdf[lag] >= nsdf[lag + 1] {
+                best_lag = lag;
+                break;
+            }
+        }
+        if best_lag == 0 {
+            return None;
+        }
+
+        let ym = nsdf[best_lag - 1];
+        let y0 = nsdf[best_lag];
+        let yp = nsdf[best_lag + 1];
+        let denom = ym - 2.0 * y0 + yp;
+        let delta = if denom.abs() > 1e-6 {
+            (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let period = best_lag as f32 + delta;
+        let eff_sr = (sample_rate.max(44_100) as f32) * 0.25;
+        let freq = eff_sr / period;
+        let a4 = a4_hz.clamp(435, 445) as f32;
+        let midi_f = 69.0 + 12.0 * fast_log2(freq / a4);
+        let midi_round = (midi_f + if midi_f >= 0.0 { 0.5 } else { -0.5 }) as i32;
+        let cents = ((midi_f - midi_round as f32) * 100.0).clamp(-50.0, 50.0) as i8;
+        let note_idx = midi_round.rem_euclid(12) as u8;
+        let octave = (midi_round.div_euclid(12) - 1) as i8;
+        Some((freq, note_idx, octave, cents))
+    }
+
+    /// Estimates fundamental frequency `(freq_hz, note_idx 0..11, octave, cents)` from the
+    /// circular tuner history buffer using 4x-decimated McLeod NSDF + parabolic refinement.
+    pub fn detect_tuner_pitch(&self, a4_hz: u16) -> Option<(f32, u8, i8, i8)> {
+        let mut dec = [0.0f32; 256];
+        self.snapshot_tuner_decimated4(&mut dec);
+        Self::detect_pitch_decimated4(&dec, self.sample_rate, a4_hz)
+    }
+
+    /// Synthesizes clean-room kick/snare/hat 16th-note drum patterns and mixes into `samples`.
+    pub fn mix_drum_block(&mut self, samples: &mut [f32], drum: &DrumState) {
+        if !drum.enabled || drum.volume == 0 {
+            return;
+        }
+        if self.drum_lfsr == 0 {
+            self.drum_lfsr = 0xACE1;
+        }
+        let sr = self.sample_rate.max(44_100);
+        let step_samples = ((sr * 15) / (drum.bpm.clamp(40, 250) as u32)).max(600);
+        let vol = (drum.volume.min(100) as f32) * 0.0055;
+        // 16-step bitmasks for Kick, Snare, Hat (style 0=Rock, 1=Funk, 2=DnB, 3=Metal, 4=Metronome)
+        let (kick_mask, snare_mask, hat_mask): (u16, u16, u16) = match drum.style % 5 {
+            0 => (0x0101, 0x1010, 0x5555),
+            1 => (0x0841, 0x1010, 0xFFFF),
+            2 => (0x0401, 0x1010, 0xAAAA),
+            3 => (0x5555, 0x1010, 0x5555),
+            _ => (0x0001, 0x1110, 0x0000),
+        };
+
+        for s in samples.iter_mut() {
+            let step = ((self.drum_sample_pos / step_samples) & 15) as u16;
+            let in_step = self.drum_sample_pos % step_samples;
+            self.drum_sample_pos = self.drum_sample_pos.wrapping_add(1);
+
+            self.drum_lfsr ^= self.drum_lfsr << 13;
+            self.drum_lfsr ^= self.drum_lfsr >> 17;
+            self.drum_lfsr ^= self.drum_lfsr << 5;
+            let noise = ((self.drum_lfsr & 0xFFFF) as f32) / 32768.0 - 1.0;
+
+            let mut mix = 0.0f32;
+            if ((kick_mask >> step) & 1) != 0 && in_step < 2400 {
+                let env = 1.0 - (in_step as f32 / 2400.0);
+                let phase = ((in_step as f32) * (120.0 - 65.0 * (1.0 - env)) / sr as f32) % 1.0;
+                mix += fast_sin(phase) * env * env * 0.9;
+            }
+            if ((snare_mask >> step) & 1) != 0 && in_step < 1400 {
+                let env = 1.0 - (in_step as f32 / 1400.0);
+                mix += noise * env * env * 0.6;
+            }
+            if ((hat_mask >> step) & 1) != 0 && in_step < 480 {
+                let env = 1.0 - (in_step as f32 / 480.0);
+                mix += noise * env * 0.28;
+            }
+            *s = (*s + mix * vol).clamp(-1.0, 1.0);
+        }
+    }
+
+    /// Input trim (`-20..+20 dB`, true dB) applied BEFORE the effects chain, so it sets the level
+    /// that drives the pedals/NAM/amp instead of acting on the output.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn apply_input_gain(&mut self, left: &mut [f32], right: &mut [f32], g: &GlobalSettings) {
+        let gain = exp10_db(g.input_level_db as f32);
+        if (gain - 1.0).abs() < 1e-3 {
+            return;
+        }
+        for s in left.iter_mut().chain(right.iter_mut()) {
+            *s *= gain;
+        }
+    }
+
+    /// Applies global 3-band EQ shelf BEFORE the effects chain when `g.eq_enabled && !g.eq_post`.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn apply_global_pre_eq_stereo(&mut self, left: &mut [f32], right: &mut [f32], g: &GlobalSettings) {
+        if !g.eq_enabled || g.eq_post {
+            return;
+        }
+        let low_g = db_to_gain(g.eq_low_db as f32);
+        let mid_g = db_to_gain(g.eq_mid_db as f32);
+        let hi_g = db_to_gain(g.eq_high_db as f32);
+        let sr = self.sample_rate.max(44_100) as f32;
+        let a_lo = (TAU * 250.0 / sr).clamp(0.005, 0.15);
+        let a_hi = (TAU * 2200.0 / sr).clamp(0.05, 0.45);
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let xl = *l;
+            self.g_eq_low_l = flush_denorm(self.g_eq_low_l + a_lo * (xl - self.g_eq_low_l));
+            self.g_eq_hi_l = flush_denorm(self.g_eq_hi_l + a_hi * (xl - self.g_eq_hi_l));
+            let mid_l = self.g_eq_hi_l - self.g_eq_low_l;
+            let hi_l = xl - self.g_eq_hi_l;
+            *l = self.g_eq_low_l * low_g + mid_l * mid_g + hi_l * hi_g;
+
+            let xr = *r;
+            self.g_eq_low_r = flush_denorm(self.g_eq_low_r + a_lo * (xr - self.g_eq_low_r));
+            self.g_eq_hi_r = flush_denorm(self.g_eq_hi_r + a_hi * (xr - self.g_eq_hi_r));
+            let mid_r = self.g_eq_hi_r - self.g_eq_low_r;
+            let hi_r = xr - self.g_eq_hi_r;
+            *r = self.g_eq_low_r * low_g + mid_r * mid_g + hi_r * hi_g;
+        }
+    }
+
+    /// Applies global output gain (`80` = 0 dB unity, `0..100` -> mute..+1.9 dB) and post 3-band EQ shelf (`GlobalSettings`) in-place on L/R.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn apply_global_io_stereo(&mut self, left: &mut [f32], right: &mut [f32], g: &GlobalSettings) {
+        let trim = g.output_vol.min(100) as f32 / 80.0;
+        let post_eq = g.eq_enabled && g.eq_post;
+        let low_g = if post_eq { db_to_gain(g.eq_low_db as f32) } else { 1.0 };
+        let mid_g = if post_eq { db_to_gain(g.eq_mid_db as f32) } else { 1.0 };
+        let hi_g = if post_eq { db_to_gain(g.eq_high_db as f32) } else { 1.0 };
+        let sr = self.sample_rate.max(44_100) as f32;
+        let a_lo = (TAU * 250.0 / sr).clamp(0.005, 0.15);
+        let a_hi = (TAU * 2200.0 / sr).clamp(0.05, 0.45);
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let (out_l, clip_l) = apply_global_ch(
+                &mut self.g_eq_low_l,
+                &mut self.g_eq_hi_l,
+                a_lo,
+                a_hi,
+                *l,
+                trim,
+                post_eq,
+                low_g,
+                mid_g,
+                hi_g,
+            );
+            let (out_r, clip_r) = apply_global_ch(
+                &mut self.g_eq_low_r,
+                &mut self.g_eq_hi_r,
+                a_lo,
+                a_hi,
+                *r,
+                trim,
+                post_eq,
+                low_g,
+                mid_g,
+                hi_g,
+            );
+            if clip_l || clip_r {
+                self.output_clip = true;
+            }
+            *l = out_l;
+            *r = out_r;
+        }
+    }
+
+    /// Applies global output gain and post 3-band EQ shelf on a single buffer (`g_eq_low_l`).
+    pub fn apply_global_io(&mut self, samples: &mut [f32], g: &GlobalSettings) {
+        let trim = g.output_vol.min(100) as f32 / 80.0;
+        let post_eq = g.eq_enabled && g.eq_post;
+        let low_g = if post_eq { db_to_gain(g.eq_low_db as f32) } else { 1.0 };
+        let mid_g = if post_eq { db_to_gain(g.eq_mid_db as f32) } else { 1.0 };
+        let hi_g = if post_eq { db_to_gain(g.eq_high_db as f32) } else { 1.0 };
+        let sr = self.sample_rate.max(44_100) as f32;
+        let a_lo = (TAU * 250.0 / sr).clamp(0.005, 0.15);
+        let a_hi = (TAU * 2200.0 / sr).clamp(0.05, 0.45);
+        for s in samples.iter_mut() {
+            let (out, clip) = apply_global_ch(
+                &mut self.g_eq_low_l,
+                &mut self.g_eq_hi_l,
+                a_lo,
+                a_hi,
+                *s,
+                trim,
+                post_eq,
+                low_g,
+                mid_g,
+                hi_g,
+            );
+            if clip {
+                self.output_clip = true;
+            }
+            *s = out;
+        }
+    }
+
+    /// Updates `output_peak` and `output_clip` from the final post-volume / post-drum output block.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn record_final_output_peak(&mut self, left: &[f32], right: &[f32]) {
+        let mut pk = 0.0f32;
+        for &s in left.iter().chain(right.iter()) {
+            let a = s.abs();
+            if a > pk {
+                pk = a;
+            }
+        }
+        self.output_peak = pk.max(self.output_peak * 0.97);
+        if pk >= 0.9995 {
+            self.output_clip = true;
+        }
+    }
+}
+
+/// Energy-normalizes an IR, then caps its worst-case magnitude response at about +3 dB so that
+/// bass-heavy or resonant IRs can never push a normal guitar signal into clipping.
+fn ir_scale(n: usize, tap: impl Fn(usize) -> f32) -> f32 {
+    let mut energy = 0.0f32;
+    for i in 0..n {
+        let v = tap(i);
+        energy += v * v;
+    }
+    let mut scale = if energy > 1e-9 { 1.0 / sqrt_f32(energy) } else { 1.0 };
+    let mut peak = 0.0f32;
+    for k in 0..40 {
+        // 60 Hz .. ~12 kHz (normalized to a 48 kHz grid), log spaced.
+        let f = 60.0 * (200.0f32).powf_approx(k as f32 / 39.0) / 48_000.0;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for i in 0..n {
+            let ph = (f * i as f32) % 1.0;
+            let t = tap(i);
+            re += t * fast_sin((ph + 0.25) % 1.0);
+            im += t * fast_sin(ph);
+        }
+        let m = sqrt_f32(re * re + im * im);
+        if m > peak {
+            peak = m;
+        }
+    }
+    peak *= scale;
+    if peak > 1.4 {
+        scale *= 1.4 / peak;
+    }
+    scale
+}
+
+trait PowfApprox {
+    fn powf_approx(self, e: f32) -> f32;
+}
+impl PowfApprox for f32 {
+    /// `self^e` for `self > 0` via exp2/log2 (no libm in `no_std`).
+    fn powf_approx(self, e: f32) -> f32 {
+        let l = fast_log2(self) * e;
+        let i = l.max(0.0) as i32 as f32; // exponent is always >= 0 here
+        let f = l.max(0.0) - i;
+        // 2^f on [0,1) minimax polynomial
+        let p = 1.0 + f * (LN_2 + f * (0.240_226_5 + f * (0.055_504_1 + f * 0.009_618_1)));
+        let bits = (((i as i32) + 127) as u32) << 23;
+        f32::from_bits(bits) * p
+    }
+}
+
+/// One-channel model voicing. `st` = 5 persistent filter/envelope states for this slot+channel.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(always)]
+fn dc_block_st(st: &mut [f32; 8], x: f32) -> f32 {
+    let y = x - st[6] + 0.9985 * st[7];
+    st[6] = x;
+    st[7] = y;
+    y
+}
+
+#[inline(always)]
+fn trem_wave_01(ph: f32, wave: usize) -> f32 {
+    let p = ph - (ph as i32) as f32;
+    let p = if p < 0.0 { p + 1.0 } else { p };
+    match wave {
+        1 => {
+            // Triangle 0..1
+            if p < 0.5 { p * 2.0 } else { 2.0 - p * 2.0 }
+        }
+        2 => {
+            // Soft-edged Square 0..1 (prevents clicky aliasing)
+            let s = fast_sin(p);
+            0.5 + 0.5 * fast_tanh(s * 5.5)
+        }
+        _ => 0.5 + 0.5 * fast_sin(p),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn dst_waveshape(
+    m: usize,
+    x: f32,
+    k0: f32,
+    k1: f32,
+    p: &[f32; 15],
+    sr2: f32,
+    hp_lp: &mut f32,
+    aux: &mut DstAuxCh,
+) -> f32 {
+    let sw3 = if p[3].is_finite() { (p[3].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+    let sw4 = if p[4].is_finite() { (p[4].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+    match m {
+        1 => {
+            // ProCo RAT: 7.2 Hz HPF + 1k/1nF LPF -> LM308 0.3 V/us slew limiter -> dual feedback HPFs
+            // (1.54 kHz & 60.5 Hz; Ruetz lifts 47R leg) -> Vintage Si (+/-0.65) / Turbo LED (+/-1.7) / Dirty Ge (+/-0.35)
+            let ruetz = sw4 != 0;
+            let a_in = one_pole_hz_coeff(16_000.0, sr2);
+            aux.f1 = flush_denorm(aux.f1 + a_in * (x - aux.f1));
+            let lim_step = 0.16; // LM308 0.3 V/us slew rate normalized @ 96 kHz
+            aux.slew = flush_denorm(aux.slew + (aux.f1 - aux.slew).clamp(-lim_step, lim_step));
+            let a_fb1 = one_pole_hz_coeff(if ruetz { 140.0 } else { 1540.0 }, sr2);
+            let a_fb2 = one_pole_hz_coeff(60.5, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_fb1 * (aux.slew - *hp_lp));
+            aux.f2 = flush_denorm(aux.f2 + a_fb2 * (aux.slew - aux.f2));
+            let gain = if ruetz { 2.5 + k0 * 28.0 } else { 4.0 + k0 * 95.0 };
+            let driven = (aux.slew - *hp_lp * if ruetz { 0.25 } else { 0.65 }) * gain + (aux.slew - aux.f2) * 1.4;
+            match sw3 {
+                1 => adaa1_asym(driven, 1.55, 1.55, &mut aux.adaa_u, &mut aux.adaa_f1) * 0.85, // Turbo LED
+                2 => adaa1_asym(driven * 1.35, 0.52, 0.44, &mut aux.adaa_u, &mut aux.adaa_f1) * 1.35, // Dirty Ge
+                _ => adaa1_asym(driven, 0.85, 0.85, &mut aux.adaa_u, &mut aux.adaa_f1) * 1.05, // Vintage Si
+            }
+        }
+        2 => {
+            // Boss SD-1: 4.7k/47nF (720.5 Hz) feedback HPF, stock Asym 3x1N914 (sw3==0) vs Sym 2x1N914 (sw3==1), C6 Bright (sw4)
+            let a_hp = one_pole_hz_coeff(720.5, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
+            let v = (x - *hp_lp * 0.72) * (2.2 + k0 * 34.0);
+            let clipped = if sw3 == 0 {
+                adaa1_asym(v, 0.92, 0.62, &mut aux.adaa_u, &mut aux.adaa_f1)
+            } else {
+                adaa1_asym(v, 0.85, 0.85, &mut aux.adaa_u, &mut aux.adaa_f1)
+            };
+            let post_hz = if sw4 != 0 { 6800.0 } else { 2800.0 };
+            let a_c6 = one_pole_hz_coeff(post_hz, sr2);
+            aux.f1 = flush_denorm(aux.f1 + a_c6 * (clipped - aux.f1));
+            aux.f1 * 0.82 + *hp_lp * 0.40
+        }
+        3 => {
+            // EHX Big Muff Pi: input boost + 2 cascaded 1N914+470pF feedback clippers; Voicing NYC/Russian/Ram's Head
+            let in_hp_hz = match sw4 {
+                1 => 45.0,  // Green Russian: fuller sub-bass
+                2 => 185.0, // Ram's Head: tighter low end
+                _ => 110.0, // NYC
+            };
+            let a_in = one_pole_hz_coeff(in_hp_hz, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_in * (x - *hp_lp));
+            let s0 = x - *hp_lp;
+            let g1 = match sw4 {
+                1 => 4.8 + k0 * 48.0,
+                2 => 6.8 + k0 * 66.0,
+                _ => 6.0 + k0 * 58.0,
+            };
+            let c1 = adaa1_softclip(s0 * g1, &mut aux.adaa_u, &mut aux.adaa_f1);
+            let a_470p = one_pole_hz_coeff(3200.0, sr2);
+            aux.f1 = flush_denorm(aux.f1 + a_470p * (c1 - aux.f1));
+            adaa1_softclip(aux.f1 * 3.6, &mut aux.adaa2_u, &mut aux.adaa2_f1) * 0.92
+        }
+        4 => {
+            // Klon Centaur: dual-gang clean (106 Hz + 495 Hz) + dirty (1N34A Ge vs Si Mod) + Fat switch
+            let a_106 = one_pole_hz_coeff(106.0, sr2);
+            let a_495 = one_pole_hz_coeff(495.0, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_495 * (x - *hp_lp));
+            aux.f1 = flush_denorm(aux.f1 + a_106 * (x - aux.f1));
+            let mid_push = (x - *hp_lp) * 0.55;
+            let clean_amt = 1.0 - 0.58 * k0;
+            let fat_bass = if sw4 != 0 { aux.f1 * 0.55 } else { 0.0 };
+            let cap = if sw3 == 0 { 0.62 } else { 1.15 }; // 1N34A Ge vs Si Mod
+            let driven = adaa1_asym((x + mid_push) * (1.8 + k0 * 28.0), cap, cap * 0.94, &mut aux.adaa_u, &mut aux.adaa_f1)
+                * (0.28 + k0 * 0.78);
+            x * (1.20 * clean_amt) + fat_bass + driven
+        }
+        5 => {
+            // Dallas Fuzz Face: Ge NKT275 (warm asym + 3.8 kHz rolloff) vs Si BC108 (higher gain, brighter) + Cleanup + Bias
+            let si = sw3 != 0;
+            let cleanup = sw4 != 0;
+            let env_in = if cleanup {
+                aux.f2 = flush_denorm(aux.f2 + 0.002 * (x.abs() - aux.f2));
+                (0.45 + aux.f2 * 2.8).min(1.0)
+            } else {
+                1.0
+            };
+            let bias = (k1 - 0.5) * 0.75 + if si { 0.12 } else { 0.34 };
+            let g = (if si { 6.0 + k0 * 105.0 } else { 4.2 + k0 * 75.0 }) * env_in;
+            let y = adaa1_asym(x * g + bias, if si { 0.95 } else { 0.78 }, if si { 0.90 } else { 0.55 }, &mut aux.adaa_u, &mut aux.adaa_f1)
+                - fast_tanh(bias * 0.8);
+            let a_m = one_pole_hz_coeff(if si { 7200.0 } else { 3600.0 }, sr2);
+            aux.f1 = flush_denorm(aux.f1 + a_m * (y - aux.f1));
+            aux.f1
+        }
+        6 => {
+            // Boss DS-1: Stock (sym Si) / SeeingEye (asym LED+Si, +mids) / Ultra (dual LED, thicker)
+            let a_hp = one_pole_hz_coeff(if sw3 == 2 { 160.0 } else { 320.0 }, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
+            let v = (x - *hp_lp * if sw3 == 2 { 0.55 } else { 0.85 }) * (7.0 + k0 * 120.0);
+            match sw3 {
+                1 => adaa1_asym(v, 1.35, 0.72, &mut aux.adaa_u, &mut aux.adaa_f1) * 1.05,
+                2 => adaa1_asym(v * 0.85, 1.55, 1.45, &mut aux.adaa_u, &mut aux.adaa_f1) * 1.15,
+                _ => adaa1_asym(v, 0.82, 0.82, &mut aux.adaa_u, &mut aux.adaa_f1) * 1.0,
+            }
+        }
+        7 => {
+            // Boss MT-2 Metal Zone: dual-stage high-gain ADAA1
+            let a = adaa1_softclip(x * (9.5 + k0 * 155.0), &mut aux.adaa_u, &mut aux.adaa_f1);
+            adaa1_softclip(a * 4.0, &mut aux.adaa2_u, &mut aux.adaa2_f1) * 0.95
+        }
+        8 => {
+            // Xotic BB Preamp: Comp mode 0=Std, 1=Open (2x headroom), 2=Tight (pre-HPF + tighter asym)
+            let a_hp = one_pole_hz_coeff(if sw4 == 2 { 420.0 } else { 140.0 }, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
+            let s = if sw4 == 2 { x - *hp_lp * 0.75 } else { x };
+            let v = s * (1.4 + k0 * 22.0);
+            let (pc, nc) = match sw4 {
+                1 => (1.85, 1.75), // Open headroom
+                2 => (0.72, 0.58), // Tight compressed
+                _ => (1.05, 0.92), // Std
+            };
+            adaa1_asym(v, pc, nc, &mut aux.adaa_u, &mut aux.adaa_f1) * 0.90
+        }
+        9 => {
+            // Fulltone OCD: 7.2 Hz HPF -> TL082 (68nF bass shelf + 220pF HF rolloff, 9V vs 18V rail)
+            // -> asym 2N7000 + 1N34A MOSFET clip -> Peak LP (33k) vs HP (13.2k) boost & upper-mid peak
+            let v18 = sw4 != 0;
+            let hp_mode = sw3 != 0;
+            let a_68n = one_pole_hz_coeff(235.0, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_68n * (x - *hp_lp));
+            let a_220p = one_pole_hz_coeff(7200.0, sr2);
+            let pre = x - *hp_lp * 0.42;
+            aux.f1 = flush_denorm(aux.f1 + a_220p * (pre - aux.f1));
+            let g = (2.2 + k0 * 44.0) * if hp_mode { 1.35 } else { 1.0 };
+            let (pc, nc) = if v18 { (1.55, 1.18) } else { (0.85, 0.64) };
+            let clipped = adaa1_asym(aux.f1 * g, pc, nc, &mut aux.adaa_u, &mut aux.adaa_f1);
+            if hp_mode {
+                let a_um = one_pole_hz_coeff(1400.0, sr2);
+                aux.f2 = flush_denorm(aux.f2 + a_um * (clipped - aux.f2));
+                (clipped + (clipped - aux.f2) * 0.42) * 1.18
+            } else {
+                clipped * 0.92
+            }
+        }
+        10 => {
+            // Ibanez TS808: exact 4.7k/47nF (720.5 Hz) or Fat 100nF (338.6 Hz) HPF + Sym/Asym clip + warm 100R/10k output
+            let fat = sw4 != 0;
+            let a_hp = one_pole_hz_coeff(if fat { 338.6 } else { 720.5 }, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
+            let hp = x - *hp_lp;
+            let v = hp * (2.2 + k0 * 38.0);
+            let clipped = if sw3 != 0 {
+                adaa1_asym(v, 0.92, 0.62, &mut aux.adaa_u, &mut aux.adaa_f1)
+            } else {
+                adaa1_asym(v, 0.80, 0.80, &mut aux.adaa_u, &mut aux.adaa_f1)
+            };
+            let a_post = one_pole_hz_coeff(723.0, sr2);
+            aux.f1 = flush_denorm(aux.f1 + a_post * (clipped - aux.f1));
+            (aux.f1 * 0.58 + clipped * 0.42) * 0.78 + *hp_lp * 0.48
+        }
+        11 => {
+            // Marshall Bluesbreaker: transparent 2x2 1N4148 clip, sw3=High Cut, sw4=Hard Clip
+            let hard = sw4 != 0;
+            let g = 1.6 + k0 * if hard { 26.0 } else { 15.0 };
+            let cap = if hard { 0.65 } else { 1.15 };
+            let y = adaa1_asym(x * g, cap, cap * 0.92, &mut aux.adaa_u, &mut aux.adaa_f1);
+            if sw3 != 0 {
+                let a_hc = one_pole_hz_coeff(3800.0, sr2);
+                aux.f1 = flush_denorm(aux.f1 + a_hc * (y - aux.f1));
+                aux.f1 * 0.85
+            } else {
+                y * 0.85
+            }
+        }
+        12 => {
+            // Morning Glory OD: sw3=0 Blue (open) / 1 Red (+9 dB denser), sw4=Hi Cut (3.6 kHz)
+            let red = sw3 != 0;
+            let g = (1.8 + k0 * 20.0) * if red { 2.4 } else { 1.0 };
+            let y = adaa1_asym(x * g, if red { 0.72 } else { 1.12 }, if red { 0.56 } else { 1.02 }, &mut aux.adaa_u, &mut aux.adaa_f1);
+            let mix_out = if red { y * 0.85 + x * 0.25 } else { y * 0.65 + x * 0.52 };
+            if sw4 != 0 {
+                let a_hc = one_pole_hz_coeff(3400.0, sr2);
+                aux.f1 = flush_denorm(aux.f1 + a_hc * (mix_out - aux.f1));
+                aux.f1
+            } else {
+                mix_out
+            }
+        }
+        _ => {
+            // Ibanez TS9: exact 4.7k/47nF (720.5 Hz) or Fat 100nF (338.6 Hz) HPF + Sym/Asym 1N914 + crisp TS9 470R/100k output
+            let fat = sw4 != 0;
+            let a_hp = one_pole_hz_coeff(if fat { 338.6 } else { 720.5 }, sr2);
+            *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
+            let hp = x - *hp_lp;
+            let v = hp * (2.5 + k0 * 44.0);
+            let clipped = if sw3 != 0 {
+                adaa1_asym(v, 0.92, 0.62, &mut aux.adaa_u, &mut aux.adaa_f1)
+            } else {
+                adaa1_asym(v, 0.84, 0.84, &mut aux.adaa_u, &mut aux.adaa_f1)
+            };
+            clipped * 0.74 + *hp_lp * 0.50
+        }
+    }
+}
+
+/// One-channel model voicing. `st` = 8 persistent filter/envelope/OS/DC states + `aux` for ADAA1/EQ.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+fn voice_ch(
+    cat: usize,
+    model: usize,
+    sr: f32,
+    p: &[f32; 15],
+    st: &mut [f32; 8],
+    aux: &mut DstAuxCh,
+    wah_s: &mut f32,
+    ch: &mut [f32],
+) {
+    let k0 = norm_0_100(p[0]);
+    let k1 = norm_0_100(p[1]);
+    let k2 = norm_0_100(p[2]);
+    let sr_scale = (48_000.0 / sr).clamp(0.5, 1.5);
+    match (cat, model) {
+        // ---------------- PRE (Drive/Boosts; model 0 Comp uses run_comp_stereo) ----------------
+        (0, 1) => {
+            // Clean Boost: p[2]=Voicing (0=Flat, 1=EP Warm, 2=Mid Push), p[3]=Rail (0=9V, 1=18V)
+            let voice = if p[2].is_finite() { (p[2].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+            let v18 = p[3].is_finite() && p[3] >= 0.5;
+            let g = db_to_gain(k0 * 18.0) * (0.5 + k1);
+            let cap = if v18 { 1.75 } else { 0.88 };
+            let a_mid = one_pole_hz_coeff(1100.0, sr);
+            let a_warm = one_pole_hz_coeff(3200.0, sr);
+            for s in ch.iter_mut() {
+                let mut x = *s * g;
+                if voice == 1 {
+                    aux.f1 = flush_denorm(aux.f1 + a_warm * (x - aux.f1));
+                    x = aux.f1 + 0.08 * x * x / (1.0 + x.abs());
+                } else if voice == 2 {
+                    aux.f1 = flush_denorm(aux.f1 + a_mid * (x - aux.f1));
+                    x += (x - aux.f1) * 0.55;
+                }
+                *s = adaa1_asym(x, cap, cap * if voice == 1 { 0.88 } else { 1.0 }, &mut aux.adaa_u, &mut aux.adaa_f1);
+            }
+        }
+        (0, 2) => {
+            // Dallas Rangemaster: p[2]=Range (0=4.7nF 1350Hz, 1=10nF 635Hz, 2=47nF 135Hz), p[3]=Ge(0)/Si(1)
+            let range = if p[2].is_finite() { (p[2].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+            let si = p[3].is_finite() && p[3] >= 0.5;
+            let hp_hz = match range { 1 => 635.0, 2 => 135.0, _ => 1350.0 };
+            let g = (1.6 + k0 * 8.5) * if si { 1.35 } else { 1.0 };
+            let lvl = 0.4 + k1 * 0.8;
+            let hpc = one_pole_hz_coeff(hp_hz, sr);
+            let lp_c = one_pole_hz_coeff(if si { 9500.0 } else { 4400.0 }, sr);
+            let bias = if si { 0.02 } else { 0.14 };
+            let bias0 = fast_tanh(bias);
+            for s in ch.iter_mut() {
+                st[1] = flush_denorm(st[1] + hpc * (*s - st[1]));
+                let hp = *s - st[1];
+                let u = (hp * 1.45 + *s * 0.22) * g + bias;
+                let driven = adaa1_asym(u, if si { 0.95 } else { 0.78 }, if si { 0.95 } else { 0.58 }, &mut aux.adaa_u, &mut aux.adaa_f1) - bias0;
+                aux.f1 = flush_denorm(aux.f1 + lp_c * (driven - aux.f1));
+                *s = dc_block_st(st, aux.f1) * lvl;
+            }
+        }
+        (0, _) => {
+            // Octave-up fuzz: p[2]=0 Oct+Fuzz / 1 Fuzz Only, p[3]=0 Tycobrahe / 1 Scoop
+            let oct_on = !p[2].is_finite() || p[2] < 0.5;
+            let scoop = p[3].is_finite() && p[3] >= 0.5;
+            let g = 2.0 + k0 * 12.0;
+            let lvl = 0.3 + k1 * 0.7;
+            let lp_c = one_pole_hz_coeff(4500.0, sr);
+            let sc_c = one_pole_hz_coeff(750.0, sr);
+            for s in ch.iter_mut() {
+                let x = *s;
+                let mid = 0.5 * (st[5] + x);
+                st[5] = x;
+                let raw_in = if oct_on {
+                    let rect = 0.5 * (mid.abs() + x.abs());
+                    st[1] = flush_denorm(st[1] + lp_c * (rect - st[1]));
+                    dc_block_st(st, st[1]) * 1.4 + x * 0.4
+                } else {
+                    x * 1.35
+                };
+                let mut fz = adaa1_softclip(raw_in * g, &mut aux.adaa_u, &mut aux.adaa_f1);
+                if scoop {
+                    aux.f1 = flush_denorm(aux.f1 + sc_c * (fz - aux.f1));
+                    fz = aux.f1 * 0.65 + (fz - aux.f1) * 1.25;
+                }
+                *s = fz * lvl;
+            }
+        }
+        // ---------------- WAH ----------------
+        (1, m) => {
+            let vol = 0.5 + k2;
+            let voice = if p[3].is_finite() { (p[3].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+            let (f_lo_hz, f_hi_hz, q_scale) = if m == 2 {
+                (260.0f32, 2600.0f32, 0.85f32)
+            } else {
+                let (bl, bh, bq) = match m {
+                    1 => (340.0f32, 1850.0f32, 0.65f32), // V847
+                    _ => (400.0f32, 2300.0f32, 1.0f32),  // Cry Baby
+                };
+                match voice {
+                    1 => (bl * 1.12, bh * 1.14, bq * 0.85), // Yellow Fasel: brighter vocal
+                    2 => (bl * 0.78, bh * 0.86, bq * 0.72), // Wide Whipple: deeper resonant throat
+                    _ => (bl, bh, bq),                      // Red Fasel
+                }
+            };
+            let q = ((0.55 - k1 * 0.4) * q_scale).clamp(0.08, 0.7);
+            let auto_decay_ms = if m == 2 && p[3].is_finite() && p[3] >= 5.0 {
+                p[3].clamp(10.0, 500.0)
+            } else {
+                120.0
+            };
+            let auto_rel_c = one_pole_ms_coeff(auto_decay_ms, sr);
+            let auto_down = m == 2 && p[4].is_finite() && p[4] >= 0.5;
+            let auto_lp = m == 2 && p[5].is_finite() && p[5] >= 0.5;
+            if m != 2 && *wah_s < 0.0 {
+                *wah_s = k0;
+            }
+            for s in ch.iter_mut() {
+                let pos = if m == 2 {
+                    let a = s.abs();
+                    st[0] = flush_denorm(st[0] + if a > st[0] { 0.02 } else { auto_rel_c } * (a - st[0]));
+                    let env_pos = (st[0] * (2.0 + k0 * 18.0)).min(1.0);
+                    if auto_down { 1.0 - env_pos } else { env_pos }
+                } else {
+                    *wah_s = flush_denorm(*wah_s + 0.04 * (k0 - *wah_s));
+                    *wah_s
+                };
+                let freq = f_lo_hz + pos * (f_hi_hz - f_lo_hz);
+                let f = (TAU * freq / sr).clamp(0.03, 0.45);
+                let hp = *s - st[3] - q * st[4];
+                st[4] = flush_denorm(st[4] + f * hp);
+                st[3] = flush_denorm(st[3] + f * st[4]);
+                let tap = if auto_lp { st[3] } else { st[4] };
+                *s = (tap * 0.75 + *s * 0.25) * vol;
+            }
+        }
+        // ---------------- DST ----------------
+        (2, m) => {
+            let vol = 0.25 + k2 * 0.9;
+            let tone = k1;
+            let sr2 = sr * 2.0;
+            let sw3 = if p[3].is_finite() { (p[3].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+            let (mt2_lo_c, mt2_mid_c, bb_lo_c) = if m == 7 {
+                // MT-2 active Low/Mid/High parametric EQ (guard legacy 0.0)
+                let legacy = p[3] == 0.0 && p[4] == 0.0 && p[5] < 100.0;
+                let lo_db = if legacy { 0.0 } else { (norm_0_100(p[3]) - 0.5) * 24.0 };
+                let mid_db = if legacy { 0.0 } else { (norm_0_100(p[4]) - 0.5) * 30.0 };
+                let mid_hz = if p[5].is_finite() && p[5] >= 100.0 { p[5].clamp(200.0, 5000.0) } else { 800.0 };
+                (
+                    biquad_low_shelf(110.0, lo_db, sr),
+                    biquad_peaking(mid_hz, mid_db, 1.8, sr),
+                    [1.0, 0.0, 0.0, 0.0, 0.0],
+                )
+            } else if m == 8 {
+                let bass_db = (norm_0_100(p[3]) - 0.5) * 24.0;
+                (
+                    [1.0, 0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0, 0.0],
+                    biquad_low_shelf(140.0, bass_db, sr),
+                )
+            } else {
+                ([1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0])
+            };
+            let a_muff_lo = one_pole_hz_coeff(408.0, sr);
+            let a_muff_hi = one_pole_hz_coeff(1810.0, sr);
+            let a_klon_tr = one_pole_hz_coeff(408.0, sr);
+            for s in ch.iter_mut() {
+                let x = *s;
+                let mid = 0.5 * (st[5] + x);
+                st[5] = x;
+                let y0 = dst_waveshape(m, mid, k0, k1, p, sr2, &mut st[1], aux);
+                let y1 = dst_waveshape(m, x, k0, k1, p, sr2, &mut st[1], aux);
+                st[1] = flush_denorm(st[1]);
+                let y = dc_block_st(st, 0.5 * (y0 + y1));
+                let out = if m == 3 {
+                    // Big Muff passive 39k/10nF (408 Hz) + 22k/4nF (1.81 kHz) stack: sw3=0 Scoop / 1 Flat / 2 Bypass
+                    st[2] = flush_denorm(st[2] + a_muff_lo * (y - st[2]));
+                    aux.f3 = flush_denorm(aux.f3 + a_muff_hi * (y - aux.f3));
+                    match sw3 {
+                        2 => y * 1.12, // Tone Bypass
+                        1 => st[2] * (1.0 - tone * 0.55) + (y - st[2]) * (0.55 + tone * 0.65), // Flat Mid
+                        _ => st[2] * (1.0 - tone) + (y - aux.f3) * tone * 1.55, // Classic Scoop
+                    }
+                } else if m == 4 {
+                    // Klon active 408 Hz Treble shelf
+                    st[2] = flush_denorm(st[2] + a_klon_tr * (y - st[2]));
+                    let hi = y - st[2];
+                    st[2] + hi * (0.45 + tone * 1.35)
+                } else if m == 7 {
+                    let y_lo = aux.bq0.process(y, mt2_lo_c[0], mt2_lo_c[1], mt2_lo_c[2], mt2_lo_c[3], mt2_lo_c[4]);
+                    let y_mid = aux.bq1.process(y_lo, mt2_mid_c[0], mt2_mid_c[1], mt2_mid_c[2], mt2_mid_c[3], mt2_mid_c[4]);
+                    let c = (0.14 + tone * 0.72) * sr_scale;
+                    st[2] = flush_denorm(st[2] + c.clamp(0.05, 0.95) * (y_mid - st[2]));
+                    st[2]
+                } else if m == 8 {
+                    let y_lo = aux.bq0.process(y, bb_lo_c[0], bb_lo_c[1], bb_lo_c[2], bb_lo_c[3], bb_lo_c[4]);
+                    let c = (0.18 + tone * 0.70) * sr_scale;
+                    st[2] = flush_denorm(st[2] + c.clamp(0.05, 0.95) * (y_lo - st[2]));
+                    st[2]
+                } else {
+                    let c = if m == 1 { 0.08 + tone * 0.75 } else { 0.15 + tone * 0.7 };
+                    st[2] = flush_denorm(st[2] + (c * sr_scale).clamp(0.04, 0.95) * (y - st[2]));
+                    st[2]
+                };
+                *s = out * vol;
+            }
+        }
+        // ---------------- EQ ----------------
+        (7, 1) => {
+            // Tilt EQ: p[3]=Voicing (0=Wide 250/2200 Hz, 1=Tight 160/3200 Hz)
+            let tight = p[3].is_finite() && p[3] >= 0.5;
+            let tilt_db = (0.5 - k0) * 16.0;
+            let g_lo = db_to_gain(tilt_db);
+            let g_mid = db_to_gain((k1 - 0.5) * 18.0);
+            let g_hi = db_to_gain(-tilt_db + (k2 - 0.5) * 18.0);
+            let c_lo = one_pole_hz_coeff(if tight { 160.0 } else { 250.0 }, sr);
+            let c_hi = one_pole_hz_coeff(if tight { 3200.0 } else { 2200.0 }, sr);
+            for s in ch.iter_mut() {
+                let x = *s;
+                st[2] = flush_denorm(st[2] + c_lo * (x - st[2]));
+                st[1] = flush_denorm(st[1] + c_hi * (x - st[1]));
+                let mid = st[1] - st[2];
+                let hi = x - st[1];
+                *s = st[2] * g_lo + mid * g_mid + hi * g_hi;
+            }
+        }
+        (7, 2) => {
+            // Mid Boost: p[3]=Voicing (0=Wide, 1=Tight focused mid)
+            let tight = p[3].is_finite() && p[3] >= 0.5;
+            let g_lo = db_to_gain((k0 - 0.5) * 16.0);
+            let g_mid = db_to_gain(k1 * 15.0 + if tight { 2.0 } else { 0.0 });
+            let g_hi = db_to_gain((k2 - 0.5) * 16.0);
+            let c_lo = one_pole_hz_coeff(if tight { 360.0 } else { 250.0 }, sr);
+            let c_hi = one_pole_hz_coeff(if tight { 1800.0 } else { 2200.0 }, sr);
+            for s in ch.iter_mut() {
+                let x = *s;
+                st[2] = flush_denorm(st[2] + c_lo * (x - st[2]));
+                st[1] = flush_denorm(st[1] + c_hi * (x - st[1]));
+                let mid = st[1] - st[2];
+                let hi = x - st[1];
+                *s = st[2] * g_lo + mid * g_mid + hi * g_hi;
+            }
+        }
+        (7, _) => {
+            // 3-Band complementary EQ: p[3]=Voicing (0=Wide 250/2200 Hz, 1=Tight 160/3200 Hz)
+            let tight = p[3].is_finite() && p[3] >= 0.5;
+            let g_lo = db_to_gain((k0 - 0.5) * 24.0);
+            let g_mid = db_to_gain((k1 - 0.5) * 24.0);
+            let g_hi = db_to_gain((k2 - 0.5) * 24.0);
+            let c_lo = one_pole_hz_coeff(if tight { 160.0 } else { 250.0 }, sr);
+            let c_hi = one_pole_hz_coeff(if tight { 3200.0 } else { 2200.0 }, sr);
+            for s in ch.iter_mut() {
+                let x = *s;
+                st[2] = flush_denorm(st[2] + c_lo * (x - st[2]));
+                st[1] = flush_denorm(st[1] + c_hi * (x - st[1]));
+                let mid = st[1] - st[2];
+                let hi = x - st[1];
+                *s = st[2] * g_lo + mid * g_mid + hi * g_hi;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn apply_cab_filters(block: &mut [f32], lo_state: &mut f32, hi_state: &mut f32, lo_alpha: f32, hi_alpha: f32) {
+    for s in block.iter_mut() {
+        *lo_state = flush_denorm(*lo_state + lo_alpha * (*s - *lo_state));
+        let hp = *s - *lo_state;
+        *hi_state = flush_denorm(*hi_state + hi_alpha * (hp - *hi_state));
+        *s = *hi_state;
+    }
+}
+
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline]
+fn convolve_fir_channel(
+    hist: &mut [f32; IR_HIST_LEN],
+    coeffs_rev: &[f32; MAX_IR_TAPS],
+    active_taps: usize,
+    block: &mut [f32],
+    level: f32,
+) {
+    let taps = active_taps.clamp(64, MAX_IR_TAPS) & !3;
+    let start = MAX_IR_TAPS - taps;
+    let coeffs = &coeffs_rev[start..MAX_IR_TAPS];
+    let n = block.len();
+    hist[MAX_IR_TAPS..MAX_IR_TAPS + n].copy_from_slice(block);
+    let hist_base = start + 1;
+    let n8 = n & !7;
+    let n4 = n & !3;
+    let mut i = 0usize;
+    while i < n8 {
+        let y8 = fir_dot8_f32(&hist[hist_base + i..hist_base + i + taps + 7], coeffs);
+        block[i] = y8[0] * level;
+        block[i + 1] = y8[1] * level;
+        block[i + 2] = y8[2] * level;
+        block[i + 3] = y8[3] * level;
+        block[i + 4] = y8[4] * level;
+        block[i + 5] = y8[5] * level;
+        block[i + 6] = y8[6] * level;
+        block[i + 7] = y8[7] * level;
+        i += 8;
+    }
+    while i < n4 {
+        let y4 = fir_dot4_f32(&hist[hist_base + i..hist_base + i + taps + 3], coeffs);
+        block[i] = y4[0] * level;
+        block[i + 1] = y4[1] * level;
+        block[i + 2] = y4[2] * level;
+        block[i + 3] = y4[3] * level;
+        i += 4;
+    }
+    for i in n4..n {
+        block[i] = fir_dot_f32(&hist[hist_base + i..hist_base + i + taps], coeffs) * level;
+    }
+    hist.copy_within(start + n..n + MAX_IR_TAPS, start);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+fn upols_apply_xfade(
+    fdl: &[[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    part_fft: &[[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    cur_head: usize,
+    min_p: usize,
+    old_parts: usize,
+    num_parts: usize,
+    time_base: &[f32; IR_FFT_LEN],
+    block: &mut [f32],
+    level: f32,
+) {
+    let max_p = old_parts.max(num_parts);
+    let mut acc_delta = [0.0f32; IR_FFT_LEN];
+    for p in min_p..max_p {
+        let slot = (cur_head + IR_MAX_PARTS - p) & (IR_MAX_PARTS - 1);
+        fft_cmac_64_bins(&fdl[slot], &part_fft[p], &mut acc_delta);
+    }
+    let mut time_delta = [0.0f32; IR_FFT_LEN];
+    irfft_128(&acc_delta, &mut time_delta, 1.0);
+    let step_up = num_parts > old_parts;
+    const INV_64: f32 = 1.0 / (IR_PART_LEN as f32);
+    for i in 0..IR_PART_LEN {
+        let t = ((i + 1) as f32) * INV_64;
+        let w = if step_up { t } else { 1.0 - t };
+        block[i] = (time_base[IR_PART_LEN + i] + time_delta[IR_PART_LEN + i] * w) * level;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+fn upols_convolve_channel(
+    prev_in: &mut [f32; IR_PART_LEN],
+    fdl: &mut [[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    part_fft: &[[f32; IR_FFT_LEN]; IR_MAX_PARTS],
+    head: &mut u8,
+    num_parts: usize,
+    xfade_from: Option<usize>,
+    block: &mut [f32],
+    level: f32,
+) -> usize {
+    let mut time_buf = [0.0f32; IR_FFT_LEN];
+    time_buf[..IR_PART_LEN].copy_from_slice(prev_in);
+    time_buf[IR_PART_LEN..].copy_from_slice(&block[..IR_PART_LEN]);
+    prev_in.copy_from_slice(&block[..IR_PART_LEN]);
+
+    let cur_head = (*head as usize) & (IR_MAX_PARTS - 1);
+    rfft_128(&time_buf, &mut fdl[cur_head]);
+
+    let min_p = xfade_from.map(|old| old.min(num_parts)).unwrap_or(num_parts);
+    let mut acc = [0.0f32; IR_FFT_LEN];
+    for p in 0..min_p {
+        let slot = (cur_head + IR_MAX_PARTS - p) & (IR_MAX_PARTS - 1);
+        fft_cmac_64_bins(&fdl[slot], &part_fft[p], &mut acc);
+    }
+
+    irfft_128(&acc, &mut time_buf, 1.0);
+
+    if let Some(old_parts) = xfade_from {
+        upols_apply_xfade(
+            fdl,
+            part_fft,
+            cur_head,
+            min_p,
+            old_parts,
+            num_parts,
+            &time_buf,
+            block,
+            level,
+        );
+    } else {
+        for i in 0..IR_PART_LEN {
+            block[i] = time_buf[IR_PART_LEN + i] * level;
+        }
+    }
+
+    *head = ((cur_head + 1) & (IR_MAX_PARTS - 1)) as u8;
+    cur_head
+}
+
+/// Linear fractional delay interpolation over a fixed-capacity power-of-two `f32` ring buffer (zero bounds checks).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(always)]
+fn read_linear_pow2<const CAP: usize>(buf: &[f32; CAP], write_idx: usize, delay_samples: f32, mask: usize) -> f32 {
+    let d = if delay_samples.is_finite() { delay_samples.max(0.0) } else { 0.0 };
+    let d_int = d as usize;
+    let t = d - d_int as f32;
+    let len = mask + 1;
+    let i0 = (write_idx + len - (d_int & mask)) & mask;
+    let i1 = (i0 + len - 1) & mask;
+    let y0 = buf[i0];
+    let y1 = buf[i1];
+    y0 + t * (y1 - y0)
+}
+
+/// 4-point Catmull-Rom / Cubic Hermite fractional delay interpolation over a fixed-capacity power-of-two `f32` ring buffer.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(always)]
+fn read_cubic_hermite_pow2<const CAP: usize>(buf: &[f32; CAP], write_idx: usize, delay_samples: f32, mask: usize) -> f32 {
+    let d = if delay_samples.is_finite() { delay_samples.max(0.0) } else { 0.0 };
+    let d_int = d as usize;
+    let t = d - d_int as f32;
+    let len = mask + 1;
+    let i0 = (write_idx + len - (d_int & mask)) & mask;
+    if t < 1e-5 {
+        return buf[i0];
+    }
+    let im1 = (i0 + 1) & mask;
+    let i1 = (i0 + len - 1) & mask;
+    let i2 = (i0 + len - 2) & mask;
+    let ym1 = buf[im1];
+    let y0 = buf[i0];
+    let y1 = buf[i1];
+    let y2 = buf[i2];
+    let c0 = y0;
+    let c1 = 0.5 * (y1 - ym1);
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+#[inline]
+fn sync_div_ms(div_idx: usize, bpm: u16) -> Option<f32> {
+    if div_idx == 0 {
+        return None;
+    }
+    let b = (bpm.clamp(40, 250)) as f32;
+    let q_ms = 60_000.0 / b;
+    let ms = match div_idx {
+        1 => q_ms,          // 1/4
+        2 => q_ms * 0.75,   // 1/8D
+        3 => q_ms * 0.5,    // 1/8
+        4 => q_ms * 0.6667, // 1/4T
+        _ => q_ms * 0.25,   // 1/16
+    };
+    Some(ms.clamp(1.0, 2000.0))
+}
+
+#[inline]
+fn one_pole_hz_coeff(hz: f32, sr: f32) -> f32 {
+    let w = TAU * hz.clamp(5.0, sr * 0.45) / sr.max(44_100.0);
+    (w / (1.0 + w)).clamp(0.0005, 0.99)
+}
+
+#[inline]
+fn one_pole_ms_coeff(ms: f32, sr: f32) -> f32 {
+    let samples = (ms.max(0.2) * 0.001 * sr.max(44_100.0)).max(1.0);
+    (1.0 / (1.0 + samples)).clamp(0.00005, 0.99)
+}
+
+#[inline]
+fn fast_sin_rad(rad: f32) -> f32 {
+    fast_sin(rad * 0.159_154_94)
+}
+
+#[inline]
+fn fast_cos_rad(rad: f32) -> f32 {
+    fast_sin(rad * 0.159_154_94 + 0.25)
+}
+
+fn biquad_butterworth_hpf(hz: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(15.0, sr * 0.42) / sr;
+    let c = fast_cos_rad(w0);
+    let alpha = fast_sin_rad(w0) * FRAC_1_SQRT_2;
+    let a0 = 1.0 + alpha;
+    let inv = 1.0 / a0;
+    [
+        ((1.0 + c) * 0.5) * inv,
+        (-(1.0 + c)) * inv,
+        ((1.0 + c) * 0.5) * inv,
+        (-2.0 * c) * inv,
+        (1.0 - alpha) * inv,
+    ]
+}
+
+fn biquad_butterworth_lpf(hz: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(100.0, sr * 0.44) / sr;
+    let c = fast_cos_rad(w0);
+    let alpha = fast_sin_rad(w0) * FRAC_1_SQRT_2;
+    let a0 = 1.0 + alpha;
+    let inv = 1.0 / a0;
+    [
+        ((1.0 - c) * 0.5) * inv,
+        (1.0 - c) * inv,
+        ((1.0 - c) * 0.5) * inv,
+        (-2.0 * c) * inv,
+        (1.0 - alpha) * inv,
+    ]
+}
+
+fn biquad_peaking(hz: f32, gain_db: f32, q: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(25.0, sr * 0.43) / sr;
+    let c = fast_cos_rad(w0);
+    let s = fast_sin_rad(w0);
+    let a = exp10_db(gain_db * 0.5); // 10^(db/40)
+    let alpha = s / (2.0 * q.clamp(0.25, 12.0));
+    let a0 = 1.0 + alpha / a;
+    let inv = 1.0 / a0;
+    [
+        (1.0 + alpha * a) * inv,
+        (-2.0 * c) * inv,
+        (1.0 - alpha * a) * inv,
+        (-2.0 * c) * inv,
+        (1.0 - alpha / a) * inv,
+    ]
+}
+
+fn biquad_low_shelf(hz: f32, gain_db: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(25.0, sr * 0.42) / sr;
+    let c = fast_cos_rad(w0);
+    let s = fast_sin_rad(w0);
+    let a = exp10_db(gain_db * 0.5);
+    let two_sqrt_a_alpha = 2.0 * sqrt_f32(a) * (s * 0.816_496_6); // S = 0.75
+    let a0 = (a + 1.0) + (a - 1.0) * c + two_sqrt_a_alpha;
+    let inv = 1.0 / a0;
+    [
+        (a * ((a + 1.0) - (a - 1.0) * c + two_sqrt_a_alpha)) * inv,
+        (2.0 * a * ((a - 1.0) - (a + 1.0) * c)) * inv,
+        (a * ((a + 1.0) - (a - 1.0) * c - two_sqrt_a_alpha)) * inv,
+        (-2.0 * ((a - 1.0) + (a + 1.0) * c)) * inv,
+        ((a + 1.0) + (a - 1.0) * c - two_sqrt_a_alpha) * inv,
+    ]
+}
+
+fn biquad_high_shelf(hz: f32, gain_db: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(250.0, sr * 0.43) / sr;
+    let c = fast_cos_rad(w0);
+    let s = fast_sin_rad(w0);
+    let a = exp10_db(gain_db * 0.5);
+    let two_sqrt_a_alpha = 2.0 * sqrt_f32(a) * (s * 0.816_496_6);
+    let a0 = (a + 1.0) - (a - 1.0) * c + two_sqrt_a_alpha;
+    let inv = 1.0 / a0;
+    [
+        (a * ((a + 1.0) + (a - 1.0) * c + two_sqrt_a_alpha)) * inv,
+        (-2.0 * a * ((a - 1.0) + (a + 1.0) * c)) * inv,
+        (a * ((a + 1.0) + (a - 1.0) * c - two_sqrt_a_alpha)) * inv,
+        (2.0 * ((a - 1.0) - (a + 1.0) * c)) * inv,
+        ((a + 1.0) - (a - 1.0) * c - two_sqrt_a_alpha) * inv,
+    ]
+}
+
+fn biquad_low_shelf_q(hz: f32, gain_db: f32, q: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(25.0, sr * 0.42) / sr;
+    let c = fast_cos_rad(w0);
+    let s = fast_sin_rad(w0);
+    let a = exp10_db(gain_db * 0.5);
+    let alpha = s / (2.0 * q.clamp(0.1, 12.0));
+    let two_sqrt_a_alpha = 2.0 * sqrt_f32(a) * alpha;
+    let a0 = (a + 1.0) + (a - 1.0) * c + two_sqrt_a_alpha;
+    let inv = 1.0 / a0;
+    [
+        (a * ((a + 1.0) - (a - 1.0) * c + two_sqrt_a_alpha)) * inv,
+        (2.0 * a * ((a - 1.0) - (a + 1.0) * c)) * inv,
+        (a * ((a + 1.0) - (a - 1.0) * c - two_sqrt_a_alpha)) * inv,
+        (-2.0 * ((a - 1.0) + (a + 1.0) * c)) * inv,
+        ((a + 1.0) + (a - 1.0) * c - two_sqrt_a_alpha) * inv,
+    ]
+}
+
+fn biquad_high_shelf_q(hz: f32, gain_db: f32, q: f32, sr: f32) -> [f32; 5] {
+    let w0 = TAU * hz.clamp(250.0, sr * 0.43) / sr;
+    let c = fast_cos_rad(w0);
+    let s = fast_sin_rad(w0);
+    let a = exp10_db(gain_db * 0.5);
+    let alpha = s / (2.0 * q.clamp(0.1, 12.0));
+    let two_sqrt_a_alpha = 2.0 * sqrt_f32(a) * alpha;
+    let a0 = (a + 1.0) - (a - 1.0) * c + two_sqrt_a_alpha;
+    let inv = 1.0 / a0;
+    [
+        (a * ((a + 1.0) + (a - 1.0) * c + two_sqrt_a_alpha)) * inv,
+        (-2.0 * a * ((a - 1.0) + (a + 1.0) * c)) * inv,
+        (a * ((a + 1.0) + (a - 1.0) * c - two_sqrt_a_alpha)) * inv,
+        (2.0 * ((a - 1.0) - (a + 1.0) * c)) * inv,
+        ((a + 1.0) - (a - 1.0) * c - two_sqrt_a_alpha) * inv,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn apply_global_ch(
+    eq_low: &mut f32,
+    eq_hi: &mut f32,
+    a_lo: f32,
+    a_hi: f32,
+    sample: f32,
+    trim: f32,
+    eq_enabled: bool,
+    low_g: f32,
+    mid_g: f32,
+    hi_g: f32,
+) -> (f32, bool) {
+    let x = sample * trim;
+    let raw = if eq_enabled {
+        *eq_low = flush_denorm(*eq_low + a_lo * (x - *eq_low));
+        *eq_hi = flush_denorm(*eq_hi + a_hi * (x - *eq_hi));
+        let mid = *eq_hi - *eq_low;
+        let hi = x - *eq_hi;
+        *eq_low * low_g + mid * mid_g + hi * hi_g
+    } else {
+        x
+    };
+    let clip = !raw.is_finite() || raw.abs() >= 1.0;
+    let out = if !raw.is_finite() {
+        0.0
+    } else {
+        soft_limit(raw)
+    };
+    (out, clip)
+}
+
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+fn run_volume_stereo(left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8, smooth: &mut f32) {
+    let raw_v = norm_0_100(p[0]);
+    let min_v = if p[1].is_finite() { (p[1] / 100.0).clamp(0.0, 1.0) } else { 0.0 };
+    let linear = p[2].is_finite() && p[2] >= 0.5;
+    let shaped = if linear { raw_v } else { raw_v * (0.28 + 0.72 * raw_v) };
+    let eff = min_v + (1.0 - min_v) * shaped;
+    let target = eff * 1.4;
+    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+        *smooth = flush_denorm(*smooth + 0.02 * (target - *smooth));
+        if route != 2 {
+            *l *= *smooth;
+        }
+        if route != 1 {
+            *r *= *smooth;
+        }
+    }
+}
+
+/// Continuous (C1) soft limiter: linear below the 0.8 knee, then tanh-compressed toward 1.0.
+/// Never exceeds full scale and has no step discontinuity (the old limiter jumped 0.9 -> 0.77).
+#[inline(always)]
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let a = x.abs();
+    if a <= KNEE {
+        x
+    } else {
+        let y = KNEE + (1.0 - KNEE) * fast_tanh((a - KNEE) / (1.0 - KNEE));
+        if x < 0.0 { -y } else { y }
+    }
+}
+
+/// `10^(db/20)` without libm (exp2 with polynomial mantissa), valid for roughly -60..+60 dB.
+pub(crate) fn exp10_db(db: f32) -> f32 {
+    let x = (db * 0.166_096_4).clamp(-30.0, 30.0); // db * log2(10)/20
+    let i = if x >= 0.0 { x as i32 } else { x as i32 - 1 };
+    let f = x - i as f32;
+    let p = 1.0 + f * (LN_2 + f * (0.240_226_5 + f * (0.055_504_1 + f * 0.009_618_1)));
+    f32::from_bits(((i + 127) as u32) << 23) * p
+}
+
+fn db_to_gain(db: f32) -> f32 {
+    exp10_db(db).clamp(0.1, 8.0)
+}
+
+fn fast_log2(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    exp as f32 + t * (2.88539008 + t2 * (0.9617967 + 0.577078 * t2))
+}
+
+#[inline(always)]
+fn flush_denorm(x: f32) -> f32 {
+    #[cfg(target_os = "none")]
+    {
+        // Hardware FPSCR.FZ=1 and DN=1 are active in Reset/firmware_main.
+        x
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        if !x.is_finite() || x.abs() < 1e-20 { 0.0 } else { x }
+    }
+}
+
+fn norm_0_100(v: f32) -> f32 {
+    if v.is_finite() {
+        (v / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+fn fast_tanh(x: f32) -> f32 {
+    let x = x.clamp(-3.0, 3.0);
+    let x2 = x * x;
+    x * (27.0 + x2) / (27.0 + 9.0 * x2)
+}
+
+/// Bhaskara I clean-room sine approximation over normalized phase (any finite value wraps cleanly).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+fn fast_sin(phase: f32) -> f32 {
+    let fi = if phase >= 0.0 {
+        phase as i32
+    } else {
+        phase as i32 - 1
+    };
+    let mut p = phase - fi as f32;
+    if p < 0.0 {
+        p += 1.0;
+    } else if p >= 1.0 {
+        p -= 1.0;
+    }
+    let (half, sign) = if p < 0.5 {
+        (p * 360.0, 1.0f32)
+    } else {
+        ((p - 0.5) * 360.0, -1.0f32)
+    };
+    let num = 4.0 * half * (180.0 - half);
+    let den = 40_500.0 - half * (180.0 - half);
+    sign * (num / den.max(1.0))
+}
+
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut y = x.max(1e-6);
+    for _ in 0..8 {
+        y = 0.5 * (y + x / y);
+    }
+    y
+}
+
+#[inline(always)]
+fn dwt_cyccnt_inline() -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        unsafe { core::ptr::read_volatile(0xE000_1004 as *const u32) }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}

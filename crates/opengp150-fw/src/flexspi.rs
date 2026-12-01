@@ -1,0 +1,971 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150-FW — Clean-room i.MX RT106x FlexSPI1 (`0x402A_8000`) QuadSPI NOR driver.
+// LUT sequences (64 words), IP read/write/erase engine, QE SR2 bit 1 & AMBA XIP mapping extracted from FUN_00026a20 & ROM table 0x00033668.
+
+use crate::hal::{
+    dsb, isb, mmio_modify32, mmio_read32, mmio_write32, spin_wait_mask32, CCM_BASE, FLEXSPI1_BASE,
+    SCB_CCSIDR, SCB_CSSELR, SCB_DCCISW, SCB_ICIALLU,
+};
+
+const CCM_CSCMR1: usize = CCM_BASE + 0x1C;
+const CCM_CDHIPR: usize = CCM_BASE + 0x48;
+const CCM_CCGR6: usize = CCM_BASE + 0x80;
+
+pub const FLASH_TOTAL_SIZE_BYTES: u32 = 16 * 1024 * 1024;
+pub const FLASH_SECTOR_SIZE: u32 = 4096;
+pub const FLASH_PAGE_SIZE: u32 = 256;
+
+const MCR0: usize = FLEXSPI1_BASE + 0x00;
+const MCR2: usize = FLEXSPI1_BASE + 0x08;
+const AHBCR: usize = FLEXSPI1_BASE + 0x0C;
+const INTEN: usize = FLEXSPI1_BASE + 0x10;
+const INTR: usize = FLEXSPI1_BASE + 0x14;
+const LUTKEY: usize = FLEXSPI1_BASE + 0x18;
+const LUTCR: usize = FLEXSPI1_BASE + 0x1C;
+const FLSHA1CR0: usize = FLEXSPI1_BASE + 0x60;
+const FLSHA2CR0: usize = FLEXSPI1_BASE + 0x64;
+const FLSHB1CR0: usize = FLEXSPI1_BASE + 0x68;
+const FLSHB2CR0: usize = FLEXSPI1_BASE + 0x6C;
+const FLSHA1CR1: usize = FLEXSPI1_BASE + 0x70;
+const FLSHA1CR2: usize = FLEXSPI1_BASE + 0x80;
+const IPRXFCR: usize = FLEXSPI1_BASE + 0xB8;
+const IPTXFCR: usize = FLEXSPI1_BASE + 0xBC;
+const DLLACR: usize = FLEXSPI1_BASE + 0xC0;
+const DLLBCR: usize = FLEXSPI1_BASE + 0xC8;
+const STS0: usize = FLEXSPI1_BASE + 0xE0;
+const STS1: usize = FLEXSPI1_BASE + 0xE4;
+const IPCR0: usize = FLEXSPI1_BASE + 0xA0;
+const IPCR1: usize = FLEXSPI1_BASE + 0xA4;
+const IPCMD: usize = FLEXSPI1_BASE + 0xB0;
+const RFDR0: usize = FLEXSPI1_BASE + 0x100;
+const TFDR0: usize = FLEXSPI1_BASE + 0x180;
+const LUT0: usize = FLEXSPI1_BASE + 0x200;
+
+const LUT_LOCK_KEY: u32 = 0x5AF0_5AF0;
+
+/// LUT sequence indices matching GP-150 64-word FlexSPI1 LUT table (`0x0003_3668`), preserving
+/// `Seq 0..=2` for AHB XIP reads and blanking `Seq 5` (`0x31`) & `Seq 7` (`0x60` chip erase) so
+/// firmware never modifies flash status registers or erases outside `FLASH_SAVE_BASE`.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum LutSeq {
+    FastReadQuadIo = 2,     // seq 2: 0x6B Quad Output Fast Read (1-1-4, 8 dummy)
+    WriteEnable = 3,        // seq 3: 0x06 Write Enable
+    ReadStatus1 = 4,        // seq 4: 0x05 Read Status Register 1
+    EraseSector4k = 6,      // seq 6: 0x20 4 KB Sector Erase
+    PageProgramSingle = 8,  // seq 8: 0x02 Single Page Program
+    ReadJedecId = 10,       // seq 10: 0x9F JEDEC ID (3 bytes)
+    FastReadSingle = 11,    // seq 11: 0x0B Fast Read (1-1-1, 8 dummy — safe at all clocks & QE states)
+    ReadStatus3 = 12,       // seq 12: 0x15 Read Status Register 3 (read-only)
+    ReadStatus2 = 14,       // seq 14: 0x35 Read Status Register 2
+}
+
+/// Complete 64-word FlexSPI1 LUT table aligned with stock V1.1.1 (`0x0003_3668`).
+/// Status-register write (`0x01`, `0x31`, `0x11`) and chip/block erase (`0x60`, `0xC7`, `0xD8`)
+/// sequences are intentionally left blank (`0`) so firmware cannot alter protection bits or
+/// bulk-erase flash.
+#[unsafe(link_section = ".rodata.itcm")]
+static GP150_FLEXSPI_LUT: [u32; 64] = [
+    // Seq 0 (Standard Read 0x03, AHB slot 0 compatibility)
+    0x0818_0403, 0x0000_2404, 0x0000_0000, 0x0000_0000,
+    // Seq 1 (Fast Read 0x0B)
+    0x0818_040B, 0x2404_3008, 0x0000_0000, 0x0000_0000,
+    // Seq 2 (Quad Output Fast Read 0x6B, 1-1-4, 8 dummy)
+    0x0818_046B, 0x2604_3208, 0x0000_0000, 0x0000_0000,
+    // Seq 3 (Write Enable 0x06)
+    0x0000_0406, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 4 (Read SR1 0x05)
+    0x2404_0405, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 5 (unused: NEVER load Write SR2 0x31)
+    0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 6 (Sector Erase 4KB 0x20)
+    0x0818_0420, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 7 (unused: NEVER load Chip Erase 0x60)
+    0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 8 (Single Page Program 0x02)
+    0x0818_0402, 0x0000_2004, 0x0000_0000, 0x0000_0000,
+    // Seq 9 (Quad Page Program 0x32)
+    0x0818_0432, 0x0000_2204, 0x0000_0000, 0x0000_0000,
+    // Seq 10 (Read JEDEC ID 0x9F)
+    0x2404_049F, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 11 (Fast Read 0x0B, 1-1-1, 8 dummy — works regardless of QE state & clock speed)
+    0x0818_040B, 0x2404_3008, 0x0000_0000, 0x0000_0000,
+    // Seq 12 (Read SR3 0x15, read-only)
+    0x2404_0415, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 13 (Read Unique ID 0x4B)
+    0x3020_044B, 0x0000_2408, 0x0000_0000, 0x0000_0000,
+    // Seq 14 (Read SR2 0x35)
+    0x2404_0435, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // Seq 15 unused
+    0, 0, 0, 0,
+];
+
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn set_rxclksrc_div(mode: u32, serclkdiv: u32) {
+    unsafe {
+        mmio_modify32(MCR0, |v| {
+            let cleared = v & !((1 << 1) | (0x3 << 4) | (0x7 << 8));
+            cleared | ((mode & 0x3) << 4) | ((serclkdiv & 0x7) << 8)
+        });
+        mmio_modify32(MCR0, |v| v | (1 << 0)); // SWRESET
+        let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
+        mmio_modify32(MCR0, |v| v & !(1 << 1));
+        let _ = wait_bus_idle();
+    }
+}
+
+/// Initializes FlexSPI1 cleanly from ITCM at 30 MHz (`PLL3 480 MHz / 8 = 60 MHz`, `SERCLKDIV=1`,
+/// `RXCLKSRC=0`) with automatic 15 MHz JEDEC fallback, matching the timing proven on GP-150
+/// W25Q128JV flash. `Seq 5` and `Seq 7` remain strictly blank (`0`) so firmware never writes
+/// status registers or bulk-erases flash.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn init() {
+    unsafe {
+        // Gate FlexSPI1 root clock off cleanly while switching to PLL3 480 MHz / 8 = 60 MHz.
+        // OpenGP150-FW runs strictly out of ITCM + SDRAM (never XIP), so reclocking FlexSPI1 here is safe.
+        mmio_modify32(CCM_CCGR6, |v| v & !(3 << 10));
+        let _ = spin_wait_mask32(CCM_CDHIPR, 0xFFFF_FFFF, false, 100_000);
+        mmio_modify32(CCM_CSCMR1, |v| {
+            (v & !((3 << 29) | (7 << 23))) | (1 << 29) | (7 << 23)
+        });
+        let _ = spin_wait_mask32(CCM_CDHIPR, 0xFFFF_FFFF, false, 100_000);
+        mmio_modify32(CCM_CCGR6, |v| v | (3 << 10));
+
+        // Clear MDIS, trigger SWRESET, then set MDIS=1 while reconfiguring LUT/timing/DLL.
+        mmio_modify32(MCR0, |v| v & !(1 << 1));
+        mmio_modify32(MCR0, |v| v | (1 << 0));
+        let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
+
+        mmio_write32(MCR0, 0xFFFF_8102); // MDIS=1, RXCLKSRC=0 (internal loopback), SERCLKDIV=1 -> 30 MHz SCLK
+        mmio_write32(INTEN, 0);
+        mmio_write32(INTR, 0xFFFF_FFFF);
+
+        // 16 MiB Flash A1 (0x4000 KiB = 16384 KiB), seq 2 (0x6B) mapped to AHB reads.
+        mmio_write32(FLSHA1CR0, 0x4000);
+        mmio_write32(FLSHA2CR0, 0);
+        mmio_write32(FLSHB1CR0, 0);
+        mmio_write32(FLSHB2CR0, 0);
+        mmio_write32(FLSHA1CR1, (2 << 16) | (3 << 5) | 3); // CSINTERVAL=2, TCSS=3, TCSH=3
+        mmio_write32(FLSHA1CR2, LutSeq::FastReadQuadIo as u32);
+        mmio_modify32(MCR2, |v| v | (1 << 11)); // SAMEDEVICEEN
+        mmio_modify32(AHBCR, |v| v | (1 << 3) | (1 << 4) | (1 << 5)); // CACHABLE/BUFFERABLE/PREFETCH
+        mmio_write32(DLLACR, 0x100);
+        mmio_write32(DLLBCR, 0x100);
+        mmio_write32(MCR0, 0xFFFF_8100); // MDIS=0
+
+        // Unlock LUT, load 64-word LUT, and re-lock.
+        mmio_write32(LUTKEY, LUT_LOCK_KEY);
+        mmio_write32(LUTCR, 0x2); // UNLOCK
+        for (i, &w) in GP150_FLEXSPI_LUT.iter().enumerate() {
+            mmio_write32(LUT0 + i * 4, w);
+        }
+        mmio_write32(LUTKEY, LUT_LOCK_KEY);
+        mmio_write32(LUTCR, 0x1); // LOCK
+
+        mmio_modify32(MCR0, |v| v | (1 << 0)); // SWRESET after LUT/CR setup
+        let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
+        mmio_modify32(MCR0, |v| v & !(1 << 1));
+        let _ = wait_bus_idle();
+
+        // Verify JEDEC ID (`0x9F`) with internal loopback (`RXCLKSRC=0` only — NEVER `RXCLKSRC=1`,
+        // because pad `0x1E8` is GP-150 bit-bang I2C SDA `GPIO3_IO05`); step SCLK down 30 -> 15 -> 7.5 MHz if needed.
+        let mut id = [0u8; 3];
+        let mut ok = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None)
+            && id[0] != 0x00
+            && id[0] != 0xFF;
+        if !ok {
+            set_rxclksrc_div(0, 3);
+            ok = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None)
+                && id[0] != 0x00
+                && id[0] != 0xFF;
+        }
+        if !ok {
+            set_rxclksrc_div(0, 7);
+            let _ = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None);
+        }
+    }
+}
+
+/// Initializes FlexSPI1 from ITCM, reloads the Region `0x62` SDRAM application segment (`s2` -> `0x8000_0000`)
+/// directly from SPI NOR flash via 1-bit `0x0B` IP Fast Read (immune to stale bootloader AHB/L1 cache lines),
+/// cleans L1 D-Cache to SDRAM, and invalidates L1 I-Cache before `firmware_main()` runs in SDRAM.
+/// Returns `FLASH_QE_STATE` code (`1` = QE set, `0` = QE clear, `2` = unknown).
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn reload_sdram_app_from_nor() -> u8 {
+    unsafe {
+        init();
+        let qe_code = match check_quad_enabled_sr2() {
+            Some(true) => 1u8,
+            Some(false) => 0u8,
+            None => 2u8,
+        };
+        if qe_code != 1 {
+            mmio_write32(FLSHA1CR2, LutSeq::FastReadSingle as u32);
+            mmio_modify32(MCR0, |v| v | (1 << 0)); // SWRESET
+            let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
+            mmio_modify32(MCR0, |v| v & !(1 << 1));
+            let _ = wait_bus_idle();
+        }
+
+        let mut hdr = [0u8; 40];
+        if exec_ip_cmd(LutSeq::FastReadSingle, 0x0003_8000, Some(&mut hdr), None) {
+            let mut prefix_ff = true;
+            let mut i = 0usize;
+            while i < 8 {
+                if hdr[i] != 0xFF {
+                    prefix_ff = false;
+                    break;
+                }
+                i += 1;
+            }
+            let s2_off = u32::from_le_bytes([hdr[0x1C], hdr[0x1D], hdr[0x1E], hdr[0x1F]]);
+            let s2_len = u32::from_le_bytes([hdr[0x20], hdr[0x21], hdr[0x22], hdr[0x23]]);
+            let s2_dst = u32::from_le_bytes([hdr[0x24], hdr[0x25], hdr[0x26], hdr[0x27]]);
+            if prefix_ff
+                && s2_dst == 0x8000_0000
+                && s2_off >= 0x0003_8028
+                && s2_len > 0
+                && s2_len <= 0x0038_0000
+                && (s2_len & 3) == 0
+                && s2_off.saturating_add(s2_len) <= 0x0074_0000
+            {
+                let mut buf = [0u8; 128];
+                let mut off = 0u32;
+                while off < s2_len {
+                    let rem = (s2_len - off) as usize;
+                    let chunk_len = if rem < 128 { rem } else { 128 };
+                    if !exec_ip_cmd(
+                        LutSeq::FastReadSingle,
+                        s2_off + off,
+                        Some(&mut buf[..chunk_len]),
+                        None,
+                    ) {
+                        break;
+                    }
+                    let mut w = 0usize;
+                    while w * 4 < chunk_len {
+                        let base = w * 4;
+                        let word = u32::from_le_bytes([
+                            buf[base],
+                            buf[base + 1],
+                            buf[base + 2],
+                            buf[base + 3],
+                        ]);
+                        core::ptr::write_volatile(
+                            (0x8000_0000usize + off as usize + base) as *mut u32,
+                            word,
+                        );
+                        w += 1;
+                    }
+                    off += chunk_len as u32;
+                }
+
+                // Clean & invalidate all L1 D-Cache sets/ways so reloaded code/data reach SDRAM PoU.
+                SCB_CSSELR.write(0);
+                dsb();
+                let ccsidr = SCB_CCSIDR.read();
+                let sets_m1 = (ccsidr >> 13) & 0x7FFF;
+                let ways_m1 = (ccsidr >> 3) & 0x3FF;
+                let mut set = sets_m1;
+                loop {
+                    let mut way = ways_m1;
+                    loop {
+                        SCB_DCCISW.write(((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
+                        if way == 0 {
+                            break;
+                        }
+                        way -= 1;
+                    }
+                    if set == 0 {
+                        break;
+                    }
+                    set -= 1;
+                }
+                dsb();
+
+                // Invalidate all L1 I-Cache lines so instruction fetch sees the freshly loaded SDRAM image.
+                SCB_ICIALLU.write(0);
+                dsb();
+                isb();
+            }
+        }
+
+        qe_code
+    }
+}
+
+#[inline(always)]
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn wait_bus_idle() -> bool {
+    unsafe {
+        spin_wait_mask32(STS0, 0x3, true, 500_000)
+    }
+}
+
+/// Runs a FlexSPI1 IP command (TX write if `tx_data` provided, RX read if `rx_buf` provided).
+/// Masks IRQs strictly during the brief IP FIFO transfer (microseconds) so audio/USB IRQs cannot
+/// stall TX/RX watermark polling, while leaving IRQs enabled between `wait_wip_clear()` polls.
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn exec_ip_cmd(seq: LutSeq, addr: u32, rx_buf: Option<&mut [u8]>, tx_data: Option<&[u8]>) -> bool {
+    let primask: u32;
+    unsafe {
+        core::arch::asm!("mrs {}, primask", "cpsid i", out(reg) primask, options(nomem, nostack));
+    }
+    let result = unsafe { exec_ip_cmd_inner(seq, addr, rx_buf, tx_data) };
+    if (primask & 1) == 0 {
+        unsafe { core::arch::asm!("cpsie i", options(nomem, nostack)) };
+    }
+    result
+}
+
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn exec_ip_cmd_inner(
+    seq: LutSeq,
+    addr: u32,
+    rx_buf: Option<&mut [u8]>,
+    tx_data: Option<&[u8]>,
+) -> bool {
+    let data_len = rx_buf
+        .as_ref()
+        .map_or_else(|| tx_data.map_or(0, |t| t.len()), |r| r.len());
+
+    unsafe {
+        if !wait_bus_idle() {
+            return false;
+        }
+        mmio_write32(INTR, 0xFFFF); // Clear all stale IP/FIFO status flags before trigger
+        mmio_write32(IPRXFCR, 1); // Reset RXWMRK=0 (8B) and flush RX FIFO
+        mmio_write32(IPTXFCR, 1); // Reset TXWMRK=0 (8B) and flush TX FIFO
+
+        mmio_write32(IPCR0, addr);
+        // `IPCR1[26:24]` (`ISEQNUM`) is `seq_count - 1`: `0` runs 1 sequence.
+        // Setting `1 << 24` runs `seq` AND `seq + 1` (e.g. WriteEnable followed by EraseSector4k at IPCR0)!
+        mmio_write32(
+            IPCR1,
+            ((data_len as u32) & 0xFFFF) | (((seq as u32) & 0x0F) << 16),
+        );
+
+        // Trigger IP command BEFORE feeding TX FIFO (`stock 0xe2c8 -> 0xe2e2`) so multi-watermark transfers drain cleanly.
+        mmio_write32(IPCMD, 1); // TRG
+
+        if let Some(tx) = tx_data {
+            let mut offset = 0usize;
+            while offset < tx.len() {
+                if !spin_wait_mask32(INTR, 1 << 6, true, 100_000) {
+                    return false;
+                }
+                for word_idx in 0..2 {
+                    if offset >= tx.len() {
+                        break;
+                    }
+                    let mut w = 0u32;
+                    for b in 0..4 {
+                        if offset + b < tx.len() {
+                            w |= (tx[offset + b] as u32) << (b * 8);
+                        }
+                    }
+                    mmio_write32(TFDR0 + word_idx * 4, w);
+                    offset += 4;
+                }
+                mmio_write32(INTR, 1 << 6); // Clear IPTXWE W1C
+            }
+        }
+
+        if let Some(rx) = rx_buf {
+            let mut offset = 0usize;
+            while offset < rx.len() {
+                // RXWMRK=0 triggers IPRXWA (bit 5) at >=8 bytes; short reads (<8 B, e.g. SR1/SR2/ID) set IPCMDDONE (bit 0).
+                if !spin_wait_mask32(INTR, 1 << 5, true, 16) {
+                    let mut got = false;
+                    for _ in 0..100_000 {
+                        if (mmio_read32(INTR) & ((1 << 5) | 1)) != 0 {
+                            got = true;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if !got {
+                        return false;
+                    }
+                }
+                for word_idx in 0..2 {
+                    if offset >= rx.len() {
+                        break;
+                    }
+                    let w = mmio_read32(RFDR0 + word_idx * 4);
+                    for b in 0..4 {
+                        if offset + b < rx.len() {
+                            rx[offset + b] = ((w >> (b * 8)) & 0xFF) as u8;
+                        }
+                    }
+                    offset += 4;
+                }
+                mmio_write32(INTR, 1 << 5); // Clear IPRXWA W1C
+            }
+        }
+
+        let ok = spin_wait_mask32(INTR, 1 << 0, true, 500_000); // IPCMDDONE
+        let err = (mmio_read32(INTR) & 0x1A) != 0;
+        mmio_write32(INTR, 0xFFFF);
+        let _ = mmio_read32(STS1);
+        ok && !err && wait_bus_idle()
+    }
+}
+
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn write_enable() -> bool {
+    unsafe { exec_ip_cmd(LutSeq::WriteEnable, 0, None, None) }
+}
+
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn wait_wip_clear() -> bool {
+    let mut sr1 = [0u8; 1];
+    for _ in 0..200_000 {
+        if !unsafe { exec_ip_cmd(LutSeq::ReadStatus1, 0, Some(&mut sr1), None) } {
+            return false;
+        }
+        if (sr1[0] & 0x01) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read-only inspection of Flash Status Register 1 (`0x05`).
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn read_status1() -> Option<u8> {
+    let mut sr1 = [0u8; 1];
+    if unsafe { exec_ip_cmd(LutSeq::ReadStatus1, 0, Some(&mut sr1), None) } {
+        Some(sr1[0])
+    } else {
+        None
+    }
+}
+
+/// Read-only inspection of Flash Status Register 2 (`0x35`), returning `Some(qe_set)`
+/// without ever writing flash status registers.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn check_quad_enabled_sr2() -> Option<bool> {
+    let mut sr2 = [0u8; 1];
+    if unsafe { exec_ip_cmd(LutSeq::ReadStatus2, 0, Some(&mut sr2), None) } {
+        Some((sr2[0] & 0x02) != 0)
+    } else {
+        None
+    }
+}
+
+/// Read-only inspection of Flash Status Register 3 (`0x15`).
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn read_status3() -> Option<u8> {
+    let mut sr3 = [0u8; 1];
+    if unsafe { exec_ip_cmd(LutSeq::ReadStatus3, 0, Some(&mut sr3), None) } {
+        Some(sr3[0])
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `SR1` block-protect bits (`BP0..BP2/TB/SEC`, mask `0x7C`) or `SR2.CMP`
+/// (`0x40`) indicate hardware write-protection is active on SPI NOR flash.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn is_write_protected() -> bool {
+    let sr1_wp = unsafe { read_status1() }.is_some_and(|v| (v & 0x7C) != 0);
+    let mut sr2 = [0u8; 1];
+    let sr2_cmp = unsafe { exec_ip_cmd(LutSeq::ReadStatus2, 0, Some(&mut sr2), None) }
+        && (sr2[0] & 0x40) != 0;
+    sr1_wp || sr2_cmp
+}
+
+pub unsafe fn read_jedec_id() -> Option<[u8; 3]> {
+    let mut id = [0u8; 3];
+    if unsafe { exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None) } {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Read-only 16-byte flash diagnostic snapshot:
+/// `[jedec0, jedec1, jedec2, sr1, sr2, sr3, write_protected, qe_set, mcr0_le(4), cscmr1_le(4)]`.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn flash_diag_bytes() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let jedec = unsafe { read_jedec_id() }.unwrap_or([0, 0, 0]);
+    let sr1 = unsafe { read_status1() }.unwrap_or(0xFF);
+    let mut sr2_buf = [0xFFu8; 1];
+    let sr2_ok = unsafe { exec_ip_cmd(LutSeq::ReadStatus2, 0, Some(&mut sr2_buf), None) };
+    let sr2 = if sr2_ok { sr2_buf[0] } else { 0xFF };
+    let sr3 = unsafe { read_status3() }.unwrap_or(0xFF);
+    let wp = (sr1 & 0x7C) != 0 || (sr2_ok && (sr2 & 0x40) != 0);
+    let qe = sr2_ok && (sr2 & 0x02) != 0;
+    out[0..3].copy_from_slice(&jedec);
+    out[3] = sr1;
+    out[4] = sr2;
+    out[5] = sr3;
+    out[6] = u8::from(wp);
+    out[7] = u8::from(qe);
+    unsafe {
+        out[8..12].copy_from_slice(&mmio_read32(MCR0).to_le_bytes());
+        out[12..16].copy_from_slice(&mmio_read32(CCM_CSCMR1).to_le_bytes());
+    }
+    out
+}
+
+/// Reads SPI NOR bytes via IP `0x0B` Fast Read (`FastReadSingle`) so readback works reliably across all clocks & QE states.
+pub unsafe fn ip_read(flash_offset: u32, dst: &mut [u8]) -> bool {
+    for (idx, chunk) in dst.chunks_mut(128).enumerate() {
+        let addr = flash_offset + (idx as u32) * 128;
+        if !unsafe { exec_ip_cmd(LutSeq::FastReadSingle, addr, Some(chunk), None) } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Erases a 4 KB sector inside the isolated user-settings save region (`FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`).
+pub unsafe fn erase_sector_4k(flash_offset: u32) -> bool {
+    if flash_offset < FLASH_SAVE_BASE
+        || (flash_offset & (FLASH_SECTOR_SIZE - 1)) != 0
+        || flash_offset >= FLASH_TOTAL_SIZE_BYTES
+        || unsafe { is_write_protected() }
+    {
+        return false;
+    }
+    unsafe {
+        write_enable()
+            && exec_ip_cmd(LutSeq::EraseSector4k, flash_offset, None, None)
+            && wait_wip_clear()
+    }
+}
+
+/// Programs up to 256 bytes inside the isolated user-settings save region (`FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`).
+/// Uses 1-bit `0x02` Single Page Program so writes succeed cleanly regardless of `SR2.QE` state.
+pub unsafe fn program_page(flash_offset: u32, data: &[u8]) -> bool {
+    if data.is_empty()
+        || data.len() > FLASH_PAGE_SIZE as usize
+        || flash_offset < FLASH_SAVE_BASE
+        || flash_offset >= FLASH_TOTAL_SIZE_BYTES
+        || unsafe { is_write_protected() }
+    {
+        return false;
+    }
+    unsafe {
+        write_enable()
+            && exec_ip_cmd(LutSeq::PageProgramSingle, flash_offset, None, Some(data))
+            && wait_wip_clear()
+    }
+}
+
+/// Non-colliding OpenGP150 settings & preset persistence region at 15 MiB (`0x00F0_0000..0x00FA_0000`).
+/// Leaves stock GP-150 partitions (`0x74_0000..0xB4_C000`) and bootloader (`0x00_0000..0x03_8000`) untouched.
+/// - `0x00F0_0000..0x00F0_1000`: Globals (`OGG1`)
+/// - `0x00F0_1000..0x00F6_5000`: Presets P001..P099 (`OGP1`)
+/// - `0x00F6_8000..0x00F7_0000`: Cab IR 1..8 (`OGC1`)
+/// - `0x00F7_0000..0x00F8_E000`: NAM 1..10 (`OGN1`)
+/// - `0x00F9_0000..0x00F9_2000`: Cab IR 9..10 (`OGC1`)
+pub const FLASH_SAVE_BASE: u32 = 0x00F0_0000;
+const SAVE_MAGIC_GLOBAL: [u8; 4] = *b"OGG1";
+const SAVE_MAGIC_PRESET: [u8; 4] = *b"OGP1";
+const SAVE_MAGIC_CAB: [u8; 4] = *b"OGC1";
+const SAVE_MAGIC_NAM: [u8; 4] = *b"OGN1";
+
+unsafe fn verify_span_ip(flash_offset: u32, expected: &[u8]) -> bool {
+    let mut buf = [0u8; 128];
+    for (idx, chunk) in expected.chunks(128).enumerate() {
+        let addr = flash_offset + (idx as u32) * 128;
+        if !unsafe { ip_read(addr, &mut buf[..chunk.len()]) } || &buf[..chunk.len()] != chunk {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe fn verify_cab_taps_ip(flash_offset: u32, taps: &[i16]) -> bool {
+    let mut buf = [0u8; 128];
+    for (c_idx, chunk) in taps.chunks(64).enumerate() {
+        let addr = flash_offset + (c_idx as u32) * 128;
+        let blen = chunk.len() * 2;
+        if !unsafe { ip_read(addr, &mut buf[..blen]) } {
+            return false;
+        }
+        for (i, &t) in chunk.iter().enumerate() {
+            if buf[i * 2..i * 2 + 2] != t.to_le_bytes() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+unsafe fn program_span(flash_offset: u32, data: &[u8]) -> bool {
+    for (idx, page) in data.chunks(FLASH_PAGE_SIZE as usize).enumerate() {
+        let addr = flash_offset + (idx as u32) * FLASH_PAGE_SIZE;
+        if !unsafe { program_page(addr, page) } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Persists `active_slot`, global settings (`56 B`), and optional `OWBX` Whitebox spec (`80 B`) at `0x00F0_0000`.
+pub unsafe fn save_globals_with_whitebox_to_flash(
+    active_slot: u16,
+    global_bytes: &[u8],
+    whitebox_bytes: Option<&[u8]>,
+) -> bool {
+    if global_bytes.len() > 56 {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    buf[0..4].copy_from_slice(&SAVE_MAGIC_GLOBAL);
+    buf[4..6].copy_from_slice(&active_slot.to_le_bytes());
+    buf[6..8].copy_from_slice(&(global_bytes.len() as u16).to_le_bytes());
+    buf[8..8 + global_bytes.len()].copy_from_slice(global_bytes);
+    if let Some(wb) = whitebox_bytes
+        && wb.len() == opengp150_core::whitebox::OWBX_WIRE_LEN
+    {
+        buf[64..64 + wb.len()].copy_from_slice(wb);
+    }
+    let crc = opengp150_core::crc16_modbus(&buf[0..254]);
+    buf[254..256].copy_from_slice(&crc.to_le_bytes());
+    for _attempt in 0..2 {
+        let ok = unsafe {
+            erase_sector_4k(FLASH_SAVE_BASE)
+                && program_span(FLASH_SAVE_BASE, &buf)
+                && verify_span_ip(FLASH_SAVE_BASE, &buf)
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Loads persisted `active_slot`, global settings, and optional `OWBX` Whitebox bytes from `0x00F0_0000`.
+pub unsafe fn load_globals_with_whitebox_from_flash(
+    global_bytes: &mut [u8],
+    whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
+) -> Option<u16> {
+    let mut buf = [0u8; 256];
+    if !unsafe { ip_read(FLASH_SAVE_BASE, &mut buf) } {
+        return None;
+    }
+    if buf[0..4] != SAVE_MAGIC_GLOBAL {
+        return None;
+    }
+    let expected = u16::from_le_bytes([buf[254], buf[255]]);
+    if opengp150_core::crc16_modbus(&buf[0..254]) != expected {
+        return None;
+    }
+    let len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+    if !(21..=56).contains(&len) || len > global_bytes.len() {
+        return None;
+    }
+    global_bytes.fill(0);
+    global_bytes[..len].copy_from_slice(&buf[8..8 + len]);
+    if let Some(wb_dst) = whitebox_out
+        && buf[64..68] == opengp150_core::whitebox::OWBX_MAGIC
+    {
+        wb_dst.copy_from_slice(&buf[64..64 + opengp150_core::whitebox::OWBX_WIRE_LEN]);
+    }
+    Some(u16::from_le_bytes([buf[4], buf[5]]))
+}
+
+/// Persists preset bank slot (`1..=99`) and its control map in dedicated 4 KB sector `0x00F0_1000 + slot*4K`.
+pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u8]) -> bool {
+    if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
+        || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
+        || preset.len() > 2048
+        || ctrl_map.len() > 512
+    {
+        return false;
+    }
+    let sec_addr = FLASH_SAVE_BASE + ((bank_idx as u32 + 1) * FLASH_SECTOR_SIZE);
+    let mut page_hdr = [0u8; 256];
+    page_hdr[0..4].copy_from_slice(&SAVE_MAGIC_PRESET);
+    page_hdr[4..6].copy_from_slice(&(preset.len() as u16).to_le_bytes());
+    page_hdr[6..8].copy_from_slice(&(ctrl_map.len() as u16).to_le_bytes());
+    let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..8]);
+    // Fold preset & ctrl_map CRCs together
+    crc ^= opengp150_core::crc16_modbus(preset);
+    crc = crc.rotate_left(5) ^ opengp150_core::crc16_modbus(ctrl_map);
+    page_hdr[8..10].copy_from_slice(&crc.to_le_bytes());
+
+    for _attempt in 0..2 {
+        let ok = unsafe {
+            erase_sector_4k(sec_addr)
+                && program_span(sec_addr, &page_hdr)
+                && program_span(sec_addr + 256, preset)
+                && program_span(sec_addr + 256 + 2048, ctrl_map)
+                && verify_span_ip(sec_addr, &page_hdr[..16])
+                && verify_span_ip(sec_addr + 256, preset)
+                && verify_span_ip(sec_addr + 256 + 2048, ctrl_map)
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Loads persisted preset & control map for `bank_idx` (`1..=99`) if CRC matches.
+pub unsafe fn load_preset_from_flash(
+    bank_idx: usize,
+    preset: &mut [u8],
+    ctrl_map: &mut [u8],
+) -> bool {
+    if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
+        || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
+    {
+        return false;
+    }
+    let sec_addr = FLASH_SAVE_BASE + ((bank_idx as u32 + 1) * FLASH_SECTOR_SIZE);
+    let mut page_hdr = [0u8; 16];
+    if !unsafe { ip_read(sec_addr, &mut page_hdr) } || page_hdr[0..4] != SAVE_MAGIC_PRESET {
+        return false;
+    }
+    let plen = u16::from_le_bytes([page_hdr[4], page_hdr[5]]) as usize;
+    let clen = u16::from_le_bytes([page_hdr[6], page_hdr[7]]) as usize;
+    if plen != preset.len() || clen != ctrl_map.len() || plen > 2048 || clen > 512 {
+        return false;
+    }
+    if !unsafe { ip_read(sec_addr + 256, preset) } {
+        return false;
+    }
+    if !unsafe { ip_read(sec_addr + 256 + 2048, ctrl_map) } {
+        return false;
+    }
+    let expected = u16::from_le_bytes([page_hdr[8], page_hdr[9]]);
+    let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..8]);
+    crc ^= opengp150_core::crc16_modbus(preset);
+    crc = crc.rotate_left(5) ^ opengp150_core::crc16_modbus(ctrl_map);
+    crc == expected
+}
+
+/// Persists user Cab IR bank slot (`0..CAB_IR_BANK`) into dedicated 4 KB sector (`cab_slot_flash_addr`).
+pub unsafe fn save_cab_slot_to_flash(
+    bank_idx: usize,
+    name: &[u8; 16],
+    long_name: &[u8; opengp150_core::SLOT_LONG_NAME_LEN],
+    taps: &[i16],
+) -> bool {
+    let max_taps = opengp150_core::CAB_IR_BANK_TAPS;
+    let Some(sec_addr) = opengp150_core::cab_slot_flash_addr(bank_idx) else {
+        return false;
+    };
+    if taps.is_empty() || taps.len() > max_taps {
+        return false;
+    }
+    let mut page_hdr = [0u8; 256];
+    page_hdr[0..4].copy_from_slice(&SAVE_MAGIC_CAB);
+    page_hdr[4..6].copy_from_slice(&(taps.len() as u16).to_le_bytes());
+    page_hdr[8..24].copy_from_slice(name);
+    page_hdr[28..32].copy_from_slice(b"NM48");
+    page_hdr[32..80].copy_from_slice(long_name);
+    let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..6]) ^ opengp150_core::crc16_modbus(name);
+    for &t in taps {
+        crc = update_crc16(crc, &t.to_le_bytes());
+    }
+    page_hdr[6..8].copy_from_slice(&crc.to_le_bytes());
+
+    for _attempt in 0..2 {
+        if !unsafe { erase_sector_4k(sec_addr) && program_span(sec_addr, &page_hdr) } {
+            continue;
+        }
+        let mut page = [0u8; FLASH_PAGE_SIZE as usize];
+        let mut prog_ok = true;
+        for (p_idx, chunk) in taps.chunks(128).enumerate() {
+            let byte_len = chunk.len() * 2;
+            for (i, &t) in chunk.iter().enumerate() {
+                page[i * 2..i * 2 + 2].copy_from_slice(&t.to_le_bytes());
+            }
+            let addr = sec_addr + 256 + (p_idx as u32) * FLASH_PAGE_SIZE;
+            if !unsafe { program_page(addr, &page[..byte_len]) } {
+                prog_ok = false;
+                break;
+            }
+        }
+        if prog_ok
+            && unsafe { verify_span_ip(sec_addr, &page_hdr[..80]) }
+            && unsafe { verify_cab_taps_ip(sec_addr + 256, taps) }
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Loads user Cab IR bank slot (`0..CAB_IR_BANK`) into `name`, `long_name`, and `taps_out`, returning tap count if valid.
+pub unsafe fn load_cab_slot_from_flash(
+    bank_idx: usize,
+    name: &mut [u8; 16],
+    long_name: &mut [u8; opengp150_core::SLOT_LONG_NAME_LEN],
+    taps_out: &mut [i16],
+) -> usize {
+    let Some(sec_addr) = opengp150_core::cab_slot_flash_addr(bank_idx) else {
+        return 0;
+    };
+    let mut page_hdr = [0u8; 80];
+    if !unsafe { ip_read(sec_addr, &mut page_hdr) } || page_hdr[0..4] != SAVE_MAGIC_CAB {
+        return 0;
+    }
+    let tap_count = u16::from_le_bytes([page_hdr[4], page_hdr[5]]) as usize;
+    if tap_count == 0 || tap_count > taps_out.len() || tap_count > opengp150_core::CAB_IR_BANK_TAPS {
+        return 0;
+    }
+    let expected = u16::from_le_bytes([page_hdr[6], page_hdr[7]]);
+    name.copy_from_slice(&page_hdr[8..24]);
+    if &page_hdr[28..32] == b"NM48" {
+        long_name.copy_from_slice(&page_hdr[32..80]);
+    } else {
+        opengp150_core::sanitize_model_display_name(name, long_name);
+    }
+    let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..6]) ^ opengp150_core::crc16_modbus(name);
+    let mut page = [0u8; FLASH_PAGE_SIZE as usize];
+    for (p_idx, out_chunk) in taps_out[..tap_count].chunks_mut(128).enumerate() {
+        let byte_len = out_chunk.len() * 2;
+        let addr = sec_addr + 256 + (p_idx as u32) * FLASH_PAGE_SIZE;
+        if !unsafe { ip_read(addr, &mut page[..byte_len]) } {
+            return 0;
+        }
+        crc = update_crc16(crc, &page[..byte_len]);
+        for (i, dst) in out_chunk.iter_mut().enumerate() {
+            *dst = i16::from_le_bytes([page[i * 2], page[i * 2 + 1]]);
+        }
+    }
+    if crc == expected { tap_count } else { 0 }
+}
+
+fn update_crc16(mut crc: u16, bytes: &[u8]) -> u16 {
+    for &b in bytes {
+        crc ^= b as u16;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xA001 } else { crc >> 1 };
+        }
+    }
+    crc
+}
+
+/// Persists user NAM bank slot (`0..NAM_BANK`) across 3 x 4 KB sectors (`nam_slot_flash_addr`).
+pub unsafe fn save_nam_slot_to_flash(
+    bank_idx: usize,
+    name: &[u8; 16],
+    long_name: &[u8; opengp150_core::SLOT_LONG_NAME_LEN],
+    opnm: &[u8],
+) -> bool {
+    let Some(base_addr) = opengp150_core::nam_slot_flash_addr(bank_idx) else {
+        return false;
+    };
+    if opnm.len() != opengp150_core::nam::OPNM_WIRE_LEN {
+        return false;
+    }
+    let mut page_hdr = [0u8; 256];
+    page_hdr[0..4].copy_from_slice(&SAVE_MAGIC_NAM);
+    page_hdr[4..6].copy_from_slice(&(opnm.len() as u16).to_le_bytes());
+    page_hdr[8..24].copy_from_slice(name);
+    page_hdr[28..32].copy_from_slice(b"NM48");
+    page_hdr[32..80].copy_from_slice(long_name);
+    let crc = opengp150_core::crc16_modbus(&page_hdr[0..6])
+        ^ opengp150_core::crc16_modbus(name)
+        ^ opengp150_core::crc16_modbus(opnm);
+    page_hdr[6..8].copy_from_slice(&crc.to_le_bytes());
+
+    for _attempt in 0..2 {
+        let ok = unsafe {
+            erase_sector_4k(base_addr)
+                && erase_sector_4k(base_addr + FLASH_SECTOR_SIZE)
+                && erase_sector_4k(base_addr + 2 * FLASH_SECTOR_SIZE)
+                && program_span(base_addr, &page_hdr)
+                && program_span(base_addr + 256, opnm)
+                && verify_span_ip(base_addr, &page_hdr[..80])
+                && verify_span_ip(base_addr + 256, opnm)
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Loads user NAM bank slot (`0..NAM_BANK`) from NOR flash into `name`, `long_name`, and `opnm_out` if CRC matches.
+pub unsafe fn load_nam_slot_from_flash(
+    bank_idx: usize,
+    name: &mut [u8; 16],
+    long_name: &mut [u8; opengp150_core::SLOT_LONG_NAME_LEN],
+    opnm_out: &mut [u8],
+) -> bool {
+    let Some(base_addr) = opengp150_core::nam_slot_flash_addr(bank_idx) else {
+        return false;
+    };
+    if opnm_out.len() != opengp150_core::nam::OPNM_WIRE_LEN {
+        return false;
+    }
+    let mut page_hdr = [0u8; 80];
+    if !unsafe { ip_read(base_addr, &mut page_hdr) } || page_hdr[0..4] != SAVE_MAGIC_NAM {
+        return false;
+    }
+    let len = u16::from_le_bytes([page_hdr[4], page_hdr[5]]) as usize;
+    if len != opnm_out.len() {
+        return false;
+    }
+    let expected = u16::from_le_bytes([page_hdr[6], page_hdr[7]]);
+    name.copy_from_slice(&page_hdr[8..24]);
+    if &page_hdr[28..32] == b"NM48" {
+        long_name.copy_from_slice(&page_hdr[32..80]);
+    } else {
+        opengp150_core::sanitize_model_display_name(name, long_name);
+    }
+    if !unsafe { ip_read(base_addr + 256, opnm_out) } {
+        return false;
+    }
+    let crc = opengp150_core::crc16_modbus(&page_hdr[0..6])
+        ^ opengp150_core::crc16_modbus(name)
+        ^ opengp150_core::crc16_modbus(opnm_out);
+    crc == expected
+}
+
+/// Erases persisted preset sector `1..=99` ONLY if its 4-byte header carries `SAVE_MAGIC_PRESET` (`OGP1`).
+pub unsafe fn erase_preset_sector_if_present(bank_idx: usize) -> bool {
+    if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
+        || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
+    {
+        return false;
+    }
+    let sec_addr = FLASH_SAVE_BASE + ((bank_idx as u32 + 1) * FLASH_SECTOR_SIZE);
+    let mut magic = [0u8; 4];
+    if unsafe { ip_read(sec_addr, &mut magic) } && magic == SAVE_MAGIC_PRESET {
+        unsafe { erase_sector_4k(sec_addr) }
+    } else {
+        true
+    }
+}
+
+/// Erases persisted Cab IR bank slot `0..CAB_IR_BANK` ONLY if its header carries `SAVE_MAGIC_CAB`.
+pub unsafe fn erase_cab_slot_if_present(bank_idx: usize) -> bool {
+    let Some(sec_addr) = opengp150_core::cab_slot_flash_addr(bank_idx) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if unsafe { ip_read(sec_addr, &mut magic) } && magic == SAVE_MAGIC_CAB {
+        unsafe { erase_sector_4k(sec_addr) }
+    } else {
+        true
+    }
+}
+
+/// Erases persisted NAM bank slot `0..NAM_BANK` across its 3 x 4 KB sectors ONLY if its header carries `SAVE_MAGIC_NAM`.
+pub unsafe fn erase_nam_slot_if_present(bank_idx: usize) -> bool {
+    let Some(base_addr) = opengp150_core::nam_slot_flash_addr(bank_idx) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if unsafe { ip_read(base_addr, &mut magic) } && magic == SAVE_MAGIC_NAM {
+        unsafe {
+            erase_sector_4k(base_addr)
+                && erase_sector_4k(base_addr + FLASH_SECTOR_SIZE)
+                && erase_sector_4k(base_addr + 2 * FLASH_SECTOR_SIZE)
+        }
+    } else {
+        true
+    }
+}

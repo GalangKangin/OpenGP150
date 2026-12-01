@@ -1,0 +1,24 @@
+# Build outputs & firmware images
+/target/
+*.bin
+!assets/flashloader.bin
+!assets/recover_fcb.bin
+*.elf
+*.hex
+*.app/
+*.dmg
+*.zip
+
+# Proprietary stock firmware dumps & personal captures (NEVER commit)
+GP-150 Firmware*/
+*Stock*Firmware*
+*.nam
+*.namb
+*.wav
+
+# OS, logs & editor artifacts
+.DS_Store
+*.log
+*.json.bak
+.idea/
+.vscode/

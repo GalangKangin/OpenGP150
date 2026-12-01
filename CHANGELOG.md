@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to **OpenGP150** are documented in this file.
+
+## [0.1.0-alpha] - 2026-11-30
+
+### Licensing & Repository Preparation
+- Relicensed the entire workspace (`opengp150`, `opengp150-core`, `opengp150-fw`, `opengp150-recover`) to **GNU General Public License v3.0 (`GPL-3.0-only`)**.
+- Bumped firmware (`FW_VERSION = [0, 1, 0]`, `FW_VERSION_STR = "0.1.0-alpha"`, `FW_VERSION_BYTES = b"v0.1.0a"`) and macOS `GP-150 Custom Suite.app` version to `0.1.0-alpha`.
+- Added self-contained synthetic fixtures in `tests/gp150_tests.rs` so the test suite passes without proprietary stock firmware images or external weight files.
+- Included clean-room `examples/Orange_OR120_Whitebox.amp` example netlist and documentation (`docs/HARDWARE_SAFETY.md`, `CONTRIBUTING.md`, GitHub Actions CI & release workflows).
+
+### Firmware, DSP & Suite Highlights
+- Bare-metal Cortex-M7F (`thumbv7em-none-eabihf`) firmware for Valeton GP-150 with safe Region `0x62` packaging (`HTFW` v1 / Mode 2 SysEx flashing).
+- 12-slot stereo DSP engine (`48 kHz`, `64`-sample blocks) supporting Official NAM A2-Lite WaveNet models, UPOLS FFT cabinet IRs (up to 2048 taps), and 8 built-in + custom `OWBX` v1 whitebox schematic amp models.
+- Desktop Suite (`eframe`/`egui`) and CLI supporting live USB-MIDI hardware control, virtual firmware simulation (`--virtual`), `HTFW` preflight safety checks (`--verify-fw`), and NXP ROM SDP Sector 0 recovery tools.

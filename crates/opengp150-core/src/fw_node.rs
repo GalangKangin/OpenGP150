@@ -1,0 +1,2353 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150-Core — Clean-room no_std custom firmware SysEx & DataXfer handler.
+
+use crate::dataxfer::{ByteRing, RMT_DSP, RMT_MIDI};
+use crate::dsp::DspEngine;
+use crate::whitebox::{OWBX_WIRE_LEN, WhiteboxSpec};
+use crate::{
+    AudioEngineConfig, BLOCK_COUNT, CMD_CHAIN_ORDER, CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG,
+    CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
+    CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
+    CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
+    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER,
+    CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END, CMD_FW_UPDATE_REGION,
+    CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT, CMD_PRESET_READ,
+    CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT, CMD_SLOTS_CAB,
+    CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB, CMD_UPLOAD_NAM,
+    CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings,
+    PRESET_BPM_OFFSET, PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SLOT_COUNT,
+    PRESET_SLOT_MAX, PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN,
+    TunerState, crc8, decode_cstr, sanitize_model_display_name, CAB_IR_BANK,
+    CAB_IR_BANK_TAPS, CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_SLOT_PARAM_IDX,
+    default_params_for_effect, effect_category_from_id, effect_id_for_model, effect_model_from_id,
+    effect_param_descs, migrate_legacy_preset_bytes, norm_to_param, normalize_preset_slot,
+};
+use crate::nam::OPNM_WIRE_LEN;
+
+const BANK_CACHE_SLOTS: usize = 100;
+const LIB_SLOTS: usize = 20;
+
+const DSP_CMD_POWER: u16 = 0x0031;
+const DSP_CMD_SELECT: u16 = 0x0032;
+const DSP_CMD_PARAM: u16 = 0x0033;
+const DSP_CMD_ORDER: u16 = 0x0034;
+
+#[derive(Clone, Copy)]
+pub struct LibSlotMeta {
+    pub occupied: bool,
+    pub name: [u8; 16],
+}
+
+impl LibSlotMeta {
+    pub const fn empty() -> Self {
+        Self {
+            occupied: false,
+            name: [0u8; 16],
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+struct SdramBankPresets(core::cell::UnsafeCell<[[u8; PRESET_LEN]; BANK_CACHE_SLOTS]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramBankPresets {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_BANK_PRESETS: SdramBankPresets =
+    SdramBankPresets(core::cell::UnsafeCell::new([[0u8; PRESET_LEN]; BANK_CACHE_SLOTS]));
+
+#[cfg(target_os = "none")]
+struct SdramCabIrBank(core::cell::UnsafeCell<[[i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramCabIrBank {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_CAB_IR_BANK: SdramCabIrBank =
+    SdramCabIrBank(core::cell::UnsafeCell::new([[0i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK]));
+
+#[cfg(target_os = "none")]
+struct SdramNamBank(core::cell::UnsafeCell<[[u8; OPNM_WIRE_LEN]; NAM_BANK]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramNamBank {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_NAM_BANK: SdramNamBank =
+    SdramNamBank(core::cell::UnsafeCell::new([[0u8; OPNM_WIRE_LEN]; NAM_BANK]));
+
+/// Complete fixed-memory custom GP-150 firmware state machine (`FwNode`).
+///
+/// Shared identically by the bare-metal ARM Cortex-M7F firmware binary (`opengp150-fw`)
+/// and the desktop `opengp150` virtual custom-firmware link.
+pub struct FwNode {
+    pub dsp: DspEngine,
+    pub spi_tx_ring: ByteRing,
+    pub spi_rx_ring: ByteRing,
+    pub spi_tx_frames: u32,
+    pub spi_rx_frames: u32,
+    pub midi_rx_packets: u32,
+    pub midi_tx_packets: u32,
+
+    pub active_slot: u16,
+    pub active_preset: [u8; PRESET_LEN],
+    #[cfg(not(target_os = "none"))]
+    bank_presets: [[u8; PRESET_LEN]; BANK_CACHE_SLOTS],
+
+    pub cab_slots: [LibSlotMeta; LIB_SLOTS],
+    pub nam_slots: [LibSlotMeta; LIB_SLOTS],
+    pub alt_slots: [LibSlotMeta; LIB_SLOTS],
+    pub nam_long_names: [[u8; SLOT_LONG_NAME_LEN]; NAM_BANK],
+    pub cab_long_names: [[u8; SLOT_LONG_NAME_LEN]; CAB_IR_BANK],
+    /// User Cab IR bank (24-bit WAV taps stored as Q15 `i16`), selectable from the CAB / Amp Mix block.
+    #[cfg(not(target_os = "none"))]
+    cab_ir_bank: [[i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK],
+    cab_ir_len: [u16; CAB_IR_BANK],
+    /// User NAM A2 Lite model bank (`OPNM` wire images), selectable from the NAM / Amp Mix block.
+    #[cfg(not(target_os = "none"))]
+    nam_bank: [[u8; OPNM_WIRE_LEN]; NAM_BANK],
+    nam_bank_ok: [bool; NAM_BANK],
+    loaded_cab_slot: Option<usize>,
+    loaded_cab_b_slot: Option<usize>,
+    loaded_nam_slot: Option<usize>,
+    pub dirty_cab_mask: u16,
+    pub dirty_nam_mask: u16,
+    pub dirty_save_slot: Option<u16>,
+    pub flash_diag: [u8; 16],
+    pub audio_diag: [u8; 32],
+    pub bt_diag: [u8; 32],
+    pub bt_corr: [i8; 3],
+    pub bt_corr_valid: bool,
+    pub bt_enabled_req: Option<bool>,
+    pub pmu_raw: [u8; 8],
+    pub pmu_raw_len: u8,
+    pub pmu_status: u8,
+    pub pmu_flags: u8,
+    pub pmu_aux: u16,
+    pub pmu_tx: u16,
+    pub pmu_ack: u16,
+    pub bat_adc_raw: u16,
+    pub bat_mv: u16,
+    pub pmu_chg_state: u8,
+    pub pmu_raw_soc: u8,
+    pub pmu_ocv_mv: u16,
+    pub pmu_filt_mv: u16,
+    pub pmu_chg_ma: i16,
+    pub exp1_raw: u16,
+    pub exp2_raw: u16,
+    pub dirty_factory_reset: Option<u8>,
+
+    pub global: GlobalSettings,
+    pub tuner: TunerState,
+    pub drum: DrumState,
+    pub ctrl_map: PresetControlMap,
+    bank_ctrl_maps: [PresetControlMap; BANK_CACHE_SLOTS],
+    pub fw_status: FwUpdateStatus,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+    pub defer_nam_prewarm: bool,
+    fw_crc16_acc: u16,
+    fw_wire_prefix_left: u8,
+    fw_wire_prefix_bad: bool,
+}
+
+impl Default for FwNode {
+    fn default() -> Self {
+        let mut node = Self::new();
+        node.init_defaults();
+        node
+    }
+}
+
+impl FwNode {
+    /// Zero-initialized `const` constructor so static bare-metal instances sit strictly in `.bss`.
+    pub const fn new() -> Self {
+        Self {
+            dsp: DspEngine::zeroed(),
+            spi_tx_ring: ByteRing::new(),
+            spi_rx_ring: ByteRing::new(),
+            spi_tx_frames: 0,
+            spi_rx_frames: 0,
+            midi_rx_packets: 0,
+            midi_tx_packets: 0,
+            active_slot: PRESET_SLOT_MIN,
+            active_preset: [0u8; PRESET_LEN],
+            #[cfg(not(target_os = "none"))]
+            bank_presets: [[0u8; PRESET_LEN]; BANK_CACHE_SLOTS],
+            cab_slots: [LibSlotMeta::empty(); LIB_SLOTS],
+            nam_slots: [LibSlotMeta::empty(); LIB_SLOTS],
+            alt_slots: [LibSlotMeta::empty(); LIB_SLOTS],
+            nam_long_names: [[0u8; SLOT_LONG_NAME_LEN]; NAM_BANK],
+            cab_long_names: [[0u8; SLOT_LONG_NAME_LEN]; CAB_IR_BANK],
+            #[cfg(not(target_os = "none"))]
+            cab_ir_bank: [[0i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK],
+            cab_ir_len: [0u16; CAB_IR_BANK],
+            #[cfg(not(target_os = "none"))]
+            nam_bank: [[0u8; OPNM_WIRE_LEN]; NAM_BANK],
+            nam_bank_ok: [false; NAM_BANK],
+            loaded_cab_slot: None,
+            loaded_cab_b_slot: None,
+            loaded_nam_slot: None,
+            dirty_cab_mask: 0,
+            dirty_nam_mask: 0,
+            dirty_save_slot: None,
+            flash_diag: [0u8; 16],
+            audio_diag: [0u8; 32],
+            bt_diag: [0u8; 32],
+            bt_corr: [0; 3],
+            bt_corr_valid: false,
+            bt_enabled_req: None,
+            pmu_raw: [0; 8],
+            pmu_raw_len: 0,
+            pmu_status: 0,
+            pmu_flags: 0,
+            pmu_aux: 0,
+            pmu_tx: 0,
+            pmu_ack: 0,
+            bat_adc_raw: 0,
+            bat_mv: 0,
+            pmu_chg_state: 0,
+            pmu_raw_soc: 255,
+            pmu_ocv_mv: 0,
+            pmu_filt_mv: 0,
+            pmu_chg_ma: crate::pmu::CHG_MA_UNAVAILABLE,
+            exp1_raw: 0xFFFF,
+            exp2_raw: 0xFFFF,
+            dirty_factory_reset: None,
+            global: GlobalSettings::zeroed(),
+            tuner: TunerState::zeroed(),
+            drum: DrumState::zeroed(),
+            ctrl_map: PresetControlMap::zeroed(),
+            bank_ctrl_maps: [PresetControlMap::zeroed(); BANK_CACHE_SLOTS],
+            fw_status: FwUpdateStatus::zeroed(),
+            battery_pct: 255,
+            battery_charging: false,
+            defer_nam_prewarm: false,
+            fw_crc16_acc: 0,
+            fw_wire_prefix_left: 0,
+            fw_wire_prefix_bad: false,
+        }
+    }
+
+    pub fn init_defaults(&mut self) {
+        self.dsp.reset_defaults();
+        self.global = GlobalSettings::defaults();
+        self.tuner = TunerState::default();
+        self.drum = DrumState::default();
+        self.ctrl_map = PresetControlMap::default();
+        self.bank_ctrl_maps = [PresetControlMap::default(); BANK_CACHE_SLOTS];
+        self.fw_status = FwUpdateStatus::zeroed();
+        self.battery_pct = 100;
+        self.battery_charging = false;
+        self.fw_crc16_acc = 0xFFFF;
+        self.fw_wire_prefix_left = 0;
+        self.fw_wire_prefix_bad = false;
+        self.cab_slots = [LibSlotMeta::empty(); LIB_SLOTS];
+        self.nam_slots = [LibSlotMeta::empty(); LIB_SLOTS];
+        self.alt_slots = [LibSlotMeta::empty(); LIB_SLOTS];
+        self.nam_long_names = [[0u8; SLOT_LONG_NAME_LEN]; NAM_BANK];
+        self.cab_long_names = [[0u8; SLOT_LONG_NAME_LEN]; CAB_IR_BANK];
+        self.cab_ir_len.fill(0);
+        self.nam_bank_ok.fill(false);
+        self.loaded_cab_slot = None;
+        self.loaded_cab_b_slot = None;
+        self.loaded_nam_slot = None;
+        self.dirty_cab_mask = 0;
+        self.dirty_nam_mask = 0;
+        self.dirty_save_slot = None;
+        self.dirty_factory_reset = None;
+        self.bt_enabled_req = None;
+        self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
+        let active_copy = self.active_preset;
+        let bank_presets = self.bank_presets_mut();
+        for i in (PRESET_SLOT_MIN as usize)..=(PRESET_SLOT_MAX as usize) {
+            let mut tmp = active_copy;
+            tmp[4..6].copy_from_slice(&(i as u16).to_le_bytes());
+            tmp[0x2c..0x3c].fill(0);
+            let label = b"OpenGP150 Bank";
+            tmp[0x2c..0x2c + label.len()].copy_from_slice(label);
+            if i == PRESET_SLOT_MIN as usize {
+                tmp = active_copy;
+            }
+            bank_presets[i] = tmp;
+        }
+        self.sync_dsp_from_active();
+    }
+
+    fn write_preset_snapshot(&mut self, slot: u16, name: &[u8]) {
+        self.active_slot = slot;
+        self.active_preset.fill(0);
+        self.active_preset[0..2].copy_from_slice(&0x3011u16.to_le_bytes());
+        self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
+        self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
+        self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
+        self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
+            .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+        self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
+            .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
+        let n = name.len().min(16);
+        self.active_preset[0x2c..0x2c + n].copy_from_slice(&name[..n]);
+        for (dst, &r) in self.active_preset[0x6c..0x78].iter_mut().zip(self.dsp.routes.iter()) {
+            *dst = r.min(2);
+        }
+        self.active_preset[0x78..0x84].copy_from_slice(&self.dsp.order);
+
+        for (i, s) in self.dsp.slots.iter().enumerate() {
+            let base = 0x84 + i * 0x44;
+            self.active_preset[base] = u8::from(s.enabled);
+            self.active_preset[base + 4..base + 8].copy_from_slice(&s.effect_id.to_le_bytes());
+            for (p_idx, &val) in s.params.iter().enumerate() {
+                let off = base + 8 + p_idx * 4;
+                self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+
+    pub fn sync_dsp_from_active(&mut self) {
+        let legacy_schema = u16::from_le_bytes([
+            self.active_preset[PRESET_SCHEMA_OFFSET],
+            self.active_preset[PRESET_SCHEMA_OFFSET + 1],
+        ]) < PRESET_SCHEMA_V3;
+        let _ = migrate_legacy_preset_bytes(&mut self.active_preset);
+        let p_bpm = u16::from_le_bytes([
+            self.active_preset[PRESET_BPM_OFFSET],
+            self.active_preset[PRESET_BPM_OFFSET + 1],
+        ]);
+        self.dsp.tempo_bpm = if (40..=250).contains(&p_bpm) {
+            p_bpm
+        } else {
+            self.drum.bpm.clamp(40, 250)
+        };
+        for (dst, &src) in self.dsp.routes.iter_mut().zip(self.active_preset[0x6c..0x78].iter()) {
+            *dst = src.min(2);
+        }
+        self.dsp.order.copy_from_slice(&self.active_preset[0x78..0x84]);
+        for i in 0..BLOCK_COUNT {
+            let base = 0x84 + i * 0x44;
+            self.dsp.slots[i].effect_id = u32::from_le_bytes([
+                self.active_preset[base + 4],
+                self.active_preset[base + 5],
+                self.active_preset[base + 6],
+                self.active_preset[base + 7],
+            ]);
+            if crate::is_effect_empty(self.dsp.slots[i].effect_id) {
+                self.dsp.slots[i].enabled = false;
+                self.active_preset[base] = 0;
+                self.active_preset[base + 1] = 0;
+            } else {
+                self.dsp.slots[i].enabled =
+                    self.active_preset[base] != 0 || self.active_preset[base + 1] != 0;
+            }
+            for p in 0..15 {
+                let off = base + 8 + p * 4;
+                self.dsp.slots[i].params[p] = f32::from_le_bytes([
+                    self.active_preset[off],
+                    self.active_preset[off + 1],
+                    self.active_preset[off + 2],
+                    self.active_preset[off + 3],
+                ]);
+            }
+        }
+        // Heal legacy saved presets where slot 3 (`NAM`) was overwritten with a duplicate `0xE404` AMP ID.
+        if legacy_schema
+            && (self.dsp.slots[3].effect_id >> 16) == 0xE404
+            && (self.dsp.slots[4].effect_id >> 16) == 0xE404
+        {
+            self.dsp.slots[3].effect_id = 0xE403_0001;
+            let base3 = 0x84 + 3 * 0x44;
+            self.active_preset[base3 + 4..base3 + 8]
+                .copy_from_slice(&0xE403_0001u32.to_le_bytes());
+            if self.dsp.slots[3].enabled && self.dsp.slots[4].enabled {
+                self.dsp.slots[4].enabled = false;
+                let base4 = 0x84 + 4 * 0x44;
+                self.active_preset[base4] = 0;
+                self.active_preset[base4 + 1] = 0;
+            }
+        }
+        let mut nam_idx = 0usize;
+        let mut cab_idx = 0usize;
+        for i in 0..BLOCK_COUNT {
+            if crate::is_effect_empty(self.dsp.slots[i].effect_id) {
+                continue;
+            }
+            let cat = effect_category_from_id(self.dsp.slots[i].effect_id, i);
+            if cat == 3 {
+                // Sanitize legacy/uninitialized NAM slots where all tone/master params were 0.0 or slot > NAM_BANK.
+                if self.dsp.slots[i].params[1..=5].iter().all(|&v| v == 0.0) {
+                    for p in 0..=5 {
+                        self.dsp.slots[i].params[p] = 50.0;
+                    }
+                }
+                let raw_slot = self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX];
+                if !raw_slot.is_finite() || raw_slot < 0.0 || raw_slot > NAM_BANK as f32 {
+                    let fallback = if self.nam_bank_ok[0] { 1.0 } else { 0.0 };
+                    self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX] = fallback;
+                    let off = 0x84 + i * 0x44 + 8 + NAM_SLOT_PARAM_IDX * 4;
+                    self.active_preset[off..off + 4].copy_from_slice(&fallback.to_le_bytes());
+                }
+                nam_idx = (self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX]
+                    .clamp(0.0, NAM_BANK as f32)
+                    + 0.5) as usize;
+            } else if cat == 6 {
+                let raw_slot = self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX];
+                if !raw_slot.is_finite() || raw_slot < 0.0 || raw_slot > CAB_IR_BANK as f32 {
+                    self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX] = 0.0;
+                }
+                cab_idx = (self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX]
+                    .clamp(0.0, CAB_IR_BANK as f32)
+                    + 0.5) as usize;
+            }
+        }
+        self.select_nam_model(nam_idx);
+        self.select_cab_ir(cab_idx);
+        self.sync_amp_mix_assets();
+    }
+
+    pub fn telemetry(&self) -> CustomTelemetry {
+        let nam_slot_en = self
+            .dsp
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.enabled && effect_category_from_id(s.effect_id, i) == 3);
+        let wb_slot_en = self
+            .dsp
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.enabled && effect_category_from_id(s.effect_id, i) == 4);
+        CustomTelemetry {
+            sai_blocks: self.dsp.blocks_processed,
+            spi_tx_frames: self.spi_tx_frames,
+            spi_rx_frames: self.spi_rx_frames,
+            midi_rx_packets: self.midi_rx_packets,
+            midi_tx_packets: self.midi_tx_packets,
+            active_slot: normalize_preset_slot(self.active_slot),
+            active_blocks_mask: self.dsp.active_mask(),
+            global_bypass: self.dsp.global_bypass,
+            sample_rate_44k: self.dsp.sample_rate == 44_100,
+            whitebox_active: self.dsp.whitebox.spec.enabled && wb_slot_en,
+            nam_active: self.dsp.nam.loaded && nam_slot_en,
+            ir_taps: self.dsp.ir_taps,
+            dsp_load_pct: if self.dsp.measured_cpu_pct > 0.0 {
+                self.dsp.measured_cpu_pct
+            } else {
+                self.dsp.estimated_cpu_pct()
+            },
+            input_peak: self.dsp.input_peak,
+            output_peak: self.dsp.output_peak,
+            battery_pct: self.battery_pct,
+            battery_charging: self.battery_charging,
+        }
+    }
+
+    pub fn nam_diag(&self) -> CustomNamDiag {
+        let (slot_enabled, nam_route, nam_slot) = if let Some((nam_idx, s)) = self
+            .dsp
+            .slots
+            .iter()
+            .enumerate()
+            .find(|&(i, s)| {
+                !crate::is_effect_empty(s.effect_id)
+                    && effect_category_from_id(s.effect_id, i) == 3
+            }) {
+            (
+                s.enabled,
+                self.dsp.routes[nam_idx].min(2),
+                (s.params[NAM_SLOT_PARAM_IDX].clamp(0.0, NAM_BANK as f32) + 0.5) as u8,
+            )
+        } else {
+            (false, 0, 0)
+        };
+        #[cfg(target_os = "none")]
+        let fpscr_fz = {
+            let fpscr: u32;
+            unsafe { core::arch::asm!("vmrs {}, fpscr", out(reg) fpscr, options(nomem, nostack)) };
+            (fpscr & (1 << 24)) != 0
+        };
+        #[cfg(not(target_os = "none"))]
+        let fpscr_fz = false;
+        let flags = u8::from(fpscr_fz)
+            | (u8::from(slot_enabled) << 1)
+            | (u8::from(self.dsp.cab_last_deduped) << 2);
+        CustomNamDiag {
+            nam_loaded: self.dsp.nam.loaded,
+            nam_active: self.dsp.nam.loaded && slot_enabled,
+            nam_slot,
+            nam_channels: self.dsp.nam.active_channels,
+            nam_layers: self.dsp.nam.active_layers,
+            nam_route,
+            overrun_skips: self.dsp.overrun_skips,
+            nam_frames: self.dsp.nam_frames,
+            nam_peak_l: self.dsp.nam_peak_l,
+            nam_peak_r: self.dsp.nam_peak_r,
+            nam_cycles: self.dsp.nam_cycles,
+            cab_cycles: self.dsp.cab_cycles,
+            isr_cycles: self.dsp.isr_cycles,
+            nam_activation: self.dsp.nam.activation,
+            flags,
+            cpu_mhz: self.dsp.cpu_mhz,
+            die_temp_c: self.dsp.die_temp_c,
+            weight_crc32: self.dsp.nam.weight_crc32,
+            dc_offset: self.dsp.nam.dc_offset_estimate,
+            bt_corr: self.bt_corr,
+            bt_corr_valid: u8::from(self.bt_corr_valid),
+        }
+    }
+
+    pub fn ext_diag(&self) -> CustomExtDiag {
+        CustomExtDiag {
+            pmu_raw: self.pmu_raw,
+            pmu_raw_len: self.pmu_raw_len,
+            pmu_status: self.pmu_status,
+            pmu_flags: self.pmu_flags,
+            bat_pct: self.battery_pct,
+            pmu_aux: self.pmu_aux,
+            pmu_tx: self.pmu_tx,
+            pmu_ack: self.pmu_ack,
+            bat_adc_raw: self.bat_adc_raw,
+            bat_mv: self.bat_mv,
+            guitar_in_peak: self.dsp.input_peak,
+            guitar_in_rms: self.dsp.input_rms,
+            amp_in_peak: self.dsp.amp_in_peak,
+            amp_stage_peaks: self.dsp.amp_stage_peaks,
+            amp_out_peak: self.dsp.amp_out_peak,
+            pmu_chg_state: self.pmu_chg_state,
+            pmu_raw_soc: self.pmu_raw_soc,
+            pmu_ocv_mv: self.pmu_ocv_mv,
+            pmu_filt_mv: self.pmu_filt_mv,
+            pmu_chg_ma: self.pmu_chg_ma,
+            exp1_raw: self.exp1_raw,
+            exp2_raw: self.exp2_raw,
+        }
+    }
+
+    /// Processes a single audio block and drains pending CPU->DSP `DataXfer` frames.
+    pub fn service_audio_block(&mut self, samples: &mut [f32]) {
+        self.drain_spi_bridge();
+        let prev_bypass = self.dsp.global_bypass;
+        if self.tuner.enabled && (self.tuner.mode == 0 || self.tuner.mode == 2) {
+            self.dsp.global_bypass = true;
+        }
+        self.dsp.process_block(samples);
+        self.dsp.global_bypass = prev_bypass;
+        if self.tuner.enabled {
+            if (self.dsp.blocks_processed & 15) == 0
+                && let Some((freq, note, oct, cents)) = self.dsp.detect_tuner_pitch(self.tuner.a4_hz)
+            {
+                self.tuner.freq_hz = freq;
+                self.tuner.note_idx = note;
+                self.tuner.octave = oct;
+                self.tuner.cents = cents;
+            }
+            if self.tuner.mode == 2 {
+                samples.fill(0.0);
+            }
+        }
+        self.dsp.apply_global_io(samples, &self.global);
+        self.dsp.mix_drum_block(samples, &self.drum);
+        self.dsp.record_final_output_peak(samples, &[]);
+    }
+
+    /// Processes a stereo audio block (`left`/`right` up to 64 samples each) and drains SPI frames.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn service_stereo_audio_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.drain_spi_bridge();
+        let n = left.len().min(right.len()).min(64);
+        let left = &mut left[..n];
+        let right = &mut right[..n];
+        self.dsp.apply_input_gain(left, right, &self.global);
+        if !self.global.eq_post && self.global.eq_enabled {
+            self.dsp.apply_global_pre_eq_stereo(left, right, &self.global);
+        }
+        let prev_bypass = self.dsp.global_bypass;
+        if self.tuner.enabled && (self.tuner.mode == 0 || self.tuner.mode == 2) {
+            self.dsp.global_bypass = true;
+        }
+        self.dsp.process_stereo_block(left, right);
+        self.dsp.global_bypass = prev_bypass;
+        if self.tuner.enabled {
+            #[cfg(not(target_os = "none"))]
+            if (self.dsp.blocks_processed & 15) == 0
+                && let Some((freq, note, oct, cents)) = self.dsp.detect_tuner_pitch(self.tuner.a4_hz)
+            {
+                self.tuner.freq_hz = freq;
+                self.tuner.note_idx = note;
+                self.tuner.octave = oct;
+                self.tuner.cents = cents;
+            }
+            if self.tuner.mode == 2 {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+        }
+        self.dsp.apply_global_io_stereo(left, right, &self.global);
+        if self.drum.enabled && self.drum.volume > 0 {
+            let mut drum_buf = [0.0f32; 64];
+            self.dsp.mix_drum_block(&mut drum_buf[..n], &self.drum);
+            for i in 0..n {
+                let dl = left[i] + drum_buf[i];
+                let dr = right[i] + drum_buf[i];
+                if dl.abs() >= 0.995 || dr.abs() >= 0.995 {
+                    self.dsp.output_clip = true;
+                }
+                left[i] = dl.clamp(-1.0, 1.0);
+                right[i] = dr.clamp(-1.0, 1.0);
+            }
+        }
+        self.dsp.record_final_output_peak(left, right);
+    }
+
+    pub const fn bank_slot_count() -> usize {
+        BANK_CACHE_SLOTS
+    }
+
+    #[inline]
+    pub fn bank_presets_mut(&mut self) -> &mut [[u8; PRESET_LEN]; BANK_CACHE_SLOTS] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_BANK_PRESETS.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.bank_presets
+        }
+    }
+
+    pub fn bank_slot_mut(&mut self, idx: usize) -> Option<(&mut [u8; PRESET_LEN], &mut PresetControlMap)> {
+        if idx < BANK_CACHE_SLOTS {
+            #[cfg(target_os = "none")]
+            let preset_ref = unsafe { &mut (*SDRAM_BANK_PRESETS.0.get())[idx] };
+            #[cfg(not(target_os = "none"))]
+            let preset_ref = &mut self.bank_presets[idx];
+            Some((preset_ref, &mut self.bank_ctrl_maps[idx]))
+        } else {
+            None
+        }
+    }
+
+    pub fn switch_preset(&mut self, slot: u16) {
+        self.load_bank_slot(slot);
+    }
+
+    pub fn step_preset(&mut self, delta: i8) {
+        let cur = normalize_preset_slot(self.active_slot) as i16 - PRESET_SLOT_MIN as i16;
+        let next = ((cur + delta as i16).rem_euclid(PRESET_SLOT_COUNT as i16)
+            + PRESET_SLOT_MIN as i16) as u16;
+        self.load_bank_slot(next);
+    }
+
+    pub fn toggle_slot_power(&mut self, slot_idx: usize) {
+        let s = slot_idx.min(BLOCK_COUNT - 1);
+        if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
+            self.dsp.slots[s].enabled = false;
+            self.active_preset[0x84 + s * 0x44] = 0;
+            self.active_preset[0x84 + s * 0x44 + 1] = 0;
+            return;
+        }
+        let en = !self.dsp.slots[s].enabled;
+        self.dsp.slots[s].enabled = en;
+        self.active_preset[0x84 + s * 0x44] = u8::from(en);
+        if !en {
+            let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
+            let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
+                || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
+            if !trails {
+                self.dsp.clear_slot_state(s);
+            }
+        }
+    }
+
+    pub fn set_slot_param(&mut self, slot_idx: usize, param_idx: usize, val: f32) {
+        let s = slot_idx.min(BLOCK_COUNT - 1);
+        if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
+            return;
+        }
+        let p = param_idx.min(14);
+        let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
+        let safe_val = if val.is_finite() { val } else { 0.0 };
+        let val = if p == MODEL_PARAM_IDX {
+            let id = effect_id_for_model(cat, (safe_val.max(0.0) + 0.5) as usize);
+            self.set_slot_effect_id(s, id);
+            effect_model_from_id(id, s) as f32
+        } else {
+            safe_val
+        };
+        self.dsp.slots[s].params[p] = val;
+        let off = 0x84 + s * 0x44 + 8 + p * 4;
+        self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
+            self.select_cab_ir((val.max(0.0) + 0.5) as usize);
+        } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
+            self.select_nam_model((val.max(0.0) + 0.5) as usize);
+        } else if cat == 7 && (p == 0 || p == 7 || p == MODEL_PARAM_IDX) {
+            self.sync_amp_mix_assets();
+        }
+    }
+
+    /// Syncs Cab B IR (`0`=Off, `1`=Built-in, `2..=11`=User IR `1..10`) and Amp B NAM (`8..=17`) when `Amp Mix` is active.
+    #[inline(never)]
+    pub fn sync_amp_mix_assets(&mut self) {
+        let mut amp_mix_idx: Option<usize> = None;
+        let mut primary_nam_on = false;
+        for i in 0..BLOCK_COUNT {
+            if crate::is_effect_empty(self.dsp.slots[i].effect_id) {
+                continue;
+            }
+            let cat = effect_category_from_id(self.dsp.slots[i].effect_id, i);
+            let m = effect_model_from_id(self.dsp.slots[i].effect_id, i);
+            if cat == 3 && self.dsp.slots[i].enabled {
+                primary_nam_on = true;
+            }
+            if cat == 7 && m == 4 && amp_mix_idx.is_none() {
+                amp_mix_idx = Some(i);
+            }
+        }
+        let Some(slot_i) = amp_mix_idx else {
+            return;
+        };
+        let cab_b_param = self.dsp.slots[slot_i].params[7];
+        let cab_b_sel = if cab_b_param.is_finite() {
+            (cab_b_param.clamp(0.0, (CAB_IR_BANK + 1) as f32) + 0.5) as usize
+        } else {
+            1
+        };
+        if cab_b_sel >= 1 {
+            let user_slot = cab_b_sel - 1; // 0 = Built-in, 1..=10 = User IR
+            let has_user = (1..=CAB_IR_BANK).contains(&user_slot) && self.cab_ir_len[user_slot - 1] > 0;
+            let eff_idx = if has_user { user_slot } else { 0 };
+            if self.loaded_cab_b_slot != Some(eff_idx) {
+                if has_user {
+                    let n = (self.cab_ir_len[user_slot - 1] as usize).min(CAB_IR_BANK_TAPS);
+                    #[cfg(target_os = "none")]
+                    {
+                        let taps = unsafe { &(&*SDRAM_CAB_IR_BANK.0.get())[user_slot - 1][..n] };
+                        self.dsp.load_cab_b_ir_i16(taps);
+                    }
+                    #[cfg(not(target_os = "none"))]
+                    {
+                        self.dsp.load_cab_b_ir_i16(&self.cab_ir_bank[user_slot - 1][..n]);
+                    }
+                } else {
+                    self.dsp.load_cab_b_default_ir();
+                }
+                self.loaded_cab_b_slot = Some(eff_idx);
+            }
+        }
+        if !primary_nam_on {
+            let amp_b_param = self.dsp.slots[slot_i].params[0];
+            let amp_b_sel = if amp_b_param.is_finite() {
+                (amp_b_param.clamp(0.0, (7 + NAM_BANK) as f32) + 0.5) as usize
+            } else {
+                2
+            };
+            if amp_b_sel >= 8 {
+                let nam_slot = (amp_b_sel - 7).clamp(1, NAM_BANK);
+                self.select_nam_model(nam_slot);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn cab_ir_bank(&self) -> &[[i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &*SDRAM_CAB_IR_BANK.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &self.cab_ir_bank
+        }
+    }
+
+    #[inline]
+    pub fn cab_ir_bank_mut(&mut self) -> &mut [[i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_CAB_IR_BANK.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.cab_ir_bank
+        }
+    }
+
+    #[inline]
+    pub fn nam_bank(&self) -> &[[u8; OPNM_WIRE_LEN]; NAM_BANK] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &*SDRAM_NAM_BANK.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &self.nam_bank
+        }
+    }
+
+    #[inline]
+    pub fn nam_bank_mut(&mut self) -> &mut [[u8; OPNM_WIRE_LEN]; NAM_BANK] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_NAM_BANK.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.nam_bank
+        }
+    }
+
+    /// Loads IR slot `idx` (`0` = built-in synthesized cab, `1..=CAB_IR_BANK` = user upload).
+    #[inline(never)]
+    pub fn select_cab_ir(&mut self, idx: usize) {
+        let has_user = (1..=CAB_IR_BANK).contains(&idx) && self.cab_ir_len[idx - 1] > 0;
+        let eff_idx = if has_user { idx } else { 0 };
+        if self.loaded_cab_slot == Some(eff_idx) {
+            return;
+        }
+        if has_user {
+            let n = (self.cab_ir_len[idx - 1] as usize).min(CAB_IR_BANK_TAPS);
+            #[cfg(target_os = "none")]
+            {
+                let taps = unsafe { &(&*SDRAM_CAB_IR_BANK.0.get())[idx - 1][..n] };
+                self.dsp.load_cab_ir_i16(taps);
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                self.dsp.load_cab_ir_i16(&self.cab_ir_bank[idx - 1][..n]);
+            }
+        } else {
+            self.dsp.load_default_ir();
+        }
+        self.loaded_cab_slot = Some(eff_idx);
+    }
+
+    /// Returns `(input_db, output_db)` of the active NAM slot (`(0.0, 0.0)` fallback).
+    pub fn active_nam_knobs(&self) -> (f32, f32) {
+        for i in 0..BLOCK_COUNT {
+            if !crate::is_effect_empty(self.dsp.slots[i].effect_id)
+                && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 3
+            {
+                let d = self.dsp.slots[i].params[0];
+                let l = self.dsp.slots[i].params[1];
+                return (
+                    if d.is_finite() { d.clamp(-20.0, 20.0) } else { 0.0 },
+                    if l.is_finite() { l.clamp(-40.0, 40.0) } else { 0.0 },
+                );
+            }
+        }
+        (0.0, 0.0)
+    }
+
+    /// Loads NAM slot `idx` (`0` = built-in clean tube, `1..=NAM_BANK` = user `.nam` upload).
+    /// Borrows directly from `.sdram_bss` / `self.nam_bank` with zero stack copy!
+    #[inline(never)]
+    pub fn select_nam_model(&mut self, idx: usize) {
+        let has_user = (1..=NAM_BANK).contains(&idx) && self.nam_bank_ok[idx - 1];
+        let eff_idx = if has_user { idx } else { 0 };
+        if self.loaded_nam_slot == Some(eff_idx) {
+            return;
+        }
+        if has_user {
+            #[cfg(target_os = "none")]
+            let res = {
+                let img = unsafe { &(&*SDRAM_NAM_BANK.0.get())[idx - 1] };
+                if self.defer_nam_prewarm {
+                    self.dsp.nam.decode_opnm_deferred(img)
+                } else {
+                    self.dsp.nam.decode_opnm(img)
+                }
+            };
+            #[cfg(not(target_os = "none"))]
+            let res = {
+                let img = &self.nam_bank[idx - 1];
+                if self.defer_nam_prewarm {
+                    self.dsp.nam.decode_opnm_deferred(img)
+                } else {
+                    self.dsp.nam.decode_opnm(img)
+                }
+            };
+            if res.is_ok() {
+                self.loaded_nam_slot = Some(idx);
+                return;
+            }
+        }
+        self.dsp.nam.load_clean_tube_default();
+        self.loaded_nam_slot = Some(0);
+    }
+
+    /// Reads user Cab IR bank slot `bank_idx` (`0..CAB_IR_BANK`) for NOR flash persistence.
+    pub fn cab_bank_slot_data(&self, bank_idx: usize) -> Option<(&LibSlotMeta, &[i16])> {
+        if bank_idx < CAB_IR_BANK {
+            let n = (self.cab_ir_len[bank_idx] as usize).min(CAB_IR_BANK_TAPS);
+            Some((&self.cab_slots[bank_idx], &self.cab_ir_bank()[bank_idx][..n]))
+        } else {
+            None
+        }
+    }
+
+    /// Restores user Cab IR bank slot `bank_idx` (`0..CAB_IR_BANK`) from NOR flash.
+    pub fn restore_cab_bank_slot(&mut self, bank_idx: usize, name: &[u8; 16], taps: &[i16]) {
+        let mut long_name = [0u8; SLOT_LONG_NAME_LEN];
+        sanitize_model_display_name(name, &mut long_name);
+        self.restore_cab_bank_slot_long(bank_idx, name, &long_name, taps);
+    }
+
+    pub fn restore_cab_bank_slot_long(
+        &mut self,
+        bank_idx: usize,
+        name: &[u8; 16],
+        long_name: &[u8; SLOT_LONG_NAME_LEN],
+        taps: &[i16],
+    ) {
+        if bank_idx >= CAB_IR_BANK || taps.is_empty() {
+            return;
+        }
+        let n = taps.len().min(CAB_IR_BANK_TAPS);
+        self.cab_slots[bank_idx].occupied = true;
+        self.cab_slots[bank_idx].name = *name;
+        self.cab_long_names[bank_idx] = *long_name;
+        self.cab_ir_bank_mut()[bank_idx][..n].copy_from_slice(&taps[..n]);
+        self.cab_ir_len[bank_idx] = n as u16;
+        self.loaded_cab_slot = None;
+        self.loaded_cab_b_slot = None;
+    }
+
+    /// Reads user NAM bank slot `bank_idx` (`0..NAM_BANK`) for NOR flash persistence.
+    pub fn nam_bank_slot_data(&self, bank_idx: usize) -> Option<(&LibSlotMeta, bool, &[u8; OPNM_WIRE_LEN])> {
+        if bank_idx < NAM_BANK {
+            Some((&self.nam_slots[bank_idx], self.nam_bank_ok[bank_idx], &self.nam_bank()[bank_idx]))
+        } else {
+            None
+        }
+    }
+
+    /// Restores user NAM bank slot `bank_idx` (`0..NAM_BANK`) from NOR flash.
+    pub fn restore_nam_bank_slot(&mut self, bank_idx: usize, name: &[u8; 16], opnm: &[u8; OPNM_WIRE_LEN]) {
+        let mut long_name = [0u8; SLOT_LONG_NAME_LEN];
+        sanitize_model_display_name(name, &mut long_name);
+        self.restore_nam_bank_slot_long(bank_idx, name, &long_name, opnm);
+    }
+
+    /// Commits a Cab IR slot already read in-place into `cab_ir_bank_mut()[bank_idx]` (zero stack copy).
+    pub fn commit_restored_cab_slot_in_place(
+        &mut self,
+        bank_idx: usize,
+        name: &[u8; 16],
+        long_name: &[u8; SLOT_LONG_NAME_LEN],
+        tap_count: usize,
+    ) {
+        if bank_idx >= CAB_IR_BANK || tap_count == 0 {
+            return;
+        }
+        self.cab_slots[bank_idx].occupied = true;
+        self.cab_slots[bank_idx].name = *name;
+        self.cab_long_names[bank_idx] = *long_name;
+        self.cab_ir_len[bank_idx] = tap_count.min(CAB_IR_BANK_TAPS) as u16;
+        self.loaded_cab_slot = None;
+        self.loaded_cab_b_slot = None;
+    }
+
+    /// Commits a NAM slot already read in-place into `nam_bank_mut()[bank_idx]` (zero stack copy).
+    pub fn commit_restored_nam_slot_in_place(
+        &mut self,
+        bank_idx: usize,
+        name: &[u8; 16],
+        long_name: &[u8; SLOT_LONG_NAME_LEN],
+    ) {
+        if bank_idx >= NAM_BANK {
+            return;
+        }
+        self.nam_slots[bank_idx].occupied = true;
+        self.nam_slots[bank_idx].name = *name;
+        self.nam_long_names[bank_idx] = *long_name;
+        self.nam_bank_ok[bank_idx] = true;
+        self.loaded_nam_slot = None;
+    }
+
+    pub fn restore_nam_bank_slot_long(
+        &mut self,
+        bank_idx: usize,
+        name: &[u8; 16],
+        long_name: &[u8; SLOT_LONG_NAME_LEN],
+        opnm: &[u8; OPNM_WIRE_LEN],
+    ) {
+        if bank_idx >= NAM_BANK {
+            return;
+        }
+        self.nam_slots[bank_idx].occupied = true;
+        self.nam_slots[bank_idx].name = *name;
+        self.nam_long_names[bank_idx] = *long_name;
+        self.nam_bank_mut()[bank_idx] = *opnm;
+        self.nam_bank_ok[bank_idx] = true;
+        self.loaded_nam_slot = None;
+    }
+
+    /// Returns the human-readable display name for NAM slot param `0` (Built-in) or `1..=NAM_BANK`.
+    pub fn nam_slot_display_name(&self, slot_param: usize) -> &str {
+        if slot_param == 0 {
+            return "Built-in A2 Drive";
+        }
+        let idx = slot_param - 1;
+        if idx < NAM_BANK {
+            if self.nam_slots[idx].occupied {
+                let s = decode_cstr(&self.nam_long_names[idx]).trim();
+                if !s.is_empty() {
+                    return s;
+                }
+                let s16 = decode_cstr(&self.nam_slots[idx].name).trim();
+                if !s16.is_empty() {
+                    return s16;
+                }
+            }
+            const EMPTY_LABELS: [&str; NAM_BANK] = [
+                "NAM Slot 1 (Empty)",
+                "NAM Slot 2 (Empty)",
+                "NAM Slot 3 (Empty)",
+                "NAM Slot 4 (Empty)",
+                "NAM Slot 5 (Empty)",
+                "NAM Slot 6 (Empty)",
+                "NAM Slot 7 (Empty)",
+                "NAM Slot 8 (Empty)",
+                "NAM Slot 9 (Empty)",
+                "NAM Slot 10 (Empty)",
+            ];
+            return EMPTY_LABELS[idx];
+        }
+        "Built-in A2 Drive"
+    }
+
+    /// Stores an uploaded IR into bank slot `bank_idx` (24-bit LE `i32` taps) and returns success.
+    fn store_cab_ir(&mut self, bank_idx: usize, payload: &[u8]) -> bool {
+        if bank_idx >= CAB_IR_BANK {
+            return false;
+        }
+        let n = (payload.len() / 4).min(CAB_IR_BANK_TAPS);
+        {
+            let bank = self.cab_ir_bank_mut();
+            for i in 0..n {
+                let o = i * 4;
+                let s = i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+                bank[bank_idx][i] = (s >> 8).clamp(-32768, 32767) as i16;
+            }
+        }
+        self.cab_ir_len[bank_idx] = n as u16;
+        n > 0
+    }
+
+    /// Points every CAB / NAM block at the given slot param value (used after an app upload).
+    fn point_blocks_at(&mut self, cat: usize, p_idx: usize, v: f32) {
+        for s in 0..BLOCK_COUNT {
+            if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                && effect_category_from_id(self.dsp.slots[s].effect_id, s) == cat
+            {
+                self.dsp.slots[s].params[p_idx] = v;
+                let off = 0x84 + s * 0x44 + 8 + p_idx * 4;
+                self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+
+    pub fn set_slot_route(&mut self, slot_idx: usize, route: u8) {
+        let s = slot_idx.min(BLOCK_COUNT - 1);
+        let r = route.min(2);
+        self.dsp.routes[s] = r;
+        self.active_preset[0x6c + s] = r;
+    }
+
+    pub fn set_slot_effect_id(&mut self, slot_idx: usize, effect_id: u32) {
+        let s = slot_idx.min(BLOCK_COUNT - 1);
+        let base = 0x84 + s * 0x44;
+        if crate::is_effect_empty(effect_id) {
+            self.dsp.slots[s].enabled = false;
+            self.dsp.slots[s].effect_id = crate::EFFECT_ID_EMPTY;
+            self.dsp.slots[s].params = [0.0; 15];
+            self.dsp.clear_slot_state(s);
+            self.active_preset[base] = 0;
+            self.active_preset[base + 1] = 0;
+            self.active_preset[base + 4..base + 8].copy_from_slice(&crate::EFFECT_ID_EMPTY.to_le_bytes());
+            self.active_preset[base + 8..base + 8 + 15 * 4].fill(0);
+            return;
+        }
+        let old_id = self.dsp.slots[s].effect_id;
+        if old_id != effect_id {
+            let old_empty = crate::is_effect_empty(old_id);
+            let old_cat = effect_category_from_id(old_id, s);
+            let old_m = effect_model_from_id(old_id, s);
+            let new_cat = effect_category_from_id(effect_id, s);
+            let new_m = effect_model_from_id(effect_id, s);
+            let old_p = self.dsp.slots[s].params;
+            self.dsp.slots[s].effect_id = effect_id;
+            self.dsp.clear_slot_state(s);
+
+            let layout_differs = old_empty
+                || old_cat != new_cat
+                || (new_cat == 0 && (old_m == 0) != (new_m == 0))
+                || (new_cat == 4 && old_m != new_m)
+                || (new_cat == 7 && (old_m == 3 || new_m == 3 || old_m == 4 || new_m == 4))
+                || new_cat == 8;
+            if layout_differs {
+                let mut next_p = default_params_for_effect(effect_id, s);
+                if !old_empty && old_cat == new_cat && new_cat == 4 {
+                    // Preserve common Gain..Presence knobs (0..=5); reset model-specific switches/channels (6..14).
+                    next_p[0..=5].copy_from_slice(&old_p[0..=5]);
+                } else if !old_empty && old_cat == new_cat && new_cat == 8 {
+                    // Preserve common modulation Rate, Depth, Tone, Spread across models; keep model-specific Mix/Options.
+                    next_p[1] = old_p[1].clamp(0.05, 10.0);
+                    next_p[2] = old_p[2].clamp(0.0, 100.0);
+                    if old_p[5] >= 800.0 {
+                        next_p[5] = old_p[5].clamp(800.0, 20000.0);
+                    }
+                    next_p[6] = old_p[6].clamp(0.0, 180.0);
+                }
+                self.dsp.slots[s].params = next_p;
+                for (idx, &v) in next_p.iter().enumerate() {
+                    let off = base + 8 + idx * 4;
+                    self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        self.active_preset[base + 4..base + 8].copy_from_slice(&effect_id.to_le_bytes());
+        if effect_category_from_id(effect_id, s) == 7 && effect_model_from_id(effect_id, s) == 4 {
+            self.sync_amp_mix_assets();
+        }
+    }
+
+    pub fn save_active_to_bank(&mut self) {
+        let slot = normalize_preset_slot(self.active_slot);
+        self.active_slot = slot;
+        self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
+        self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
+            .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+        self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
+            .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
+        let preset_copy = self.active_preset;
+        self.bank_presets_mut()[slot as usize] = preset_copy;
+        self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
+    }
+
+    fn find_slot_by_category(&self, cat: usize) -> Option<usize> {
+        self.dsp
+            .slots
+            .iter()
+            .enumerate()
+            .find(|&(i, s)| {
+                !crate::is_effect_empty(s.effect_id)
+                    && s.enabled
+                    && effect_category_from_id(s.effect_id, i) == cat
+            })
+            .or_else(|| {
+                self.dsp.slots.iter().enumerate().find(|&(i, s)| {
+                    !crate::is_effect_empty(s.effect_id)
+                        && effect_category_from_id(s.effect_id, i) == cat
+                })
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub fn apply_exp_pedal(&mut self, exp_idx: usize, norm_0_to_100: u8) {
+        let raw_pct = norm_0_to_100.min(100);
+        let shaped_norm = crate::apply_exp_curve(
+            (raw_pct as f32) * 0.01,
+            self.global.exp_curve,
+            self.global.exp_invert,
+        );
+        let pct_f = (shaped_norm * 100.0).clamp(0.0, 100.0);
+        let pct = (pct_f + 0.5) as u8;
+        let auto_thr = self.global.exp_auto_engage.min(100);
+        let auto_engage_check = |slot: usize, this: &mut Self| {
+            if auto_thr > 0
+                && slot < BLOCK_COUNT
+                && !crate::is_effect_empty(this.dsp.slots[slot].effect_id)
+            {
+                let want_on = if this.dsp.slots[slot].enabled {
+                    pct >= auto_thr.saturating_sub(2)
+                } else {
+                    pct >= auto_thr
+                };
+                if this.dsp.slots[slot].enabled != want_on {
+                    this.dsp.slots[slot].enabled = want_on;
+                    this.active_preset[0x84 + slot * 0x44] = u8::from(want_on);
+                }
+            }
+        };
+        let quick_target = match exp_idx {
+            0 => Some(self.global.exp_target),
+            2 => Some(self.global.exp2_target),
+            _ => None,
+        };
+        if let Some(tgt) = quick_target {
+            match tgt {
+                1 => {
+                    if let Some(s) = self.find_slot_by_category(1) {
+                        auto_engage_check(s, self);
+                        let v = pct_f;
+                        self.dsp.slots[s].params[0] = v;
+                        let off = 0x84 + s * 0x44 + 8;
+                        self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    return;
+                }
+                2 => {
+                    if let Some(s) = self.find_slot_by_category(11) {
+                        auto_engage_check(s, self);
+                        let v = pct_f;
+                        self.dsp.slots[s].params[0] = v;
+                        let off = 0x84 + s * 0x44 + 8;
+                        self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    return;
+                }
+                3 => {
+                    self.global.output_vol = pct;
+                    return;
+                }
+                4 => {
+                    let target = self
+                        .dsp
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, s)| {
+                            !crate::is_effect_empty(s.effect_id)
+                                && s.enabled
+                                && effect_category_from_id(s.effect_id, i) == 4
+                        })
+                        .or_else(|| {
+                            self.dsp.slots.iter().enumerate().find(|&(i, s)| {
+                                !crate::is_effect_empty(s.effect_id)
+                                    && s.enabled
+                                    && effect_category_from_id(s.effect_id, i) == 3
+                            })
+                        })
+                        .map(|(i, _)| i)
+                        .or_else(|| self.find_slot_by_category(4))
+                        .or_else(|| self.find_slot_by_category(3));
+                    if let Some(s) = target {
+                        let eid = self.dsp.slots[s].effect_id;
+                        let v = effect_param_descs(eid, s)
+                            .first()
+                            .map(|d| norm_to_param(d, shaped_norm))
+                            .unwrap_or(pct_f);
+                        self.dsp.slots[s].params[0] = v;
+                        let off = 0x84 + s * 0x44 + 8;
+                        self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    return;
+                }
+                5 => {
+                    if let Some(s) = self.find_slot_by_category(9) {
+                        auto_engage_check(s, self);
+                        let v = pct_f;
+                        self.dsp.slots[s].params[0] = v;
+                        let off = 0x84 + s * 0x44 + 8;
+                        self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    return;
+                }
+                6 => return, // Off
+                _ => {}      // 0 = Preset assignment
+            }
+        }
+        let Some(assign) = self.ctrl_map.exp.get(exp_idx).copied() else {
+            return;
+        };
+        let s = (assign.slot as usize).min(BLOCK_COUNT - 1);
+        if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
+            return;
+        }
+        auto_engage_check(s, self);
+        let p = (assign.param as usize).min(14);
+        let lo = assign.min_val.min(100) as f32;
+        let hi = assign.max_val.min(100) as f32;
+        let norm_pct = (lo + (hi - lo) * shaped_norm) / 100.0;
+        let val = if let Some(desc) = crate::effect_param_descs(self.dsp.slots[s].effect_id, s)
+            .iter()
+            .find(|d| d.param_idx as usize == p)
+        {
+            crate::norm_to_param(desc, norm_pct)
+        } else {
+            lo + (hi - lo) * shaped_norm
+        };
+        self.dsp.slots[s].params[p] = val;
+        let off = 0x84 + s * 0x44 + 8 + p * 4;
+        self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    pub fn trigger_ctrl_footswitch(&mut self, ctrl_idx: usize) {
+        let Some(assign) = self.ctrl_map.ctrl.get(ctrl_idx).copied() else {
+            return;
+        };
+        match assign.mode {
+            1 => self.toggle_slot_power(assign.target_slot as usize),
+            2 => {
+                // Tap tempo adjusts Delay Time (`params[2]` in real ms: 1..2000 ms) without touching Feedback (`params[1]`).
+                let s = (assign.target_slot as usize).min(BLOCK_COUNT - 1);
+                let cur_ms = self.dsp.slots[s].params[2].clamp(1.0, 2000.0);
+                let next_ms = if cur_ms < 180.0 {
+                    420.0
+                } else {
+                    (cur_ms * 0.85).clamp(80.0, 1800.0)
+                };
+                self.dsp.slots[s].params[2] = next_ms;
+                let off = 0x84 + s * 0x44 + 8 + 2 * 4;
+                self.active_preset[off..off + 4].copy_from_slice(&next_ms.to_le_bytes());
+            }
+            3 => self.tuner.enabled = !self.tuner.enabled,
+            4 => self.drum.enabled = !self.drum.enabled,
+            5 => {
+                self.step_preset(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Bridges TX DataXfer frames across the simulated SPI1 ring so both sides account cleanly.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn drain_spi_bridge(&mut self) {
+        let mut transfer = [0u8; 256];
+        while let Some(pkt) = self.spi_tx_ring.recv_frame(&mut transfer) {
+            self.spi_tx_frames = self.spi_tx_frames.wrapping_add(1);
+            let _ = self
+                .spi_rx_ring
+                .send_packet(pkt.channel, pkt.cmd, pkt.payload);
+        }
+        let mut rx_buf = [0u8; 256];
+        while let Some(pkt) = self.spi_rx_ring.recv_frame(&mut rx_buf) {
+            self.spi_rx_frames = self.spi_rx_frames.wrapping_add(1);
+            if pkt.channel == RMT_DSP {
+                self.apply_dsp_rmt_packet(pkt.cmd, pkt.payload);
+            }
+        }
+    }
+
+    fn apply_dsp_rmt_packet(&mut self, cmd: u16, payload: &[u8]) {
+        match cmd {
+            DSP_CMD_POWER if payload.len() >= 2 => {
+                let s = (payload[0] as usize).min(BLOCK_COUNT - 1);
+                self.dsp.slots[s].enabled = payload[1] != 0;
+            }
+            DSP_CMD_SELECT if payload.len() >= 5 => {
+                let s = (payload[0] as usize).min(BLOCK_COUNT - 1);
+                self.dsp.slots[s].effect_id =
+                    u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            }
+            DSP_CMD_PARAM if payload.len() >= 6 => {
+                let s = (payload[0] as usize).min(BLOCK_COUNT - 1);
+                let p = (payload[1] as usize).min(14);
+                self.dsp.slots[s].params[p] =
+                    f32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+            }
+            DSP_CMD_ORDER if payload.len() >= BLOCK_COUNT => {
+                self.dsp.order.copy_from_slice(&payload[..BLOCK_COUNT]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles one assembled firmware command `(sub, cmd, body)` and emits zero or more response SysEx frames.
+    pub fn handle_command<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, mut emit_sysex: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        self.midi_rx_packets = self.midi_rx_packets.wrapping_add(1);
+        let _ = self
+            .spi_tx_ring
+            .send_packet(RMT_MIDI, (cmd & 0xFFFF) as u16, &body[..body.len().min(64)]);
+        self.drain_spi_bridge();
+
+        match cmd {
+            CMD_SESSION_OPEN => {
+                // Match Valeton's USB-MIDI session-open reply (`[0x70, 0x10, 0x08, 0x00, 1, 0, 0, 0]`).
+                self.emit_packet(
+                    3,
+                    CMD_SESSION_OPEN,
+                    &[0x70, 0x10, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00],
+                    tag,
+                    &mut emit_sysex,
+                );
+            }
+            CMD_PRESET_READ => {
+                let slot = if body.len() >= 7 && body[6] == 0 {
+                    let s = normalize_preset_slot(u16::from_le_bytes([body[4], body[5]]));
+                    self.load_bank_slot(s);
+                    s
+                } else {
+                    normalize_preset_slot(self.active_slot)
+                };
+                self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
+                let preset_copy = self.active_preset;
+                self.emit_packet(3, CMD_PRESET_READ, &preset_copy, tag, &mut emit_sysex);
+            }
+            CMD_PRESET_SAVE if body.len() >= 24 => {
+                let slot = normalize_preset_slot(u16::from_le_bytes([body[4], body[5]]));
+                self.active_slot = slot;
+                self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
+                self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
+                self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
+                    .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+                self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
+                    .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
+                let preset_copy = self.active_preset;
+                self.bank_presets_mut()[slot as usize] = preset_copy;
+                self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
+                self.dirty_save_slot = Some(slot);
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_PRESET_RENAME if body.len() >= 22 => {
+                let slot = normalize_preset_slot(u16::from_le_bytes([body[4], body[5]]));
+                if slot == self.active_slot {
+                    self.active_preset[0x2c..0x3c].copy_from_slice(&body[6..22]);
+                }
+                self.bank_presets_mut()[slot as usize][0x2c..0x3c]
+                    .copy_from_slice(&body[6..22]);
+                self.dirty_save_slot = Some(slot);
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_FX_POWER if body.len() >= 6 => {
+                let s = (body[4] as usize).min(BLOCK_COUNT - 1);
+                let en = !crate::is_effect_empty(self.dsp.slots[s].effect_id) && body[5] != 0;
+                let base = 0x84 + s * 0x44;
+                self.active_preset[base] = u8::from(en);
+                self.dsp.slots[s].enabled = en;
+                if !en {
+                    let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
+                    let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
+                        || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
+                    if !trails {
+                        self.dsp.clear_slot_state(s);
+                    }
+                }
+                self.save_active_to_bank();
+                let _ = self
+                    .spi_tx_ring
+                    .send_packet(RMT_DSP, DSP_CMD_POWER, &[s as u8, u8::from(en)]);
+                self.drain_spi_bridge();
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_FX_SELECT if body.len() >= 9 => {
+                let s = (body[8] as usize).min(BLOCK_COUNT - 1);
+                let fx_id = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                self.set_slot_effect_id(s, fx_id);
+                self.save_active_to_bank();
+                let mut pkt = [0u8; 5];
+                pkt[0] = s as u8;
+                pkt[1..5].copy_from_slice(&fx_id.to_le_bytes());
+                let _ = self.spi_tx_ring.send_packet(RMT_DSP, DSP_CMD_SELECT, &pkt);
+                self.drain_spi_bridge();
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_FX_PARAM if body.len() >= 14 => {
+                let s = (body[12] as usize).min(BLOCK_COUNT - 1);
+                let p = (body[13] as usize).min(14);
+                let raw_val = f32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+                let val = if raw_val.is_finite() { raw_val } else { 0.0 };
+                self.set_slot_param(s, p, val);
+                if !crate::is_effect_empty(self.dsp.slots[s].effect_id) {
+                    self.save_active_to_bank();
+                    let applied = self.dsp.slots[s].params[p];
+                    let mut pkt = [0u8; 6];
+                    pkt[0] = s as u8;
+                    pkt[1] = p as u8;
+                    pkt[2..6].copy_from_slice(&applied.to_le_bytes());
+                    let _ = self.spi_tx_ring.send_packet(RMT_DSP, DSP_CMD_PARAM, &pkt);
+                    self.drain_spi_bridge();
+                }
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_CHAIN_ORDER if body.len() >= 16 => {
+                let order = &body[4..16];
+                self.active_preset[0x78..0x84].copy_from_slice(order);
+                self.dsp.order.copy_from_slice(order);
+                self.save_active_to_bank();
+                let _ = self.spi_tx_ring.send_packet(RMT_DSP, DSP_CMD_ORDER, order);
+                self.drain_spi_bridge();
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_SLOTS_CAB | CMD_SLOTS_NAM | CMD_SLOTS_ALT => {
+                let tag_hdr = match cmd {
+                    CMD_SLOTS_CAB => 0x1042u16,
+                    CMD_SLOTS_NAM => 0x1052u16,
+                    _ => 0x1092u16,
+                };
+                let mut reply = [0u8; 4 + LIB_SLOTS * 20];
+                let reply_len = reply.len() as u16;
+                reply[0..2].copy_from_slice(&tag_hdr.to_le_bytes());
+                reply[2..4].copy_from_slice(&reply_len.to_le_bytes());
+                let table = match cmd {
+                    CMD_SLOTS_CAB => &self.cab_slots,
+                    CMD_SLOTS_NAM => &self.nam_slots,
+                    _ => &self.alt_slots,
+                };
+                for (i, entry) in table.iter().enumerate() {
+                    let off = 4 + i * 20;
+                    reply[off..off + 2].copy_from_slice(&(i as u16).to_le_bytes());
+                    reply[off + 2..off + 4]
+                        .copy_from_slice(&(u16::from(entry.occupied)).to_le_bytes());
+                    reply[off + 4..off + 20].copy_from_slice(&entry.name);
+                }
+                self.emit_packet(3, cmd, &reply, tag, &mut emit_sysex);
+            }
+            CMD_UPLOAD_CAB | CMD_UPLOAD_NAM | CMD_UPLOAD_ALT if body.len() >= 28 => {
+                let slot = u16::from_le_bytes([body[4], body[5]]) as usize;
+                let valid = match cmd {
+                    CMD_UPLOAD_CAB => {
+                        slot < CAB_IR_BANK && body.len() > 28 && self.store_cab_ir(slot, &body[28..])
+                    }
+                    CMD_UPLOAD_NAM => {
+                        slot < NAM_BANK
+                            && body.len() >= 28 + OPNM_WIRE_LEN
+                            && if self.defer_nam_prewarm {
+                                self.dsp.nam.decode_opnm_deferred(&body[28..]).is_ok()
+                            } else {
+                                self.dsp.nam.decode_opnm(&body[28..]).is_ok()
+                            }
+                    }
+                    _ => {
+                        slot < LIB_SLOTS
+                            && body.len() >= 28 + OWBX_WIRE_LEN
+                            && WhiteboxSpec::decode(&body[28..]).is_some()
+                    }
+                };
+                if valid {
+                    let table = match cmd {
+                        CMD_UPLOAD_CAB => &mut self.cab_slots,
+                        CMD_UPLOAD_NAM => &mut self.nam_slots,
+                        _ => &mut self.alt_slots,
+                    };
+                    table[slot].occupied = true;
+                    table[slot].name.fill(0);
+                    table[slot].name[..15].copy_from_slice(&body[12..27]);
+                    let mut long_nm = [0u8; SLOT_LONG_NAME_LEN];
+                    if body.len() >= 8220 && &body[8168..8172] == b"NM48" {
+                        sanitize_model_display_name(&body[8172..8220], &mut long_nm);
+                    } else {
+                        sanitize_model_display_name(&body[12..27], &mut long_nm);
+                    }
+                    if cmd == CMD_UPLOAD_CAB {
+                        self.cab_long_names[slot] = long_nm;
+                        self.point_blocks_at(6, CAB_IR_SLOT_PARAM_IDX, (slot + 1) as f32);
+                        self.dsp.load_cab_ir_i32(&body[28..]);
+                        self.loaded_cab_slot = Some(slot + 1);
+                        self.loaded_cab_b_slot = None;
+                        self.sync_amp_mix_assets();
+                        self.dirty_cab_mask |= 1u16 << slot;
+                    } else if cmd == CMD_UPLOAD_NAM {
+                        self.nam_long_names[slot] = long_nm;
+                        self.nam_bank_mut()[slot].copy_from_slice(&body[28..28 + OPNM_WIRE_LEN]);
+                        self.nam_bank_ok[slot] = true;
+                        self.point_blocks_at(3, NAM_SLOT_PARAM_IDX, (slot + 1) as f32);
+                        let mut enabled_any_nam = false;
+                        for s in 0..BLOCK_COUNT {
+                            if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                                && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 3
+                            {
+                                enabled_any_nam = true;
+                                self.dsp.slots[s].enabled = true;
+                                self.active_preset[0x84 + s * 0x44] = 1;
+                                if self.dsp.slots[s].params[0..=5].iter().all(|&v| v == 0.0) {
+                                    let defs = default_params_for_effect(
+                                        self.dsp.slots[s].effect_id,
+                                        s,
+                                    );
+                                    for p_idx in 0..8usize {
+                                        if p_idx == NAM_SLOT_PARAM_IDX {
+                                            continue;
+                                        }
+                                        self.dsp.slots[s].params[p_idx] = defs[p_idx];
+                                        let off = 0x84 + s * 0x44 + 8 + p_idx * 4;
+                                        self.active_preset[off..off + 4]
+                                            .copy_from_slice(&defs[p_idx].to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                        if !enabled_any_nam && crate::is_effect_empty(self.dsp.slots[3].effect_id) {
+                            let nam_id = crate::default_effect_id_for_category(3);
+                            self.set_slot_effect_id(3, nam_id);
+                            self.dsp.slots[3].enabled = true;
+                            self.dsp.slots[3].params[NAM_SLOT_PARAM_IDX] = (slot + 1) as f32;
+                            let base3 = 0x84 + 3 * 0x44;
+                            self.active_preset[base3] = 1;
+                            let off3 = base3 + 8 + NAM_SLOT_PARAM_IDX * 4;
+                            self.active_preset[off3..off3 + 4]
+                                .copy_from_slice(&((slot + 1) as f32).to_le_bytes());
+                        }
+                        self.loaded_nam_slot = Some(slot + 1);
+                        self.dirty_nam_mask |= 1u16 << slot;
+                    } else if let Some(mut spec) = WhiteboxSpec::decode(&body[28..]) {
+                        spec.enabled = true;
+                        self.dsp.whitebox.load_spec(spec);
+                        self.dsp.slots[4].enabled = true;
+                        self.active_preset[0x84 + 4 * 0x44] = 1;
+                    }
+                    self.save_active_to_bank();
+                    emit_ack(tag, true, &mut emit_sysex);
+                } else {
+                    emit_ack(tag, false, &mut emit_sysex);
+                }
+            }
+            CMD_CUSTOM_INFO => {
+                let mut info = CustomFwInfo::open_default();
+                info.sample_rate = self.dsp.sample_rate.max(44_100);
+                let mut reply = [0u8; CustomFwInfo::WIRE_LEN];
+                info.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_INFO, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_TELEMETRY => {
+                // Only run a synthetic block in offline/unit-test environments when SAI isn't pumping.
+                if self.dsp.blocks_processed == 0 {
+                    let _ = self.dsp.run_self_test(1);
+                }
+                let mut reply = [0u8; CustomTelemetry::WIRE_LEN];
+                self.telemetry().encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_TELEMETRY, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_DSP_TEST => {
+                if !body.is_empty() && body[0] == 1 {
+                    self.dsp.global_bypass = body.get(1).copied().unwrap_or(0) != 0;
+                }
+                let blocks = if body.len() >= 4 {
+                    u16::from_le_bytes([body[2], body[3]]).clamp(1, 32)
+                } else {
+                    8
+                };
+                let report = self.dsp.run_self_test(blocks);
+                let mut reply = [0u8; crate::CustomDspTestReport::WIRE_LEN];
+                report.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_DSP_TEST, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_GLOBAL => {
+                if body.first() == Some(&1) {
+                    if let Some(g) = GlobalSettings::decode(&body[1..]) {
+                        self.global = g;
+                        self.dsp.no_cab_left = g.no_cab_left;
+                        self.dsp.no_cab_right = g.no_cab_right;
+                    }
+                }
+                let mut reply = [0u8; GlobalSettings::WIRE_LEN];
+                self.global.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_GLOBAL, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_TUNER => {
+                if body.first() == Some(&1) {
+                    if let Some(mut t) = TunerState::decode(&body[1..]) {
+                        // Preserve latest measured pitch when toggling mode/calibration.
+                        t.freq_hz = self.tuner.freq_hz;
+                        t.note_idx = self.tuner.note_idx;
+                        t.octave = self.tuner.octave;
+                        t.cents = self.tuner.cents;
+                        self.tuner = t;
+                    }
+                }
+                #[cfg(not(target_os = "none"))]
+                if self.tuner.enabled {
+                    if let Some((f, n, o, c)) = self.dsp.detect_tuner_pitch(self.tuner.a4_hz) {
+                        self.tuner.freq_hz = f;
+                        self.tuner.note_idx = n;
+                        self.tuner.octave = o;
+                        self.tuner.cents = c;
+                    }
+                }
+                let mut reply = [0u8; TunerState::WIRE_LEN];
+                self.tuner.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_TUNER, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_DRUM => {
+                if body.first() == Some(&1) {
+                    if let Some(d) = DrumState::decode(&body[1..]) {
+                        self.drum = d;
+                        self.dsp.tempo_bpm = d.bpm.clamp(40, 250);
+                    }
+                }
+                let mut reply = [0u8; DrumState::WIRE_LEN];
+                self.drum.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_DRUM, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_CTRL_MAP => {
+                if body.first() == Some(&1) {
+                    if let Some(m) = PresetControlMap::decode(&body[1..]) {
+                        self.ctrl_map = m;
+                        let slot = normalize_preset_slot(self.active_slot);
+                        self.bank_ctrl_maps[slot as usize] = m;
+                    }
+                }
+                let mut reply = [0u8; PresetControlMap::WIRE_LEN];
+                self.ctrl_map.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_CTRL_MAP, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_FACTORY_RESET => {
+                let scope = body.first().copied().unwrap_or(2);
+                match scope {
+                    0 => {
+                        self.global = GlobalSettings::defaults();
+                        self.dsp.no_cab_left = self.global.no_cab_left;
+                        self.dsp.no_cab_right = self.global.no_cab_right;
+                    }
+                    1 => {
+                        self.dsp.reset_defaults();
+                        self.ctrl_map = PresetControlMap::default();
+                        self.bank_ctrl_maps = [PresetControlMap::default(); BANK_CACHE_SLOTS];
+                        self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
+                        let active_copy = self.active_preset;
+                        let bank_presets = self.bank_presets_mut();
+                        for i in (PRESET_SLOT_MIN as usize)..=(PRESET_SLOT_MAX as usize) {
+                            let mut tmp = active_copy;
+                            tmp[4..6].copy_from_slice(&(i as u16).to_le_bytes());
+                            if i != PRESET_SLOT_MIN as usize {
+                                tmp[0x2c..0x3c].fill(0);
+                                let label = b"OpenGP150 Bank";
+                                tmp[0x2c..0x2c + label.len()].copy_from_slice(label);
+                            }
+                            bank_presets[i] = tmp;
+                        }
+                    }
+                    _ => self.init_defaults(),
+                }
+                self.dirty_factory_reset = Some(scope);
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_CUSTOM_FW_STATUS => {
+                let mut reply = [0u8; FwUpdateStatus::WIRE_LEN];
+                self.fw_status.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_FW_STATUS, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_AUDIO_CFG => {
+                if body.first() == Some(&1)
+                    && let Some(cfg) = AudioEngineConfig::decode(&body[1..])
+                {
+                    self.dsp.set_sample_rate(cfg.sample_rate);
+                    self.dsp.set_ir_taps(cfg.ir_taps);
+                }
+                let cfg = AudioEngineConfig {
+                    sample_rate: self.dsp.sample_rate,
+                    ir_taps: self.dsp.ir_taps,
+                };
+                let mut reply = [0u8; AudioEngineConfig::WIRE_LEN];
+                cfg.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_AUDIO_CFG, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_WHITEBOX => {
+                if body.first() == Some(&1)
+                    && let Some(spec) = WhiteboxSpec::decode(&body[1..])
+                {
+                    self.dsp.whitebox.load_spec(spec);
+                    self.dsp.slots[4].enabled = spec.enabled;
+                    self.active_preset[0x84 + 4 * 0x44] = u8::from(spec.enabled);
+                    self.save_active_to_bank();
+                }
+                let mut reply = [0u8; OWBX_WIRE_LEN];
+                self.dsp.whitebox.spec.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_WHITEBOX, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_SLOT_ROUTES => {
+                if body.first() == Some(&1) && body.len() > BLOCK_COUNT {
+                    for i in 0..BLOCK_COUNT {
+                        self.set_slot_route(i, body[1 + i]);
+                    }
+                    self.save_active_to_bank();
+                }
+                let routes = self.dsp.routes;
+                self.emit_packet(3, CMD_CUSTOM_SLOT_ROUTES, &routes, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_FL_INSPECT => {
+                let diag = self.flash_diag;
+                self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &diag, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_AUDIO_DIAG => {
+                let diag = self.audio_diag;
+                self.emit_packet(3, CMD_CUSTOM_AUDIO_DIAG, &diag, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_BT_DIAG => {
+                if body.len() >= 2 && body[0] == 1 {
+                    let en = body[1] != 0;
+                    self.bt_enabled_req = Some(en);
+                    self.bt_diag[4] = (self.bt_diag[4] & !2) | (u8::from(en) << 1);
+                    if !en {
+                        self.bt_diag[1] = 0;
+                        self.bt_diag[2] = 0;
+                    }
+                }
+                let diag = self.bt_diag;
+                self.emit_packet(3, CMD_CUSTOM_BT_DIAG, &diag, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_NAM_DIAG => {
+                let mut reply = [0u8; CustomNamDiag::WIRE_LEN];
+                self.nam_diag().encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_NAM_DIAG, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_EXT_DIAG => {
+                let mut reply = [0u8; CustomExtDiag::WIRE_LEN];
+                self.ext_diag().encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_EXT_DIAG, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_SLOT_NAMES => {
+                if body.len() >= 4 && body[0] == 1 {
+                    let kind = body[1]; // 0 = NAM, 1 = CAB
+                    let slot = body[2] as usize;
+                    let mut long_nm = [0u8; SLOT_LONG_NAME_LEN];
+                    sanitize_model_display_name(&body[3..], &mut long_nm);
+                    if kind == 0 && slot < NAM_BANK {
+                        self.nam_long_names[slot] = long_nm;
+                        self.nam_slots[slot].name.fill(0);
+                        self.nam_slots[slot].name[..15].copy_from_slice(&long_nm[..15]);
+                        if self.nam_bank_ok[slot] {
+                            self.dirty_nam_mask |= 1u16 << slot;
+                        }
+                    } else if kind == 1 && slot < CAB_IR_BANK {
+                        self.cab_long_names[slot] = long_nm;
+                        self.cab_slots[slot].name.fill(0);
+                        self.cab_slots[slot].name[..15].copy_from_slice(&long_nm[..15]);
+                        if self.cab_ir_len[slot] > 0 {
+                            self.dirty_cab_mask |= 1u16 << slot;
+                        }
+                    }
+                }
+                let mut reply = [0u8; SLOT_NAMES_WIRE_LEN];
+                let mut nam_mask = 0u16;
+                let mut cab_mask = 0u16;
+                for i in 0..NAM_BANK {
+                    if self.nam_slots[i].occupied {
+                        nam_mask |= 1u16 << i;
+                    }
+                    let off = 4 + i * SLOT_LONG_NAME_LEN;
+                    reply[off..off + SLOT_LONG_NAME_LEN].copy_from_slice(&self.nam_long_names[i]);
+                }
+                for i in 0..CAB_IR_BANK {
+                    if self.cab_slots[i].occupied {
+                        cab_mask |= 1u16 << i;
+                    }
+                    let off = 4 + NAM_BANK * SLOT_LONG_NAME_LEN + i * SLOT_LONG_NAME_LEN;
+                    reply[off..off + SLOT_LONG_NAME_LEN].copy_from_slice(&self.cab_long_names[i]);
+                }
+                reply[0..2].copy_from_slice(&nam_mask.to_le_bytes());
+                reply[2..4].copy_from_slice(&cab_mask.to_le_bytes());
+                self.emit_packet(3, CMD_CUSTOM_SLOT_NAMES, &reply, tag, &mut emit_sysex);
+            }
+            CMD_SUITE_FW_HEAD => {
+                // Valeton Suite and Mode 2 flashers send `cmd=0x00070` (HTFirmwareHead) to enter bootloader.
+                self.apply_htfw_cmd(CMD_FW_UPDATE_START, body);
+                emit_ack(tag, true, &mut emit_sysex);
+                if sub != 0x00 {
+                    self.emit_packet(
+                        3,
+                        CMD_SUITE_FW_HEAD,
+                        &[0x70, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        tag,
+                        &mut emit_sysex,
+                    );
+                }
+            }
+            0x001080 | CMD_DEVICE_INFO => {
+                // Sent exclusively by Valeton Suite (original) immediately after CMD_SESSION_OPEN;
+                // OpenGP150 custom suite never sends 0x011080. Reboot straight into the stock bootloader
+                // so Valeton Suite enters its Firmware Recovery page ready to flash V1.1.1 directly.
+                self.apply_htfw_cmd(CMD_FW_UPDATE_START, &[]);
+                emit_ack(tag, true, &mut emit_sysex);
+            }
+            CMD_FW_UPDATE_START | CMD_FW_UPDATE_REGION | CMD_FW_UPDATE_END => {
+                let ok = self.apply_htfw_cmd(cmd, body);
+                emit_ack(tag, ok, &mut emit_sysex);
+            }
+            _ => {
+                emit_ack(tag, false, &mut emit_sysex);
+            }
+        }
+    }
+
+    fn apply_htfw_cmd(&mut self, cmd: u32, body: &[u8]) -> bool {
+        match cmd {
+            CMD_FW_UPDATE_START => {
+                self.fw_status = FwUpdateStatus {
+                    state: 1,
+                    region_kind: 0,
+                    regions_done: 0,
+                    ok: true,
+                    expected_len: 0,
+                    received_len: 0,
+                    crc16: 0,
+                    chunks_rx: 0,
+                };
+                self.fw_crc16_acc = 0xFFFF;
+                self.fw_wire_prefix_left = 0;
+                self.fw_wire_prefix_bad = false;
+                true
+            }
+            CMD_FW_UPDATE_REGION => {
+                self.fw_status.state = 2;
+                self.fw_status.region_kind = body.first().copied().unwrap_or(0);
+                // body[1] == 1 indicates 5868USB SysEx wire framing (`[0x11, kind]` prefix on chunk stream).
+                self.fw_wire_prefix_left = if body.get(1).copied().unwrap_or(0) == 1 {
+                    2
+                } else {
+                    0
+                };
+                if body.len() >= 8 {
+                    let region_len = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                    self.fw_status.expected_len = self.fw_status.expected_len.saturating_add(region_len);
+                }
+                true
+            }
+            CMD_FW_UPDATE_END => {
+                let kind = body.first().copied().unwrap_or(0);
+                if kind == 0x6E {
+                    let valid = !self.fw_wire_prefix_bad
+                        && self.fw_status.received_len > 0
+                        && (self.fw_status.expected_len == 0
+                            || self.fw_status.received_len == self.fw_status.expected_len);
+                    self.fw_status.state = if valid { 3 } else { 4 };
+                    self.fw_status.ok = valid;
+                    self.fw_status.crc16 = self.fw_crc16_acc;
+                    valid
+                } else if self.fw_wire_prefix_left != 0 || self.fw_wire_prefix_bad {
+                    self.fw_wire_prefix_bad = true;
+                    self.fw_status.state = 4;
+                    self.fw_status.ok = false;
+                    false
+                } else {
+                    self.fw_status.regions_done = self.fw_status.regions_done.saturating_add(1);
+                    self.fw_status.crc16 = self.fw_crc16_acc;
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn feed_htfw_chunk(&mut self, data: &[u8]) {
+        self.fw_status.state = 2;
+        self.fw_status.chunks_rx = self.fw_status.chunks_rx.wrapping_add(1);
+
+        let mut offset = 0usize;
+        while self.fw_wire_prefix_left > 0 && offset < data.len() {
+            let expected = if self.fw_wire_prefix_left == 2 {
+                0x11
+            } else {
+                self.fw_status.region_kind
+            };
+            if data[offset] != expected {
+                self.fw_wire_prefix_bad = true;
+            }
+            self.fw_wire_prefix_left -= 1;
+            offset += 1;
+        }
+
+        let payload = &data[offset..];
+        self.fw_status.received_len = self.fw_status.received_len.saturating_add(payload.len() as u32);
+        for &b in payload {
+            self.fw_crc16_acc ^= b as u16;
+            for _ in 0..8 {
+                self.fw_crc16_acc = if (self.fw_crc16_acc & 1) != 0 {
+                    (self.fw_crc16_acc >> 1) ^ 0xA001
+                } else {
+                    self.fw_crc16_acc >> 1
+                };
+            }
+        }
+        self.fw_status.crc16 = self.fw_crc16_acc;
+    }
+
+    fn load_bank_slot(&mut self, slot: u16) {
+        let slot = normalize_preset_slot(slot);
+        let idx = slot as usize;
+        let loaded = self.bank_presets_mut()[idx];
+        self.active_preset = loaded;
+        self.ctrl_map = self.bank_ctrl_maps[idx];
+        self.active_slot = slot;
+        self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
+        self.dsp.clear_fx_states();
+        self.sync_dsp_from_active();
+        if !self.defer_nam_prewarm && self.dsp.preset_uses_nam() && self.dsp.nam.loaded && !self.dsp.nam.prewarmed {
+            self.dsp.nam.prewarm_a2_lite();
+        }
+        self.dsp.ensure_ir_partitions_ready();
+    }
+
+    fn emit_packet<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, emit_sysex: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
+        // Max reply payload here is preset reply (1472 + 8 = 1480 bytes).
+        if 8 + body.len() > 1600 {
+            return;
+        }
+        let declared_len = (4 + body.len()) as u16;
+        let mut msg = [0u8; 1608];
+        msg[0] = 0x01; // flags: bit0 = inner CRC present
+        msg[2..4].copy_from_slice(&declared_len.to_le_bytes());
+        msg[4] = sub;
+        msg[5] = ((cmd >> 16) & 0xFF) as u8;
+        msg[6] = (cmd & 0xFF) as u8;
+        msg[7] = ((cmd >> 8) & 0xFF) as u8;
+        msg[8..8 + body.len()].copy_from_slice(body);
+        let msg_len = 8 + body.len();
+        msg[1] = crc8(&msg[4..msg_len]);
+
+        const FRAME_CHUNK: usize = 0x78;
+        let total_chunks = msg_len.div_ceil(FRAME_CHUNK).max(1);
+        for seq in 0..total_chunks {
+            let offset = seq * FRAME_CHUNK;
+            let end = (offset + FRAME_CHUNK).min(msg_len);
+            let slice = &msg[offset..end];
+
+            let syx_len = 10 + slice.len() * 2;
+            let mut syx = [0u8; 10 + FRAME_CHUNK * 2];
+            syx[0] = 0xF0;
+            syx[1] = 0x7F;
+            syx[2] = 0; // CRC placeholder
+            syx[3] = (msg_len & 0x7F) as u8;
+            syx[4] = (msg_len >> 7) as u8;
+            syx[5] = (offset & 0x7F) as u8;
+            syx[6] = (offset >> 7) as u8;
+            syx[7] = tag;
+            syx[8] = seq as u8;
+            for (i, &b) in slice.iter().enumerate() {
+                syx[9 + i * 2] = b >> 4;
+                syx[10 + i * 2] = b & 0x0F;
+            }
+            syx[2] = crc8(&syx[3..syx_len - 1]) & 0x7F;
+            syx[syx_len - 1] = 0xF7;
+            emit_sysex(&syx[..syx_len]);
+        }
+        self.midi_tx_packets = self.midi_tx_packets.wrapping_add(1);
+    }
+}
+
+/// Decodes GP-150 nibble-encoded SysEx chunks and dispatches complete packets to `FwNode`.
+pub struct FwSysExReceiver {
+    buf: [u8; 16_384],
+    expected_total: usize,
+    received: usize,
+    active_tag: u8,
+}
+
+impl Default for FwSysExReceiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FwSysExReceiver {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; 16_384],
+            expected_total: 0,
+            received: 0,
+            active_tag: 0,
+        }
+    }
+
+    /// Returns `true` when a raw SysEx frame triggers a preset load or heavy NAM/IR transition
+    /// that must execute in the lock-free `MutedLoading` state with audio IRQs enabled.
+    pub fn peek_is_preset_switch(sysex: &[u8]) -> bool {
+        if sysex.len() < 10
+            || sysex[0] != 0xF0
+            || sysex[1] != 0x7F
+            || sysex[sysex.len() - 1] != 0xF7
+            || (sysex.len() & 1) != 0
+        {
+            return false;
+        }
+        let total_len = (sysex[3] as usize) | ((sysex[4] as usize) << 7);
+        let offset = (sysex[5] as usize) | ((sysex[6] as usize) << 7);
+        let nibs = &sysex[9..sysex.len() - 1];
+        let payload_len = nibs.len() / 2;
+
+        // Multi-chunk final packet for large uploads (`CMD_UPLOAD_NAM` / `CMD_UPLOAD_CAB`, ~8220 B).
+        if offset > 0 && total_len > 2048 && offset + payload_len >= total_len {
+            return true;
+        }
+        if offset != 0 || nibs.len() < 26 {
+            return false;
+        }
+        let mut hdr = [0u8; 22];
+        let take_n = payload_len.min(22);
+        for i in 0..take_n {
+            let hi = nibs[i * 2];
+            let lo = nibs[i * 2 + 1];
+            if hi > 0x0F || lo > 0x0F {
+                return false;
+            }
+            hdr[i] = (hi << 4) | lo;
+        }
+        let cmd = ((hdr[5] as u32) << 16) | ((hdr[7] as u32) << 8) | (hdr[6] as u32);
+        match cmd {
+            CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
+            CMD_FX_POWER => take_n >= 14 && matches!(hdr[12], 3 | 6 | 7),
+            CMD_FX_SELECT => take_n >= 17 && matches!(hdr[16], 3 | 6 | 7),
+            CMD_FX_PARAM => {
+                if take_n < 22 {
+                    return false;
+                }
+                let slot = hdr[20];
+                let p_idx = hdr[21];
+                (slot == 3 && (p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8))
+                    || (slot == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX as u8)
+                    || (slot == 7 && (p_idx == 0 || p_idx == 7 || p_idx == MODEL_PARAM_IDX as u8))
+            }
+            CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
+            _ => false,
+        }
+    }
+
+    /// Inspects active slot categories/effect IDs dynamically (supports free-slot NAM/CAB/AmpMix placement)
+    /// and returns `true` ONLY when handling this SysEx packet will load heavy NAM/IR assets or switch presets.
+    pub fn sysex_needs_muted_switch_for_node(node: &FwNode, sysex: &[u8]) -> bool {
+        if sysex.len() < 34 || sysex[0] != 0xF0 || sysex[1] != 0x7F || sysex[2] != 0x15 {
+            return false;
+        }
+        let nibs = &sysex[7..sysex.len() - 1];
+        if nibs.len() < 16 {
+            return false;
+        }
+        let mut hdr = [0u8; 24];
+        let take_n = (nibs.len() / 2).min(24);
+        for i in 0..take_n {
+            let hi = nibs[i * 2];
+            let lo = nibs[i * 2 + 1];
+            if hi > 0x0F || lo > 0x0F {
+                return false;
+            }
+            hdr[i] = (hi << 4) | lo;
+        }
+        if take_n < 12 {
+            return false;
+        }
+        let total_len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+        let offset = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
+        let payload_len = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+        let cmd = ((hdr[5] as u32) << 16) | ((hdr[7] as u32) << 8) | (hdr[6] as u32);
+        let slot_is_heavy = |slot: usize| -> bool {
+            if slot >= BLOCK_COUNT {
+                return false;
+            }
+            let eid = node.dsp.slots[slot].effect_id;
+            if crate::is_effect_empty(eid) {
+                return false;
+            }
+            let cat = effect_category_from_id(eid, slot);
+            cat == 3 || cat == 6 || (cat == 7 && effect_model_from_id(eid, slot) == 4)
+        };
+        match cmd {
+            CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
+            CMD_FX_POWER => take_n >= 14 && slot_is_heavy(hdr[12] as usize),
+            CMD_FX_SELECT => take_n >= 17 && slot_is_heavy(hdr[16] as usize),
+            CMD_FX_PARAM => {
+                if take_n < 22 {
+                    return false;
+                }
+                let slot = hdr[20] as usize;
+                let p_idx = hdr[21];
+                if slot >= BLOCK_COUNT {
+                    return false;
+                }
+                let eid = node.dsp.slots[slot].effect_id;
+                if crate::is_effect_empty(eid) {
+                    return false;
+                }
+                let cat = effect_category_from_id(eid, slot);
+                match cat {
+                    3 => p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8,
+                    6 => p_idx == CAB_IR_SLOT_PARAM_IDX as u8,
+                    7 if effect_model_from_id(eid, slot) == 4 => {
+                        p_idx == 0 || p_idx == 7 || p_idx == MODEL_PARAM_IDX as u8
+                    }
+                    _ => false,
+                }
+            }
+            CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
+            _ => false,
+        }
+    }
+
+    /// Feeds one SysEx packet `[0xF0, ..., 0xF7]`, supporting both standard GP-150 nibble chunks
+    /// (`0xF0 0x7F ...`) and Valeton `5868USB` HTFW firmware stream packets (`0xF0 [nibbles] 0xF7`).
+    pub fn process_sysex<F>(
+        &mut self,
+        node: &mut FwNode,
+        sysex: &[u8],
+        mut emit_sysex: F,
+    ) -> Result<(), &'static str>
+    where
+        F: FnMut(&[u8]),
+    {
+        if sysex.len() < 6 || sysex[0] != 0xF0 || sysex[sysex.len() - 1] != 0xF7 {
+            return Err("invalid SysEx delimiters");
+        }
+        if sysex[1] != 0x7F {
+            return self.process_htfw_sysex(node, sysex, &mut emit_sysex);
+        }
+        if sysex.len() < 10 {
+            return Err("short GP-150 SysEx packet");
+        }
+        let expected_hdr_crc = crc8(&sysex[3..sysex.len() - 1]) & 0x7F;
+        if sysex[2] != expected_hdr_crc {
+            return Err("SysEx outer CRC mismatch");
+        }
+
+        let total_len = (sysex[3] as usize) | ((sysex[4] as usize) << 7);
+        let offset = (sysex[5] as usize) | ((sysex[6] as usize) << 7);
+        let tag = sysex[7];
+
+        if total_len == 0 {
+            if sysex[5] == 0x01 {
+                let mut syn_ack = [0xF0, 0x7F, 0, 0, 0, 0x02, sysex[6] & 0x02, 0, 0, 0xF7];
+                syn_ack[2] = crc8(&syn_ack[3..9]) & 0x7F;
+                emit_sysex(&syn_ack);
+            }
+            return Ok(());
+        }
+        if (sysex.len() & 1) != 0 {
+            return Err("SysEx nibble payload length must be odd");
+        }
+        let nibs = &sysex[9..sysex.len() - 1];
+        let payload_len = nibs.len() / 2;
+        if total_len < 8 || total_len > self.buf.len() || offset + payload_len > total_len {
+            return Err("SysEx chunk lengths out of bounds");
+        }
+
+        if offset == 0 || tag != self.active_tag || total_len != self.expected_total {
+            self.expected_total = total_len;
+            self.received = 0;
+            self.active_tag = tag;
+        }
+
+        for i in 0..payload_len {
+            let hi = nibs[i * 2];
+            let lo = nibs[i * 2 + 1];
+            if hi > 0x0F || lo > 0x0F {
+                return Err("invalid SysEx nibble");
+            }
+            self.buf[offset + i] = (hi << 4) | lo;
+        }
+        self.received += payload_len;
+
+        if self.received < self.expected_total {
+            return Ok(());
+        }
+
+        let completed = &self.buf[..self.expected_total];
+        let flags = completed[0];
+        let expected_crc = completed[1];
+        let inner = &completed[4..];
+        if (flags & 1) != 0 && crc8(inner) != expected_crc {
+            emit_ack(tag, false, &mut emit_sysex);
+            return Err("SysEx inner CRC8 mismatch");
+        }
+
+        if inner.len() < 4 {
+            return Err("SysEx inner packet shorter than 4 bytes");
+        }
+        let sub = inner[0];
+        let cmd = ((inner[1] as u32) << 16) | ((inner[3] as u32) << 8) | (inner[2] as u32);
+        node.handle_command(sub, cmd, &inner[4..], tag, emit_sysex);
+        Ok(())
+    }
+
+    fn process_htfw_sysex<F>(
+        &mut self,
+        node: &mut FwNode,
+        sysex: &[u8],
+        emit_sysex: &mut F,
+    ) -> Result<(), &'static str>
+    where
+        F: FnMut(&[u8]),
+    {
+        // Valeton 5868USB nibble-encoded HTFW packet: [F0, hi/lo..., F7] -> [crc8, param2, param3, len, payload...]
+        let nibs = &sysex[1..sysex.len() - 1];
+        if (nibs.len() & 1) != 0 || nibs.len() < 8 || nibs.len() / 2 > 128 {
+            return Err("invalid HTFW nibble length");
+        }
+        let mut msg = [0u8; 128];
+        let byte_len = nibs.len() / 2;
+        for i in 0..byte_len {
+            let hi = nibs[i * 2];
+            let lo = nibs[i * 2 + 1];
+            if hi > 0x0F || lo > 0x0F {
+                return Err("invalid HTFW nibble");
+            }
+            msg[i] = (hi << 4) | lo;
+        }
+        let rx_crc = msg[0];
+        msg[0] = 0;
+        if crc8(&msg[..byte_len]) != rx_crc {
+            emit_htfw_ack(msg[2], false, emit_sysex);
+            return Err("HTFW CRC8 mismatch");
+        }
+        let chan = msg[1];
+        let seq = msg[2];
+        let plen = msg[3] as usize;
+        if 4 + plen > byte_len {
+            return Err("HTFW payload length overflow");
+        }
+        let payload = &msg[4..4 + plen];
+        node.midi_rx_packets = node.midi_rx_packets.wrapping_add(1);
+
+        let ok = match chan {
+            0xFF => {
+                node.feed_htfw_chunk(payload);
+                true
+            }
+            0x01 if payload.len() >= 2 && payload[0] == 0x11 => match payload[1] {
+                0x60 => node.apply_htfw_cmd(CMD_FW_UPDATE_START, &payload[2..]),
+                0x61 => {
+                    if payload.len() < 14 {
+                        false
+                    } else {
+                        let kind = payload[2];
+                        let chunk_count =
+                            u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
+                        let wire_len = u32::from_le_bytes([
+                            payload[10],
+                            payload[11],
+                            payload[12],
+                            payload[13],
+                        ]);
+                        // 5868USB prepends 2 bytes `[0x11, kind]` and sends ceil(wire_len / 19) nibble chunks.
+                        let valid_chunks = wire_len >= 2
+                            && (chunk_count == wire_len.div_ceil(19)
+                                || chunk_count == wire_len.div_ceil(42));
+                        if !valid_chunks {
+                            false
+                        } else {
+                            let payload_len = wire_len - 2;
+                            let mut norm = [0u8; 8];
+                            norm[0] = kind;
+                            norm[1] = 1; // expect [0x11, kind] prefix on chunk stream
+                            norm[4..8].copy_from_slice(&payload_len.to_le_bytes());
+                            node.apply_htfw_cmd(CMD_FW_UPDATE_REGION, &norm)
+                        }
+                    }
+                }
+                0x6E => node.apply_htfw_cmd(CMD_FW_UPDATE_END, &payload[2..]),
+                _ => false,
+            },
+            _ => false,
+        };
+        emit_htfw_ack(seq, ok, emit_sysex);
+        node.midi_tx_packets = node.midi_tx_packets.wrapping_add(1);
+        Ok(())
+    }
+}
+
+fn emit_htfw_ack<F>(seq: u8, ok: bool, emit_sysex: &mut F)
+where
+    F: FnMut(&[u8]),
+{
+    let mut raw = [0u8, 0x13, seq, 0x01, if ok { 0 } else { 1 }];
+    raw[0] = crc8(&raw);
+    let mut syx = [0u8; 12];
+    syx[0] = 0xF0;
+    for (i, &b) in raw.iter().enumerate() {
+        syx[1 + i * 2] = b >> 4;
+        syx[2 + i * 2] = b & 0x0F;
+    }
+    syx[11] = 0xF7;
+    emit_sysex(&syx);
+}
+
+fn emit_ack<F>(tag: u8, ok: bool, emit_sysex: &mut F)
+where
+    F: FnMut(&[u8]),
+{
+    let mut syx = [0xF0, 0x7F, 0, 0, 0, 0, if ok { 0 } else { 1 }, tag & 0x7F, 0, 0xF7];
+    syx[2] = crc8(&syx[3..9]) & 0x7F;
+    emit_sysex(&syx);
+}

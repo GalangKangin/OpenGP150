@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenGP150 — Open-source Valeton GP-150 USB-MIDI controller, librarian & HTFW inspector.
+
+use std::path::PathBuf;
+use std::process;
+
+use opengp150::firmware::{
+    FirmwarePackage, FirmwarePreflightReport, FlashSafetyVerdict, format_fw_display,
+};
+use opengp150::link::{Link, TargetLink, VirtualFirmware, discover_ports};
+use opengp150::model::{
+    SLOT_SHORT_NAMES, effects_db, inspect_builtin_whitebox, inspect_custom_whitebox,
+    prepare_whitebox_effect,
+};
+use opengp150::protocol::{CustomExtDiag, CustomNamDiag, LibraryKind, WhiteboxSpec, normalize_preset_slot};
+use opengp150::ui::OpenGp150App;
+use opengp150_core::whitebox::parse_builtin_amp_name;
+
+fn print_help() {
+    println!(
+        "OpenGP150 v{} (GPL-3.0-only)\n\
+         Open-source controller, preset/IR/NAM librarian, custom firmware builder & HTFW inspector for Valeton GP-150.\n\n\
+         USAGE:\n  \
+           opengp150                          Launch custom hardware UI\n  \
+           opengp150 --ports                  List paired MIDI ports\n  \
+           opengp150 --probe [1..99]          Read preset & IR/NAM slots from USB-MIDI\n  \
+           opengp150 --flash-diag             Read live SPI NOR JEDEC/SR1-3/FlexSPI1 diagnostics\n  \
+           opengp150 --audio-diag             Read live SAI1/eDMA/codec + NAM runtime telemetry\n  \
+           opengp150 --switch-stress [N]      Run N rapid NAM <-> non-NAM switches & check rec==0\n  \
+           opengp150 --bt <on|off>            Enable or disable Bluetooth (Classic A2DP + BLE)\n  \
+           opengp150 --inspect-whitebox <amp|file.amp>\n  \
+                                              Inspect built-in schematic amp or .amp whitebox netlist\n  \
+           opengp150 --inspect-fw <bin> [dir] Verify HTFW package CRC-16 & optionally unpack regions\n  \
+           opengp150 --verify-fw <bin>        Run hardware preflight & partition checks (exit 0 if HW-safe)\n  \
+           opengp150 --pack-fw <elf> <out>    Package compiled ARM ELF into HTFW .bin\n  \
+           opengp150 --flash-fw <bin> [--virtual] Stream HTFW .bin via 5868USB SysEx update protocol\n  \
+           opengp150 --recover-fcb [elf|bin]      Restore Sector 0 FCB via NXP ROM SDP (SE Blank RT Family)\n  \
+           opengp150 --sdp-flash-inspect [elf|bin] Load RAM flash-loader via SDP and read JEDEC ID + SR1/SR2/SR3\n  \
+           opengp150 --sdp-flash-unlock [--sr3 HEX] [--reboot-bl] [elf|bin]\n  \
+                                                  Clear flash protection bits & test sector 0x38000 (after approval)\n  \
+           opengp150 --help                   Show this help message",
+        opengp150_core::FW_VERSION_STR
+    );
+}
+
+fn cmd_ports() -> i32 {
+    match discover_ports() {
+        Ok(ports) => {
+            if ports.is_empty() {
+                println!("No paired MIDI ports found.");
+            } else {
+                for p in ports {
+                    println!(
+                        "{} [in={}, out={}] {}",
+                        p.display_name,
+                        p.in_index,
+                        p.out_index,
+                        if p.is_gp150 { "(GP-150 match)" } else { "" }
+                    );
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Error scanning MIDI ports: {e}");
+            1
+        }
+    }
+}
+
+fn print_audio_hw_diag(d: &[u8; 32]) {
+    let flags = d[0];
+    let es7243e = (flags & 1) != 0;
+    let es7243_alt = (flags & 2) != 0;
+    let es8156 = (flags & 4) != 0;
+    let sai_master = (flags & 8) != 0;
+    let rmt_rx = (flags & 16) != 0;
+    let bt_i2s = (flags & 32) != 0;
+    let aux_i2s = (flags & 64) != 0;
+    let bt_en = (flags & 128) != 0;
+    let recoveries = d[1];
+    let tcsr = u32::from_le_bytes(d[4..8].try_into().unwrap());
+    let rcsr = u32::from_le_bytes(d[8..12].try_into().unwrap());
+    let tfr0 = u32::from_le_bytes(d[12..16].try_into().unwrap());
+    let rfr0 = u32::from_le_bytes(d[16..20].try_into().unwrap());
+    let erq = u32::from_le_bytes(d[20..24].try_into().unwrap());
+    let err = u32::from_le_bytes(d[24..28].try_into().unwrap());
+    let rx_citer = u16::from_le_bytes(d[28..30].try_into().unwrap());
+    let tx_citer = u16::from_le_bytes(d[30..32].try_into().unwrap());
+    let hp_flags = d[2];
+    let hp_plug = (hp_flags & 1) != 0;
+    let hp_sw = (hp_flags & 2) != 0;
+    let hp_trs = (hp_flags & 4) != 0;
+    let bt_link = (hp_flags & 8) != 0;
+    let bt_aud = (hp_flags & 16) != 0;
+    let ble_con = (hp_flags & 32) != 0;
+    let pmu_mode_ok = (hp_flags & 64) != 0;
+    let bt_radio = (hp_flags & 128) != 0;
+    let hp_mode = d[3] & 3;
+    let uac_in_alt = (d[3] >> 2) & 3;
+    let uac_out_alt = (d[3] >> 4) & 3;
+    let pmu_ack = (d[3] & 0x40) != 0;
+    let pmu_chg = (d[3] & 0x80) != 0;
+    println!(
+        "AudioHW: es7243e={es7243e} es7243_alt={es7243_alt} es8156={es8156} sai_master={sai_master} rec={recoveries} | \
+         TCSR=0x{tcsr:08X} RCSR=0x{rcsr:08X} TFR0=0x{tfr0:08X} RFR0=0x{rfr0:08X} | \
+         ERQ=0x{erq:08X} ERR=0x{err:08X} citer=(rx={rx_citer},tx={tx_citer}) | \
+         hp=(plug={hp_plug},sw={hp_sw},trs={hp_trs},mode={hp_mode},aux_i2s={aux_i2s}) | \
+         bt=(en={bt_en},link={bt_link},radio={bt_radio},aud={bt_aud},ble={ble_con},rmt_rx={rmt_rx},i2s={bt_i2s}) uac2=(in_alt={uac_in_alt},out_alt={uac_out_alt}) \
+         pmu=(ack={pmu_ack},mode_ok={pmu_mode_ok},chg={pmu_chg})"
+    );
+}
+
+fn print_bt_diag(d: &[u8; 32]) {
+    let init_step = d[0];
+    let aud_st = d[1];
+    let ble_st = d[2];
+    let ble_cli = d[3];
+    let fl = d[4];
+    let crc_err = d[5] & 0x0F;
+    let timeouts = (d[5] >> 4) & 0x0F;
+    let last_cmd = u16::from_le_bytes(d[6..8].try_into().unwrap());
+    let ver = &d[8..12];
+    let rx_acks = u16::from_le_bytes(d[12..14].try_into().unwrap());
+    let rx_rmt = u16::from_le_bytes(d[14..16].try_into().unwrap());
+    println!(
+        "BtDiag: step={init_step} aud_st={aud_st} ble_st={ble_st} ble_cli={ble_cli} | \
+         link={} en={} gpio1_10={} wait_ack={} rmt_q={} tx_pending={} | \
+         crc_err={crc_err} spi_to={timeouts} last_cmd=0x{last_cmd:04X} fw_ver={:02X}.{:02X}.{:02X}.{:02X} | \
+         rx_acks={rx_acks} rx_rmt={rx_rmt} | wire={:02X?} rmt={:02X?}",
+        (fl & 1) != 0,
+        (fl & 2) != 0,
+        (fl & 4) != 0,
+        (fl & 8) != 0,
+        (fl & 16) != 0,
+        (fl & 32) != 0,
+        ver[0],
+        ver[1],
+        ver[2],
+        ver[3],
+        &d[16..24],
+        &d[24..32]
+    );
+}
+
+fn cmd_bt(enabled: bool) -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.set_bt_enabled(enabled) {
+        Ok(d) => {
+            println!("Bluetooth -> {}", if enabled { "ON" } else { "OFF" });
+            print_bt_diag(&d);
+            0
+        }
+        Err(e) => {
+            eprintln!("Failed toggling Bluetooth: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_flash_diag() -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.flash_diag() {
+        Ok(d) => {
+            let mcr0 = u32::from_le_bytes(d[8..12].try_into().unwrap());
+            let cscmr1 = u32::from_le_bytes(d[12..16].try_into().unwrap());
+            println!(
+                "FlashDiag: JEDEC={:02X} {:02X} {:02X} | SR1=0x{:02X} SR2=0x{:02X} SR3=0x{:02X} | wp={} qe={} | MCR0=0x{:08X} CSCMR1=0x{:08X}",
+                d[0], d[1], d[2], d[3], d[4], d[5], d[6] != 0, d[7] != 0, mcr0, cscmr1
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Flash diag failed: {e}");
+            1
+        }
+    }
+}
+
+fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
+    let route = match n.nam_route {
+        1 => "L",
+        2 => "R",
+        _ => "L+R",
+    };
+    let fz = (n.flags & 1) != 0;
+    let slot_en = (n.flags & 2) != 0;
+    let cab_dedup = (n.flags & 4) != 0;
+    let eff_mhz = if n.cpu_mhz > 0 { n.cpu_mhz as f32 } else { 600.0 };
+    let budget = eff_mhz * (1_000_000.0 / 750.0);
+    let nam_pct = (n.nam_cycles as f32) * (100.0 / budget);
+    let cab_pct = (n.cab_cycles as f32) * (100.0 / budget);
+    let isr_pct = (n.isr_cycles as f32) * (100.0 / budget);
+    println!(
+        "NamDiag: loaded={} active={} slot={} (blk_en={slot_en}) shape={}chx{}L act={} route={route} | \
+         frames={} pkL={:.4} pkR={:.4} dc={:.5} wt_crc=0x{:08X} | overrun_skips={} rec={rec} fpscr_fz={fz} | \
+         nam_cyc={} ({nam_pct:.1}%) cab_cyc={} ({cab_pct:.1}% dedup={cab_dedup}) isr_cyc={} ({isr_pct:.1}%) cpu={cpu_pct:.1}% clk={}MHz temp={}C | \
+         bt_corr(m1,0,p1)=({},{},{}) valid={}",
+        n.nam_loaded,
+        n.nam_active,
+        n.nam_slot,
+        n.nam_channels,
+        n.nam_layers,
+        n.nam_activation,
+        n.nam_frames,
+        n.nam_peak_l,
+        n.nam_peak_r,
+        n.dc_offset,
+        n.weight_crc32,
+        n.overrun_skips,
+        n.nam_cycles,
+        n.cab_cycles,
+        n.isr_cycles,
+        n.cpu_mhz,
+        n.die_temp_c,
+        n.bt_corr[0],
+        n.bt_corr[1],
+        n.bt_corr[2],
+        n.bt_corr_valid != 0,
+    );
+}
+
+fn print_ext_diag(e: &CustomExtDiag) {
+    let n = (e.pmu_raw_len as usize).clamp(4, 8);
+    let mut hex_str = String::new();
+    for i in 0..n {
+        if i > 0 {
+            hex_str.push(' ');
+        }
+        hex_str.push_str(&format!("{:02X}", e.pmu_raw[i]));
+    }
+    let vbus = (e.pmu_flags & 0x01) != 0;
+    let usb_chg = (e.pmu_flags & 0x02) != 0;
+    let rev = (e.pmu_flags & 0x04) != 0;
+    let dc9v = (e.pmu_flags & 0x08) != 0;
+    let chg = (e.pmu_flags & 0x10) != 0;
+    let mode_ok = (e.pmu_flags & 0x20) != 0;
+    let chg_pin = (e.pmu_flags & 0x40) != 0;
+    let chg_state = opengp150_core::pmu::PmuChargeState::from_u8(e.pmu_chg_state);
+    let chg_ma_str = if e.pmu_chg_ma == opengp150_core::pmu::CHG_MA_UNAVAILABLE {
+        "N/A(PD-only)".to_string()
+    } else {
+        format!("{}mA", e.pmu_chg_ma)
+    };
+    println!(
+        "PmuDiag: raw=[{hex_str}] st=0x{:02X} aux=0x{:04X} tx={} ack={} | vbus={vbus} usb_chg={usb_chg} rev={rev} dc9v={dc9v} chg_path={chg} chg_pin={chg_pin} mode_ok={mode_ok} | chg_state={} batt_mv={}mV ocv_mv={}mV filt_mv={}mV chg_ma={chg_ma_str} raw_soc={}% display_pct={}% (adc={})",
+        e.pmu_status,
+        e.pmu_aux,
+        e.pmu_tx,
+        e.pmu_ack,
+        chg_state.label(),
+        e.bat_mv,
+        e.pmu_ocv_mv,
+        e.pmu_filt_mv,
+        e.pmu_raw_soc,
+        e.bat_pct,
+        e.bat_adc_raw
+    );
+    println!(
+        "StageDiag: gtr_in(pk={:.4},rms={:.4}) amp_in={:.4} stages=[{:.4}, {:.4}, {:.4}, {:.4}] amp_out={:.4}",
+        e.guitar_in_peak,
+        e.guitar_in_rms,
+        e.amp_in_peak,
+        e.amp_stage_peaks[0],
+        e.amp_stage_peaks[1],
+        e.amp_stage_peaks[2],
+        e.amp_stage_peaks[3],
+        e.amp_out_peak
+    );
+    let fmt_adc = |v: u16| -> String {
+        if v <= 4095 { format!("{v}") } else { "N/A".to_string() }
+    };
+    println!(
+        "ExpDiag: exp1_raw={} exp2_raw={}",
+        fmt_adc(e.exp1_raw),
+        fmt_adc(e.exp2_raw)
+    );
+}
+
+fn cmd_audio_diag() -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    let mut rec = 0u8;
+    if let Ok(d) = link.audio_hw_diag() {
+        rec = d[1];
+        print_audio_hw_diag(&d);
+    }
+    if let Ok(bt) = link.bt_diag() {
+        print_bt_diag(&bt);
+    }
+    let mut last_cpu = 0.0f32;
+    let mut poll_burst = |link: &mut TargetLink, label: &str| {
+        let mut prev = None;
+        for i in 0..6 {
+            match link.custom_telemetry() {
+                Ok(t) => {
+                    let delta = prev.map(|p: u32| t.sai_blocks.wrapping_sub(p)).unwrap_or(0);
+                    last_cpu = t.dsp_load_pct;
+                    println!(
+                        "[{label} #{i}] sai_blocks={} (+{delta}) in_pk={:.4} out_pk={:.4} nam={} cpu={:.1}%",
+                        t.sai_blocks, t.input_peak, t.output_peak, t.nam_active, t.dsp_load_pct
+                    );
+                    prev = Some(t.sai_blocks);
+                }
+                Err(e) => println!("[{label} #{i}] err: {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    poll_burst(&mut link, "LIVE");
+    if let Ok(d) = link.audio_hw_diag() {
+        rec = d[1];
+        print_audio_hw_diag(&d);
+    }
+    if let Ok(bt) = link.bt_diag() {
+        print_bt_diag(&bt);
+    }
+    match link.read_nam_diag() {
+        Ok(nd) => print_nam_diag(&nd, rec, last_cpu),
+        Err(e) => println!("NamDiag: err={e}"),
+    }
+    match link.read_ext_diag() {
+        Ok(ed) => print_ext_diag(&ed),
+        Err(e) => println!("ExtDiag: err={e}"),
+    }
+    0
+}
+
+fn cmd_probe(slot: Option<u16>) -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    println!("Connected: {}", link.label());
+    match link.custom_info() {
+        Ok(info) => {
+            let banner = String::from_utf8_lossy(&info.banner)
+                .trim_end_matches('\0')
+                .to_string();
+            let arch = String::from_utf8_lossy(&info.arch)
+                .trim_end_matches('\0')
+                .to_string();
+            println!(
+                "Firmware: {banner} v{} ({arch}, {} Hz / {} samples)",
+                format_fw_display(info.version),
+                info.sample_rate,
+                info.block_samples
+            );
+            if let Ok(t1) = link.custom_telemetry() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let t2 = link.custom_telemetry().unwrap_or(t1);
+                println!(
+                    "Telemetry: sai_blocks={} (+{} in 200ms) | spi_tx={} spi_rx={} | in_pk={:.4} out_pk={:.4} | cpu={:.1}% | bypass={} | bat={}% chg={}",
+                    t2.sai_blocks,
+                    t2.sai_blocks.wrapping_sub(t1.sai_blocks),
+                    t2.spi_tx_frames,
+                    t2.spi_rx_frames,
+                    t2.input_peak,
+                    t2.output_peak,
+                    t2.dsp_load_pct,
+                    t2.global_bypass,
+                    t2.battery_pct,
+                    t2.battery_charging
+                );
+            }
+            if let Ok(g) = link.get_global() {
+                println!(
+                    "Global: output_vol={} input_db={} hp_mode={} no_cab=({},{}) eq_en={} eq_post={} | bt_vol={} usb_audio_vol={} usb_rec_vol={} usb_mode={} usb_charge={} lcd_brt={}% exp_src={} ext_jack={}",
+                    g.output_vol,
+                    g.input_level_db,
+                    g.hp_mode,
+                    g.no_cab_left,
+                    g.no_cab_right,
+                    g.eq_enabled,
+                    g.eq_post,
+                    g.bt_vol,
+                    g.usb_audio_vol,
+                    g.usb_rec_vol,
+                    g.usb_mode,
+                    g.usb_charge,
+                    g.lcd_brightness,
+                    g.exp_source,
+                    g.ext_jack_mode
+                );
+            }
+        }
+        Err(_) => println!("Firmware: Stock GP-150 (Valeton HT-MIDI Mode 2)"),
+    }
+
+    let slot = slot.map(|s| {
+        let norm = normalize_preset_slot(s);
+        if norm != s {
+            eprintln!("Note: preset P{s:03} does not exist (presets are P001..=P099); probing P{norm:03}.");
+        }
+        norm
+    });
+    match link.read_preset(slot) {
+        Ok(preset) => {
+            let db = effects_db();
+            println!(
+                "Device: {} | P{:03} | Name: '{}'",
+                preset.device_name, preset.slot, preset.name
+            );
+            for (pos, &slot_idx) in preset.order.iter().enumerate() {
+                let s = (slot_idx as usize).min(11);
+                let m = &preset.modules[s];
+                let is_empty = opengp150_core::is_effect_empty(m.effect_id);
+                let cat = opengp150_core::effect_category_from_id(m.effect_id, s);
+                let fx_name = if is_empty {
+                    "Empty"
+                } else {
+                    db.locate(Some(cat), m.effect_id)
+                        .map(|(_, fx)| fx.name.as_str())
+                        .unwrap_or("Unknown")
+                };
+                let route_tag = match preset.routes[s] {
+                    1 => " [L ONLY]",
+                    2 => " [R ONLY]",
+                    _ => "",
+                };
+                println!(
+                    "  {:2}. {} [{}] -> {} (0x{:08x}){route_tag}",
+                    pos + 1,
+                    if is_empty { "---" } else { SLOT_SHORT_NAMES[cat] },
+                    if is_empty {
+                        "EMPTY"
+                    } else if m.enabled {
+                        "ON "
+                    } else {
+                        "OFF"
+                    },
+                    fx_name,
+                    m.effect_id
+                );
+                if !is_empty && cat == 3 {
+                    println!(
+                        "       NAM params: Gain={:.1} Master={:.1} Bass={:.1} Mid={:.1} Treble={:.1} Pres={:.1} Slot={:.0}",
+                        m.params[0], m.params[1], m.params[2], m.params[3], m.params[4], m.params[5], m.params[6]
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("Failed reading preset: {e}");
+            return 1;
+        }
+    }
+
+    for kind in [LibraryKind::CabIr, LibraryKind::Nam] {
+        match link.read_library_slots(kind) {
+            Ok(slots) => {
+                let used = slots.iter().filter(|s| s.occupied).count();
+                println!("{} slots: {used}/{} occupied", kind.label(), slots.len());
+            }
+            Err(e) => eprintln!("{} slot read error: {e}", kind.label()),
+        }
+    }
+    0
+}
+
+fn print_preflight_summary(report: &FirmwarePreflightReport) {
+    let verdict_str = match report.verdict {
+        FlashSafetyVerdict::SafeForStockHardware => "SAFE FOR PHYSICAL GP-150 HARDWARE",
+        FlashSafetyVerdict::BlockedInvalidIntegrity => "BLOCKED (CRC / INTEGRITY FAILURE)",
+        FlashSafetyVerdict::BlockedExperimentalFirmware => {
+            "BLOCKED ON PHYSICAL HARDWARE (EXPERIMENTAL / INCOMPLETE DRIVERS)"
+        }
+    };
+    println!(
+        "Preflight verdict: {verdict_str} | virtual_ok={} | hw_ok={} | wire_frames={} (19B chunks)",
+        report.virtual_flash_allowed, report.hardware_flash_allowed, report.total_wire_frames
+    );
+    if let Some(app) = &report.app_header {
+        println!(
+            "  App 0x62 header: prefix={} tag='{}' ITCM=0x{:08x}+{} -> 0x{:08x}, SDRAM=0x{:08x}+{} -> 0x{:08x} | SP={:?} Reset={:?} IRQs={}",
+            if app.is_stock_ff_prefix {
+                "0xFF*8"
+            } else if app.is_custom_ogpf {
+                "OGPF"
+            } else {
+                "other"
+            },
+            app.tag_ascii,
+            app.s1_off,
+            app.s1_len,
+            app.s1_dst,
+            app.s2_off,
+            app.s2_len,
+            app.s2_dst,
+            app.initial_sp.map(|v| format!("0x{v:08x}")),
+            app.reset_vector.map(|v| format!("0x{v:08x}")),
+            app.active_irq_handlers,
+        );
+    }
+    for d in &report.region_diagnostics {
+        println!(
+            "  Diag #{}: kind=0x{:02x} role='{}' wire={} B ({} chunks) -> {}",
+            d.index, d.kind, d.expected_partition, d.stream_wire_len, d.nibble_chunks, d.note
+        );
+    }
+    for r in &report.blocking_reasons {
+        println!("  [BLOCK] {r}");
+    }
+    for w in &report.warnings {
+        println!("  [WARN]  {w}");
+    }
+}
+
+fn cmd_inspect_fw(path: PathBuf, unpack_dir: Option<PathBuf>) -> i32 {
+    let pkg = match FirmwarePackage::load_file(&path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Firmware inspect failed: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "{} {} | format v{} | file={} bytes (declared {}) | decompressed={} bytes",
+        pkg.device_name,
+        pkg.version,
+        pkg.format_version,
+        pkg.actual_file_size,
+        pkg.declared_file_size,
+        pkg.decompressed_size
+    );
+    println!(
+        "Header CRC-16/MODBUS: expected 0x{:04x}, actual 0x{:04x} [{}]",
+        pkg.header_crc_expected,
+        pkg.header_crc_actual,
+        if pkg.header_crc_ok { "OK" } else { "MISMATCH" }
+    );
+    for r in &pkg.regions {
+        println!(
+            "  Region {}: kind=0x{:02x} load=0x{:08x} off=0x{:06x} len={} crc=0x{:04x} [{}]",
+            r.index,
+            r.kind,
+            r.load_addr,
+            r.stream_off,
+            r.payload_len,
+            r.crc16_expected,
+            if r.crc_ok { "OK" } else { "MISMATCH" }
+        );
+    }
+    let report = pkg.preflight();
+    print_preflight_summary(&report);
+    if let Some(dir) = unpack_dir {
+        match pkg.unpack_regions(&dir) {
+            Ok(n) => println!("Unpacked {n} regions to {}", dir.display()),
+            Err(e) => {
+                eprintln!("Unpack failed: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn cmd_verify_fw(path: PathBuf) -> i32 {
+    let pkg = match FirmwarePackage::load_file(&path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Firmware verify failed: {e}");
+            return 1;
+        }
+    };
+    println!("{} {} ({} regions)", pkg.device_name, pkg.version, pkg.regions.len());
+    let report = pkg.preflight();
+    print_preflight_summary(&report);
+    if report.hardware_flash_allowed { 0 } else { 1 }
+}
+
+fn cmd_pack_fw(elf_path: PathBuf, out_path: PathBuf) -> i32 {
+    let elf_bytes = match std::fs::read(&elf_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed reading ELF {}: {e}", elf_path.display());
+            return 1;
+        }
+    };
+    let ver = opengp150_core::FW_VERSION;
+    let pkg_bytes = match FirmwarePackage::build_from_arm_elf(&elf_bytes, "GP-150", ver) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("HTFW pack failed: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = std::fs::write(&out_path, &pkg_bytes) {
+        eprintln!("Failed writing {}: {e}", out_path.display());
+        return 1;
+    }
+    println!(
+        "Packaged GP-150 (OpenGP150-FW v{}) -> {} ({} bytes)",
+        format_fw_display(ver),
+        out_path.display(),
+        pkg_bytes.len()
+    );
+    0
+}
+
+fn cmd_flash_fw(bin_path: PathBuf, use_virtual: bool) -> i32 {
+    let bytes = match std::fs::read(&bin_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed reading {}: {e}", bin_path.display());
+            return 1;
+        }
+    };
+    let mut target = if use_virtual {
+        TargetLink::Virtual(VirtualFirmware::default())
+    } else {
+        match Link::connect(None) {
+            Ok(l) => TargetLink::Hardware(l),
+            Err(e) => {
+                eprintln!("Connect failed: {e}");
+                return 1;
+            }
+        }
+    };
+    println!("Flashing {} -> {}", bin_path.display(), target.label());
+    match target.flash_firmware_htfw(&bytes, |pct, msg| {
+        if pct == 0.0 || pct >= 1.0 {
+            println!("  [{:3}%] {msg}", (pct * 100.0) as u32);
+        }
+    }) {
+        Ok(st) => {
+            println!(
+                "Done: state={} regions={} rx={}/{} B crc16=0x{:04X} ok={}",
+                st.state, st.regions_done, st.received_len, st.expected_len, st.crc16, st.ok
+            );
+            if st.ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("Flash failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_recover_fcb(custom_path: Option<PathBuf>) -> i32 {
+    let custom_bytes = match custom_path {
+        Some(ref p) => match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed reading {}: {e}", p.display());
+                return 1;
+            }
+        },
+        None => None,
+    };
+    println!("Scanning for NXP ROM SDP device (`SE Blank RT Family`, 1FC9:0135)...");
+    match opengp150::sdp::recover_fcb_via_sdp(custom_bytes.as_deref()) {
+        Ok(rep) => {
+            println!(
+                "SDP HAB={:02X?} SBMR1={} SBMR2={} uploaded={} B -> jumped to 0x20208000",
+                rep.hab_status,
+                rep.sbmr1.map_or("?".into(), |v| format!("0x{v:08X}")),
+                rep.sbmr2.map_or("?".into(), |v| format!("0x{v:08X}")),
+                rep.payload_bytes,
+            );
+            println!("Waiting for GP-150 bootloader to reboot into Firmware Update screen...");
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if let Ok(ports) = discover_ports()
+                    && ports.iter().any(|p| p.is_gp150)
+                {
+                    println!("GP-150 USB-MIDI detected! Pedal is ready to flash.");
+                    return 0;
+                }
+            }
+            println!(
+                "Recovery payload launched cleanly. Check the GP-150 LCD for Firmware Update mode (or power-cycle once)."
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("FCB recovery failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_sdp_flash_inspect(custom_path: Option<PathBuf>) -> i32 {
+    let custom_bytes = match custom_path {
+        Some(ref p) => match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed reading {}: {e}", p.display());
+                return 1;
+            }
+        },
+        None => None,
+    };
+    println!("Inspecting flash via RAM flash-loader (read-only)...");
+    match opengp150::sdp::sdp_flash_inspect(custom_bytes.as_deref()) {
+        Ok(rep) => {
+            if let Some(ref sdp) = rep.sdp {
+                println!(
+                    "SDP HAB={:02X?} SBMR1={} SBMR2={} uploaded={} B",
+                    sdp.hab_status,
+                    sdp.sbmr1.map_or("?".into(), |v| format!("0x{v:08X}")),
+                    sdp.sbmr2.map_or("?".into(), |v| format!("0x{v:08X}")),
+                    sdp.payload_bytes,
+                );
+            }
+            println!("{}", rep.format_protection_summary());
+            0
+        }
+        Err(e) => {
+            eprintln!("SDP flash inspect failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_sdp_flash_unlock(args: &[String]) -> i32 {
+    let mut target_sr3: Option<u8> = None;
+    let mut reboot_bl = false;
+    let mut custom_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--reboot-bl" => reboot_bl = true,
+            "--sr3" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--sr3 requires a hex byte value (e.g. 0x60)");
+                    return 2;
+                };
+                let parsed = u8::from_str_radix(val.trim_start_matches("0x").trim_start_matches("0X"), 16);
+                match parsed {
+                    Ok(v) => target_sr3 = Some(v),
+                    Err(e) => {
+                        eprintln!("Invalid --sr3 hex byte '{val}': {e}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            other => custom_path = Some(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+    let custom_bytes = match custom_path {
+        Some(ref p) => match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed reading {}: {e}", p.display());
+                return 1;
+            }
+        },
+        None => None,
+    };
+    match opengp150::sdp::sdp_flash_unlock_and_test(custom_bytes.as_deref(), target_sr3, reboot_bl) {
+        Ok(rep) => {
+            println!(
+                "SR cleared={} before=[SR1=0x{:02X} SR2=0x{:02X} SR3=0x{:02X}] after=[SR1=0x{:02X} SR2=0x{:02X} SR3=0x{:02X}]",
+                rep.sr_cleared,
+                rep.before_sr[0],
+                rep.before_sr[1],
+                rep.before_sr[2],
+                rep.after_sr[0],
+                rep.after_sr[1],
+                rep.after_sr[2],
+            );
+            println!(
+                "Sector 0x38000 test: all_ok={} erase_ok={} prog_ok={} 0x03_ok={} 0x0B_ok={} 0x6B_ok={} head={:02X?} reboot_bl={}",
+                rep.sector_test_ok,
+                rep.erase_ok,
+                rep.prog_ok,
+                rep.read03_ok,
+                rep.read0b_ok,
+                rep.read6b_ok,
+                rep.read03_head,
+                rep.rebooted_to_bootloader,
+            );
+            if rep.sr_cleared && rep.sector_test_ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("SDP flash unlock/test failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_inspect_whitebox(arg: &str) -> i32 {
+    let report = if let Some(amp_id) = parse_builtin_amp_name(arg) {
+        inspect_builtin_whitebox(amp_id as usize)
+    } else {
+        let bytes = match std::fs::read(arg) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "Failed reading '{arg}': {e}\nHint: pass a built-in amp name (twin, ac30tb, jcm800, or120, slo100) or path to an .amp/.wbx/.json file."
+                );
+                return 1;
+            }
+        };
+        let owbx = match prepare_whitebox_effect(&bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Whitebox parse failed for '{arg}': {e}");
+                return 1;
+            }
+        };
+        let Some(spec) = WhiteboxSpec::decode(&owbx) else {
+            eprintln!("Failed decoding OWBX payload for '{arg}'");
+            return 1;
+        };
+        inspect_custom_whitebox(&spec)
+    };
+
+    println!("Whitebox Circuit Inspector: {}", report.title);
+    println!(
+        "  Topology:   {}\n  Rate / OS:  48 kHz / {}x oversampled ({} samples/block)\n  DSP Budget: {} cycles / 800,000 ({:.1}% of Cortex-M7F @ 600 MHz)",
+        report.topology,
+        report.oversampling,
+        64,
+        report.est_total_cycles_64,
+        report.est_cpu_pct
+    );
+    println!(
+        "  {:<2} {:<30} {:<26} {:<44} {:<34} {:>7}",
+        "#", "Stage", "Primitive", "Components", "Derived fc / Bias", "M7F Cyc"
+    );
+    for st in &report.stages {
+        println!(
+            "  {:<2} {:<30} {:<26} {:<44} {:<34} {:>7}",
+            st.index, st.name, st.primitive, st.components, st.fc_or_bias, st.est_cycles_64
+        );
+    }
+    0
+}
+
+fn cmd_switch_stress(iterations: usize) -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    let orig_preset = match link.read_preset(None) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed reading initial preset: {e}");
+            return 1;
+        }
+    };
+    let orig_slot = normalize_preset_slot(orig_preset.slot);
+    let orig_nam_on = orig_preset.modules[3].enabled;
+    let orig_amp_on = orig_preset.modules[4].enabled;
+
+    // Probe slots 1..=8 to find a real NAM preset and a non-NAM preset if present.
+    let mut nam_slot = None;
+    let mut non_nam_slot = None;
+    for slot in 1..=8u16 {
+        if let Ok(p) = link.read_preset(Some(slot)) {
+            let uses_nam = p.modules[3].enabled && !opengp150_core::is_effect_empty(p.modules[3].effect_id);
+            if uses_nam && nam_slot.is_none() {
+                nam_slot = Some(slot);
+            } else if !uses_nam && non_nam_slot.is_none() {
+                non_nam_slot = Some(slot);
+            }
+            if nam_slot.is_some() && non_nam_slot.is_some() {
+                break;
+            }
+        }
+    }
+    let _ = link.read_preset(Some(orig_slot));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    let d_before = match link.audio_hw_diag() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("audio_hw_diag before failed: {e}");
+            return 1;
+        }
+    };
+    let rec_before = d_before[1];
+    println!(
+        "Switch stress start: iterations={iterations} orig_slot={orig_slot} nam_slot={nam_slot:?} non_nam_slot={non_nam_slot:?} rec_before={rec_before}"
+    );
+
+    let mut max_cpu = 0.0f32;
+    let mut nam_seen_on = 0usize;
+    let mut nam_seen_off = 0usize;
+    for i in 0..iterations {
+        let want_nam = (i % 2) == 0;
+        if let (Some(ns), Some(ws)) = (nam_slot, non_nam_slot) {
+            let target = if want_nam { ns } else { ws };
+            if let Err(e) = link.read_preset(Some(target)) {
+                eprintln!("iter {i}: read_preset({target}) failed: {e}");
+                return 1;
+            }
+        } else {
+            // Toggle NAM slot 3 <-> Whitebox AMP slot 4 directly on current preset (without saving to flash)
+            if want_nam {
+                let _ = link.set_fx_power(4, false);
+                let _ = link.select_fx(3, opengp150_core::effect_id_for_model(3, 0));
+                let _ = link.set_fx_power(3, true);
+            } else {
+                let _ = link.set_fx_power(3, false);
+                let _ = link.set_fx_power(4, true);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(95));
+        if let Ok(t) = link.custom_telemetry() {
+            if t.dsp_load_pct > max_cpu {
+                max_cpu = t.dsp_load_pct;
+            }
+            if t.nam_active {
+                nam_seen_on += 1;
+            } else {
+                nam_seen_off += 1;
+            }
+        }
+    }
+
+    // Restore original preset cleanly
+    let _ = link.read_preset(Some(orig_slot));
+    if nam_slot.is_none() || non_nam_slot.is_none() {
+        let _ = link.set_fx_power(3, orig_nam_on);
+        let _ = link.set_fx_power(4, orig_amp_on);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    let d_after = match link.audio_hw_diag() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("audio_hw_diag after failed: {e}");
+            return 1;
+        }
+    };
+    let rec_after = d_after[1];
+    print_audio_hw_diag(&d_after);
+    if let Ok(nd) = link.read_nam_diag() {
+        print_nam_diag(&nd, rec_after, max_cpu);
+    }
+    let rec_delta = rec_after.wrapping_sub(rec_before);
+    println!(
+        "Switch stress result: {iterations} switches complete | nam_on={nam_seen_on} nam_off={nam_seen_off} | max_cpu={max_cpu:.1}% | rec_before={rec_before} rec_after={rec_after} (delta={rec_delta})"
+    );
+    if rec_delta == 0 {
+        println!("PASS: Zero SAI/eDMA recoveries across {iterations} rapid NAM <-> non-NAM switches.");
+        0
+    } else {
+        eprintln!("FAIL: {rec_delta} SAI/eDMA recoveries occurred during switch stress!");
+        1
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        let code = match first.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                0
+            }
+            "--ports" => cmd_ports(),
+            "--flash-diag" => cmd_flash_diag(),
+            "--audio-diag" => cmd_audio_diag(),
+            "--switch-stress" => {
+                let count = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(24);
+                cmd_switch_stress(count.clamp(2, 100))
+            }
+            "--bt" => {
+                let Some(arg) = args.get(1).map(|s| s.to_ascii_lowercase()) else {
+                    eprintln!("--bt requires <on|off>");
+                    process::exit(2);
+                };
+                let enabled = match arg.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => {
+                        eprintln!("--bt expects <on|off>, got '{arg}'");
+                        process::exit(2);
+                    }
+                };
+                cmd_bt(enabled)
+            }
+            "--inspect-whitebox" => {
+                let Some(arg) = args.get(1) else {
+                    eprintln!(
+                        "--inspect-whitebox requires a built-in amp name (twin, ac30tb, jcm800, or120, slo100) or .amp path"
+                    );
+                    process::exit(2);
+                };
+                cmd_inspect_whitebox(arg)
+            }
+            "--probe" => {
+                let slot = args.get(1).and_then(|s| s.parse::<u16>().ok());
+                cmd_probe(slot)
+            }
+            "--inspect-fw" => {
+                let Some(fw) = args.get(1) else {
+                    eprintln!("--inspect-fw requires a path to an HTFW .bin file");
+                    process::exit(2);
+                };
+                let unpack = args.get(2).map(PathBuf::from);
+                cmd_inspect_fw(PathBuf::from(fw), unpack)
+            }
+            "--verify-fw" => {
+                let Some(fw) = args.get(1) else {
+                    eprintln!("--verify-fw requires a path to an HTFW .bin file");
+                    process::exit(2);
+                };
+                cmd_verify_fw(PathBuf::from(fw))
+            }
+            "--pack-fw" => {
+                let (Some(elf), Some(out)) = (args.get(1), args.get(2)) else {
+                    eprintln!("--pack-fw requires <elf_path> <out_bin_path>");
+                    process::exit(2);
+                };
+                cmd_pack_fw(PathBuf::from(elf), PathBuf::from(out))
+            }
+            "--flash-fw" => {
+                let Some(fw) = args.get(1) else {
+                    eprintln!("--flash-fw requires <fw_bin_path> [--virtual]");
+                    process::exit(2);
+                };
+                let virt = args.get(2).map(|s| s == "--virtual").unwrap_or(false);
+                cmd_flash_fw(PathBuf::from(fw), virt)
+            }
+            "--recover-fcb" => {
+                let custom = args.get(1).map(PathBuf::from);
+                cmd_recover_fcb(custom)
+            }
+            "--sdp-flash-inspect" => {
+                let custom = args.get(1).map(PathBuf::from);
+                cmd_sdp_flash_inspect(custom)
+            }
+            "--sdp-flash-unlock" => cmd_sdp_flash_unlock(&args[1..]),
+            other => {
+                eprintln!("Unknown argument: {other}\n");
+                print_help();
+                2
+            }
+        };
+        process::exit(code);
+    }
+
+    let title = format!(
+        "OpenGP150 Suite v{} — Valeton GP-150 Controller (GPL-3.0)",
+        opengp150_core::FW_VERSION_STR
+    );
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 740.0])
+            .with_min_inner_size([640.0, 460.0])
+            .with_title(title),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native(
+        "OpenGP150",
+        options,
+        Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
+    ) {
+        eprintln!("Failed to start OpenGP150 UI: {e}");
+        process::exit(1);
+    }
+}
