@@ -314,19 +314,9 @@ pub unsafe fn system_init(vtor_addr: u32) {
         }
 
         // Configure Cortex-M7 MPU regions (matching stock GP-150 memory map) before enabling L1 caches.
-        // Disable ICache & DCache cleanly first in case the bootloader left either active.
-        if (SCB_CCR.read() & (1 << 17)) != 0 {
-            SCB_CCR.modify(|ccr| ccr & !(1 << 17));
-            dsb();
-            isb();
-            SCB_ICIALLU.write(0);
-            dsb();
-            isb();
-        }
+        // Clean & disable DCache first (cleaning BEFORE disabling CCR.DC preserves SDRAM coherence across
+        // warm bootloader jumps), then disable & unconditionally invalidate ICache.
         if (SCB_CCR.read() & (1 << 16)) != 0 {
-            SCB_CCR.modify(|ccr| ccr & !(1 << 16));
-            dsb();
-            isb();
             SCB_CSSELR.write(0);
             dsb();
             let ccsidr = SCB_CCSIDR.read();
@@ -348,8 +338,18 @@ pub unsafe fn system_init(vtor_addr: u32) {
                 set -= 1;
             }
             dsb();
+            SCB_CCR.modify(|ccr| ccr & !(1 << 16));
+            dsb();
             isb();
         }
+        if (SCB_CCR.read() & (1 << 17)) != 0 {
+            SCB_CCR.modify(|ccr| ccr & !(1 << 17));
+            dsb();
+            isb();
+        }
+        SCB_ICIALLU.write(0);
+        dsb();
+        isb();
 
         // Disable MPU while programming region table.
         SCB_SHCSR.modify(|v| v & !(1 << 16));

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// OpenGP150-Core — Clean-room Whitebox Circuit Modeling Engine (Amplex-style physical sub-stage DSP).
+// OpenGP150-Core — Clean-room Whitebox Circuit Modeling Engine (Component-level physical sub-stage DSP).
 //
 // Combines modular, schematic-parameterized circuit primitives (`RcFilterStage`, `Triode12AX7Stage`,
 // `CathodeFollowerStage`, `PassiveToneStack`, `PowerAmpStage`) shared between:
-//   1) The 5 built-in schematic amp models (`TWIN`, `AC30TB`, `JCM800`, `OR120`, `SLO100`)
-//   2) User-editable Amplex `.amp` / `OWBX` v1 custom circuits (`WhiteboxSpec`)
+//   1) The 8 built-in schematic amp models (`DBLCAL`, `CHIM30`, `STK800`, `CT120`, `SOL100`, `TRDCH1..3`)
+//   2) User-editable `.amp` / `OWBX` v1 custom circuits (`WhiteboxSpec`)
 //   3) The static/dynamic Whitebox Circuit Inspector (CLI `--inspect-whitebox` & Suite UI)
 
 use crate::{SAMPLE_RATE, decode_cstr};
@@ -55,17 +55,17 @@ impl WhiteboxTopology {
 
 /// Selectable reactive speaker-cab impedance load coupled to the power-amp output transformer.
 ///
-/// `0 = Auto-Matched` automatically selects each amp's historically matched cabinet impedance curve
-/// (`Twin/AC30/Recto1 -> 2x12 Open-Back`, `JCM800/OR120 -> 4x12 Greenback`, `SLO100 -> 4x12 V30`,
-/// `Recto2/Recto3 -> 4x12 Oversized Recto`).
+/// `0 = Auto-Matched` automatically selects each amp's matched cabinet impedance curve
+/// (`DblCal/Chim30/TrdCh1 -> 2x12 Open-Back`, `Stk800/Ct120 -> 4x12 Green Cone`, `Sol100 -> 4x12 Brit V-Cone`,
+/// `TrdCh2/TrdCh3 -> 4x12 Oversized`).
 #[allow(non_camel_case_types)]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReactiveCabLoad {
     Matched = 0,
-    CelestionV30_4x12 = 1,
-    Greenback_4x12 = 2,
-    OversizedRecto_4x12 = 3,
+    BritVCone_4x12 = 1,
+    GreenCone_4x12 = 2,
+    Oversized_4x12 = 3,
     OpenBack_2x12 = 4,
     FlatResistive = 5,
 }
@@ -74,9 +74,9 @@ impl ReactiveCabLoad {
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            1 => Self::CelestionV30_4x12,
-            2 => Self::Greenback_4x12,
-            3 => Self::OversizedRecto_4x12,
+            1 => Self::BritVCone_4x12,
+            2 => Self::GreenCone_4x12,
+            3 => Self::Oversized_4x12,
             4 => Self::OpenBack_2x12,
             5 => Self::FlatResistive,
             _ => Self::Matched,
@@ -87,15 +87,15 @@ impl ReactiveCabLoad {
     pub const fn resolve_for_amp(self, amp: BuiltinAmpId) -> Self {
         match self {
             Self::Matched => match amp {
-                BuiltinAmpId::FenderTwinAB763
-                | BuiltinAmpId::VoxAc30TopBoost
-                | BuiltinAmpId::MesaDualRecCh1 => Self::OpenBack_2x12,
-                BuiltinAmpId::MarshallJcm800_2203 | BuiltinAmpId::OrangeOr120 => {
-                    Self::Greenback_4x12
+                BuiltinAmpId::CaliDoubleClean
+                | BuiltinAmpId::BritChime30
+                | BuiltinAmpId::DualTreadCh1 => Self::OpenBack_2x12,
+                BuiltinAmpId::BritStack800 | BuiltinAmpId::CitrusRoar120 => {
+                    Self::GreenCone_4x12
                 }
-                BuiltinAmpId::SoldanoSlo100Lead => Self::CelestionV30_4x12,
-                BuiltinAmpId::MesaDualRecCh2 | BuiltinAmpId::MesaDualRecCh3 => {
-                    Self::OversizedRecto_4x12
+                BuiltinAmpId::SoloLead100 => Self::BritVCone_4x12,
+                BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => {
+                    Self::Oversized_4x12
                 }
             },
             other => other,
@@ -105,9 +105,9 @@ impl ReactiveCabLoad {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Matched => "Matched Cab",
-            Self::CelestionV30_4x12 => "4x12 V30",
-            Self::Greenback_4x12 => "4x12 Greenback",
-            Self::OversizedRecto_4x12 => "4x12 Oversized",
+            Self::BritVCone_4x12 => "4x12 Brit V-Cone",
+            Self::GreenCone_4x12 => "4x12 Green Cone",
+            Self::Oversized_4x12 => "4x12 Oversized",
             Self::OpenBack_2x12 => "2x12 Open-Back",
             Self::FlatResistive => "Flat Resistive",
         }
@@ -390,7 +390,7 @@ impl ReactiveLoadState {
     }
 
     /// Updates reactive load coefficients (cached; only recomputes when load/NFB/Presence changes).
-    /// `nfb_damping` in `0.0` (0 dB NFB: AC30, Recto Modern) .. `1.0` (tight NFB: Twin, Recto Vintage).
+    /// `nfb_damping` in `0.0` (0 dB NFB: Chim30, Trd3 Modern) .. `1.0` (tight NFB: DblCal, Trd Vintage).
     pub fn configure(&mut self, load: ReactiveCabLoad, nfb_damping: f32, pres_norm: f32, fs: f32) {
         let nfb_q = (nfb_damping.clamp(0.0, 1.0) * 32.0 + 0.5) as u32;
         let pres_q = ((pres_norm.clamp(-0.5, 0.5) + 0.5) * 32.0 + 0.5) as u32;
@@ -411,9 +411,9 @@ impl ReactiveLoadState {
         let hf_coupling = (1.0 - 0.42 * nfb_damping.clamp(0.0, 1.0) + 0.28 * pres_norm.clamp(-0.5, 0.5))
             .clamp(0.45, 1.15);
         let (f_res, g_res, q_res, f_dip, g_dip, q_dip, f_hf, g_hf) = match load {
-            ReactiveCabLoad::CelestionV30_4x12 => (102.0, 6.8, 2.5, 360.0, -2.4, 1.10, 2200.0, 2.8),
-            ReactiveCabLoad::Greenback_4x12 => (96.0, 6.2, 2.25, 330.0, -2.2, 1.05, 2500.0, 2.5),
-            ReactiveCabLoad::OversizedRecto_4x12 => (88.0, 7.8, 2.75, 290.0, -2.6, 1.15, 2100.0, 3.0),
+            ReactiveCabLoad::BritVCone_4x12 => (102.0, 6.8, 2.5, 360.0, -2.4, 1.10, 2200.0, 2.8),
+            ReactiveCabLoad::GreenCone_4x12 => (96.0, 6.2, 2.25, 330.0, -2.2, 1.05, 2500.0, 2.5),
+            ReactiveCabLoad::Oversized_4x12 => (88.0, 7.8, 2.75, 290.0, -2.6, 1.15, 2100.0, 3.0),
             ReactiveCabLoad::OpenBack_2x12 => (92.0, 5.6, 1.85, 410.0, -1.8, 1.00, 2800.0, 2.2),
             ReactiveCabLoad::Matched | ReactiveCabLoad::FlatResistive => {
                 (100.0, 6.0, 2.2, 350.0, -2.0, 1.0, 2300.0, 2.5)
@@ -433,88 +433,91 @@ impl ReactiveLoadState {
     }
 }
 
-/// Built-in schematic-accurate amp model IDs matching `MODELS[4]` (`0..=7`).
+/// Built-in schematic amp model IDs matching `MODELS[4]` (`0..=7`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinAmpId {
-    FenderTwinAB763 = 0,
-    VoxAc30TopBoost = 1,
-    MarshallJcm800_2203 = 2,
-    OrangeOr120 = 3,
-    SoldanoSlo100Lead = 4,
-    MesaDualRecCh1 = 5,
-    MesaDualRecCh2 = 6,
-    MesaDualRecCh3 = 7,
+    CaliDoubleClean = 0,
+    BritChime30 = 1,
+    BritStack800 = 2,
+    CitrusRoar120 = 3,
+    SoloLead100 = 4,
+    DualTreadCh1 = 5,
+    DualTreadCh2 = 6,
+    DualTreadCh3 = 7,
 }
 
 impl BuiltinAmpId {
     #[inline]
     pub const fn from_usize(v: usize) -> Self {
         match v {
-            0 => Self::FenderTwinAB763,
-            1 => Self::VoxAc30TopBoost,
-            2 => Self::MarshallJcm800_2203,
-            3 => Self::OrangeOr120,
-            4 => Self::SoldanoSlo100Lead,
-            5 => Self::MesaDualRecCh1,
-            6 => Self::MesaDualRecCh2,
-            _ => Self::MesaDualRecCh3,
+            0 => Self::CaliDoubleClean,
+            1 => Self::BritChime30,
+            2 => Self::BritStack800,
+            3 => Self::CitrusRoar120,
+            4 => Self::SoloLead100,
+            5 => Self::DualTreadCh1,
+            6 => Self::DualTreadCh2,
+            _ => Self::DualTreadCh3,
         }
     }
 }
 
-/// Parses a built-in schematic amp identifier or short alias (`twin`, `ac30tb`, `jcm800`, `or120`, `slo100`, `recto1..3`, `0..7`).
+/// Parses a built-in schematic amp identifier or short alias (`dblcal`, `chim30`, `stk800`, `ct120`, `sol100`, `trdch1..3`, `0..7`).
 pub fn parse_builtin_amp_name(s: &str) -> Option<BuiltinAmpId> {
     let trimmed = s.trim();
     if trimmed.eq_ignore_ascii_case("0")
-        || trimmed.eq_ignore_ascii_case("twin")
-        || trimmed.eq_ignore_ascii_case("ab763")
-        || trimmed.eq_ignore_ascii_case("fender")
-        || trimmed.eq_ignore_ascii_case("fender_twin")
+        || trimmed.eq_ignore_ascii_case("dblcal")
+        || trimmed.eq_ignore_ascii_case("calidouble")
+        || trimmed.eq_ignore_ascii_case("double")
+        || trimmed.eq_ignore_ascii_case("cali_double")
     {
-        Some(BuiltinAmpId::FenderTwinAB763)
+        Some(BuiltinAmpId::CaliDoubleClean)
     } else if trimmed.eq_ignore_ascii_case("1")
-        || trimmed.eq_ignore_ascii_case("ac30")
-        || trimmed.eq_ignore_ascii_case("ac30tb")
-        || trimmed.eq_ignore_ascii_case("vox")
+        || trimmed.eq_ignore_ascii_case("chim30")
+        || trimmed.eq_ignore_ascii_case("chime30")
+        || trimmed.eq_ignore_ascii_case("brit30")
     {
-        Some(BuiltinAmpId::VoxAc30TopBoost)
+        Some(BuiltinAmpId::BritChime30)
     } else if trimmed.eq_ignore_ascii_case("2")
-        || trimmed.eq_ignore_ascii_case("jcm800")
-        || trimmed.eq_ignore_ascii_case("2203")
-        || trimmed.eq_ignore_ascii_case("marshall")
+        || trimmed.eq_ignore_ascii_case("stk800")
+        || trimmed.eq_ignore_ascii_case("stack800")
+        || trimmed.eq_ignore_ascii_case("brit800")
     {
-        Some(BuiltinAmpId::MarshallJcm800_2203)
+        Some(BuiltinAmpId::BritStack800)
     } else if trimmed.eq_ignore_ascii_case("3")
-        || trimmed.eq_ignore_ascii_case("or120")
-        || trimmed.eq_ignore_ascii_case("orange")
+        || trimmed.eq_ignore_ascii_case("ct120")
+        || trimmed.eq_ignore_ascii_case("citrus120")
+        || trimmed.eq_ignore_ascii_case("citrus")
     {
-        Some(BuiltinAmpId::OrangeOr120)
+        Some(BuiltinAmpId::CitrusRoar120)
     } else if trimmed.eq_ignore_ascii_case("4")
-        || trimmed.eq_ignore_ascii_case("slo100")
-        || trimmed.eq_ignore_ascii_case("slo")
-        || trimmed.eq_ignore_ascii_case("soldano")
+        || trimmed.eq_ignore_ascii_case("sol100")
+        || trimmed.eq_ignore_ascii_case("solo100")
+        || trimmed.eq_ignore_ascii_case("sololead")
     {
-        Some(BuiltinAmpId::SoldanoSlo100Lead)
+        Some(BuiltinAmpId::SoloLead100)
     } else if trimmed.eq_ignore_ascii_case("5")
-        || trimmed.eq_ignore_ascii_case("recto1")
-        || trimmed.eq_ignore_ascii_case("dualrec1")
+        || trimmed.eq_ignore_ascii_case("trdch1")
+        || trimmed.eq_ignore_ascii_case("tread1")
+        || trimmed.eq_ignore_ascii_case("dualtread1")
     {
-        Some(BuiltinAmpId::MesaDualRecCh1)
+        Some(BuiltinAmpId::DualTreadCh1)
     } else if trimmed.eq_ignore_ascii_case("6")
-        || trimmed.eq_ignore_ascii_case("recto2")
-        || trimmed.eq_ignore_ascii_case("orange_recto")
-        || trimmed.eq_ignore_ascii_case("dualrec2")
+        || trimmed.eq_ignore_ascii_case("trdch2")
+        || trimmed.eq_ignore_ascii_case("tread2")
+        || trimmed.eq_ignore_ascii_case("amber_tread")
+        || trimmed.eq_ignore_ascii_case("dualtread2")
     {
-        Some(BuiltinAmpId::MesaDualRecCh2)
+        Some(BuiltinAmpId::DualTreadCh2)
     } else if trimmed.eq_ignore_ascii_case("7")
-        || trimmed.eq_ignore_ascii_case("recto")
-        || trimmed.eq_ignore_ascii_case("recto3")
-        || trimmed.eq_ignore_ascii_case("dualrec")
-        || trimmed.eq_ignore_ascii_case("dualrec3")
-        || trimmed.eq_ignore_ascii_case("mesa")
+        || trimmed.eq_ignore_ascii_case("tread")
+        || trimmed.eq_ignore_ascii_case("trdch3")
+        || trimmed.eq_ignore_ascii_case("tread3")
+        || trimmed.eq_ignore_ascii_case("dualtread")
+        || trimmed.eq_ignore_ascii_case("dualtread3")
     {
-        Some(BuiltinAmpId::MesaDualRecCh3)
+        Some(BuiltinAmpId::DualTreadCh3)
     } else {
         None
     }
@@ -588,7 +591,7 @@ impl WhiteboxSpec {
         let mut s = Self::zeroed();
         match id % 5 {
             0 => {
-                s.set_name("Amplex Plexi50");
+                s.set_name("Brit Gold 50");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 85.0;
                 s.bright_db = 4.5;
@@ -606,7 +609,7 @@ impl WhiteboxSpec {
                 s.level_db = 0.0;
             }
             1 => {
-                s.set_name("Tweed 5E3 Sag");
+                s.set_name("Vintage 5E3 Sag");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 65.0;
                 s.bright_db = 2.0;
@@ -685,8 +688,8 @@ impl WhiteboxSpec {
     pub fn from_builtin(amp: BuiltinAmpId) -> Self {
         let mut s = Self::zeroed();
         match amp {
-            BuiltinAmpId::FenderTwinAB763 => {
-                s.set_name("Twin AB763");
+            BuiltinAmpId::CaliDoubleClean => {
+                s.set_name("Cali Double");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 35.0;
                 s.bright_db = 3.5;
@@ -703,8 +706,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = 0.0;
             }
-            BuiltinAmpId::VoxAc30TopBoost => {
-                s.set_name("AC30 TopBoost");
+            BuiltinAmpId::BritChime30 => {
+                s.set_name("Brit Chime 30");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 95.0;
                 s.bright_db = 5.5;
@@ -721,8 +724,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = 0.0;
             }
-            BuiltinAmpId::MarshallJcm800_2203 => {
-                s.set_name("JCM800 2203");
+            BuiltinAmpId::BritStack800 => {
+                s.set_name("Brit Stack 800");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 110.0;
                 s.bright_db = 4.2;
@@ -739,8 +742,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = -1.5;
             }
-            BuiltinAmpId::OrangeOr120 => {
-                s.set_name("Orange OR120");
+            BuiltinAmpId::CitrusRoar120 => {
+                s.set_name("Citrus Roar 120");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 58.0;
                 s.bright_db = 1.5;
@@ -757,8 +760,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = -1.0;
             }
-            BuiltinAmpId::SoldanoSlo100Lead => {
-                s.set_name("SLO-100 Lead");
+            BuiltinAmpId::SoloLead100 => {
+                s.set_name("Solo Lead 100");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 140.0;
                 s.bright_db = 3.2;
@@ -775,8 +778,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = -2.5;
             }
-            BuiltinAmpId::MesaDualRecCh1 => {
-                s.set_name("Recto Ch1 Cln");
+            BuiltinAmpId::DualTreadCh1 => {
+                s.set_name("Tread Ch1 Cln");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 38.0;
                 s.bright_db = 3.0;
@@ -793,8 +796,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = 0.0;
             }
-            BuiltinAmpId::MesaDualRecCh2 => {
-                s.set_name("Recto Ch2 Orn");
+            BuiltinAmpId::DualTreadCh2 => {
+                s.set_name("Tread Ch2 Amb");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 72.0;
                 s.bright_db = 2.4;
@@ -811,8 +814,8 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = -2.5;
             }
-            BuiltinAmpId::MesaDualRecCh3 => {
-                s.set_name("Recto Ch3 Red");
+            BuiltinAmpId::DualTreadCh3 => {
+                s.set_name("Tread Ch3 Red");
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 154.0;
                 s.bright_db = 4.2;
@@ -1072,7 +1075,7 @@ impl Triode12AX7Stage {
     }
 }
 
-/// DC-coupled 12AX7 cathode follower (`R_k = 56k` Vox / `100k` Marshall & SLO) before passive tone stacks.
+/// DC-coupled 12AX7 cathode follower (`R_k = 56k` Chime / `100k` Stack & Lead) before passive tone stacks.
 #[derive(Debug, Clone, Copy)]
 pub struct CathodeFollowerStage {
     pub lp: [f32; 2],
@@ -1098,15 +1101,15 @@ impl CathodeFollowerStage {
     }
 }
 
-/// Real passive RC tone-stack topologies corresponding directly to the 5 schematic amps.
+/// Passive RC tone-stack topologies corresponding directly to the schematic amps.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToneStackKind {
-    FenderAB763 = 0,     // Rs=100k, C1=250p, C2=100n, C3=47n, T=250k, B=250k, M=10k (deep ~500 Hz scoop)
-    VoxTopBoost = 1,     // Rs=100k, C1=50p, C2=22n, C3=22n, T=1M, B=1M + interactive chime
-    Marshall2203 = 2,    // Rs=33k, C1=470p, C2=22n, C3=22n, T=250k, B=1M, M=25k (~700 Hz roar)
-    OrangeBaxandall = 3, // Passive James/Baxandall 2-band shelving (1M B/T, flat/woody mids)
-    SoldanoSlo100 = 4,   // Rs=47k, C1=470p, C2=22n, C3=22n, T=500k, B=1M, M=25k (tight high-gain)
+    CaliScoop = 0, // Rs=100k, C1=250p, C2=100n, C3=47n, T=250k, B=250k, M=10k (deep ~500 Hz scoop)
+    BritChime = 1, // Rs=100k, C1=50p, C2=22n, C3=22n, T=1M, B=1M + interactive chime
+    BritStack = 2, // Rs=33k, C1=470p, C2=22n, C3=22n, T=250k, B=1M, M=25k (~700 Hz roar)
+    CitrusBax = 3, // Passive James/Baxandall 2-band shelving (1M B/T, flat/woody mids)
+    SoloLead = 4,  // Rs=47k, C1=470p, C2=22n, C3=22n, T=500k, B=1M, M=25k (tight high-gain)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1141,34 +1144,34 @@ impl PassiveToneStack {
         let t = treble_0_100.clamp(0.0, 100.0) * 0.01;
 
         let (f_lo, f_mid, f_hi, g_lo, g_mid, g_hi, makeup) = match kind {
-            ToneStackKind::FenderAB763 => (
+            ToneStackKind::CaliScoop => (
                 125.0,
                 500.0,
                 2200.0,
                 0.35 + b * 0.95,
-                0.14 + m * 0.72, // authentic AB763 mid-scoop
+                0.14 + m * 0.72, // mid-scoop TMB response
                 0.28 + t * 1.18,
                 1.05,
             ),
-            ToneStackKind::VoxTopBoost => (
+            ToneStackKind::BritChime => (
                 145.0,
                 650.0,
                 2900.0,
-                0.30 + b * 1.05 - t * 0.14, // interactive TB treble/bass coupling
+                0.30 + b * 1.05 - t * 0.14, // interactive chime treble/bass coupling
                 0.38 + m * 0.58,
                 0.30 + t * 1.25 - b * 0.10,
                 0.98,
             ),
-            ToneStackKind::Marshall2203 => (
+            ToneStackKind::BritStack => (
                 135.0,
                 720.0,
                 2350.0,
                 0.36 + b * 0.92,
-                0.42 + m * 1.08, // signature 700 Hz Marshall bark
+                0.42 + m * 1.08, // focused 720 Hz midrange bark
                 0.32 + t * 1.12,
                 0.90,
             ),
-            ToneStackKind::OrangeBaxandall => (
+            ToneStackKind::CitrusBax => (
                 110.0,
                 560.0,
                 1850.0,
@@ -1177,7 +1180,7 @@ impl PassiveToneStack {
                 0.34 + t * 0.92,
                 0.92,
             ),
-            ToneStackKind::SoldanoSlo100 => (
+            ToneStackKind::SoloLead => (
                 120.0,
                 620.0,
                 2500.0,
@@ -1248,14 +1251,14 @@ impl PowerAmpStage {
 
         let (sag_amt, sag_dec, pi_drive, push_hard, nfb_amount, tx_amt, tone_cut_fc, depth_boost, has_nfb_pres) =
             match amp {
-                BuiltinAmpId::FenderTwinAB763 => (0.14, 0.9996, 0.72, 0.85, 0.45, 0.14, 14_000.0, 0.0, true),
-                BuiltinAmpId::VoxAc30TopBoost => (0.58, 0.9993, 1.35, 1.25, 0.0, 0.42, (11_000.0 - (pres_0_100.clamp(0.0, 100.0) * 0.01) * 9800.0).clamp(1100.0, 11_000.0), 0.0, false),
-                BuiltinAmpId::MarshallJcm800_2203 => (0.36, 0.9994, 1.32, 1.35, 0.30, 0.38, 9500.0, 0.08, true),
-                BuiltinAmpId::OrangeOr120 => (0.54, 0.9993, 1.28, 1.28, 0.25, 0.46, 5600.0, 0.14, true),
-                BuiltinAmpId::SoldanoSlo100Lead => (0.24, 0.9995, 1.40, 1.30, 0.35, 0.28, 8800.0, 0.22, true),
-                BuiltinAmpId::MesaDualRecCh1 => (0.18, 0.9994, 0.88, 1.00, 0.40, 0.20, 12_500.0, 0.0, true),
-                BuiltinAmpId::MesaDualRecCh2 => (0.38, 0.9994, 1.38, 1.25, 0.25, 0.26, 5800.0, 0.12, true),
-                BuiltinAmpId::MesaDualRecCh3 => (0.20, 0.9992, 1.56, 1.32, 0.00, 0.22, 8200.0, 0.18, false),
+                BuiltinAmpId::CaliDoubleClean => (0.14, 0.9996, 0.72, 0.85, 0.45, 0.14, 14_000.0, 0.0, true),
+                BuiltinAmpId::BritChime30 => (0.58, 0.9993, 1.35, 1.25, 0.0, 0.42, (11_000.0 - (pres_0_100.clamp(0.0, 100.0) * 0.01) * 9800.0).clamp(1100.0, 11_000.0), 0.0, false),
+                BuiltinAmpId::BritStack800 => (0.36, 0.9994, 1.32, 1.35, 0.30, 0.38, 9500.0, 0.08, true),
+                BuiltinAmpId::CitrusRoar120 => (0.54, 0.9993, 1.28, 1.28, 0.25, 0.46, 5600.0, 0.14, true),
+                BuiltinAmpId::SoloLead100 => (0.24, 0.9995, 1.40, 1.30, 0.35, 0.28, 8800.0, 0.22, true),
+                BuiltinAmpId::DualTreadCh1 => (0.18, 0.9994, 0.88, 1.00, 0.40, 0.20, 12_500.0, 0.0, true),
+                BuiltinAmpId::DualTreadCh2 => (0.38, 0.9994, 1.38, 1.25, 0.25, 0.26, 5800.0, 0.12, true),
+                BuiltinAmpId::DualTreadCh3 => (0.20, 0.9992, 1.56, 1.32, 0.00, 0.22, 8200.0, 0.18, false),
             };
 
         // B+ rectifier sag envelope
@@ -1277,7 +1280,7 @@ impl PowerAmpStage {
         };
         let pwr = push * rail;
 
-        // Global NFB loop + Presence shelf (skipped on non-NFB amps like AC30 & Recto Ch3 Modern)
+        // Global NFB loop + Presence shelf (skipped on non-NFB amps like Chim30 & TrdCh3 Modern)
         let with_pres = if has_nfb_pres {
             self.nfb_lp[ch] += one_pole_alpha_fast(1900.0, fs) * (pwr - self.nfb_lp[ch]);
             let pres_hi = pwr - self.nfb_lp[ch];
@@ -1293,7 +1296,7 @@ impl PowerAmpStage {
             with_pres
         };
 
-        // Post-PI Tone Cut (critical for Vox AC30 chime control & OR120 HF roll-off)
+        // Post-PI Tone Cut (critical for Brit Chime treble control & Citrus 120 HF roll-off)
         self.tone_cut_lp[ch] += one_pole_alpha_fast(tone_cut_fc, fs) * (with_depth - self.tone_cut_lp[ch]);
         let cut = self.tone_cut_lp[ch];
 
@@ -2005,21 +2008,21 @@ impl WhiteboxEngine {
     /// with 2x oversampled non-linear stages and physical RC tone stacks + power tube/NFB modeling.
     ///
     /// Schematic topologies modeled stage-by-stage:
-    /// - `0` **Fender Twin Reverb (AB763)**:
-    ///   V1A (100k/1.5k/25uF) -> Fender AB763 Passive TMB (between V1A/V1B, 500 Hz scoop) + 120pF Bright ->
+    /// - `0` **Californian Double Clean (`DBLCAL`)**:
+    ///   V1A (100k/1.5k/25uF) -> Pre-Gain Mid-Scoop Passive TMB (between V1A/V1B, 500 Hz scoop) + 120pF Bright ->
     ///   V1B (100k/1.5k/25uF) -> 12AT7 LTP PI (82k/100k) -> Quad 6L6GC (455V, heavy NFB, high clean headroom)
-    /// - `1` **Vox AC30 Top Boost**:
+    /// - `1` **Brit Chime 30 (`CHIM30`)**:
     ///   V1A (100k/1.5k/25uF) + 500pF bright coupling -> V2A (100k/1.5k) -> V2B DC Cathode Follower (56k) ->
-    ///   Vox Top Boost T/B -> 12AX7 LTP PI + Tone Cut (250k/4.7nF) -> Quad EL84 cathode bias (50R||50uF, 0 NFB)
-    /// - `2` **Marshall JCM800 2203**:
+    ///   Interactive Chime T/B -> 12AX7 LTP PI + Tone Cut (250k/4.7nF) -> Quad EL84 cathode bias (50R||50uF, 0 NFB)
+    /// - `2` **Brit Stack 800 (`STK800`)**:
     ///   V1B (100k/2.7k/0.68uF) -> 470k||470pF peaker -> V1A 10k Cold Clipper -> V2A (100k/820R) ->
-    ///   V2B Cathode Follower (100k) -> Marshall 2203 TMB -> 12AX7 LTP PI -> Quad EL34 (460V, NFB/Presence)
-    /// - `3` **Orange OR120 (1972)**:
+    ///   V2B Cathode Follower (100k) -> Brit Stack Passive TMB -> 12AX7 LTP PI -> Quad EL34 (460V, NFB/Presence)
+    /// - `3` **Citrus Roar 120 (`CT120`)**:
     ///   V1A (100k/1.5k/25uF) -> FAC interstage HPF (58.9 Hz) -> James/Baxandall Passive T/B ->
     ///   V1B/V2A Gain Recovery (Miller LPF 4.9 kHz) -> Cathodyne PI (56k/56k) -> Quad EL34 (490V, heavy OT sat & sag)
-    /// - `4` **Soldano SLO-100 Lead**:
+    /// - `4` **Solo Lead 100 (`SOL100`)**:
     ///   V1A (100k/1.8k/1uF) -> V1B (100k/1.8k/1uF) -> V2A 39k Cold Clipper + 470pF snubber ->
-    ///   V2B (100k/1.8k) -> V3A Cathode Follower (100k) -> Soldano TMB -> Quad 6L6GC (495V, Presence + Depth)
+    ///   V2B (100k/1.8k) -> V3A Cathode Follower (100k) -> Solo Lead TMB -> Quad 6L6GC (495V, Presence + Depth)
     /// Compatibility wrapper: processes a single sample on Bank 0 (prefers `process_builtin_stereo_bank`).
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_builtin_sample(
@@ -2037,11 +2040,11 @@ impl WhiteboxEngine {
     /// Block-hoisted schematic processor for one mono channel (`bank_idx` 0..2, `ch` 0..2) across 5 built-in amps.
     ///
     /// Schematic topologies + panel switches/channels:
-    /// - `0` **Fender Twin Reverb (AB763)**: Channel (`Normal` / `Vibrato`), Bright (`120 pF` cap), `Mid Boost`.
-    /// - `1` **Vox AC30 Top Boost**: Channel (`Top Boost` / `Normal`), `Bright` (Brilliance), `Hot Bias` (EL84), `Tone Cut`.
-    /// - `2` **Marshall JCM800 2203**: Input (`High` / `Low` bypassing V1B), `Bright` (`1000 pF`), `Boost` (`#34` hot-rod).
-    /// - `3` **Orange OR120 (1972)**: 6-pos `FAC` coupling switch (`16..380 Hz`), `Boost` (OD120), `HF Drive`.
-    /// - `4` **Soldano SLO-100**: Channel (`Overdrive` / `Crunch` / `Clean`), `Bright`, NFB `Depth` control.
+    /// - `0` **Californian Double Clean**: Channel (`Normal` / `Vibrato`), Bright (`120 pF` cap), `Mid Boost`.
+    /// - `1` **Brit Chime 30**: Channel (`Chime Boost` / `Normal`), `Bright` (Brilliance), `Hot Bias` (EL84), `Tone Cut`.
+    /// - `2` **Brit Stack 800**: Input (`High` / `Low` bypassing V1B), `Bright` (`1000 pF`), `Boost` (mod gain).
+    /// - `3` **Citrus Roar 120**: 6-pos `FAC` coupling switch (`16..380 Hz`), `Boost` (Drive), `HF Drive`.
+    /// - `4` **Solo Lead 100**: Channel (`Overdrive` / `Crunch` / `Clean`), `Bright`, NFB `Depth` control.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_builtin_channel_block(
         &mut self,
@@ -2102,9 +2105,9 @@ impl WhiteboxEngine {
         let mut pk_out = 0.0f32;
 
         match amp {
-            BuiltinAmpId::FenderTwinAB763 => {
-                // Fender Twin Reverb AB763: 68k/1M -> V1A (Rp=100k, Rk=1.5k/Ck=25uF, B+ 290V)
-                // -> Pre-distortion AB763 TMB (100k, 250pF/100nF/47nF) -> 1MA Vol + 120pF Bright -> V1B
+            BuiltinAmpId::CaliDoubleClean => {
+                // Cali Double Clean: 68k/1M -> V1A (Rp=100k, Rk=1.5k/Ck=25uF, B+ 290V)
+                // -> Pre-distortion Mid-Scoop TMB (100k, 250pF/100nF/47nF) -> 1MA Vol + 120pF Bright -> V1B
                 // -> 12AT7 LTP + Push-Pull 6L6GC w/ tight 820R/100R NFB -> 2x12 Open-Back Reactive Load.
                 let vibrato_ch = p6 >= 0.5;
                 let bright_on = p7 >= 0.5;
@@ -2176,11 +2179,11 @@ impl WhiteboxEngine {
                     *sample = y;
                 }
             }
-            BuiltinAmpId::VoxAc30TopBoost => {
-                // Vox AC30 Top Boost (JMI OS/010): V1 (68k -> Rp=220k, Rk=1.5k/Ck=25uF) -> 500pF TB cap -> 500kA Vol
-                // -> V2A (100k/1.5k) -> V2B CF (Rk=100k) -> Interactive TB Stack (100k, 50pF, 22nF/22nF)
+            BuiltinAmpId::BritChime30 => {
+                // Brit Chime 30: V1 (68k -> Rp=220k, Rk=1.5k/Ck=25uF) -> 500pF Chime cap -> 500kA Vol
+                // -> V2A (100k/1.5k) -> V2B CF (Rk=100k) -> Interactive Chime Stack (100k, 50pF, 22nF/22nF)
                 // -> Post-PI Tone Cut (250k + 4.7nF) -> 0 dB NFB -> Cathode-biased Quad EL84 (50R/250uF)
-                // + Selectable Tight / GZ34 Tube Sag -> 2x12 Open-Back Alnico Blue Reactive Load.
+                // + Selectable Tight / GZ34 Tube Sag -> 2x12 Open-Back Alnico Reactive Load.
                 let normal_ch = p6 >= 0.5;
                 let bright_on = p7 >= 0.5;
                 let tube_sag = p8 >= 0.5; // 0 = Tight, 1 = Tube Sag (GZ34)
@@ -2191,7 +2194,7 @@ impl WhiteboxEngine {
                 let a_in = one_pole_alpha_fast(12.0, fs_os2);
                 let a_br = one_pole_alpha_fast(1900.0, fs_os2);
                 let a_fk1 = one_pole_alpha_fast(4.24, fs_os2); // 1.5k || 25uF
-                // Top Boost couples via 500pF cap into 500kA Vol (fc ~ 318..636 Hz depending on Vol taper).
+                // Chime Boost couples via 500pF cap into 500kA Vol (fc ~ 318..636 Hz depending on Vol taper).
                 let a_cc_tb = one_pole_alpha_fast(if normal_ch { 7.2 } else { 260.0 }, fs_os2);
                 let a_cc2 = one_pole_alpha_fast(7.2, fs_os2);
                 let a_mil = one_pole_alpha_fast(9200.0, fs_os2);
@@ -2274,8 +2277,8 @@ impl WhiteboxEngine {
                     *sample = y;
                 }
             }
-            BuiltinAmpId::MarshallJcm800_2203 => {
-                // Marshall JCM800 2203: High/Low Input -> V1B (2.7k||0.68uF = 86.7Hz) -> 22nF -> 1MA Preamp + 1nF Bright
+            BuiltinAmpId::BritStack800 => {
+                // Brit Stack 800: High/Low Input -> V1B (2.7k||0.68uF = 86.7Hz) -> 22nF -> 1MA Preamp + 1nF Bright
                 // -> V1A 10k unbypassed cold clipper (4x nested OS + ADAA1!) -> 470k/470pF peaker + 470k divider
                 // -> V2A (820R||0.68uF = 285Hz) -> V2B 100k CF -> 33k/470pF/22nF/22nF TMB -> LTP + EL34 + 100k NFB + 22k/0.1uF Pres.
                 let low_in = p6 >= 0.5;
@@ -2385,8 +2388,8 @@ impl WhiteboxEngine {
                     *sample = y;
                 }
             }
-            BuiltinAmpId::OrangeOr120 => {
-                // Orange OR120 (1972 Pics Only): V1A (100k, 1.5k/22uF) -> Passive Baxandall -> V1B (100k, 1.5k)
+            BuiltinAmpId::CitrusRoar120 => {
+                // Citrus Roar 120: V1A (100k, 1.5k/22uF) -> Passive Baxandall -> V1B (100k, 1.5k)
                 // -> Exact 6-pos FAC into 1M grid leak:
                 //    Pos 1: 470pF (338.6 Hz), Pos 2: 1nF (159.2 Hz), Pos 3: 2.2nF (72.3 Hz),
                 //    Pos 4: 4.7nF (33.9 Hz),  Pos 5: 10nF (15.9 Hz), Pos 6: 47nF (3.4 Hz)
@@ -2459,10 +2462,10 @@ impl WhiteboxEngine {
                     *sample = y;
                 }
             }
-            BuiltinAmpId::SoldanoSlo100Lead => {
-                // Soldano SLO-100: Mode (0=Overdrive, 1=Crunch, 2=Normal/Clean), Bright (Off/On),
+            BuiltinAmpId::SoloLead100 => {
+                // Solo Lead 100: Mode (0=Overdrive, 1=Crunch, 2=Normal/Clean), Bright (Off/On),
                 // Cascaded 12AX7 + 39k Cold Clipper (V2B, 4x nested OS + ADAA1) + DC-coupled CF
-                // -> 33k/470pF/22nF/22nF TMB -> Push-Pull 6L6GC w/ active Depth & Presence -> 4x12 V30 Reactive Load.
+                // -> 33k/470pF/22nF/22nF TMB -> Push-Pull 6L6GC w/ active Depth & Presence -> 4x12 Brit V-Cone Reactive Load.
                 let chan = (p6.clamp(0.0, 2.0) + 0.5) as usize;
                 let bright_on = p7 >= 0.5;
                 let depth_norm = (p8.clamp(0.0, 100.0) * 0.01).clamp(0.0, 1.0);
@@ -2583,8 +2586,8 @@ impl WhiteboxEngine {
                     *sample = y;
                 }
             }
-            BuiltinAmpId::MesaDualRecCh1 => {
-                // Mesa/Boogie Dual Rectifier Ch1 (`Clean | Pushed`) + `Silicon | 5U4 Tube` + `Bold | Spongy` Variac
+            BuiltinAmpId::DualTreadCh1 => {
+                // Dual Tread Ch1 (`Clean | Pushed`) + `Silicon | 5U4 Tube` + `Bold | Spongy` Variac
                 // + `6L6GC | EL34` + Reactive Cab Load.
                 let pushed = p6 >= 0.5;
                 let tube_rect = p7 >= 0.5;
@@ -2653,15 +2656,15 @@ impl WhiteboxEngine {
                     *sample = y;
                 }
             }
-            BuiltinAmpId::MesaDualRecCh2 | BuiltinAmpId::MesaDualRecCh3 => {
-                // Mesa/Boogie Dual Rectifier (3-Ch Solo Head) — Ch2 (Orange) & Ch3 (Red):
+            BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => {
+                // Dual Tread High-Gain Head — Ch2 (Amber) & Ch3 (Red):
                 //   V1A (100k, 1.5k/15uF) -> V1B (Rp=220k, Rk=1.8k/1uF) -> 1MA Gain
                 //   -> V2A (100k, 1.8k) -> 470k/470pF peaker -> 22nF (Ch2 4.7nF / Ch3 2.2nF tightening)
                 //   -> V3A 39k unbypassed cold clipper (4x nested OS + ADAA1!) -> 22nF -> 470k divider
-                //   -> V3B/V4 100k DC Cathode Follower -> Mesa TMB (33k, 250pF/22nF/22nF) -> Channel Master
+                //   -> V3B/V4 100k DC Cathode Follower -> Tread TMB (33k, 250pF/22nF/22nF) -> Channel Master
                 //   -> Raw (47k+100nF NFB) | Vintage (~9dB NFB + NFB Pres) | Modern (0 dB NFB + Ch2 25k/1.6kHz or Ch3 100k/2.24kHz)
-                //   -> Bold | Spongy Variac + Silicon | 5U4 Tube + 6L6GC | EL34 -> 4x12 Oversized Recto Reactive Load!
-                let is_ch3 = matches!(amp, BuiltinAmpId::MesaDualRecCh3);
+                //   -> Bold | Spongy Variac + Silicon | 5U4 Tube + 6L6GC | EL34 -> 4x12 Oversized Reactive Load!
+                let is_ch3 = matches!(amp, BuiltinAmpId::DualTreadCh3);
                 let mode = (p6.clamp(0.0, 2.0) + 0.5) as usize; // 0=Raw, 1=Vintage, 2=Modern
                 let tube_rect = p7 >= 0.5;
                 let el34_tubes = p8 >= 0.5;
@@ -2701,7 +2704,7 @@ impl WhiteboxEngine {
                 let g_ts_hi = (0.34 + t_norm * 1.24) * if is_ch3 { 1.08 } else { 1.0 };
                 let ts_makeup = 0.90;
 
-                // Post-EQ Modern/Raw Presence axis: Ch2 Orange 25k @ 1.6 kHz vs Ch3 Red 100k @ 2.24 kHz
+                // Post-EQ Modern/Raw Presence axis: Ch2 Amber 25k @ 1.6 kHz vs Ch3 Red 100k @ 2.24 kHz
                 let mod_axis_hz = if is_ch3 { 2240.0 } else { 1600.0 };
                 let pres_01 = (pres * 0.01).clamp(0.0, 1.0);
                 let post_cut_fc = if mode == 1 {
@@ -2990,7 +2993,7 @@ fn clamp_f(v: f32, lo: f32, hi: f32, def: f32) -> f32 {
 // Whitebox Circuit Introspection API (`no_std` metadata for CLI & Suite UI)
 // ============================================================================
 
-/// Single circuit block entry displayed in the Amplex-style Whitebox Circuit Inspector.
+/// Single circuit block entry displayed in the Whitebox Circuit Inspector.
 #[derive(Debug, Clone, Copy)]
 pub struct WhiteboxStageInfo {
     pub name: &'static str,
@@ -3013,7 +3016,7 @@ pub struct BuiltinAmpMeta {
     pub stages: &'static [WhiteboxStageInfo],
 }
 
-const STAGES_TWIN: [WhiteboxStageInfo; 5] = [
+const STAGES_DBLCAL: [WhiteboxStageInfo; 5] = [
     WhiteboxStageInfo {
         name: "Input 68k/1M + V1A 12AX7",
         primitive: "triode_12ax7 (ADAA1)",
@@ -3022,7 +3025,7 @@ const STAGES_TWIN: [WhiteboxStageInfo; 5] = [
         est_cycles_64: 6400,
     },
     WhiteboxStageInfo {
-        name: "Pre-Gain AB763 Passive TMB",
+        name: "Pre-Gain Mid-Scoop Passive TMB",
         primitive: "tonestack",
         components: "Rs=100k, C1=250pF, C2=0.1uF, C3=47nF, 250kA/250kA/10kB",
         fc_or_bias: "500Hz scoop + 1MA Vol w/ 120pF Bright",
@@ -3051,12 +3054,12 @@ const STAGES_TWIN: [WhiteboxStageInfo; 5] = [
     },
 ];
 
-const STAGES_AC30TB: [WhiteboxStageInfo; 5] = [
+const STAGES_CHIM30: [WhiteboxStageInfo; 5] = [
     WhiteboxStageInfo {
-        name: "V1 12AX7 + 500pF TB Cap",
+        name: "V1 12AX7 + 500pF Chime Cap",
         primitive: "triode_12ax7 (ADAA1)",
         components: "68k -> Rp=220k, Rk=1.5k||25uF -> 500pF -> 500kA Vol",
-        fc_or_bias: "Normal vs Top Boost 500pF coupling, 2x HB OS",
+        fc_or_bias: "Normal vs Chime 500pF coupling, 2x HB OS",
         est_cycles_64: 6200,
     },
     WhiteboxStageInfo {
@@ -3067,7 +3070,7 @@ const STAGES_AC30TB: [WhiteboxStageInfo; 5] = [
         est_cycles_64: 6800,
     },
     WhiteboxStageInfo {
-        name: "Interactive Top Boost Stack",
+        name: "Interactive Chime Tone Stack",
         primitive: "tonestack",
         components: "Rs=100k, 50pF treble, 2x 22nF, 1MA Treble & Bass",
         fc_or_bias: "Interactive 480-780Hz mid-scoop",
@@ -3089,7 +3092,7 @@ const STAGES_AC30TB: [WhiteboxStageInfo; 5] = [
     },
 ];
 
-const STAGES_JCM800: [WhiteboxStageInfo; 6] = [
+const STAGES_STK800: [WhiteboxStageInfo; 6] = [
     WhiteboxStageInfo {
         name: "V1B High Input + 1nF Bright",
         primitive: "triode_12ax7 (ADAA1)",
@@ -3112,7 +3115,7 @@ const STAGES_JCM800: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 6800,
     },
     WhiteboxStageInfo {
-        name: "Marshall 2203 Passive TMB",
+        name: "Brit Stack 800 Passive TMB",
         primitive: "tonestack",
         components: "Rs=33k, 470pF/22nF/22nF, 250kB/1MA/25kB -> 1MA Master",
         fc_or_bias: "Classic 720Hz bark & punch",
@@ -3126,7 +3129,7 @@ const STAGES_JCM800: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 5400,
     },
     WhiteboxStageInfo {
-        name: "4x12 Greenback Reactive Load",
+        name: "4x12 Green Cone Reactive Load",
         primitive: "reactive_load",
         components: "96Hz +6.2dB res, 330Hz trough, 2.5kHz inductance",
         fc_or_bias: "NFB-coupled cab thump + 11.5Hz DC block",
@@ -3134,7 +3137,7 @@ const STAGES_JCM800: [WhiteboxStageInfo; 6] = [
     },
 ];
 
-const STAGES_OR120: [WhiteboxStageInfo; 5] = [
+const STAGES_CT120: [WhiteboxStageInfo; 5] = [
     WhiteboxStageInfo {
         name: "V1A Input + Passive Baxandall",
         primitive: "triode + baxandall",
@@ -3150,7 +3153,7 @@ const STAGES_OR120: [WhiteboxStageInfo; 5] = [
         est_cycles_64: 6200,
     },
     WhiteboxStageInfo {
-        name: "V2A Recovery + OD120 Boost",
+        name: "V2A Recovery + Roar Boost",
         primitive: "triode_12ax7 (ADAA1)",
         components: "Rp=100k, Rk=1.5k, Miller LPF=5.4kHz",
         fc_or_bias: "Thick sludge saturation, 2x HB OS",
@@ -3164,7 +3167,7 @@ const STAGES_OR120: [WhiteboxStageInfo; 5] = [
         est_cycles_64: 5400,
     },
     WhiteboxStageInfo {
-        name: "4x12 Greenback Reactive Load",
+        name: "4x12 Green Cone Reactive Load",
         primitive: "reactive_load",
         components: "96Hz +6.2dB res, 330Hz trough, 2.5kHz coil shelf",
         fc_or_bias: "HF-Drive coupled cab bloom + 11.5Hz DC block",
@@ -3172,7 +3175,7 @@ const STAGES_OR120: [WhiteboxStageInfo; 5] = [
     },
 ];
 
-const STAGES_SLO100: [WhiteboxStageInfo; 6] = [
+const STAGES_SOL100: [WhiteboxStageInfo; 6] = [
     WhiteboxStageInfo {
         name: "V1A + V1B Cascaded Triodes",
         primitive: "triode_12ax7 (ADAA1)",
@@ -3195,7 +3198,7 @@ const STAGES_SLO100: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 6800,
     },
     WhiteboxStageInfo {
-        name: "Soldano Passive TMB",
+        name: "Solo Lead Passive TMB",
         primitive: "tonestack",
         components: "Rs=33k, C1=470pF, C2=22nF, C3=22nF",
         fc_or_bias: "Focused 640Hz lead voice",
@@ -3209,15 +3212,15 @@ const STAGES_SLO100: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 5400,
     },
     WhiteboxStageInfo {
-        name: "4x12 Celestion V30 Reactive",
+        name: "4x12 Brit V-Cone Reactive",
         primitive: "reactive_load",
         components: "102Hz +6.8dB res, 360Hz trough, 2.2kHz coil shelf",
-        fc_or_bias: "Depth/NFB-coupled V30 punch + 11.5Hz DC block",
+        fc_or_bias: "Depth/NFB-coupled V-Cone punch + 11.5Hz DC block",
         est_cycles_64: 2100,
     },
 ];
 
-const STAGES_RECTO1: [WhiteboxStageInfo; 5] = [
+const STAGES_TRDCH1: [WhiteboxStageInfo; 5] = [
     WhiteboxStageInfo {
         name: "V1A Input (`Clean | Pushed`)",
         primitive: "triode_12ax7 (ADAA1)",
@@ -3226,7 +3229,7 @@ const STAGES_RECTO1: [WhiteboxStageInfo; 5] = [
         est_cycles_64: 6400,
     },
     WhiteboxStageInfo {
-        name: "Mesa Clean Passive TMB",
+        name: "Tread Clean Passive TMB",
         primitive: "tonestack",
         components: "Rs=33k, C1=250pF, C2=100nF, C3=22nF",
         fc_or_bias: "480Hz clean scoop",
@@ -3255,33 +3258,33 @@ const STAGES_RECTO1: [WhiteboxStageInfo; 5] = [
     },
 ];
 
-const STAGES_RECTO2: [WhiteboxStageInfo; 6] = [
+const STAGES_TRDCH2: [WhiteboxStageInfo; 6] = [
     WhiteboxStageInfo {
         name: "V1A (100k) + V1B (Rp=220k/1uF)",
         primitive: "triode_12ax7 (ADAA1)",
         components: "V1A 1.5k||15uF -> V1B 220k/1.8k||1uF -> 1MA Gain",
-        fc_or_bias: "fk=88.4Hz shelf, Orange rhythm weight, 2x HB OS",
+        fc_or_bias: "fk=88.4Hz shelf, Amber rhythm weight, 2x HB OS",
         est_cycles_64: 9800,
     },
     WhiteboxStageInfo {
         name: "V2A + 470pF + V3A 39k Cold Clip",
         primitive: "triode_12ax7 (4x OS ADAA1)",
         components: "470k||470pF peaker -> V3A Rk=39k unbypassed -> 22nF",
-        fc_or_bias: "Signature Recto 39k asym growl, 4x nested HB OS",
+        fc_or_bias: "Tread 39k asym growl, 4x nested HB OS",
         est_cycles_64: 11_200,
     },
     WhiteboxStageInfo {
-        name: "V3B/V4 100k CF + Mesa TMB",
+        name: "V3B/V4 100k CF + Tread TMB",
         primitive: "cf + tonestack",
         components: "Rk=100k DC CF -> 33k, 250pF/22nF/22nF (250kA/1MA/25kB)",
-        fc_or_bias: "Fat Recto low-end & 640Hz voice",
+        fc_or_bias: "Thick low-end & 640Hz voice",
         est_cycles_64: 4800,
     },
     WhiteboxStageInfo {
         name: "Ch2 Raw / Vintage / Modern PI",
         primitive: "nfb_presence_switch",
         components: "Vintage 9dB NFB | Raw 47k+100n | Modern 0dB NFB + 25k/1.6kHz",
-        fc_or_bias: "Ch2 Orange 25k @ 1.6kHz post-EQ Modern axis",
+        fc_or_bias: "Ch2 Amber 25k @ 1.6kHz post-EQ Modern axis",
         est_cycles_64: 2100,
     },
     WhiteboxStageInfo {
@@ -3292,7 +3295,7 @@ const STAGES_RECTO2: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 5400,
     },
     WhiteboxStageInfo {
-        name: "4x12 Oversized Recto Reactive",
+        name: "4x12 Oversized Cab Reactive",
         primitive: "reactive_load",
         components: "88Hz +7.8dB res, 290Hz trough, 2.0kHz coil shelf",
         fc_or_bias: "0dB-NFB Modern chest-thump + 11.5Hz DC block",
@@ -3300,7 +3303,7 @@ const STAGES_RECTO2: [WhiteboxStageInfo; 6] = [
     },
 ];
 
-const STAGES_RECTO3: [WhiteboxStageInfo; 6] = [
+const STAGES_TRDCH3: [WhiteboxStageInfo; 6] = [
     WhiteboxStageInfo {
         name: "V1A (100k) + V1B (Rp=220k/1uF)",
         primitive: "triode_12ax7 (ADAA1)",
@@ -3316,7 +3319,7 @@ const STAGES_RECTO3: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 11_200,
     },
     WhiteboxStageInfo {
-        name: "V3B/V4 100k CF + Mesa TMB",
+        name: "V3B/V4 100k CF + Tread TMB",
         primitive: "cf + tonestack",
         components: "Rk=100k DC CF -> 33k, 250pF/22nF/22nF (250kA/1MA/25kB)",
         fc_or_bias: "Aggressive Red pick attack & cut",
@@ -3337,7 +3340,7 @@ const STAGES_RECTO3: [WhiteboxStageInfo; 6] = [
         est_cycles_64: 5400,
     },
     WhiteboxStageInfo {
-        name: "4x12 Oversized Recto Reactive",
+        name: "4x12 Oversized Cab Reactive",
         primitive: "reactive_load",
         components: "88Hz +7.8dB res, 290Hz trough, 2.0kHz coil shelf",
         fc_or_bias: "0dB-NFB Modern sub-bass roar + 11.5Hz DC block",
@@ -3347,84 +3350,84 @@ const STAGES_RECTO3: [WhiteboxStageInfo; 6] = [
 
 pub const BUILTIN_AMP_METAS: [BuiltinAmpMeta; BUILTIN_AMP_COUNT] = [
     BuiltinAmpMeta {
-        id: BuiltinAmpId::FenderTwinAB763,
-        short_name: "TWIN",
-        full_name: "Fender Twin Reverb (AB763)",
-        topology: "V1A 290V -> AB763 TMB + 120pF Bright -> V1B -> 6L6GC (820R/100R NFB) -> 2x12 Reactive",
+        id: BuiltinAmpId::CaliDoubleClean,
+        short_name: "DBLCAL",
+        full_name: "Californian Double Clean",
+        topology: "V1A 290V -> Mid-Scoop TMB + 120pF Bright -> V1B -> 6L6GC (820R/100R NFB) -> 2x12 Reactive",
         oversampling: 2,
         est_total_cycles_64: 22_900,
         est_cpu_pct: 2.9,
-        stages: &STAGES_TWIN,
+        stages: &STAGES_DBLCAL,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::VoxAc30TopBoost,
-        short_name: "AC30TB",
-        full_name: "Vox AC30 Top Boost (JMI OS/010)",
-        topology: "V1 220k + 500pF -> V2A + 100k CF -> TB Stack -> 250k/4.7nF Cut -> 0dB NFB EL84 (GZ34)",
+        id: BuiltinAmpId::BritChime30,
+        short_name: "CHIM30",
+        full_name: "Brit Chime 30",
+        topology: "V1 220k + 500pF -> V2A + 100k CF -> Chime Stack -> 250k/4.7nF Cut -> 0dB NFB EL84 (GZ34)",
         oversampling: 2,
         est_total_cycles_64: 23_100,
         est_cpu_pct: 2.9,
-        stages: &STAGES_AC30TB,
+        stages: &STAGES_CHIM30,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::MarshallJcm800_2203,
-        short_name: "JCM800",
-        full_name: "Marshall JCM800 2203",
+        id: BuiltinAmpId::BritStack800,
+        short_name: "STK800",
+        full_name: "Brit Stack 800",
         topology: "Hi/Lo -> V1B 2.7k/0.68u + 1nF Bright -> 10k Cold V1A (4x) -> 100k CF -> 33k TMB -> EL34",
         oversampling: 4,
         est_total_cycles_64: 31_900,
         est_cpu_pct: 4.0,
-        stages: &STAGES_JCM800,
+        stages: &STAGES_STK800,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::OrangeOr120,
-        short_name: "OR120",
-        full_name: "Orange OR120 (1972 Pics Only)",
+        id: BuiltinAmpId::CitrusRoar120,
+        short_name: "CT120",
+        full_name: "Citrus Roar 120",
         topology: "V1A -> Baxandall -> V1B -> 6-Pos FAC (470pF..47nF) -> V2A -> HF Drive EL34 -> 4x12",
         oversampling: 2,
         est_total_cycles_64: 28_300,
         est_cpu_pct: 3.5,
-        stages: &STAGES_OR120,
+        stages: &STAGES_CT120,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::SoldanoSlo100Lead,
-        short_name: "SLO100",
-        full_name: "Soldano SLO-100",
+        id: BuiltinAmpId::SoloLead100,
+        short_name: "SOL100",
+        full_name: "Solo Lead 100",
         topology: "Normal/Crunch/OD + Bright -> 39k Cold V2B (4x) -> CF -> 33k TMB -> 6L6GC Depth/Pres",
         oversampling: 4,
         est_total_cycles_64: 35_300,
         est_cpu_pct: 4.4,
-        stages: &STAGES_SLO100,
+        stages: &STAGES_SOL100,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::MesaDualRecCh1,
-        short_name: "RECTO1",
-        full_name: "Mesa Dual Rectifier Ch1",
-        topology: "Clean/Pushed -> Mesa TMB -> Bold/Spongy + Silicon/5U4 -> 6L6GC/EL34 -> 2x12 Reactive",
+        id: BuiltinAmpId::DualTreadCh1,
+        short_name: "TRDCH1",
+        full_name: "Dual Tread Ch1 (Clean)",
+        topology: "Clean/Pushed -> Tread TMB -> Bold/Spongy + Silicon/5U4 -> 6L6GC/EL34 -> 2x12 Reactive",
         oversampling: 2,
         est_total_cycles_64: 23_500,
         est_cpu_pct: 2.9,
-        stages: &STAGES_RECTO1,
+        stages: &STAGES_TRDCH1,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::MesaDualRecCh2,
-        short_name: "RECTO2",
-        full_name: "Mesa Dual Rectifier Ch2 (Orange)",
+        id: BuiltinAmpId::DualTreadCh2,
+        short_name: "TRDCH2",
+        full_name: "Dual Tread Ch2 (Amber)",
         topology: "V1B 220k -> 39k Cold V3A (4x) -> 100k CF -> Raw/Vint/Mod (25k/1.6kHz) -> 4x12 Oversized",
         oversampling: 4,
         est_total_cycles_64: 35_400,
         est_cpu_pct: 4.4,
-        stages: &STAGES_RECTO2,
+        stages: &STAGES_TRDCH2,
     },
     BuiltinAmpMeta {
-        id: BuiltinAmpId::MesaDualRecCh3,
-        short_name: "RECTO3",
-        full_name: "Mesa Dual Rectifier Ch3 (Red)",
+        id: BuiltinAmpId::DualTreadCh3,
+        short_name: "TRDCH3",
+        full_name: "Dual Tread Ch3 (Red)",
         topology: "V1B 220k -> 39k Cold V3A (4x) -> 100k CF -> Raw/Vint/Mod (100k/2.24kHz) -> 4x12 Oversized",
         oversampling: 4,
         est_total_cycles_64: 35_400,
         est_cpu_pct: 4.4,
-        stages: &STAGES_RECTO3,
+        stages: &STAGES_TRDCH3,
     },
 ];
 

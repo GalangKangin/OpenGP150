@@ -1433,6 +1433,17 @@ impl FwNode {
             }
             return out;
         }
+        if matches!(msg, MidiMessage::Start | MidiMessage::Continue | MidiMessage::Stop) {
+            if self.global.midi_clock_sync {
+                let want = !matches!(msg, MidiMessage::Stop);
+                if self.drum.enabled != want {
+                    self.drum.enabled = want;
+                    out.need_ui_redraw = true;
+                }
+                out.handled = true;
+            }
+            return out;
+        }
         if !transport_allowed(self.global.midi_in_source, transport) {
             return out;
         }

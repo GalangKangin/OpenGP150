@@ -45,6 +45,7 @@ jobs:
           sudo apt-get install -y \
             binutils-arm-none-eabi \
             pkg-config \
+            libdbus-1-dev \
             libudev-dev \
             libusb-1.0-0-dev \
             libasound2-dev \
@@ -169,7 +170,7 @@ jobs:
           cp target/release/opengp150 "${APP}/Contents/MacOS/opengp150"
           cp target/release/opengp150 "${APP}/Contents/MacOS/gp150"
           cp LICENSE "${APP}/Contents/Resources/LICENSE"
-          cp examples/Orange_OR120_Whitebox.amp "${APP}/Contents/Resources/Orange_OR120_Whitebox.amp"
+          cp examples/Citrus_Roar120_Whitebox.amp "${APP}/Contents/Resources/Citrus_Roar120_Whitebox.amp"
 
           cat > "${APP}/Contents/Info.plist" << PLISTEOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -198,6 +199,8 @@ jobs:
               <string>11.0</string>
               <key>NSHighResolutionCapable</key>
               <true/>
+              <key>NSBluetoothAlwaysUsageDescription</key>
+              <string>OpenGP150 Suite connects to your GP-150 over Bluetooth LE MIDI for wireless tone editing, MIDI control, and NAM/IR uploads.</string>
           </dict>
           </plist>
           PLISTEOF
@@ -252,7 +255,7 @@ jobs:
           Copy-Item "target\release\gp150-suite.exe" "$stage\gp150-suite.exe"
           Copy-Item "target\release\opengp150.exe" "$stage\opengp150.exe"
           Copy-Item "LICENSE" "$stage\LICENSE"
-          Copy-Item "examples\Orange_OR120_Whitebox.amp" "$stage\Orange_OR120_Whitebox.amp"
+          Copy-Item "examples\Citrus_Roar120_Whitebox.amp" "$stage\Citrus_Roar120_Whitebox.amp"
           Copy-Item "docs\README_WINDOWS.txt" "$stage\README_WINDOWS.txt"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\OpenGP150-Suite-${ver}-windows-x64.zip" -Force
 

@@ -28,12 +28,12 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 - **Unified MIDI Engine, 3x4 Stomp Mode & CC Mapper:**
   - Simultaneous USB-MIDI, BLE MIDI, and TRS MIDI (`LPUART1` on `EXP/FS` jack mode `2`) with 1-click **MIDI Learn**, configurable per-slot Stomp Deck toggles/momentary switches (`FS A/B` and external switches), and clock sync.
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
-  - **8 built-in schematic amp models** across 6 classic amps: `FenderTwinAB763`, `VoxAc30TopBoost`, `MarshallJcm800_2203`, `OrangeOr120`, `SoldanoSlo100Lead`, plus 3 channels of `MesaDualRec` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
-  - Supports user-editable Amplex-style `.amp` netlists — see [examples/Orange_OR120_Whitebox.amp](examples/Orange_OR120_Whitebox.amp) and [examples/README.md](examples/README.md).
+  - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
+  - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
 - **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support:**
   - Exact Official NAM Architecture 2 (`A2-Lite`, 23 layers x 3 channels) `.nam`/`.namb` and `SlimmableContainer` import (`OPNM` wire format) alongside `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
-- **Multi-Platform Controller Suite & Virtual Firmware Engine:**
-  - Connects to a physical GP-150 over USB-MIDI / USB OTG / BLE MIDI or runs against the built-in Virtual simulator with zero hardware attached.
+- **Multi-Platform Controller Suite (USB + Wireless BLE-MIDI) & Virtual Firmware Engine:**
+  - Connects to a physical GP-150 over USB-MIDI / USB OTG or wirelessly via **Bluetooth LE MIDI (`GP-150 BLE`)** for wireless preset editing, MIDI control, and NAM/IR uploads — or runs against the built-in Virtual simulator with zero hardware attached.
   - Supports standard Valeton preset/FX/IR/NAM commands plus `OpenGP150` custom diagnostics (`0x330EA..0x330FF`).
 - **Safe Single-Region `HTFW` Packaging & Mode 2 Flashing:**
   - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-0.1.0-alpha.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
@@ -48,7 +48,7 @@ Each tagged release publishes four assets alongside a unified `SHA256SUMS.txt`:
 | :--- | :--- | :--- |
 | `OpenGP150-FW-<ver>.bin` | Valeton GP-150 | Verified `HTFW` v1 firmware package; always verify with `--verify-fw` before flashing. |
 | `OpenGP150-Suite-<ver>-macos-arm64.zip` | macOS (Apple Silicon) | Contains ad-hoc signed `GP-150 Custom Suite.app` (`gp150-suite`, `opengp150`, `gp150`). |
-| `OpenGP150-Suite-<ver>-windows-x64.zip` | Windows 10/11 (x64) | Contains windowless GUI (`gp150-suite.exe`), CLI (`opengp150.exe`), `README_WINDOWS.txt`, and `Orange_OR120_Whitebox.amp`. |
+| `OpenGP150-Suite-<ver>-windows-x64.zip` | Windows 10/11 (x64) | Contains windowless GUI (`gp150-suite.exe`), CLI (`opengp150.exe`), `README_WINDOWS.txt`, and `Citrus_Roar120_Whitebox.amp`. |
 | `OpenGP150-Suite-<ver>-android.apk` | Android 8.0+ (API 26+) | Native companion APK with USB-C OTG + BLE MIDI + Demo simulator. |
 
 1. **Verify download checksums:**
@@ -120,6 +120,8 @@ cd opengp150/android
 | :--- | :--- |
 | `opengp150` / `gp150-suite` | Launch the desktop Suite GUI (`gp150-suite.exe` is windowless on Windows) |
 | `opengp150 --ports` | List paired USB-MIDI ports |
+| `opengp150 --scan-ble` | Scan for nearby BLE-MIDI devices (e.g. `GP-150 BLE`) |
+| `opengp150 --ble <cmd...>` | Run any control/query/upload command wirelessly over BLE-MIDI (`GP-150 BLE`) |
 | `opengp150 --probe [1..99]` | Read preset & IR/NAM library slots from GP-150 |
 | `opengp150 --flash-diag` | Query live SPI NOR JEDEC / SR1–SR3 / FlexSPI1 diagnostics |
 | `opengp150 --audio-diag` | Query live `SAI1`/eDMA/codec, NAM & `MidiDiag` telemetry |

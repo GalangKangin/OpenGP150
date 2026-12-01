@@ -9,7 +9,7 @@ Valeton GP-150 multi-effects processor:
 - gp150-suite.exe  -- Desktop GUI controller (opens without a console window)
 - opengp150.exe    -- Command-line tool for PowerShell / Command Prompt
 - LICENSE          -- GNU General Public License v3.0
-- Orange_OR120_Whitebox.amp -- Example schematic Whitebox amp netlist
+- Citrus_Roar120_Whitebox.amp -- Example schematic Whitebox amp netlist
 
 Plug-and-Play Drivers (No Zadig / No WinUSB / No libusb-1.0.dll Required)
 -------------------------------------------------------------------------

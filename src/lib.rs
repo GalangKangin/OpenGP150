@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // OpenGP150 library root.
 
+pub mod ble;
 pub mod firmware;
 pub mod link;
 pub mod model;

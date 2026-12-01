@@ -152,6 +152,11 @@ impl BleMidiParser {
             let b = bytes[i];
             i += 1;
 
+            if b >= 0xF8 {
+                on_midi_byte(b);
+                continue;
+            }
+
             if b == 0xF0 {
                 self.in_sysex = true;
                 self.sysex_len = 1;
@@ -438,6 +443,12 @@ pub struct BtLinkState {
     rmt_q_tail: usize,
     rmt_q_count: usize,
 
+    // Outgoing BLE MIDI / SysEx FIFO (up to 32 packets waiting on previous Data Ack)
+    ble_tx_q: [([u8; 276], u16); 32],
+    ble_tx_head: usize,
+    ble_tx_tail: usize,
+    ble_tx_count: usize,
+
     // Incoming DataXfer reassembly & optional LZO1X decompression buffer (kept in .ocram_bss, not on DTCM stack)
     rx_msg_buf: [u8; BT_MSG_BUF_MAX],
     rx_decomp_buf: [u8; BT_MSG_BUF_MAX],
@@ -505,6 +516,11 @@ impl BtLinkState {
             rmt_q_tail: 0,
             rmt_q_count: 0,
 
+            ble_tx_q: [([0; 276], 0); 32],
+            ble_tx_head: 0,
+            ble_tx_tail: 0,
+            ble_tx_count: 0,
+
             rx_msg_buf: [0; BT_MSG_BUF_MAX],
             rx_decomp_buf: [0; BT_MSG_BUF_MAX],
             rx_msg_expected: 0,
@@ -523,6 +539,9 @@ impl BtLinkState {
         self.active_midi_cmd = 2;
         self.tx_seq_id = 1;
         self.tx_msg_frag_idx = 1;
+        self.ble_tx_head = 0;
+        self.ble_tx_tail = 0;
+        self.ble_tx_count = 0;
     }
 
     fn queue_ctrl_wire(&mut self, wire: &[u8]) {
@@ -633,6 +652,24 @@ impl BtLinkState {
 
     /// Queues an outgoing BLE MIDI / SysEx packet (`RMT_TRSMIT = 4` `cmd=2` or `RMT_MIDI = 5`).
     pub fn queue_ble_midi_tx(&mut self, midi_bytes: &[u8]) -> bool {
+        if midi_bytes.is_empty() || midi_bytes.len() > 276 || 8 + midi_bytes.len() + 3 > BT_MSG_BUF_MAX - 4 {
+            return false;
+        }
+        if self.tx_msg_len == 0 && self.rmt_q_count == 0 && self.ble_tx_count == 0 {
+            return self.load_ble_midi_tx_now(midi_bytes);
+        }
+        if self.ble_tx_count >= 32 {
+            return false;
+        }
+        let dst = &mut self.ble_tx_q[self.ble_tx_tail];
+        dst.0[..midi_bytes.len()].copy_from_slice(midi_bytes);
+        dst.1 = midi_bytes.len() as u16;
+        self.ble_tx_tail = (self.ble_tx_tail + 1) & 31;
+        self.ble_tx_count += 1;
+        true
+    }
+
+    fn load_ble_midi_tx_now(&mut self, midi_bytes: &[u8]) -> bool {
         if midi_bytes.is_empty() || 8 + midi_bytes.len() + 3 > BT_MSG_BUF_MAX - 4 {
             return false;
         }
@@ -790,7 +827,7 @@ impl BtLinkState {
     pub fn has_pending_tx(&self) -> bool {
         self.ctrl_count > 0
             || (self.tx_msg_len > 0 && !self.tx_waiting_ack)
-            || (self.tx_msg_len == 0 && self.rmt_q_count > 0)
+            || (self.tx_msg_len == 0 && (self.rmt_q_count > 0 || self.ble_tx_count > 0))
     }
 
     /// Returns `true` when BT is intentionally OFF, boot init finished, and nothing is queued.
@@ -816,6 +853,12 @@ impl BtLinkState {
             self.rmt_q_head = (self.rmt_q_head + 1) & 7;
             self.rmt_q_count -= 1;
             let _ = self.start_tx_rmt_body(&buf[..len as usize]);
+        } else if self.tx_msg_len == 0 && self.ble_tx_count > 0 {
+            let (buf, len) = self.ble_tx_q[self.ble_tx_head];
+            self.ble_tx_head = (self.ble_tx_head + 1) & 31;
+            self.ble_tx_count -= 1;
+            let n = (len as usize).min(buf.len());
+            let _ = self.load_ble_midi_tx_now(&buf[..n]);
         }
 
         if self.tx_msg_len > 0 && !self.tx_waiting_ack {

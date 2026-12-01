@@ -1269,7 +1269,7 @@ fn fmt_pct_8(v: u8) -> [u8; 8] {
     b
 }
 
-/// Draws the OpenGP150 Helix / Quad Cortex inspired UI on the 320x240 ST7789V LCD using
+/// Draws the OpenGP150 Studio Grid UI on the 320x240 ST7789V LCD using
 /// differential updates so changing values never clears/flickers the screen or stalls audio ISR.
 pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
     const BG: u16 = rgb565(8, 8, 10);            // #08080A Signal canvas obsidian
@@ -2049,7 +2049,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         let val = state.block_params[d.param_idx as usize];
                         if row_bg_changed || val.to_bits() != prev.block_params[d.param_idx as usize].to_bits() {
                             if is_discrete_param_unit(d.unit) {
-                                // Discrete hardware toggle/selector: render crisp Helix/QC pill badge
+                                // Discrete hardware toggle/selector: render crisp Studio pill badge
                                 let mut vbuf = [b' '; 11];
                                 format_param_right(&d, val, sel_cat, &mut vbuf);
                                 let pill_bg = if state.param_editing && is_cur {

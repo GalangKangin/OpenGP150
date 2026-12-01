@@ -261,13 +261,13 @@ fn slot_entries_and_import_record_and_wav_ir() {
     raw_slots.extend_from_slice(&0u16.to_le_bytes());
     raw_slots.extend_from_slice(&1u16.to_le_bytes());
     let mut name16 = [0u8; 16];
-    name16[..7].copy_from_slice(b"V30_SM7");
+    name16[..7].copy_from_slice(b"VCN_SM7");
     raw_slots.extend_from_slice(&name16);
 
     let entries = parse_slot_entries(&raw_slots).unwrap();
     assert_eq!(entries.len(), 1);
     assert!(entries[0].occupied);
-    assert_eq!(entries[0].name, "V30_SM7");
+    assert_eq!(entries[0].name, "VCN_SM7");
     assert_eq!(CMD_SLOTS_CAB & 0xFF, 0x42);
 
     // Build synthetic 16-bit mono 44.1kHz WAV (3000 samples of decaying cosine)
@@ -299,11 +299,11 @@ fn slot_entries_and_import_record_and_wav_ir() {
     let tail = i32::from_le_bytes(ir_payload[8188..8192].try_into().unwrap());
     assert!(tail.abs() < 10_000);
 
-    let rec = create_import_record(LibraryKind::CabIr, 3, "V30_SM7", &ir_payload).unwrap();
+    let rec = create_import_record(LibraryKind::CabIr, 3, "VCN_SM7", &ir_payload).unwrap();
     assert_eq!(rec.len(), IMPORT_RECORD_LEN);
     assert_eq!(&rec[0..6], &[0x40, 0x10, 0x1c, 0x20, 0x03, 0x00]);
     assert_eq!(&rec[8..12], &[0x40, 0x10, 0x1c, 0x20]);
-    assert_eq!(&rec[12..19], b"V30_SM7");
+    assert_eq!(&rec[12..19], b"VCN_SM7");
 }
 
 #[test]
@@ -846,7 +846,7 @@ fn whitebox_circuit_model_live_and_json_roundtrip() {
     use opengp150::model::{export_whitebox_json, prepare_whitebox_effect};
     use opengp150::protocol::{AudioEngineConfig, LibraryKind, OWBX_WIRE_LEN, WhiteboxSpec};
 
-    let mut spec = WhiteboxSpec::preset(0); // Amplex Plexi50
+    let mut spec = WhiteboxSpec::preset(0); // Brit Gold 50
     spec.set_name("CustomLead50");
     spec.enabled = true;
     spec.drive_db = 32.0;
@@ -2011,7 +2011,7 @@ fn clean_preset_and_all_12_effects_have_clean_headroom_no_clipping() {
             s.enabled = false;
         }
         dsp.slots[4].enabled = true;
-        dsp.slots[4].effect_id = effect_id_for_model(4, 2); // JCM800
+        dsp.slots[4].effect_id = effect_id_for_model(4, 2); // Stk800
         dsp.slots[4].params[0] = 85.0;
         let mut g_eq = GlobalSettings::defaults();
         g_eq.eq_enabled = true;
@@ -2041,9 +2041,9 @@ fn clean_preset_and_all_12_effects_have_clean_headroom_no_clipping() {
 }
 
 #[test]
-fn whitebox_monotonic_no_foldback_and_amplex_text_roundtrip() {
+fn whitebox_monotonic_no_foldback_and_netlist_text_roundtrip() {
     use opengp150::model::{
-        export_whitebox_amplex_text, parse_whitebox_amplex_text, prepare_whitebox_effect,
+        export_whitebox_netlist_text, parse_whitebox_netlist_text, prepare_whitebox_effect,
     };
     use opengp150_core::whitebox::{WhiteboxEngine, WhiteboxSpec, WhiteboxTopology, shape_topology};
 
@@ -2086,26 +2086,26 @@ fn whitebox_monotonic_no_foldback_and_amplex_text_roundtrip() {
         assert!(dc < 0.05, "excessive DC offset on topo={t}: {dc}");
     }
 
-    // 3. Amplex VST-style text export -> parse -> OWBX compile roundtrip (with `#` inside quotes, units, comments).
+    // 3. Whitebox Netlist text export -> parse -> OWBX compile roundtrip (with `#` inside quotes, units, comments).
     let mut spec = WhiteboxSpec::preset(1);
     spec.enabled = true;
-    spec.set_name("Plexi #1");
+    spec.set_name("Gold #1");
     spec.topology = 1;
     spec.pre_hpf_hz = 120.0;
     spec.drive_db = 28.5;
     spec.bass = 64.0;
-    let txt = export_whitebox_amplex_text(&spec);
-    let parsed = parse_whitebox_amplex_text(&txt).expect("parse exported Amplex text");
-    assert_eq!(parsed.name_str(), "Plexi #1");
+    let txt = export_whitebox_netlist_text(&spec);
+    let parsed = parse_whitebox_netlist_text(&txt).expect("parse exported netlist text");
+    assert_eq!(parsed.name_str(), "Gold #1");
     assert_eq!(parsed.topology, 1);
     assert!(parsed.enabled);
     assert!((parsed.drive_db - 28.5).abs() < 1e-2);
     assert!((parsed.bass - 64.0).abs() < 1e-1);
 
     let custom_cfg = r#"
-        # Amplex style comment
+        # Whitebox netlist style comment
         [amp]
-        name = "Tweed #9" ; inline comment
+        name = "Vintage #9" ; inline comment
         topology = jfet_class_a // C-style comment
         [preamp]
         tight = 0.15 kHz
@@ -2113,25 +2113,25 @@ fn whitebox_monotonic_no_foldback_and_amplex_text_roundtrip() {
         [tonestack]
         middle = 58 %
     "#;
-    let owbx = prepare_whitebox_effect(custom_cfg.as_bytes()).expect("compile Amplex text -> OWBX");
+    let owbx = prepare_whitebox_effect(custom_cfg.as_bytes()).expect("compile Whitebox text -> OWBX");
     let decoded = WhiteboxSpec::decode(&owbx).unwrap();
-    assert_eq!(decoded.name_str(), "Tweed #9");
+    assert_eq!(decoded.name_str(), "Vintage #9");
     assert_eq!(decoded.topology, 1);
     assert!((decoded.pre_hpf_hz - 150.0).abs() < 1e-3);
     assert!((decoded.drive_db - 24.5).abs() < 1e-3);
     assert!((decoded.mid - 58.0).abs() < 1e-3);
 
-    let err = parse_whitebox_amplex_text("[amp]\nunknown_knob = 10\n").expect_err("unknown key must fail");
+    let err = parse_whitebox_netlist_text("[amp]\nunknown_knob = 10\n").expect_err("unknown key must fail");
     assert!(err.contains("line 2"), "expected line number in error, got: {err}");
 
-    let orange_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Orange_OR120_Whitebox.amp");
-    let orange_amp = std::fs::read(&orange_path)
-        .expect("read examples/Orange_OR120_Whitebox.amp");
-    let orange_owbx = prepare_whitebox_effect(&orange_amp).expect("compile Orange_OR120_Whitebox.amp");
-    let orange_spec = WhiteboxSpec::decode(&orange_owbx).unwrap();
-    assert_eq!(orange_spec.name_str(), "Orange OR120");
-    assert!(orange_spec.enabled);
-    assert_eq!(orange_spec.topology, 0);
+    let citrus_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Citrus_Roar120_Whitebox.amp");
+    let citrus_amp = std::fs::read(&citrus_path)
+        .expect("read examples/Citrus_Roar120_Whitebox.amp");
+    let citrus_owbx = prepare_whitebox_effect(&citrus_amp).expect("compile Citrus_Roar120_Whitebox.amp");
+    let citrus_spec = WhiteboxSpec::decode(&citrus_owbx).unwrap();
+    assert_eq!(citrus_spec.name_str(), "Citrus Roar 120");
+    assert!(citrus_spec.enabled);
+    assert_eq!(citrus_spec.topology, 0);
 }
 
 #[test]
@@ -3206,7 +3206,7 @@ fn nam_gain_sweep_drives_both_clean_and_high_gain_distilled_models() {
         "clean model Gain=+20dB must saturate loudly: rms=({rms50:.3},{rms80:.3},{rms100:.3}) crest={crest100:.3}"
     );
 
-    // 2. High-gain distilled WaveNet (`input_gain = 6.0`) with hot input (`0.45`, e.g. TS9 boost):
+    // 2. High-gain distilled WaveNet (`input_gain = 6.0`) with hot input (`0.45`, e.g. Green9 boost):
     // Gain=-14dB must genuinely clean up at playable volume; Gain=0->+20dB must keep compressing!
     eng_w.input_gain = 6.0;
     let (h_rms15, _, h_thd15) = measure_gain(&mut eng_w, 0.45, -14.0);
@@ -3884,24 +3884,24 @@ fn five_schematic_whitebox_amps_and_circuit_inspector() {
         assert!(rep.est_total_cycles_64 < 40_000 && rep.est_cpu_pct < 6.0);
     }
 
-    // Verify Twin (0) and OR120 (3) / JCM800 (2) / SLO100 (4) produce measurably distinct harmonic brightness.
+    // Verify DblCal (0) and Ct120 (3) / Stk800 (2) / Sol100 (4) produce measurably distinct harmonic brightness.
     assert!(
         (hi_band_list[0] - hi_band_list[2]).abs() > 0.01
             || (rms_list[0] - rms_list[4]).abs() > 0.02,
         "built-in schematic amps must produce distinct voicings: rms={rms_list:?} hi={hi_band_list:?}"
     );
-    assert!(parse_builtin_amp_name("jcm800").is_some());
-    assert!(parse_builtin_amp_name("slo100").is_some());
-    assert!(parse_builtin_amp_name("twin").is_some());
-    assert!(parse_builtin_amp_name("ac30tb").is_some());
-    assert!(parse_builtin_amp_name("or120").is_some());
+    assert!(parse_builtin_amp_name("stk800").is_some());
+    assert!(parse_builtin_amp_name("sol100").is_some());
+    assert!(parse_builtin_amp_name("dblcal").is_some());
+    assert!(parse_builtin_amp_name("chim30").is_some());
+    assert!(parse_builtin_amp_name("ct120").is_some());
 
-    // Verify Orange_OR120_Whitebox.amp still parses cleanly and produces valid WhiteboxCircuitReport.
-    let or120_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Orange_OR120_Whitebox.amp");
-    let raw = std::fs::read(&or120_path).expect("read examples/Orange_OR120_Whitebox.amp");
-    let owbx = prepare_whitebox_effect(&raw).expect("parse Orange_OR120_Whitebox.amp");
+    // Verify Citrus_Roar120_Whitebox.amp still parses cleanly and produces valid WhiteboxCircuitReport.
+    let ct120_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Citrus_Roar120_Whitebox.amp");
+    let raw = std::fs::read(&ct120_path).expect("read examples/Citrus_Roar120_Whitebox.amp");
+    let owbx = prepare_whitebox_effect(&raw).expect("parse Citrus_Roar120_Whitebox.amp");
     let spec = WhiteboxSpec::decode(&owbx).expect("decode OWBX");
-    assert_eq!(spec.name_str(), "Orange OR120");
+    assert_eq!(spec.name_str(), "Citrus Roar 120");
     let rep = inspect_custom_whitebox(&spec);
     assert_eq!(rep.stages.len(), 5);
 }
@@ -4252,7 +4252,7 @@ fn whitebox_gain_sweep_compresses_and_saturates_like_real_tube_amps() {
         );
     }
 
-    // Also verify custom OWBX WhiteboxSpec (Orange OR120 preset 0/3)
+    // Also verify custom OWBX WhiteboxSpec (presets 0/1)
     for preset_id in [0u8, 1] {
         let spec = WhiteboxSpec::preset(preset_id);
         let run_wb = |gain: f32| {
@@ -4652,7 +4652,7 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
         }
     }
 
-    // 2. Whitebox enabled (custom schematic OR120 preset) all 6 knobs + silence/bypass check.
+    // 2. Whitebox enabled (custom schematic preset) all 6 knobs + silence/bypass check.
     {
         let wb_id = effect_id_for_model(4, 0);
         for desc in effect_param_descs(wb_id, 4) {
@@ -5737,7 +5737,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
         effect_category_from_id, effect_id_for_model,
     };
 
-    // 1. Two different built-in AMPs routed L Only (Slot 3 = JCM800) & R Only (Slot 4 = Twin Reverb)
+    // 1. Two different built-in AMPs routed L Only (Slot 3 = Stk800) & R Only (Slot 4 = DblCal)
     //    must stay dead silent on zero input (no 750 Hz triode clear_state feedback loop!)
     //    and produce independent L and R tones under input excitation, even with CAB + MOD + RVB active.
     for &(m_l, m_r) in &[(2usize, 0usize), (0usize, 4usize)] {
@@ -5881,7 +5881,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         (sq / (24.0 * 64.0)).sqrt() as f32
     }
 
-    // 1. Fender Twin Reverb: 120 pF Bright cap boosts 3.9 kHz strongly at Gain=25 and tapers down at Gain=95;
+    // 1. Californian Double Clean: 120 pF Bright cap boosts 3.9 kHz strongly at Gain=25 and tapers down at Gain=95;
     //    Vibrato differs from Normal; Mid Boost raises 750 Hz midrange.
     {
         let mut p_low_off = default_params_for_effect(effect_id_for_model(4, 0), 4);
@@ -5899,7 +5899,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         let boost_at_hi_gain = run_sine_rms(0, p_hi_on, 3900.0, 0.12) / run_sine_rms(0, p_hi_off, 3900.0, 0.12);
         assert!(
             boost_at_low_gain > 1.15 && boost_at_low_gain > boost_at_hi_gain + 0.08,
-            "Twin Bright taper broken: low_gain={boost_at_low_gain}, hi_gain={boost_at_hi_gain}"
+            "DblCal Bright taper broken: low_gain={boost_at_low_gain}, hi_gain={boost_at_hi_gain}"
         );
 
         let p_norm = default_params_for_effect(effect_id_for_model(4, 0), 4);
@@ -5907,17 +5907,17 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         p_vib[6] = 1.0;
         assert!(
             run_sine_rms(0, p_vib, 550.0, 0.12) > run_sine_rms(0, p_norm, 550.0, 0.12) * 1.04,
-            "Twin Vibrato channel should add recovery gain"
+            "DblCal Vibrato channel should add recovery gain"
         );
         let mut p_mid = p_norm;
         p_mid[8] = 1.0;
         assert!(
             run_sine_rms(0, p_mid, 750.0, 0.12) > run_sine_rms(0, p_norm, 750.0, 0.12) * 1.12,
-            "Twin Mid Boost should lift midrange"
+            "DblCal Mid Boost should lift midrange"
         );
     }
 
-    // 2. Marshall JCM800 2203: Low input (bypassing V1B) has much cleaner/lower gain than High input;
+    // 2. Brit Stack 800: Low input (bypassing V1B) has much cleaner/lower gain than High input;
     //    Bright 1000pF boosts HF at Gain=30; Boost adds drive.
     {
         let mut p_hi = default_params_for_effect(effect_id_for_model(4, 2), 4);
@@ -5927,7 +5927,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         p_lo[6] = 1.0; // Low
         assert!(
             run_sine_rms(2, p_lo, 440.0, 0.08) < run_sine_rms(2, p_hi, 440.0, 0.08) * 0.65,
-            "JCM800 Low input should strongly reduce preamp gain vs High input"
+            "Stk800 Low input should strongly reduce preamp gain vs High input"
         );
 
         let mut p_br_off = default_params_for_effect(effect_id_for_model(4, 2), 4);
@@ -5939,7 +5939,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         let br_off_rms = run_sine_rms(2, p_br_off, 3500.0, 0.025);
         assert!(
             br_on_rms > br_off_rms * 1.12,
-            "JCM800 Bright cap should boost 3.5 kHz (off={br_off_rms}, on={br_on_rms})"
+            "Stk800 Bright cap should boost 3.5 kHz (off={br_off_rms}, on={br_on_rms})"
         );
 
         let mut p_bst_off = default_params_for_effect(effect_id_for_model(4, 2), 4);
@@ -5950,20 +5950,20 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         p_bst_on[8] = 1.0;
         assert!(
             run_sine_rms(2, p_bst_on, 1200.0, 0.025) > run_sine_rms(2, p_bst_off, 1200.0, 0.025) * 1.15,
-            "JCM800 Boost should add gain"
+            "Stk800 Boost should add gain"
         );
     }
 
-    // 2b. Vox AC30: Normal vs Top Boost, Bright, Hot Bias
+    // 2b. Brit Chime 30: Normal vs Chime Boost, Bright, Hot Bias
     {
         let mut p_tb = default_params_for_effect(effect_id_for_model(4, 1), 4);
         p_tb[0] = 50.0;
-        p_tb[6] = 0.0; // Top Boost
+        p_tb[6] = 0.0; // Chime Boost
         let mut p_norm = p_tb;
         p_norm[6] = 1.0; // Normal
         assert!(
             run_sine_rms(1, p_norm, 500.0, 0.05) < run_sine_rms(1, p_tb, 500.0, 0.05) * 0.90,
-            "AC30 Normal channel should have lower preamp gain than Top Boost"
+            "Chim30 Normal channel should have lower preamp gain than Chime Boost"
         );
         let mut p_br = p_tb;
         p_br[0] = 20.0;
@@ -5971,11 +5971,11 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         p_br_on[7] = 1.0;
         assert!(
             run_sine_rms(1, p_br_on, 3200.0, 0.025) > run_sine_rms(1, p_br, 3200.0, 0.025) * 1.12,
-            "AC30 Bright switch should boost HF"
+            "Chim30 Bright switch should boost HF"
         );
     }
 
-    // 3. Orange OR120: 6-pos FAC switch uses real ascending coupling caps (470pF..47nF):
+    // 3. Citrus Roar 120: 6-pos FAC switch uses real ascending coupling caps (470pF..47nF):
     //    pos 0 (470pF, 338.6 Hz tightest) -> pos 5 (47nF, 3.4 Hz fullest) monotonically increases 75 Hz bass.
     {
         let mut prev_rms = 0.0f32;
@@ -5986,13 +5986,13 @@ fn amp_model_switches_and_channels_schematic_behavior() {
             let rms = run_sine_rms(3, p, 75.0, 0.12);
             assert!(
                 rms > prev_rms,
-                "OR120 FAC={fac} (75 Hz RMS={rms}) not monotonically fuller than prev={prev_rms}"
+                "Ct120 FAC={fac} (75 Hz RMS={rms}) not monotonically fuller than prev={prev_rms}"
             );
             prev_rms = rms;
         }
     }
 
-    // 4. Soldano SLO-100: Clean (2) < Crunch (1) < Overdrive (0) gain, and Depth 100 boosts 75 Hz vs Depth 0.
+    // 4. Solo Lead 100: Clean (2) < Crunch (1) < Overdrive (0) gain, and Depth 100 boosts 75 Hz vs Depth 0.
     {
         let mut p_clean = default_params_for_effect(effect_id_for_model(4, 4), 4);
         p_clean[0] = 45.0;
@@ -6006,7 +6006,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         let r_od = run_sine_rms(4, p_od, 440.0, 0.04);
         assert!(
             r_clean < r_crunch && r_crunch < r_od,
-            "SLO100 channel gain ordering broken: clean={r_clean}, crunch={r_crunch}, od={r_od}"
+            "Sol100 channel gain ordering broken: clean={r_clean}, crunch={r_crunch}, od={r_od}"
         );
 
         let mut p_d0 = default_params_for_effect(effect_id_for_model(4, 4), 4);
@@ -6018,7 +6018,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
         p_d100[8] = 100.0;
         assert!(
             run_sine_rms(4, p_d100, 85.0, 0.06) > run_sine_rms(4, p_d0, 85.0, 0.06) * 1.15,
-            "SLO100 Depth should boost 85 Hz power resonance"
+            "Sol100 Depth should boost 85 Hz power resonance"
         );
     }
 }
@@ -6145,10 +6145,10 @@ fn high_gain_amps_saturate_and_compress_on_realistic_guitar_level() {
 
     // (amp_idx, voice_idx, name) — all flagship high-gain channels
     let high_gain_cases = [
-        (2usize, 0.0f32, "JCM800 High"),
-        (4, 0.0, "SLO100 Overdrive"),
-        (6, 2.0, "Recto Ch2 Orange Modern"),
-        (7, 2.0, "Recto Ch3 Red Modern"),
+        (2usize, 0.0f32, "Stk800 High"),
+        (4, 0.0, "Sol100 Overdrive"),
+        (6, 2.0, "TrdCh2 Amber Modern"),
+        (7, 2.0, "TrdCh3 Red Modern"),
     ];
     for (amp_idx, voice, name) in high_gain_cases {
         let (thd20, crest20, _) = measure_220hz_thd_crest(amp_idx, 20.0, voice);
@@ -6175,11 +6175,11 @@ fn high_gain_amps_saturate_and_compress_on_realistic_guitar_level() {
 }
 
 #[test]
-fn mesa_dual_rectifier_three_channels_schematic_verification() {
+fn dual_tread_three_channels_schematic_verification() {
     use opengp150_core::{default_params_for_effect, effect_id_for_model};
     use opengp150_core::whitebox::WhiteboxEngine;
 
-    fn run_recto(amp_idx: usize, params: [f32; 15], freq_hz: f32, amp: f32) -> (f32, f32) {
+    fn run_tread(amp_idx: usize, params: [f32; 15], freq_hz: f32, amp: f32) -> (f32, f32) {
         let mut wb = WhiteboxEngine::zeroed();
         wb.set_sample_rate(48_000);
         let fs = 48_000.0f32;
@@ -6211,46 +6211,46 @@ fn mesa_dual_rectifier_three_channels_schematic_verification() {
     p1_clean[6] = 0.0;
     let mut p1_pushed = p1_clean;
     p1_pushed[6] = 1.0;
-    let (rms_clean, thd_clean) = run_recto(5, p1_clean, 330.0, 0.10);
-    let (rms_pushed, thd_pushed) = run_recto(5, p1_pushed, 330.0, 0.10);
+    let (rms_clean, thd_clean) = run_tread(5, p1_clean, 330.0, 0.10);
+    let (rms_pushed, thd_pushed) = run_tread(5, p1_pushed, 330.0, 0.10);
     assert!(
         thd_pushed > thd_clean * 1.4 && rms_pushed > rms_clean * 1.05,
-        "Recto Ch1 Pushed should clip/boost harder than Clean: clean=({rms_clean:.4}, {thd_clean:.1}%) vs pushed=({rms_pushed:.4}, {thd_pushed:.1}%)"
+        "Tread Ch1 Pushed should clip/boost harder than Clean: clean=({rms_clean:.4}, {thd_clean:.1}%) vs pushed=({rms_pushed:.4}, {thd_pushed:.1}%)"
     );
 
-    // 2. Ch 2 Orange: Vintage (NFB closed-loop) vs Modern (global NFB disconnected at PI) + Presence direction!
+    // 2. Ch 2 Amber: Vintage (NFB closed-loop) vs Modern (global NFB disconnected at PI) + Presence direction!
     let mut p2_vint_p0 = default_params_for_effect(effect_id_for_model(4, 6), 4);
     p2_vint_p0[0] = 45.0;
     p2_vint_p0[6] = 1.0; // Vintage
     p2_vint_p0[5] = 0.0; // Presence 0
     let mut p2_vint_p100 = p2_vint_p0;
     p2_vint_p100[5] = 100.0;
-    let (r_v0, _) = run_recto(6, p2_vint_p0, 3200.0, 0.03);
-    let (r_v100, _) = run_recto(6, p2_vint_p100, 3200.0, 0.03);
+    let (r_v0, _) = run_tread(6, p2_vint_p0, 3200.0, 0.03);
+    let (r_v100, _) = run_tread(6, p2_vint_p100, 3200.0, 0.03);
     assert!(
         r_v100 > r_v0 * 1.10,
-        "Recto Vintage Presence must lift HF via NFB bypass: p0={r_v0:.4}, p100={r_v100:.4}"
+        "Tread Vintage Presence must lift HF via NFB bypass: p0={r_v0:.4}, p100={r_v100:.4}"
     );
 
     let mut p2_mod_p100 = p2_vint_p100;
     p2_mod_p100[6] = 2.0; // Modern
-    let (r_v_lo, _) = run_recto(6, p2_vint_p100, 95.0, 0.05);
-    let (r_m_lo, _) = run_recto(6, p2_mod_p100, 95.0, 0.05);
+    let (r_v_lo, _) = run_tread(6, p2_vint_p100, 95.0, 0.05);
+    let (r_m_lo, _) = run_tread(6, p2_mod_p100, 95.0, 0.05);
     assert!(
         r_m_lo > r_v_lo * 1.15,
-        "Recto Modern un-damped PI (no NFB) must have stronger 95 Hz low-end roar vs Vintage: vint={r_v_lo:.4}, mod={r_m_lo:.4}"
+        "Tread Modern un-damped PI (no NFB) must have stronger 95 Hz low-end roar vs Vintage: vint={r_v_lo:.4}, mod={r_m_lo:.4}"
     );
 
-    // 3. Ch 3 Red Modern (2.24 kHz presence axis) is brighter than Ch 2 Orange Modern (1.6 kHz axis)
+    // 3. Ch 3 Red Modern (2.24 kHz presence axis) is brighter than Ch 2 Amber Modern (1.6 kHz axis)
     let mut p3_mod = p2_mod_p100;
     p3_mod[5] = 65.0;
     let mut p2_mod = p2_mod_p100;
     p2_mod[5] = 65.0;
-    let (r2_hi, _) = run_recto(6, p2_mod, 3600.0, 0.025);
-    let (r3_hi, _) = run_recto(7, p3_mod, 3600.0, 0.025);
+    let (r2_hi, _) = run_tread(6, p2_mod, 3600.0, 0.025);
+    let (r3_hi, _) = run_tread(7, p3_mod, 3600.0, 0.025);
     assert!(
         r3_hi > r2_hi * 1.08,
-        "Recto Ch3 Red Modern (2.24 kHz axis) should be brighter at 3.6 kHz than Ch2 Orange Modern (1.6 kHz): ch2={r2_hi:.4}, ch3={r3_hi:.4}"
+        "Tread Ch3 Red Modern (2.24 kHz axis) should be brighter at 3.6 kHz than Ch2 Amber Modern (1.6 kHz): ch2={r2_hi:.4}, ch3={r3_hi:.4}"
     );
 
     // 4. Rectifier (Silicon=0 vs 5U4 Tube=1) & Power Tubes (6L6GC=0 vs EL34=1)
@@ -6258,19 +6258,19 @@ fn mesa_dual_rectifier_three_channels_schematic_verification() {
     p_si[7] = 0.0; // Silicon
     let mut p_tube = p_si;
     p_tube[7] = 1.0; // 5U4 Tube sag
-    let (r_si, _) = run_recto(6, p_si, 110.0, 0.20);
-    let (r_tube, _) = run_recto(6, p_tube, 110.0, 0.20);
+    let (r_si, _) = run_tread(6, p_si, 110.0, 0.20);
+    let (r_tube, _) = run_tread(6, p_tube, 110.0, 0.20);
     assert!(
         (r_si - r_tube).abs() > 0.005,
-        "Silicon vs 5U4 Tube rectifier should differ under heavy bass drive: si={r_si:.4}, tube={r_tube:.4}"
+        "Silicon vs 5U4 Tube supply should differ under heavy bass drive: si={r_si:.4}, tube={r_tube:.4}"
     );
 
     let mut p_6l6 = p2_vint_p100;
     p_6l6[8] = 0.0;
     let mut p_el34 = p2_vint_p100;
     p_el34[8] = 1.0;
-    let (r_6l6, thd_6l6) = run_recto(6, p_6l6, 850.0, 0.06);
-    let (r_el34, thd_el34) = run_recto(6, p_el34, 850.0, 0.06);
+    let (r_6l6, thd_6l6) = run_tread(6, p_6l6, 850.0, 0.06);
+    let (r_el34, thd_el34) = run_tread(6, p_el34, 850.0, 0.06);
     assert!(
         (r_6l6 - r_el34).abs() > 0.004 || (thd_6l6 - thd_el34).abs() > 0.5,
         "6L6GC vs EL34 power tubes should measurably shift midrange/harmonics"
@@ -6393,7 +6393,7 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
         for s in &mut dsp.slots {
             s.enabled = false;
         }
-        // Amp A = Twin Reverb (slot 4, model 0)
+        // Amp A = Cali Double Clean (slot 4, model 0)
         dsp.slots[4].effect_id = effect_id_for_model(4, 0);
         dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
         dsp.slots[4].enabled = true;
@@ -6436,7 +6436,7 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
     // 1. Identical Path A & B: Blend=50% with Phase Normal vs Phase Invert cancels cleanly
     let mut dsp_norm = make_engine_with_amp_mix();
     dsp_norm.slots[6].enabled = false; // disable Cab A
-    dsp_norm.slots[7].params[0] = 0.0; // Amp B = Twin Reverb (identical to Amp A)
+    dsp_norm.slots[7].params[0] = 0.0; // Amp B = Cali Double Clean (identical to Amp A)
     dsp_norm.slots[7].params[1] = 50.0; // Match Gain 50
     dsp_norm.slots[7].params[7] = 0.0; // Cab B Off
     dsp_norm.slots[7].params[8] = 50.0; // 50/50 blend
@@ -6462,7 +6462,7 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
 
     // 2. Spread = 100% sends Path A Left and Path B Right independently
     let mut dsp_spread = make_engine_with_amp_mix();
-    dsp_spread.slots[7].params[0] = 7.0; // Amp B = Recto Ch3
+    dsp_spread.slots[7].params[0] = 7.0; // Amp B = Tread Ch3
     dsp_spread.slots[7].params[1] = 85.0; // High gain on Right only
     dsp_spread.slots[7].params[8] = 50.0;
     dsp_spread.slots[7].params[9] = 100.0; // Full A=L, B=R separation
@@ -6471,7 +6471,7 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
     let sep = rms_of(&diff_vec) / rms_of(&sp_l).max(rms_of(&sp_r)).max(1e-6);
     assert!(
         sep > 0.25,
-        "Amp Mix Spread=100% did not separate Path A (Twin) & Path B (Recto): sep={sep:.4}"
+        "Amp Mix Spread=100% did not separate Path A (DblCal) & Path B (Tread): sep={sep:.4}"
     );
 
     // 3. Time Align = 2.0 ms shifts Path B impulse by ~96 samples @ 48 kHz
@@ -6482,7 +6482,7 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
     let mix_id = effect_id_for_model(7, 4);
     dsp_align.slots[7].effect_id = mix_id;
     dsp_align.slots[7].params = default_params_for_effect(mix_id, 7);
-    dsp_align.slots[7].params[0] = 0.0; // Twin
+    dsp_align.slots[7].params[0] = 0.0; // Cali Double
     dsp_align.slots[7].params[7] = 0.0; // Cab B off
     dsp_align.slots[7].params[8] = 100.0; // 100% Path B
     dsp_align.slots[7].params[11] = 2.0; // 2.0 ms = 96 samples @ 48 kHz
@@ -6696,15 +6696,15 @@ fn glitch_free_preset_fade_and_menu_clamp() {
     assert!(saw_mute, "FadeOut must reach HoldMute within 16 blocks");
     assert!(max_delta < 0.01, "Switch fade produced step glitch max_delta={max_delta}");
 
-    // 2. Menu clamping when switching between 15-param Recto, 7-param FX, and Empty
-    let recto3 = effect_id_for_model(4, 7);
+    // 2. Menu clamping when switching between 15-param Tread3, 7-param FX, and Empty
+    let tread3 = effect_id_for_model(4, 7);
     let amp_mix = effect_id_for_model(7, 4);
     let mix_descs = effect_param_descs(amp_mix, 7);
     assert!(mix_descs.len() >= 10);
-    let recto_descs = effect_param_descs(recto3, 4);
-    let (cur, scr) = clamp_menu_after_effect_change(recto3, 4, true, 14, 10, 5);
+    let tread_descs = effect_param_descs(tread3, 4);
+    let (cur, scr) = clamp_menu_after_effect_change(tread3, 4, true, 14, 10, 5);
     assert_eq!(
-        recto_descs[cur as usize].param_idx as usize,
+        tread_descs[cur as usize].param_idx as usize,
         MODEL_PARAM_IDX,
         "Editing Model must keep cursor anchored on Model row"
     );
@@ -6799,7 +6799,7 @@ fn dual_adc_decay_no_sputter_or_gating_through_amp() {
         "DualAdcInput produced discontinuity step={max_step_mid_late:.6} during decay"
     );
 
-    // 2. Full guitar chain (TS9 -> Vox AC30 TB L + Orange OR120 R -> Cab -> Room Rvb):
+    // 2. Full guitar chain (Green9 -> Brit Chime 30 L + Citrus Roar 120 R -> Cab -> Room Rvb):
     //    sliding ~12.5 ms (600-sample ~ 1 period of 82 Hz) RMS must decay smoothly without gate sputter.
     let mut eng = Box::new(DspEngine::zeroed());
     eng.reset_defaults();
@@ -6807,12 +6807,12 @@ fn dual_adc_decay_no_sputter_or_gating_through_amp() {
         eng.slots[s].enabled = matches!(s, 2 | 3 | 4 | 6 | 10);
         eng.routes[s] = 0;
     }
-    eng.slots[2].effect_id = effect_id_for_model(2, 0); // TS9
+    eng.slots[2].effect_id = effect_id_for_model(2, 0); // Green Skreamer 9
     eng.slots[2].params = default_params_for_effect(eng.slots[2].effect_id, 2);
-    eng.slots[3].effect_id = effect_id_for_model(4, 1); // Vox AC30 Top Boost
+    eng.slots[3].effect_id = effect_id_for_model(4, 1); // Brit Chime 30
     eng.slots[3].params = default_params_for_effect(eng.slots[3].effect_id, 3);
     eng.routes[3] = 1;
-    eng.slots[4].effect_id = effect_id_for_model(4, 3); // Orange OR120
+    eng.slots[4].effect_id = effect_id_for_model(4, 3); // Citrus Roar 120
     eng.slots[4].params = default_params_for_effect(eng.slots[4].effect_id, 4);
     eng.routes[4] = 2;
 
@@ -6844,11 +6844,11 @@ fn dual_adc_decay_no_sputter_or_gating_through_amp() {
         if prev_rms_l < f32::MAX {
             assert!(
                 rl <= prev_rms_l * 1.05 + 1e-4 && rl >= prev_rms_l * 0.78 - 1e-5,
-                "Vox AC30 L decay sputtered at sample {start}: prev={prev_rms_l:.6} cur={rl:.6}"
+                "Brit Chime 30 L decay sputtered at sample {start}: prev={prev_rms_l:.6} cur={rl:.6}"
             );
             assert!(
                 rr <= prev_rms_r * 1.05 + 1e-4 && rr >= prev_rms_r * 0.78 - 1e-5,
-                "Orange OR120 R decay sputtered at sample {start}: prev={prev_rms_r:.6} cur={rr:.6}"
+                "Citrus Roar 120 R decay sputtered at sample {start}: prev={prev_rms_r:.6} cur={rr:.6}"
             );
         }
         prev_rms_l = rl;
@@ -6929,7 +6929,7 @@ fn nam_preset_switch_single_prewarm_zero_dc_step_and_ir_ready() {
     let nam_name = *b"Test_A2Lite_01  ";
     node.restore_nam_bank_slot(0, &nam_name, &opnm_arr);
 
-    // Preset 1: Clean Whitebox Twin Reverb (NAM bypassed)
+    // Preset 1: Clean Whitebox Cali Double Amp (NAM bypassed)
     node.switch_preset(1);
     if node.dsp.slots[3].enabled {
         node.toggle_slot_power(3);
@@ -7282,12 +7282,12 @@ fn priority3_whitebox_reactive_cab_load_and_adaa_clean_dynamics() {
         (sum_sq / count as f64).sqrt() as f32
     };
 
-    // Reactive 4x12 V30 load must exhibit clear speaker low-resonance lift near ~100 Hz vs Flat Resistive
-    let v30_100 = run_amp_freq(2, ReactiveCabLoad::CelestionV30_4x12, 100.0, 0.06);
+    // Reactive 4x12 Brit V-Cone load must exhibit clear speaker low-resonance lift near ~100 Hz vs Flat Resistive
+    let vc_100 = run_amp_freq(2, ReactiveCabLoad::BritVCone_4x12, 100.0, 0.06);
     let flat_100 = run_amp_freq(2, ReactiveCabLoad::FlatResistive, 100.0, 0.06);
     assert!(
-        v30_100 > flat_100 * 1.12,
-        "V30 reactive load should boost 100 Hz resonance vs Flat Resistive: v30={v30_100:.4} flat={flat_100:.4}"
+        vc_100 > flat_100 * 1.12,
+        "V-Cone reactive load should boost 100 Hz resonance vs Flat Resistive: vc={vc_100:.4} flat={flat_100:.4}"
     );
 
     // Every built-in amp must process -24 dBFS (0.063) cleanly with finite, audible output
@@ -7487,30 +7487,30 @@ fn priority5_and_6_nam_48byte_names_and_exp_curve_auto_engage() {
 
     // 1) 48-byte display name sanitization strips .nam / .wav / .amp
     let mut clean = [0u8; 48];
-    sanitize_model_display_name(b"Marshall_JCM800_2203_Boosted_V30_SM57.nam", &mut clean);
-    assert_eq!(decode_cstr(&clean), "Marshall_JCM800_2203_Boosted_V30_SM57");
+    sanitize_model_display_name(b"Brit_Stack800_Boosted_VCone_Mic57.nam", &mut clean);
+    assert_eq!(decode_cstr(&clean), "Brit_Stack800_Boosted_VCone_Mic57");
 
     // 2) Import record carries NM48 tail metadata for long model names
     let payload = [0x42u8; 256];
     let rec = create_import_record(
         LibraryKind::Nam,
         0,
-        "Mesa_DualRectifier_Modern_Red_Ch3.nam",
+        "DualTread_Modern_Red_Ch3.nam",
         &payload,
     )
     .expect("create_import_record");
     assert_eq!(&rec[8168..8172], b"NM48");
     assert_eq!(
         decode_cstr(&rec[8172..8220]),
-        "Mesa_DualRectifier_Modern_Red_Ch3"
+        "DualTread_Modern_Red_Ch3"
     );
 
     // 3) Full Host <-> Protocol <-> FwNode CMD_CUSTOM_SLOT_NAMES write/read roundtrip
     let mut link = TargetLink::Virtual(VirtualFirmware::default());
-    link.write_slot_long_name(0, 2, "Friedman_BE100_HBE_C45.nam")
+    link.write_slot_long_name(0, 2, "Custom_BrownEye_100_Boost.nam")
         .expect("write_slot_long_name");
     let (nam_names, _cab_names) = link.read_slot_long_names().expect("read_slot_long_names");
-    assert_eq!(nam_names[2].1, "Friedman_BE100_HBE_C45");
+    assert_eq!(nam_names[2].1, "Custom_BrownEye_100_Boost");
 
     // 4) Expression curve shaping (Linear/Log/Exp/S-Curve + Invert) & Auto-Engage
     assert!((apply_exp_curve(0.5, 0, false) - 0.5).abs() < 1e-6);
@@ -8110,4 +8110,153 @@ fn midi_learn_and_target_link_rpc_roundtrip() {
     assert_eq!(md.footswitch_mode, 1);
     assert_eq!(md.last_status, 0xB3);
     assert_eq!(md.last_d1, 74);
+}
+
+#[test]
+fn ble_tx_fifo_queues_multiframe_sysex_and_preserves_order() {
+    use opengp150_core::bt_proto::{
+        BtLinkState, LPSPI1_DMA_FRAME_LEN, build_data_ack_wire, build_handshake_wire, dec14,
+        pack_spi_dma_frame,
+    };
+
+    let mut bt = BtLinkState::new();
+    let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+    pack_spi_dma_frame(&build_handshake_wire(1, 0x03), &mut dma);
+    assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+    assert!(bt.poll_next_tx_frame(10, &mut dma)); // Handshake Ack
+
+    for &t in &[30u32, 60, 90, 120, 150, 180] {
+        bt.tick_10ms(t);
+        while bt.has_pending_tx() {
+            if bt.poll_next_tx_frame(t, &mut dma) {
+                let wire_len = u16::from_le_bytes([dma[0], dma[1]]) as usize;
+                let tot = dec14(dma[4], dma[5]);
+                let off = dec14(dma[6], dma[7]);
+                if tot > 0 && off + (wire_len - 8) >= tot {
+                    let mut ack_dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+                    pack_spi_dma_frame(&build_data_ack_wire(dma[8]), &mut ack_dma);
+                    assert!(bt.on_rx_dma_frame(&ack_dma, |_| {}, |_| {}));
+                }
+            }
+        }
+    }
+
+    // Queue 16 multi-frame (240 B) SysEx packets simultaneously without waiting for Data Ack between calls.
+    let mut expected = Vec::new();
+    for i in 0u8..16 {
+        let mut syx = vec![0xF0u8; 240];
+        syx[1] = 0x7E;
+        syx[2] = i;
+        for (j, b) in syx[3..239].iter_mut().enumerate() {
+            *b = ((i as usize + j) & 0x7F) as u8;
+        }
+        syx[239] = 0xF7;
+        assert!(bt.queue_ble_midi_tx(&syx), "FIFO enqueue failed at slot {i}");
+        expected.push(syx);
+    }
+
+    let mut drained = Vec::new();
+    let mut cur_buf = Vec::new();
+    let mut cur_total = 0usize;
+    let mut now = 500u32;
+    while bt.has_pending_tx() {
+        now += 5;
+        if bt.poll_next_tx_frame(now, &mut dma) {
+            let wire_len = u16::from_le_bytes([dma[0], dma[1]]) as usize;
+            let tot = dec14(dma[4], dma[5]);
+            let off = dec14(dma[6], dma[7]);
+            let seq = dma[8];
+            let chunk = &dma[10..2 + wire_len];
+            if off == 0 {
+                cur_total = tot;
+                cur_buf = vec![0u8; tot];
+            }
+            cur_buf[off..off + chunk.len()].copy_from_slice(chunk);
+            if off + chunk.len() >= cur_total {
+                // Header `[0..12]`, RMT header `[0..12]` -> MIDI/SysEx starts at offset 12
+                let payload_len = u32::from_le_bytes(cur_buf[8..12].try_into().unwrap()) as usize;
+                drained.push(cur_buf[12..12 + payload_len].to_vec());
+                let mut ack_dma = [0u8; LPSPI1_DMA_FRAME_LEN];
+                pack_spi_dma_frame(&build_data_ack_wire(seq), &mut ack_dma);
+                assert!(bt.on_rx_dma_frame(&ack_dma, |_| {}, |_| {}));
+            }
+        }
+    }
+
+    assert_eq!(drained, expected);
+}
+
+#[test]
+fn ble_midi_packetizer_roundtrips_large_sysex_and_short_msgs() {
+    use opengp150::ble::pack_ble_midi_packets;
+    use opengp150_core::bt_proto::BleMidiParser;
+
+    let mut syx = Vec::with_capacity(264);
+    syx.push(0xF0);
+    for i in 0..262 {
+        syx.push((i % 127) as u8);
+    }
+    syx.push(0xF7);
+
+    let pkts = pack_ble_midi_packets(&syx, 20);
+    assert!(pkts.len() > 10);
+    assert!(pkts.iter().all(|p| p.len() <= 20));
+
+    let mut parser = BleMidiParser::new();
+    let mut got_syx = Vec::new();
+    for p in &pkts {
+        parser.feed_bytes_raw(p, |_| {}, |s| got_syx.push(s.to_vec()));
+    }
+    assert_eq!(got_syx, vec![syx]);
+
+    // Boundary check: 16-byte SysEx body (18 raw bytes -> 5+16=21 > 20, splits cleanly into 2 packets)
+    let mut edge_syx = vec![0xF0];
+    edge_syx.extend((0..16u8).map(|v| v & 0x7F));
+    edge_syx.push(0xF7);
+    let edge_pkts = pack_ble_midi_packets(&edge_syx, 20);
+    assert_eq!(edge_pkts.len(), 2);
+    assert!(edge_pkts.iter().all(|p| p.len() <= 20));
+    let mut got_edge = Vec::new();
+    for p in &edge_pkts {
+        parser.feed_bytes_raw(p, |_| {}, |s| got_edge.push(s.to_vec()));
+    }
+    assert_eq!(got_edge, vec![edge_syx]);
+
+    // Short CC, PC, and real-time Clock
+    let mut got_bytes = Vec::new();
+    for short_msg in [&[0xB0u8, 21, 127][..], &[0xC0u8, 4][..], &[0xF8u8][..]] {
+        let sp = pack_ble_midi_packets(short_msg, 20);
+        for p in &sp {
+            parser.feed_bytes_raw(p, |b| got_bytes.push(b), |_| {});
+        }
+    }
+    assert_eq!(got_bytes, vec![0xB0, 21, 127, 0xC0, 4, 0xF8]);
+}
+
+#[test]
+fn midi_start_stop_controls_drum_machine_when_clock_sync_enabled() {
+    use opengp150_core::midi::{MidiMessage, MidiTransport};
+
+    let mut vf = VirtualFirmware::default();
+    vf.node.global.midi_clock_sync = true;
+    vf.node.drum.enabled = false;
+
+    let out_start = vf.node.process_midi_message(MidiTransport::Ble, MidiMessage::Start, 100);
+    assert!(out_start.handled);
+    assert!(vf.node.drum.enabled);
+
+    let out_stop = vf.node.process_midi_message(MidiTransport::Ble, MidiMessage::Stop, 200);
+    assert!(out_stop.handled);
+    assert!(!vf.node.drum.enabled);
+
+    let out_cont = vf.node.process_midi_message(MidiTransport::Usb, MidiMessage::Continue, 300);
+    assert!(out_cont.handled);
+    assert!(vf.node.drum.enabled);
+
+    // When midi_clock_sync is disabled, Start/Stop leave drum state untouched
+    vf.node.global.midi_clock_sync = false;
+    vf.node.drum.enabled = false;
+    let out_ignored = vf.node.process_midi_message(MidiTransport::Usb, MidiMessage::Start, 400);
+    assert!(!out_ignored.handled);
+    assert!(!vf.node.drum.enabled);
 }

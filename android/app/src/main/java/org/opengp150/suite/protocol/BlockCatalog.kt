@@ -35,10 +35,19 @@ object BlockCatalog {
         val model = (effectId and 0xFFFF).toInt()
         return when (slot.coerceIn(0, 11)) {
             0 -> "Comp #$model"
-            1 -> "Wah #$model"
-            2 -> listOf("TS-9 Overdrive", "Klon Centaur", "RAT Distortion", "Big Muff Fuzz", "Blues Driver").getOrElse(model) { "Drive #$model" }
+            1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah").getOrElse(model) { "Wah #$model" }
+            2 -> listOf(
+                "Green Skreamer 9", "Alley Rodent Dist", "Yellow Super OD-1", "Giant Pie Fuzz",
+                "Golden Mythos OD", "Round Fuzz 69", "Tangerine Dist-1", "Iron Zone Metal",
+                "Blue Box Preamp", "Obsessive Drive", "Green Skreamer 808", "Brit Blues Cracker",
+                "Dawn Glory OD"
+            ).getOrElse(model) { "Drive #$model" }
             3 -> if (model == 0) "NAM A2-Lite" else "User NAM #$model"
-            4 -> listOf("Twin Reverb AB763", "Vox AC30 Top Boost", "Marshall JCM800", "Orange OR120", "Soldano SLO-100", "Recto Ch1", "Recto Ch2", "Recto Ch3").getOrElse(model) { "Amp #$model" }
+            4 -> listOf(
+                "Californian Double Clean", "Brit Chime 30 Top", "Brit Stack 800",
+                "Citrus Roar 120", "Solo Lead 100", "Dual Tread Ch1", "Dual Tread Ch2",
+                "Dual Tread Ch3"
+            ).getOrElse(model) { "Amp #$model" }
             5 -> "Noise Gate"
             6 -> if (model == 0) "2x12 Cabinet IR" else "User IR #$model"
             7 -> if (model == 4) "Dual Amp Mix A/B" else "Studio EQ #$model"

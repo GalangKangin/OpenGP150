@@ -1,7 +1,7 @@
-# OpenGP150 Whitebox Amplex-Style Circuit Definition
-# Voiced after a classic British Orange OR120 / Rockerverb 4-stage 12AX7 + EL34 crunch circuit
+# OpenGP150 Whitebox Circuit Definition
+# Voiced for a classic British 4-stage 12AX7 + EL34 crunch circuit ("Citrus Roar 120")
 [amp]
-name = "Orange OR120"
+name = "Citrus Roar 120"
 enabled = true
 topology = triode_12ax7   # triode_12ax7 | jfet_class_a | silicon_asym | germanium_fuzz | cmos_od
 
@@ -11,7 +11,7 @@ bright = 1.50 dB          # Warm upper-mid emphasis without fizz
 drive = 31.00 dB          # Thick British crunch / stoner saturation
 bias_asym = 0.340         # Even-order cathode-follower warmth & fuzzy bloom
 hardness = 1.35           # Creamy, chewy triode clipping knee
-miller_lpf = 4900.0 Hz    # Signature dark, woody Orange top-end roll-off
+miller_lpf = 4900.0 Hz    # Signature dark, woody top-end roll-off
 
 [power]
 psu_sag = 0.540           # Touch-sensitive EL34 rectifier bloom

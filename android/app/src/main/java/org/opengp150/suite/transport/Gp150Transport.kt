@@ -77,8 +77,8 @@ class DemoTransport : Gp150Transport {
         )
     }.toMutableList()
 
-    private val namBank = MutableList(10) { i -> if (i == 0) "Twin Edge A2" else "(Empty)" }
-    private val cabBank = MutableList(10) { i -> if (i == 0) "V30 4x12" else "(Empty)" }
+    private val namBank = MutableList(10) { i -> if (i == 0) "DblCal Edge A2" else "(Empty)" }
+    private val cabBank = MutableList(10) { i -> if (i == 0) "Brit V-Cone 4x12" else "(Empty)" }
 
     override suspend fun openSession(): Boolean = true
 

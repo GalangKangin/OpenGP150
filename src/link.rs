@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use opengp150_core::fw_node::{FwNode, FwSysExReceiver};
 
+use crate::ble::BleMidiTransport;
 use crate::firmware::FirmwarePackage;
 use crate::model::{Preset, SlotEntry, create_import_record, parse_slot_entries};
 use crate::protocol::{
@@ -132,12 +133,35 @@ pub fn discover_ports() -> Result<Vec<PortPair>, String> {
     Ok(pairs)
 }
 
-fn send_syn_ack(out_conn: &mut MidiOutputConnection, trace_midi: bool) {
+enum LinkTransport {
+    UsbMidi {
+        _in_conn: MidiInputConnection<()>,
+        out_conn: MidiOutputConnection,
+    },
+    BleGatt(BleMidiTransport),
+}
+
+impl LinkTransport {
+    fn is_ble(&self) -> bool {
+        matches!(self, Self::BleGatt(_))
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::UsbMidi { out_conn, .. } => out_conn
+                .send(bytes)
+                .map_err(|e| format!("MIDI send error: {e}")),
+            Self::BleGatt(ble) => ble.send_raw(bytes),
+        }
+    }
+}
+
+fn send_syn_ack(transport: &mut LinkTransport, trace_midi: bool) {
     let syn_ack = build_syn_ack_sysex(0x02);
     if trace_midi {
         eprintln!("[MIDI TX SYN-ACK {}B] {:02x?}", syn_ack.len(), syn_ack);
     }
-    let _ = out_conn.send(&syn_ack);
+    let _ = transport.send(&syn_ack);
 }
 
 #[cfg(target_os = "macos")]
@@ -171,9 +195,9 @@ fn pump_os_midi_events(wait: Duration) {
 }
 
 /// Encodes and transmits SysEx frames starting at `start_seq`, pacing multi-frame
-/// bursts so the GP-150 USB-MIDI RX ring buffer is not overrun during flash writes.
+/// bursts so neither USB-MIDI nor JieLi BLE-MIDI RX rings are overrun during uploads.
 fn send_sysex_frames(
-    out_conn: &mut MidiOutputConnection,
+    transport: &mut LinkTransport,
     raw_frames: &[Vec<u8>],
     start_seq: usize,
     cmd: u32,
@@ -181,6 +205,7 @@ fn send_sysex_frames(
     trace_midi: bool,
 ) -> Result<(), String> {
     let total = raw_frames.len();
+    let ble = transport.is_ble();
     for (offset, f) in raw_frames.iter().skip(start_seq).enumerate() {
         let sysex = to_sysex(f)?;
         if trace_midi {
@@ -190,34 +215,58 @@ fn send_sysex_frames(
                 sysex.len()
             );
         }
-        out_conn
-            .send(&sysex)
-            .map_err(|e| format!("MIDI {kind_tag} send error: {e}"))?;
+        transport.send(&sysex)?;
         if total > 1 && start_seq + offset + 1 < total {
-            std::thread::sleep(Duration::from_micros(800));
+            std::thread::sleep(if ble {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_micros(800)
+            });
         }
     }
     if total > 1 {
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(if ble {
+            Duration::from_millis(12)
+        } else {
+            Duration::from_millis(2)
+        });
     }
     Ok(())
 }
 
-/// Physical USB-MIDI hardware link to a GP-150 running original or OpenGP150 custom firmware.
+/// Physical USB-MIDI or Bluetooth LE MIDI hardware link to a GP-150 running original or OpenGP150 custom firmware.
 pub struct Link {
     pub port_name: String,
     /// Value returned in `CMD_SESSION_OPEN` reply byte 4 (`Some(0)` = Stock Bootloader, `Some(1)` = App).
     pub session_mode: Option<u8>,
-    _in_conn: MidiInputConnection<()>,
-    out_conn: MidiOutputConnection,
+    transport: LinkTransport,
     rx: Receiver<Result<RxEvent, String>>,
     next_tag: u8,
     last_rx_tag: Arc<AtomicU8>,
 }
 
 impl Link {
+    pub fn is_ble(&self) -> bool {
+        self.transport.is_ble()
+    }
+
     pub fn connect(port_filter: Option<&str>) -> Result<Self, String> {
         Self::connect_with_timeout(port_filter, Duration::from_millis(2000))
+    }
+
+    /// Connects wirelessly over Bluetooth LE MIDI (`GP-150 BLE` via CoreBluetooth / WinRT / BlueZ).
+    pub fn connect_ble(device_filter: Option<&str>) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let last_rx_tag = Arc::new(AtomicU8::new(0));
+        let ble = BleMidiTransport::connect(device_filter, tx, Arc::clone(&last_rx_tag))?;
+        let name = ble.device_name.clone();
+        Self::from_transport(
+            name,
+            LinkTransport::BleGatt(ble),
+            rx,
+            last_rx_tag,
+            Duration::from_millis(4000),
+        )
     }
 
     fn connect_with_timeout(port_filter: Option<&str>, session_timeout: Duration) -> Result<Self, String> {
@@ -294,11 +343,31 @@ impl Link {
             .connect(&out_port, "opengp150-tx")
             .map_err(|e| format!("MIDI output connect failed: {e}"))?;
 
+        Self::from_transport(
+            chosen.display_name,
+            LinkTransport::UsbMidi {
+                _in_conn: in_conn,
+                out_conn,
+            },
+            rx,
+            last_rx_tag,
+            session_timeout,
+        )
+    }
+
+    fn from_transport(
+        port_name: String,
+        transport: LinkTransport,
+        rx: Receiver<Result<RxEvent, String>>,
+        last_rx_tag: Arc<AtomicU8>,
+        session_timeout: Duration,
+    ) -> Result<Self, String> {
+        let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
+        let ble = transport.is_ble();
         let mut link = Self {
-            port_name: chosen.display_name,
+            port_name,
             session_mode: None,
-            _in_conn: in_conn,
-            out_conn,
+            transport,
             rx,
             next_tag: 1,
             last_rx_tag,
@@ -307,15 +376,25 @@ impl Link {
         if trace_midi {
             eprintln!("[MIDI TX SYN {}B] {:02x?}", syn.len(), syn);
         }
-        let _ = link.out_conn.send(&syn);
+        let _ = link.transport.send(&syn);
         let start = Instant::now();
         let mut retried = false;
-        while start.elapsed() < Duration::from_millis(600) {
-            if !retried && start.elapsed() >= Duration::from_millis(250) {
+        let wait_window = if ble {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(600)
+        };
+        let retry_at = if ble {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(250)
+        };
+        while start.elapsed() < wait_window {
+            if !retried && start.elapsed() >= retry_at {
                 if trace_midi {
                     eprintln!("[MIDI TX SYN {}B] {:02x?}", syn.len(), syn);
                 }
-                let _ = link.out_conn.send(&syn);
+                let _ = link.transport.send(&syn);
                 retried = true;
             }
             match link.rx.recv_timeout(Duration::from_millis(40)) {
@@ -323,17 +402,17 @@ impl Link {
                     std::thread::sleep(Duration::from_millis(15));
                     while let Ok(ev) = link.rx.try_recv() {
                         if matches!(ev, Ok(RxEvent::Control(ControlFrame::Syn { .. }))) {
-                            send_syn_ack(&mut link.out_conn, trace_midi);
+                            send_syn_ack(&mut link.transport, trace_midi);
                         }
                     }
                     break;
                 }
                 Ok(Ok(RxEvent::Control(ControlFrame::Syn { .. }))) => {
-                    send_syn_ack(&mut link.out_conn, trace_midi);
+                    send_syn_ack(&mut link.transport, trace_midi);
                     std::thread::sleep(Duration::from_millis(30));
                     while let Ok(ev) = link.rx.try_recv() {
                         if matches!(ev, Ok(RxEvent::Control(ControlFrame::Syn { .. }))) {
-                            send_syn_ack(&mut link.out_conn, trace_midi);
+                            send_syn_ack(&mut link.transport, trace_midi);
                         }
                     }
                     break;
@@ -343,8 +422,6 @@ impl Link {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Valeton USB-MIDI mode-enable (`CMD_SESSION_OPEN`) unlocks device-to-host replies on stock firmware
-        // and reports whether the target is in Stock Bootloader (byte 4 == 0) or Application Mode (byte 4 == 1).
         if let Ok(Some(pkt)) = link.command_with_timeout(3, CMD_SESSION_OPEN, &[], true, false, session_timeout) {
             link.session_mode = pkt.body.get(4).copied();
         }
@@ -358,14 +435,12 @@ impl Link {
         payload: &[u8],
         expect_reply: bool,
     ) -> Result<Option<Packet>, String> {
-        self.command_with_timeout(
-            sub,
-            cmd,
-            payload,
-            expect_reply,
-            false,
-            Duration::from_millis(2000),
-        )
+        let timeout = if self.is_ble() {
+            Duration::from_millis(8000)
+        } else {
+            Duration::from_millis(2000)
+        };
+        self.command_with_timeout(sub, cmd, payload, expect_reply, false, timeout)
     }
 
     pub fn command_with_timeout(
@@ -383,7 +458,7 @@ impl Link {
 
         let raw_frames = frames(sub, cmd, payload, tag, FRAME_SIZE_DEFAULT)?;
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
-        send_sysex_frames(&mut self.out_conn, &raw_frames, 0, cmd, "PKT", trace_midi)?;
+        send_sysex_frames(&mut self.transport, &raw_frames, 0, cmd, "PKT", trace_midi)?;
 
         if !expect_reply && !wait_ack {
             return Ok(None);
@@ -391,7 +466,11 @@ impl Link {
 
         let start = Instant::now();
         let deadline = start + timeout;
-        let retry_interval = Duration::from_millis(1200);
+        let retry_interval = if self.is_ble() {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(1200)
+        };
         let mut got_ack = false;
         let mut next_retry_at = start + retry_interval;
         let mut retries_left = 2u8;
@@ -399,7 +478,7 @@ impl Link {
             if !got_ack && retries_left > 0 && Instant::now() >= next_retry_at {
                 retries_left -= 1;
                 next_retry_at = Instant::now() + retry_interval;
-                send_sysex_frames(&mut self.out_conn, &raw_frames, 0, cmd, "RETRY", trace_midi)?;
+                send_sysex_frames(&mut self.transport, &raw_frames, 0, cmd, "RETRY", trace_midi)?;
             }
             let remain = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(remain.min(Duration::from_millis(100))) {
@@ -416,7 +495,7 @@ impl Link {
                         );
                         eprintln!("[MIDI TX ACK {}B] {:02x?}", ack.len(), ack);
                     }
-                    let _ = self.out_conn.send(&ack);
+                    let _ = self.transport.send(&ack);
                     std::thread::sleep(Duration::from_millis(2));
                     if (expect_reply && pkt.cmd == cmd)
                         || (!expect_reply && wait_ack && pkt.cmd == cmd)
@@ -452,13 +531,13 @@ impl Link {
                     }
                     match ctrl {
                         ControlFrame::Syn { .. } => {
-                            send_syn_ack(&mut self.out_conn, trace_midi);
+                            send_syn_ack(&mut self.transport, trace_midi);
                         }
                         ControlFrame::SynAck { .. } => {}
                         ControlFrame::Window { msg_id, start_seq, .. } => {
                             if msg_id == 0 || msg_id == tag {
                                 send_sysex_frames(
-                                    &mut self.out_conn,
+                                    &mut self.transport,
                                     &raw_frames,
                                     start_seq as usize,
                                     cmd,
@@ -470,7 +549,7 @@ impl Link {
                         ControlFrame::ResendReq { msg_id, .. } => {
                             if msg_id == 0 || msg_id == tag {
                                 send_sysex_frames(
-                                    &mut self.out_conn,
+                                    &mut self.transport,
                                     &raw_frames,
                                     0,
                                     cmd,
@@ -482,7 +561,15 @@ impl Link {
                         _ => {}
                     }
                 }
-                Ok(Err(e)) => return Err(format!("SysEx receive error: {e}")),
+                Ok(Err(e)) => {
+                    if self.is_ble() {
+                        if trace_midi {
+                            eprintln!("[MIDI BLE RX ERR] {e}");
+                        }
+                        continue;
+                    }
+                    return Err(format!("SysEx receive error: {e}"));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("MIDI receive channel disconnected".to_string());
@@ -493,9 +580,7 @@ impl Link {
     }
 
     pub fn send_raw_midi(&mut self, msg: &[u8]) -> Result<(), String> {
-        self.out_conn
-            .send(msg)
-            .map_err(|e| format!("MIDI send error: {e}"))
+        self.transport.send(msg)
     }
 
     pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
@@ -506,9 +591,7 @@ impl Link {
             if trace_midi {
                 eprintln!("[MIDI TX HTFW {}B attempt={}] {:02x?}", sysex.len(), attempt, sysex);
             }
-            self.out_conn
-                .send(sysex)
-                .map_err(|e| format!("MIDI send error: {e}"))?;
+            self.transport.send(sysex)?;
             let deadline = Instant::now() + Duration::from_millis(3000);
             let mut retry_needed = false;
             while Instant::now() < deadline {
@@ -665,6 +748,10 @@ impl TargetLink {
         matches!(self, Self::Virtual(_))
     }
 
+    pub fn is_ble(&self) -> bool {
+        matches!(self, Self::Hardware(l) if l.is_ble())
+    }
+
     pub fn session_mode(&self) -> Option<u8> {
         match self {
             Self::Hardware(l) => l.session_mode,
@@ -777,14 +864,12 @@ impl TargetLink {
         payload: &[u8],
     ) -> Result<(), String> {
         let req = create_import_record(kind, slot, name, payload)?;
-        self.command_with_timeout(
-            1,
-            kind.upload_cmd(),
-            &req,
-            false,
-            true,
-            Duration::from_millis(5000),
-        )?;
+        let timeout = if self.is_ble() {
+            Duration::from_millis(60_000)
+        } else {
+            Duration::from_millis(5000)
+        };
+        self.command_with_timeout(1, kind.upload_cmd(), &req, false, true, timeout)?;
         Ok(())
     }
 

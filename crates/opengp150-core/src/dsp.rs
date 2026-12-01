@@ -995,7 +995,7 @@ impl DspEngine {
             slot.effect_id = id;
             slot.params = crate::default_params_for_effect(id, i);
         }
-        // Clean Twin Amp (4) + Cab IR (6) + subtle Room Reverb (10) + Master Volume (11).
+        // Clean Cali Double Amp (4) + Cab IR (6) + subtle Room Reverb (10) + Master Volume (11).
         for &active in &[4usize, 6, 10, 11] {
             self.slots[active].enabled = true;
         }
@@ -2572,7 +2572,7 @@ impl DspEngine {
             }
         } else {
             // Smart CPU budget guard: never stack a 2nd full A2-Lite WaveNet if primary NAM is active;
-            // automatically route Path B through Whitebox JCM800 on isolated bank 2.
+            // automatically route Path B through Whitebox Brit Stack 800 on isolated bank 2.
             self.amp_mix_nam_guarded = true;
             self.whitebox
                 .process_builtin_channel_block(2, 2, 0, &mut path_b[..n], &amp_b_params);
@@ -2826,7 +2826,7 @@ impl DspEngine {
     }
 
     /// Pro Stereo Modulation Suite: `0=Tri-Chorus`, `1=Detune/Symphonic`, `2=Optical Tremolo`,
-    /// `3=Thru-Zero Flanger`, `4=Analog Phaser (4/6/8-stage)`, `5=Harmonic Tremolo`, `6=Leslie Rotary`.
+    /// `3=Thru-Zero Flanger`, `4=Analog Phaser (4/6/8-stage)`, `5=Harmonic Tremolo`, `6=Studio Rotary`.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     fn run_stereo_mod(
@@ -2878,10 +2878,10 @@ impl DspEngine {
         let mut depth_s = self.mod_depth_smooth[bank];
 
         if model == 0 {
-            // 0: Vintage Chorus (`0=Tri`, `1=CE-1 Cho`, `2=CE-1 Vib`, `3..6=Dim I..IV`)
-            let is_ce1 = opt == 1 || opt == 2;
-            let is_dim = opt >= 3;
-            let ce1_vib = opt == 2;
+            // 0: Vintage Chorus (`0=Tri`, `1=Classic Cho`, `2=Classic Vib`, `3..6=Space I..IV`)
+            let is_cls = opt == 1 || opt == 2;
+            let is_spc = opt >= 3;
+            let cls_vib = opt == 2;
             let eff_rate = match opt {
                 3 => 0.25,
                 4 => 0.42,
@@ -2895,18 +2895,18 @@ impl DspEngine {
             let step_c = fast_sin((mod_inc + 0.25) % 1.0);
             let mut lfo_s = fast_sin(ph);
             let mut lfo_c = fast_sin((ph + 0.25) % 1.0);
-            let sp_off = if is_dim { 0.5 } else { spread_ph * 0.5 };
+            let sp_off = if is_spc { 0.5 } else { spread_ph * 0.5 };
             let sp_s = fast_sin(sp_off);
             let sp_c = fast_sin((sp_off + 0.25) % 1.0);
-            let base = if is_dim {
+            let base = if is_spc {
                 (5.0 + (opt - 3) as f32 * 1.6) * 0.001 * sr
-            } else if is_ce1 {
+            } else if is_cls {
                 (pre_ms * 0.6 + 4.5) * 0.001 * sr
             } else {
                 (pre_ms + 3.5) * 0.001 * sr
             };
             let r_base = base + spread_ph * 0.004 * sr;
-            let eff_tone_a = if is_ce1 { one_pole_hz_coeff(tone_hz.min(4800.0), sr) } else { tone_a };
+            let eff_tone_a = if is_cls { one_pole_hz_coeff(tone_hz.min(4800.0), sr) } else { tone_a };
             const S120: f32 = 0.866_025_4;
 
             for (l, r) in left.iter_mut().zip(right.iter_mut()) {
@@ -2914,8 +2914,8 @@ impl DspEngine {
                 depth_s += 0.01 * (depth_tgt - depth_s);
                 let in_l = if route == 2 { 0.0 } else { *l };
                 let in_r = if route == 1 { 0.0 } else { *r };
-                let drv_l = if is_ce1 { fast_tanh(in_l * 1.15) * 0.92 } else { in_l };
-                let drv_r = if is_ce1 { fast_tanh(in_r * 1.15) * 0.92 } else { in_r };
+                let drv_l = if is_cls { fast_tanh(in_l * 1.15) * 0.92 } else { in_l };
+                let drv_r = if is_cls { fast_tanh(in_r * 1.15) * 0.92 } else { in_r };
                 buf_l[idx] = drv_l;
                 buf_r[idx] = drv_r;
 
@@ -2924,23 +2924,23 @@ impl DspEngine {
                 lfo_s = ns;
                 lfo_c = nc;
 
-                let span = if is_dim {
+                let span = if is_spc {
                     (0.0022 + (opt - 3) as f32 * 0.0012) * sr * (0.45 + 0.55 * depth_s)
-                } else if ce1_vib {
+                } else if cls_vib {
                     depth_s * 0.0072 * sr
                 } else {
                     depth_s * 0.0055 * sr
                 };
                 let a = mix_s * 1.15;
                 let a2 = a * a;
-                let dry_g = if ce1_vib {
+                let dry_g = if cls_vib {
                     1.0 - mix_s
                 } else {
                     1.0 - 0.5 * a2 + 0.041_666_7 * a2 * a2
                 };
                 let wet_g = mix_s;
 
-                if is_dim {
+                if is_spc {
                     let dl = read_cubic_hermite_pow2(buf_l, idx, base + span * (0.5 + 0.5 * lfo_s), MOD_BUF_MASK);
                     let dr = read_cubic_hermite_pow2(buf_r, idx, base + span * (0.5 - 0.5 * lfo_s), MOD_BUF_MASK);
                     let cross = 0.25 + (opt - 3) as f32 * 0.12;
@@ -2948,7 +2948,7 @@ impl DspEngine {
                     lpf_r = flush_denorm(lpf_r + eff_tone_a * (dr - cross * dl - lpf_r));
                     if route != 2 { *l = in_l * dry_g + lpf_l * wet_g; }
                     if route != 1 { *r = in_r * dry_g + lpf_r * wet_g; }
-                } else if is_ce1 {
+                } else if is_cls {
                     if route != 2 {
                         let wl = read_cubic_hermite_pow2(buf_l, idx, base + span * (0.5 + 0.5 * lfo_s), MOD_BUF_MASK);
                         lpf_l = flush_denorm(lpf_l + eff_tone_a * (wl - lpf_l));
@@ -3120,7 +3120,7 @@ impl DspEngine {
                             let mut y = in_l + if !block_r28 { fast_tanh(fb_l * regen * fb_scale) } else { 0.0 };
                             for st in 0..stages {
                                 if block_r28 && st == 1 {
-                                    // MXR Block Logo R28: feeds stage-4 output back into stage-2 summing node
+                                    // 4-stage OTA phaser feedback: feeds stage-4 output back into stage-2 summing node
                                     y += fast_tanh(fb_l * (regen.abs().max(0.45) * 0.85 * regen.signum()));
                                 }
                                 let old = self.phaser_ap_l[bank][st];
@@ -3171,7 +3171,7 @@ impl DspEngine {
                             *r = lpf_r;
                         }
                     }
-                    // 6: Leslie Rotary Speaker (`opt=0 Slow`, `opt=1 Fast`, `opt=2 Brake`)
+                    // 6: Studio Rotary Speaker (`opt=0 Slow`, `opt=1 Fast`, `opt=2 Brake`)
                     _ => {
                         let (tgt_horn, tgt_drum) = match opt {
                             1 => (rate_s.max(2.0), (rate_s * 0.78).max(1.5)),
@@ -3331,7 +3331,7 @@ impl DspEngine {
                 xfade = (xfade + 0.0011).min(1.0);
             }
 
-            // Optional Echoplex EP-3 JFET preamp coloring on dry & send path
+            // Optional Tape Echo JFET preamp coloring on dry & send path
             if ep3_pre && !trails_mute_in {
                 if route != 2 {
                     ep3_l = flush_denorm(ep3_l + ep3_hp_a * (*l - ep3_l));
@@ -3362,7 +3362,7 @@ impl DspEngine {
                 spread * sr * 0.0020
             };
             let (mut dl, mut dr) = if model == 3 && opt11 > 0 {
-                // RE-201 Space Echo multi-head playback (Head 1=1.0, Head 2=0.67, Head 3=0.37)
+                // Multi-head Tape Echo playback (Head 1=1.0, Head 2=0.67, Head 3=0.37)
                 let read_hd = |buf: &[f32; DELAY_BUF_LEN + RING_CACHE_STAGGER], scale: f32, off: f32| {
                     let t = (tap_s * scale + off).clamp(1.0, max_tap);
                     read_cubic_hermite_pow2(buf, idx, t, DELAY_BUF_MASK)
@@ -4168,7 +4168,7 @@ fn dst_waveshape(
     let sw4 = if p[4].is_finite() { (p[4].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
     match m {
         1 => {
-            // ProCo RAT: 7.2 Hz HPF + 1k/1nF LPF -> LM308 0.3 V/us slew limiter -> dual feedback HPFs
+            // Dirty Rodent: 7.2 Hz HPF + 1k/1nF LPF -> LM308 0.3 V/us slew limiter -> dual feedback HPFs
             // (1.54 kHz & 60.5 Hz; Ruetz lifts 47R leg) -> Vintage Si (+/-0.65) / Turbo LED (+/-1.7) / Dirty Ge (+/-0.35)
             let ruetz = sw4 != 0;
             let a_in = one_pole_hz_coeff(16_000.0, sr2);
@@ -4188,7 +4188,7 @@ fn dst_waveshape(
             }
         }
         2 => {
-            // Boss SD-1: 4.7k/47nF (720.5 Hz) feedback HPF, stock Asym 3x1N914 (sw3==0) vs Sym 2x1N914 (sw3==1), C6 Bright (sw4)
+            // Yellow Asym OD: 4.7k/47nF (720.5 Hz) feedback HPF, stock Asym 3x1N914 (sw3==0) vs Sym 2x1N914 (sw3==1), C6 Bright (sw4)
             let a_hp = one_pole_hz_coeff(720.5, sr2);
             *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
             let v = (x - *hp_lp * 0.72) * (2.2 + k0 * 34.0);
@@ -4203,7 +4203,7 @@ fn dst_waveshape(
             aux.f1 * 0.82 + *hp_lp * 0.40
         }
         3 => {
-            // EHX Big Muff Pi: input boost + 2 cascaded 1N914+470pF feedback clippers; Voicing NYC/Russian/Ram's Head
+            // Crimson Pi Fuzz: input boost + 2 cascaded 1N914+470pF feedback clippers; Voicing City/Siberian/Horned
             let in_hp_hz = match sw4 {
                 1 => 45.0,  // Green Russian: fuller sub-bass
                 2 => 185.0, // Ram's Head: tighter low end
@@ -4223,7 +4223,7 @@ fn dst_waveshape(
             adaa1_softclip(aux.f1 * 3.6, &mut aux.adaa2_u, &mut aux.adaa2_f1) * 0.92
         }
         4 => {
-            // Klon Centaur: dual-gang clean (106 Hz + 495 Hz) + dirty (1N34A Ge vs Si Mod) + Fat switch
+            // Gold Mythos OD: dual-gang clean (106 Hz + 495 Hz) + dirty (1N34A Ge vs Si Mod) + Fat switch
             let a_106 = one_pole_hz_coeff(106.0, sr2);
             let a_495 = one_pole_hz_coeff(495.0, sr2);
             *hp_lp = flush_denorm(*hp_lp + a_495 * (x - *hp_lp));
@@ -4237,7 +4237,7 @@ fn dst_waveshape(
             x * (1.20 * clean_amt) + fat_bass + driven
         }
         5 => {
-            // Dallas Fuzz Face: Ge NKT275 (warm asym + 3.8 kHz rolloff) vs Si BC108 (higher gain, brighter) + Cleanup + Bias
+            // Smiley Fuzz: Ge NKT275 (warm asym + 3.8 kHz rolloff) vs Si BC108 (higher gain, brighter) + Cleanup + Bias
             let si = sw3 != 0;
             let cleanup = sw4 != 0;
             let env_in = if cleanup {
@@ -4255,7 +4255,7 @@ fn dst_waveshape(
             aux.f1
         }
         6 => {
-            // Boss DS-1: Stock (sym Si) / SeeingEye (asym LED+Si, +mids) / Ultra (dual LED, thicker)
+            // Orange Classic Dist: Stock (sym Si) / BrightLED (asym LED+Si, +mids) / DualLED (dual LED, thicker)
             let a_hp = one_pole_hz_coeff(if sw3 == 2 { 160.0 } else { 320.0 }, sr2);
             *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
             let v = (x - *hp_lp * if sw3 == 2 { 0.55 } else { 0.85 }) * (7.0 + k0 * 120.0);
@@ -4266,12 +4266,12 @@ fn dst_waveshape(
             }
         }
         7 => {
-            // Boss MT-2 Metal Zone: dual-stage high-gain ADAA1
+            // Black Metal Engine: dual-stage high-gain ADAA1
             let a = adaa1_softclip(x * (9.5 + k0 * 155.0), &mut aux.adaa_u, &mut aux.adaa_f1);
             adaa1_softclip(a * 4.0, &mut aux.adaa2_u, &mut aux.adaa2_f1) * 0.95
         }
         8 => {
-            // Xotic BB Preamp: Comp mode 0=Std, 1=Open (2x headroom), 2=Tight (pre-HPF + tighter asym)
+            // Preamp Box OD: Comp mode 0=Std, 1=Open (2x headroom), 2=Tight (pre-HPF + tighter asym)
             let a_hp = one_pole_hz_coeff(if sw4 == 2 { 420.0 } else { 140.0 }, sr2);
             *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
             let s = if sw4 == 2 { x - *hp_lp * 0.75 } else { x };
@@ -4284,7 +4284,7 @@ fn dst_waveshape(
             adaa1_asym(v, pc, nc, &mut aux.adaa_u, &mut aux.adaa_f1) * 0.90
         }
         9 => {
-            // Fulltone OCD: 7.2 Hz HPF -> TL082 (68nF bass shelf + 220pF HF rolloff, 9V vs 18V rail)
+            // Obsidian Drive: 7.2 Hz HPF -> TL082 (68nF bass shelf + 220pF HF rolloff, 9V vs 18V rail)
             // -> asym 2N7000 + 1N34A MOSFET clip -> Peak LP (33k) vs HP (13.2k) boost & upper-mid peak
             let v18 = sw4 != 0;
             let hp_mode = sw3 != 0;
@@ -4305,7 +4305,7 @@ fn dst_waveshape(
             }
         }
         10 => {
-            // Ibanez TS808: exact 4.7k/47nF (720.5 Hz) or Fat 100nF (338.6 Hz) HPF + Sym/Asym clip + warm 100R/10k output
+            // Green Skreamer 808: exact 4.7k/47nF (720.5 Hz) or Fat 100nF (338.6 Hz) HPF + Sym/Asym clip + warm 100R/10k output
             let fat = sw4 != 0;
             let a_hp = one_pole_hz_coeff(if fat { 338.6 } else { 720.5 }, sr2);
             *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
@@ -4321,7 +4321,7 @@ fn dst_waveshape(
             (aux.f1 * 0.58 + clipped * 0.42) * 0.78 + *hp_lp * 0.48
         }
         11 => {
-            // Marshall Bluesbreaker: transparent 2x2 1N4148 clip, sw3=High Cut, sw4=Hard Clip
+            // Blue Circuitry OD: transparent 2x2 1N4148 clip, sw3=High Cut, sw4=Hard Clip
             let hard = sw4 != 0;
             let g = 1.6 + k0 * if hard { 26.0 } else { 15.0 };
             let cap = if hard { 0.65 } else { 1.15 };
@@ -4335,7 +4335,7 @@ fn dst_waveshape(
             }
         }
         12 => {
-            // Morning Glory OD: sw3=0 Blue (open) / 1 Red (+9 dB denser), sw4=Hi Cut (3.6 kHz)
+            // Golden Dawn OD: sw3=0 Blue (open) / 1 Red (+9 dB denser), sw4=Hi Cut (3.6 kHz)
             let red = sw3 != 0;
             let g = (1.8 + k0 * 20.0) * if red { 2.4 } else { 1.0 };
             let y = adaa1_asym(x * g, if red { 0.72 } else { 1.12 }, if red { 0.56 } else { 1.02 }, &mut aux.adaa_u, &mut aux.adaa_f1);
@@ -4349,7 +4349,7 @@ fn dst_waveshape(
             }
         }
         _ => {
-            // Ibanez TS9: exact 4.7k/47nF (720.5 Hz) or Fat 100nF (338.6 Hz) HPF + Sym/Asym 1N914 + crisp TS9 470R/100k output
+            // Green Skreamer 9: exact 4.7k/47nF (720.5 Hz) or Fat 100nF (338.6 Hz) HPF + Sym/Asym 1N914 + crisp 470R/100k output
             let fat = sw4 != 0;
             let a_hp = one_pole_hz_coeff(if fat { 338.6 } else { 720.5 }, sr2);
             *hp_lp = flush_denorm(*hp_lp + a_hp * (x - *hp_lp));
@@ -4385,7 +4385,7 @@ fn voice_ch(
     match (cat, model) {
         // ---------------- PRE (Drive/Boosts; model 0 Comp uses run_comp_stereo) ----------------
         (0, 1) => {
-            // Clean Boost: p[2]=Voicing (0=Flat, 1=EP Warm, 2=Mid Push), p[3]=Rail (0=9V, 1=18V)
+            // Clean Boost: p[2]=Voicing (0=Flat, 1=Tape Warm, 2=Mid Push), p[3]=Rail (0=9V, 1=18V)
             let voice = if p[2].is_finite() { (p[2].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
             let v18 = p[3].is_finite() && p[3] >= 0.5;
             let g = db_to_gain(k0 * 18.0) * (0.5 + k1);
@@ -4405,7 +4405,7 @@ fn voice_ch(
             }
         }
         (0, 2) => {
-            // Dallas Rangemaster: p[2]=Range (0=4.7nF 1350Hz, 1=10nF 635Hz, 2=47nF 135Hz), p[3]=Ge(0)/Si(1)
+            // Vintage Treble Boost: p[2]=Range (0=4.7nF 1350Hz, 1=10nF 635Hz, 2=47nF 135Hz), p[3]=Ge(0)/Si(1)
             let range = if p[2].is_finite() { (p[2].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
             let si = p[3].is_finite() && p[3] >= 0.5;
             let hp_hz = match range { 1 => 635.0, 2 => 135.0, _ => 1350.0 };
@@ -4425,7 +4425,7 @@ fn voice_ch(
             }
         }
         (0, _) => {
-            // Octave-up fuzz: p[2]=0 Oct+Fuzz / 1 Fuzz Only, p[3]=0 Tycobrahe / 1 Scoop
+            // Octave-up fuzz: p[2]=0 Oct+Fuzz / 1 Fuzz Only, p[3]=0 Vintage / 1 Scoop
             let oct_on = !p[2].is_finite() || p[2] < 0.5;
             let scoop = p[3].is_finite() && p[3] >= 0.5;
             let g = 2.0 + k0 * 12.0;
@@ -4459,13 +4459,13 @@ fn voice_ch(
                 (260.0f32, 2600.0f32, 0.85f32)
             } else {
                 let (bl, bh, bq) = match m {
-                    1 => (340.0f32, 1850.0f32, 0.65f32), // V847
-                    _ => (400.0f32, 2300.0f32, 1.0f32),  // Cry Baby
+                    1 => (340.0f32, 1850.0f32, 0.65f32), // Euro Classic
+                    _ => (400.0f32, 2300.0f32, 1.0f32),  // Wailer Wah
                 };
                 match voice {
-                    1 => (bl * 1.12, bh * 1.14, bq * 0.85), // Yellow Fasel: brighter vocal
-                    2 => (bl * 0.78, bh * 0.86, bq * 0.72), // Wide Whipple: deeper resonant throat
-                    _ => (bl, bh, bq),                      // Red Fasel
+                    1 => (bl * 1.12, bh * 1.14, bq * 0.85), // Yellow Inductor: brighter vocal
+                    2 => (bl * 0.78, bh * 0.86, bq * 0.72), // Wide Sweep: deeper resonant throat
+                    _ => (bl, bh, bq),                      // Red Inductor
                 }
             };
             let q = ((0.55 - k1 * 0.4) * q_scale).clamp(0.08, 0.7);
@@ -4505,8 +4505,8 @@ fn voice_ch(
             let tone = k1;
             let sr2 = sr * 2.0;
             let sw3 = if p[3].is_finite() { (p[3].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
-            let (mt2_lo_c, mt2_mid_c, bb_lo_c) = if m == 7 {
-                // MT-2 active Low/Mid/High parametric EQ (guard legacy 0.0)
+            let (met_lo_c, met_mid_c, pb_lo_c) = if m == 7 {
+                // High-Gain 3-band active Low/Mid/High parametric EQ (guard legacy 0.0)
                 let legacy = p[3] == 0.0 && p[4] == 0.0 && p[5] < 100.0;
                 let lo_db = if legacy { 0.0 } else { (norm_0_100(p[3]) - 0.5) * 24.0 };
                 let mid_db = if legacy { 0.0 } else { (norm_0_100(p[4]) - 0.5) * 30.0 };
@@ -4526,9 +4526,9 @@ fn voice_ch(
             } else {
                 ([1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0])
             };
-            let a_muff_lo = one_pole_hz_coeff(408.0, sr);
-            let a_muff_hi = one_pole_hz_coeff(1810.0, sr);
-            let a_klon_tr = one_pole_hz_coeff(408.0, sr);
+            let a_pi_lo = one_pole_hz_coeff(408.0, sr);
+            let a_pi_hi = one_pole_hz_coeff(1810.0, sr);
+            let a_myth_tr = one_pole_hz_coeff(408.0, sr);
             for s in ch.iter_mut() {
                 let x = *s;
                 let mid = 0.5 * (st[5] + x);
@@ -4538,27 +4538,27 @@ fn voice_ch(
                 st[1] = flush_denorm(st[1]);
                 let y = dc_block_st(st, 0.5 * (y0 + y1));
                 let out = if m == 3 {
-                    // Big Muff passive 39k/10nF (408 Hz) + 22k/4nF (1.81 kHz) stack: sw3=0 Scoop / 1 Flat / 2 Bypass
-                    st[2] = flush_denorm(st[2] + a_muff_lo * (y - st[2]));
-                    aux.f3 = flush_denorm(aux.f3 + a_muff_hi * (y - aux.f3));
+                    // Crimson Pi passive 39k/10nF (408 Hz) + 22k/4nF (1.81 kHz) stack: sw3=0 Scoop / 1 Flat / 2 Bypass
+                    st[2] = flush_denorm(st[2] + a_pi_lo * (y - st[2]));
+                    aux.f3 = flush_denorm(aux.f3 + a_pi_hi * (y - aux.f3));
                     match sw3 {
                         2 => y * 1.12, // Tone Bypass
                         1 => st[2] * (1.0 - tone * 0.55) + (y - st[2]) * (0.55 + tone * 0.65), // Flat Mid
                         _ => st[2] * (1.0 - tone) + (y - aux.f3) * tone * 1.55, // Classic Scoop
                     }
                 } else if m == 4 {
-                    // Klon active 408 Hz Treble shelf
-                    st[2] = flush_denorm(st[2] + a_klon_tr * (y - st[2]));
+                    // Gold Mythos active 408 Hz Treble shelf
+                    st[2] = flush_denorm(st[2] + a_myth_tr * (y - st[2]));
                     let hi = y - st[2];
                     st[2] + hi * (0.45 + tone * 1.35)
                 } else if m == 7 {
-                    let y_lo = aux.bq0.process(y, mt2_lo_c[0], mt2_lo_c[1], mt2_lo_c[2], mt2_lo_c[3], mt2_lo_c[4]);
-                    let y_mid = aux.bq1.process(y_lo, mt2_mid_c[0], mt2_mid_c[1], mt2_mid_c[2], mt2_mid_c[3], mt2_mid_c[4]);
+                    let y_lo = aux.bq0.process(y, met_lo_c[0], met_lo_c[1], met_lo_c[2], met_lo_c[3], met_lo_c[4]);
+                    let y_mid = aux.bq1.process(y_lo, met_mid_c[0], met_mid_c[1], met_mid_c[2], met_mid_c[3], met_mid_c[4]);
                     let c = (0.14 + tone * 0.72) * sr_scale;
                     st[2] = flush_denorm(st[2] + c.clamp(0.05, 0.95) * (y_mid - st[2]));
                     st[2]
                 } else if m == 8 {
-                    let y_lo = aux.bq0.process(y, bb_lo_c[0], bb_lo_c[1], bb_lo_c[2], bb_lo_c[3], bb_lo_c[4]);
+                    let y_lo = aux.bq0.process(y, pb_lo_c[0], pb_lo_c[1], pb_lo_c[2], pb_lo_c[3], pb_lo_c[4]);
                     let c = (0.18 + tone * 0.70) * sr_scale;
                     st[2] = flush_denorm(st[2] + c.clamp(0.05, 0.95) * (y_lo - st[2]));
                     st[2]

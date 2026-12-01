@@ -105,15 +105,15 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpTwinChan => ["Normal", "Vibrato"]
+                                ParamUnit::AmpCalChan => ["Normal", "Vibrato"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpAc30Chan => ["Top Boost", "Normal"]
+                                ParamUnit::AmpChimeChan => ["Chime Boost", "Normal"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpAc30Rect => ["Tight", "GZ34 Tube"]
+                                ParamUnit::AmpChimeRect => ["Tight", "GZ34 Tube"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
@@ -121,7 +121,7 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpOrFac => [
+                                ParamUnit::AmpCitrusFac => [
                                     "1: 470pF (339Hz)",
                                     "2: 1.0nF (159Hz)",
                                     "3: 2.2nF (72Hz)",
@@ -132,19 +132,19 @@ fn build_effects_db() -> EffectsDb {
                                 .into_iter()
                                 .map(str::to_string)
                                 .collect(),
-                                ParamUnit::AmpSloChan => ["Overdrive", "Crunch", "Clean"]
+                                ParamUnit::AmpSoloChan => ["Overdrive", "Crunch", "Clean"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpRectoCh1Mode => ["Clean", "Pushed"]
+                                ParamUnit::AmpTreadCh1Mode => ["Clean", "Pushed"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpRectoMode => ["Raw", "Vintage", "Modern"]
+                                ParamUnit::AmpTreadMode => ["Raw", "Vintage", "Modern"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpRectifier => ["Silicon Diode", "5U4 Tube Sag"]
+                                ParamUnit::AmpTreadRect => ["Silicon Diode", "5U4 Tube Sag"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
@@ -158,8 +158,8 @@ fn build_effects_db() -> EffectsDb {
                                     .collect(),
                                 ParamUnit::AmpCabLoad => [
                                     "Matched Cab",
-                                    "4x12 V30",
-                                    "4x12 Greenback",
+                                    "4x12 Brit V-Cone",
+                                    "4x12 Green Cone",
                                     "4x12 Oversized",
                                     "2x12 Open-Back",
                                     "Flat Resistive",
@@ -181,7 +181,7 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::BoostVoice => ["Flat", "EP Warm", "Mid Push"]
+                                ParamUnit::BoostVoice => ["Flat", "Tape Warm", "Mid Push"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
@@ -201,11 +201,11 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::OctVoice => ["Tycobrahe", "Scoop"]
+                                ParamUnit::OctVoice => ["Vintage Oct", "Scoop"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::WahVoice => ["Red Fasel", "Yellow Fasel", "Wide Whipple"]
+                                ParamUnit::WahVoice => ["Red Inductor", "Yellow Inductor", "Wide Sweep"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
@@ -217,43 +217,43 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::TsClip => ["Sym 2x1N914", "Asym 3x1N914"]
+                                ParamUnit::G9Clip => ["Sym 2x1N914", "Asym 3x1N914"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::Sd1Clip => ["Asym 3x1N914", "Sym 2x1N914"]
+                                ParamUnit::AsymOdClip => ["Asym 3x1N914", "Sym 2x1N914"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::RatMode => ["Vintage Si", "Turbo LED", "Dirty Ge"]
+                                ParamUnit::RodentMode => ["Vintage Si", "Turbo LED", "Dirty Ge"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::MuffToneMode => ["Scoop", "Flat Mid", "Bypass"]
+                                ParamUnit::PiFuzzToneMode => ["Scoop", "Flat Mid", "Bypass"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::MuffVoice => ["NYC", "Russian", "Ram's Head"]
+                                ParamUnit::PiFuzzVoice => ["Big City", "Siberian", "Horned"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::KlonClip => ["1N34A Ge", "Si Mod"]
+                                ParamUnit::MythosClip => ["1N34A Ge", "Si Mod"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::Ds1Mod => ["Stock", "SeeingEye", "Ultra"]
+                                ParamUnit::OrgDstMod => ["Stock", "Bright LED", "Dual LED"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::OcdPeak => ["LP (33k)", "HP (13.2k)"]
+                                ParamUnit::ObsidianPeak => ["LP (33k)", "HP (13.2k)"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::BbComp => ["Std", "Open", "Tight"]
+                                ParamUnit::BlkBoxComp => ["Std", "Open", "Tight"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::MgGain => ["Blue", "Red"]
+                                ParamUnit::DawnGain => ["Blue", "Red"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
@@ -267,12 +267,12 @@ fn build_effects_db() -> EffectsDb {
                                     .collect(),
                                 ParamUnit::ChorusMode => [
                                     "Tri-Chorus",
-                                    "CE-1 Chorus",
-                                    "CE-1 Vibrato",
-                                    "Dim I",
-                                    "Dim II",
-                                    "Dim III",
-                                    "Dim IV",
+                                    "Classic Chorus",
+                                    "Classic Vibrato",
+                                    "Space I",
+                                    "Space II",
+                                    "Space III",
+                                    "Space IV",
                                 ]
                                 .into_iter()
                                 .map(str::to_string)
@@ -512,7 +512,7 @@ impl Preset {
     }
 
     pub fn demo_default(db: &EffectsDb) -> Self {
-        // (category, model index, enabled): COMP, TS9, NAM A2 Lite, Gate, Cab IR, Chorus, Digital Delay, Room, Volume
+        // (category, model index, enabled): COMP, Green Skreamer 9, NAM A2 Lite, Gate, Cab IR, Chorus, Digital Delay, Room, Volume
         let pick_idx = [
             (0usize, 0usize, true),
             (1, 0, false),
@@ -3159,9 +3159,9 @@ fn parse_topology_str(raw: &str, line_no: usize) -> Result<u8, String> {
         return Err(format!("line {line_no}: topology index '{n}' must be 0..4"));
     }
     let low = t.to_ascii_lowercase();
-    if low.contains("triode") || low.contains("12ax7") || low.contains("tube") || low == "plexi" {
+    if low.contains("triode") || low.contains("12ax7") || low.contains("tube") || low == "brit_gold" {
         Ok(0)
-    } else if low.contains("jfet") || low.contains("tweed") {
+    } else if low.contains("jfet") || low.contains("vintage_sag") {
         Ok(1)
     } else if low.contains("si") || low.contains("led") || low.contains("diode") {
         Ok(2)
@@ -3196,13 +3196,13 @@ fn parse_numeric_with_unit(raw: &str, line_no: usize, key: &str) -> Result<f32, 
         .map_err(|_| format!("line {line_no}: invalid number '{raw}' for '{key}'"))
 }
 
-/// Formats a `WhiteboxSpec` as an Amplex VST-style human-editable circuit config text file.
-pub fn export_whitebox_amplex_text(spec: &WhiteboxSpec) -> String {
+/// Formats a `WhiteboxSpec` as a human-editable Whitebox Netlist circuit config text file.
+pub fn export_whitebox_netlist_text(spec: &WhiteboxSpec) -> String {
     let s = (*spec).clamped();
-    let name_raw = if s.name_str().is_empty() { "Amplex Custom" } else { s.name_str() };
+    let name_raw = if s.name_str().is_empty() { "Custom Circuit" } else { s.name_str() };
     let name = name_raw.replace('"', "'");
     format!(
-        "# OpenGP150 Whitebox Amplex-Style Circuit Definition\n\
+        "# OpenGP150 Whitebox Netlist Circuit Definition\n\
 [amp]\n\
 name = \"{name}\"\n\
 enabled = {}\n\
@@ -3244,7 +3244,7 @@ level = {:.2} dB\n",
     )
 }
 
-fn strip_amplex_comment(raw: &str) -> &str {
+fn strip_netlist_comment(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
@@ -3264,14 +3264,14 @@ fn strip_amplex_comment(raw: &str) -> &str {
     raw
 }
 
-/// Parses an Amplex VST-style text circuit definition (`.amp` / `.txt` INI sections) into `WhiteboxSpec`.
-pub fn parse_whitebox_amplex_text(text: &str) -> Result<WhiteboxSpec, String> {
+/// Parses a Whitebox Netlist text circuit definition (`.amp` / `.txt` INI sections) into `WhiteboxSpec`.
+pub fn parse_whitebox_netlist_text(text: &str) -> Result<WhiteboxSpec, String> {
     let mut spec = WhiteboxSpec::preset(0);
     let mut seen_fields = 0usize;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let line = strip_amplex_comment(raw_line).trim();
+        let line = strip_netlist_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -3340,12 +3340,12 @@ pub fn parse_whitebox_amplex_text(text: &str) -> Result<WhiteboxSpec, String> {
     }
 
     if seen_fields == 0 {
-        return Err("whitebox Amplex text config contains no parameters".to_string());
+        return Err("whitebox netlist text config contains no parameters".to_string());
     }
     Ok(spec.clamped())
 }
 
-/// Parses an `OWBX` binary, Whitebox JSON, or Amplex VST-style text circuit definition into an 80-byte `OWBX` payload.
+/// Parses an `OWBX` binary, Whitebox JSON, or Whitebox Netlist text circuit definition into an 80-byte `OWBX` payload.
 pub fn prepare_whitebox_effect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.starts_with(&OWBX_MAGIC) {
         let mut spec = WhiteboxSpec::decode(bytes).ok_or("invalid OWBX binary header")?;
@@ -3392,7 +3392,7 @@ pub fn prepare_whitebox_effect(bytes: &[u8]) -> Result<Vec<u8>, String> {
         return Ok(out);
     }
 
-    let mut spec = parse_whitebox_amplex_text(text)?;
+    let mut spec = parse_whitebox_netlist_text(text)?;
     spec.enabled = true;
     let mut out = vec![0u8; OWBX_WIRE_LEN];
     spec.encode(out.as_mut_slice().try_into().unwrap());
@@ -3470,7 +3470,7 @@ pub fn inspect_builtin_whitebox(id: usize) -> WhiteboxCircuitReport {
     }
 }
 
-/// Builds a physical netlist & M7F DSP cycle report for any Amplex `.amp` / `OWBX` `WhiteboxSpec`.
+/// Builds a physical netlist & M7F DSP cycle report for any `.amp` / `OWBX` `WhiteboxSpec`.
 pub fn inspect_custom_whitebox(spec: &WhiteboxSpec) -> WhiteboxCircuitReport {
     let s = (*spec).clamped();
     let topo = WhiteboxTopology::from_u8(s.topology);
@@ -3531,7 +3531,7 @@ pub fn inspect_custom_whitebox(spec: &WhiteboxSpec) -> WhiteboxCircuitReport {
     let total: u32 = stages.iter().map(|r| r.est_cycles_64).sum();
     WhiteboxCircuitReport {
         title: format!(
-            "{} [Custom Amplex/OWBX, {}]",
+            "{} [Custom Whitebox/OWBX, {}]",
             if s.name_str().is_empty() { "Unnamed Whitebox" } else { s.name_str() },
             if s.enabled { "ACTIVE" } else { "Bypassed" }
         ),

@@ -1324,18 +1324,18 @@ pub const fn nam_slot_flash_addr(bank_idx: usize) -> Option<u32> {
 /// Distinct DSP models per category: `(short LCD name <= 6 chars, full name)`.
 pub const MODELS: [&[(&str, &str)]; BLOCK_COUNT] = [
     &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz")],
-    &[("CRYBBY", "Cry Baby Wah"), ("V847", "Vox V847 Wah"), ("AUTO", "Envelope Auto-Wah")],
-    &[("TS9", "Ibanez TS9 Tube Screamer"), ("RAT", "ProCo RAT"), ("SD-1", "Boss SD-1 Super OD"), ("MUFF", "EHX Big Muff Pi"), ("KLON", "Klon Centaur"), ("FUZZ", "Dallas Fuzz Face"), ("DS-1", "Boss DS-1 Distortion"), ("MT-2", "Boss MT-2 Metal Zone"), ("BBPRE", "Xotic BB Preamp"), ("OCD", "Fulltone OCD"), ("TS808", "Ibanez TS808 Tube Screamer"), ("BLUES", "Marshall Bluesbreaker"), ("MORNG", "Morning Glory OD")],
+    &[("CRYWEE", "Weeping Wah"), ("BRTWAH", "Brit 847 Wah"), ("AUTO", "Envelope Auto-Wah")],
+    &[("GRNSK9", "Green Skreamer 9"), ("RODENT", "Alley Rodent Dist"), ("YLWOD1", "Yellow Super OD-1"), ("PIFUZZ", "Giant Pie Fuzz"), ("MYTHOS", "Golden Mythos OD"), ("ROUNDZ", "Round Fuzz 69"), ("ORGDST", "Tangerine Dist-1"), ("MTLZNE", "Iron Zone Metal"), ("BPREAM", "Blue Box Preamp"), ("OBSESS", "Obsessive Drive"), ("SK808", "Green Skreamer 808"), ("BLUBRK", "Brit Blues Cracker"), ("DAWNOD", "Dawn Glory OD")],
     &[("NAM", "NAM A2 Lite Loader")],
     &[
-        ("TWIN", "Fender Twin Reverb (AB763)"),
-        ("AC30TB", "Vox AC30 Top Boost"),
-        ("JCM800", "Marshall JCM800 2203"),
-        ("OR120", "Orange OR120 (1972)"),
-        ("SLO100", "Soldano SLO-100 Lead"),
-        ("RECTO1", "Mesa Dual Rectifier Ch1"),
-        ("RECTO2", "Mesa Dual Rectifier Ch2 (Orange)"),
-        ("RECTO3", "Mesa Dual Rectifier Ch3 (Red)"),
+        ("DBLCAL", "Californian Double Clean"),
+        ("CHIM30", "Brit Chime 30 Top"),
+        ("STK800", "Brit Stack 800"),
+        ("CT120", "Citrus Roar 120"),
+        ("SOL100", "Solo Lead 100"),
+        ("TRDCH1", "Dual Tread Ch1 (Clean)"),
+        ("TRDCH2", "Dual Tread Ch2 (Amber)"),
+        ("TRDCH3", "Dual Tread Ch3 (Crimson)"),
     ],
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
     &[("IR", "Cab IR Loader")],
@@ -1392,15 +1392,15 @@ pub enum ParamUnit {
     CompMode,
     PhaserStage,
     RotarySpeed,
-    AmpTwinChan,
-    AmpAc30Chan,
-    AmpAc30Rect,
+    AmpCalChan,
+    AmpChimeChan,
+    AmpChimeRect,
     AmpHiLo,
-    AmpOrFac,
-    AmpSloChan,
-    AmpRectoCh1Mode,
-    AmpRectoMode,
-    AmpRectifier,
+    AmpCitrusFac,
+    AmpSoloChan,
+    AmpTreadCh1Mode,
+    AmpTreadMode,
+    AmpTreadRect,
     AmpPowerTube,
     AmpPowerVariac,
     AmpCabLoad,
@@ -1416,16 +1416,16 @@ pub enum ParamUnit {
     WahVoice,
     AutoWahDir,
     AutoWahMode,
-    TsClip,
-    Sd1Clip,
-    RatMode,
-    MuffToneMode,
-    MuffVoice,
-    KlonClip,
-    Ds1Mod,
-    OcdPeak,
-    BbComp,
-    MgGain,
+    G9Clip,
+    AsymOdClip,
+    RodentMode,
+    PiFuzzToneMode,
+    PiFuzzVoice,
+    MythosClip,
+    OrgDstMod,
+    ObsidianPeak,
+    BlkBoxComp,
+    DawnGain,
     GateAttack,
     EqVoice,
     ChorusMode,
@@ -1538,43 +1538,43 @@ const PARAMS_WAH_AUTO: [BlockParamDesc; 7] = [
     pdesc(5, "Filter", 0.0, 1.0, 1.0, 0.0, ParamUnit::AutoWahMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 2.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_TS: [BlockParamDesc; 6] = [
+const PARAMS_DST_GREEN: [BlockParamDesc; 6] = [
     pdesc(0, "Drive", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Clip", 0.0, 1.0, 1.0, 0.0, ParamUnit::TsClip, ParamTaper::Linear),
+    pdesc(3, "Clip", 0.0, 1.0, 1.0, 0.0, ParamUnit::G9Clip, ParamTaper::Linear),
     pdesc(4, "Fat 100n", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_RAT: [BlockParamDesc; 6] = [
+const PARAMS_DST_RODENT: [BlockParamDesc; 6] = [
     pdesc(0, "Distort", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Filter", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::RatMode, ParamTaper::Linear),
-    pdesc(4, "RuetzMod", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(3, "Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::RodentMode, ParamTaper::Linear),
+    pdesc(4, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_SD1: [BlockParamDesc; 6] = [
+const PARAMS_DST_YELLOW: [BlockParamDesc; 6] = [
     pdesc(0, "Drive", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Clip", 0.0, 1.0, 1.0, 0.0, ParamUnit::Sd1Clip, ParamTaper::Linear),
+    pdesc(3, "Clip", 0.0, 1.0, 1.0, 0.0, ParamUnit::AsymOdClip, ParamTaper::Linear),
     pdesc(4, "C6 Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_MUFF: [BlockParamDesc; 6] = [
+const PARAMS_DST_PIFUZZ: [BlockParamDesc; 6] = [
     pdesc(0, "Sustain", 0.0, 100.0, 2.0, 62.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Tone", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Volume", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "ToneMode", 0.0, 2.0, 1.0, 0.0, ParamUnit::MuffToneMode, ParamTaper::Linear),
-    pdesc(4, "Voicing", 0.0, 2.0, 1.0, 0.0, ParamUnit::MuffVoice, ParamTaper::Linear),
+    pdesc(3, "ToneMode", 0.0, 2.0, 1.0, 0.0, ParamUnit::PiFuzzToneMode, ParamTaper::Linear),
+    pdesc(4, "Voicing", 0.0, 2.0, 1.0, 0.0, ParamUnit::PiFuzzVoice, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_KLON: [BlockParamDesc; 6] = [
+const PARAMS_DST_MYTHOS: [BlockParamDesc; 6] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Output", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Diodes", 0.0, 1.0, 1.0, 0.0, ParamUnit::KlonClip, ParamTaper::Linear),
+    pdesc(3, "Diodes", 0.0, 1.0, 1.0, 0.0, ParamUnit::MythosClip, ParamTaper::Linear),
     pdesc(4, "Fat", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
@@ -1586,14 +1586,14 @@ const PARAMS_DST_FUZZ: [BlockParamDesc; 6] = [
     pdesc(4, "Cleanup", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_DS1: [BlockParamDesc; 5] = [
+const PARAMS_DST_ORG: [BlockParamDesc; 5] = [
     pdesc(0, "Dist", 0.0, 100.0, 2.0, 58.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Tone", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Mod", 0.0, 2.0, 1.0, 0.0, ParamUnit::Ds1Mod, ParamTaper::Linear),
+    pdesc(3, "Mod", 0.0, 2.0, 1.0, 0.0, ParamUnit::OrgDstMod, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_MT2: [BlockParamDesc; 7] = [
+const PARAMS_DST_METAL: [BlockParamDesc; 7] = [
     pdesc(0, "Dist", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "High", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Level", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1602,19 +1602,19 @@ const PARAMS_DST_MT2: [BlockParamDesc; 7] = [
     pdesc(5, "Mid Freq", 200.0, 5000.0, 25.0, 800.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_BBPRE: [BlockParamDesc; 6] = [
+const PARAMS_DST_PBOX: [BlockParamDesc; 6] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Treble", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Bass", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(4, "Comp", 0.0, 2.0, 1.0, 0.0, ParamUnit::BbComp, ParamTaper::Linear),
+    pdesc(4, "Comp", 0.0, 2.0, 1.0, 0.0, ParamUnit::BlkBoxComp, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 8.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_OCD: [BlockParamDesc; 6] = [
+const PARAMS_DST_OBSIDIAN: [BlockParamDesc; 6] = [
     pdesc(0, "Drive", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Peak", 0.0, 1.0, 1.0, 0.0, ParamUnit::OcdPeak, ParamTaper::Linear),
+    pdesc(3, "Peak", 0.0, 1.0, 1.0, 0.0, ParamUnit::ObsidianPeak, ParamTaper::Linear),
     pdesc(4, "Rail", 0.0, 1.0, 1.0, 0.0, ParamUnit::Voltage918, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 9.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
@@ -1626,11 +1626,11 @@ const PARAMS_DST_BLUES: [BlockParamDesc; 6] = [
     pdesc(4, "HardClip", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 11.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_DST_MORNG: [BlockParamDesc; 6] = [
+const PARAMS_DST_DAWN: [BlockParamDesc; 6] = [
     pdesc(0, "Drive", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Gain Sw", 0.0, 1.0, 1.0, 0.0, ParamUnit::MgGain, ParamTaper::Linear),
+    pdesc(3, "Gain Sw", 0.0, 1.0, 1.0, 0.0, ParamUnit::DawnGain, ParamTaper::Linear),
     pdesc(4, "Hi Cut", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 12.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
@@ -1644,33 +1644,33 @@ const PARAMS_NAM: [BlockParamDesc; 8] = [
     pdesc(6, "NAM Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
     pdesc(7, "Norm", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
 ];
-const PARAMS_AMP_TWIN: [BlockParamDesc; 11] = [
+const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "Presence", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTwinChan, ParamTaper::Linear),
+    pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpCalChan, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "MidBoost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(9, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_AC30: [BlockParamDesc; 11] = [
+const PARAMS_AMP_CHIM30: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "Tone Cut", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpAc30Chan, ParamTaper::Linear),
+    pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpChimeChan, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpAc30Rect, ParamTaper::Linear),
+    pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpChimeRect, ParamTaper::Linear),
     pdesc(9, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_JCM800: [BlockParamDesc; 11] = [
+const PARAMS_AMP_STK800: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -1683,68 +1683,68 @@ const PARAMS_AMP_JCM800: [BlockParamDesc; 11] = [
     pdesc(9, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_OR120: [BlockParamDesc; 10] = [
+const PARAMS_AMP_CT120: [BlockParamDesc; 10] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "HF Drive", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "FAC", 0.0, 5.0, 1.0, 2.0, ParamUnit::AmpOrFac, ParamTaper::Linear),
+    pdesc(6, "FAC", 0.0, 5.0, 1.0, 2.0, ParamUnit::AmpCitrusFac, ParamTaper::Linear),
     pdesc(7, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_SLO100: [BlockParamDesc; 11] = [
+const PARAMS_AMP_SOL100: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "Presence", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "Channel", 0.0, 2.0, 1.0, 0.0, ParamUnit::AmpSloChan, ParamTaper::Linear),
+    pdesc(6, "Channel", 0.0, 2.0, 1.0, 0.0, ParamUnit::AmpSoloChan, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Depth", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(9, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_RECTO1: [BlockParamDesc; 12] = [
+const PARAMS_AMP_TRDCH1: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 35.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "Presence", 0.0, 100.0, 2.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpRectoCh1Mode, ParamTaper::Linear),
-    pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpRectifier, ParamTaper::Linear),
+    pdesc(6, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTreadCh1Mode, ParamTaper::Linear),
+    pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpTreadRect, ParamTaper::Linear),
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_RECTO2: [BlockParamDesc; 12] = [
+const PARAMS_AMP_TRDCH2: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 68.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 62.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "Presence", 0.0, 100.0, 2.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "Voicing", 0.0, 2.0, 1.0, 1.0, ParamUnit::AmpRectoMode, ParamTaper::Linear),
-    pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpRectifier, ParamTaper::Linear),
+    pdesc(6, "Voicing", 0.0, 2.0, 1.0, 1.0, ParamUnit::AmpTreadMode, ParamTaper::Linear),
+    pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpTreadRect, ParamTaper::Linear),
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_RECTO3: [BlockParamDesc; 12] = [
+const PARAMS_AMP_TRDCH3: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 72.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 2.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 100.0, 2.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 100.0, 2.0, 64.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(5, "Presence", 0.0, 100.0, 2.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(6, "Voicing", 0.0, 2.0, 1.0, 2.0, ParamUnit::AmpRectoMode, ParamTaper::Linear),
-    pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpRectifier, ParamTaper::Linear),
+    pdesc(6, "Voicing", 0.0, 2.0, 1.0, 2.0, ParamUnit::AmpTreadMode, ParamTaper::Linear),
+    pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTreadRect, ParamTaper::Linear),
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Load", 0.0, 5.0, 1.0, 0.0, ParamUnit::AmpCabLoad, ParamTaper::Linear),
@@ -2046,27 +2046,27 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (0, _) => &PARAMS_PRE_OCTUP,
         (1, 2) => &PARAMS_WAH_AUTO,
         (1, _) => &PARAMS_WAH_PEDAL,
-        (2, 1) => &PARAMS_DST_RAT,
-        (2, 2) => &PARAMS_DST_SD1,
-        (2, 3) => &PARAMS_DST_MUFF,
-        (2, 4) => &PARAMS_DST_KLON,
+        (2, 1) => &PARAMS_DST_RODENT,
+        (2, 2) => &PARAMS_DST_YELLOW,
+        (2, 3) => &PARAMS_DST_PIFUZZ,
+        (2, 4) => &PARAMS_DST_MYTHOS,
         (2, 5) => &PARAMS_DST_FUZZ,
-        (2, 6) => &PARAMS_DST_DS1,
-        (2, 7) => &PARAMS_DST_MT2,
-        (2, 8) => &PARAMS_DST_BBPRE,
-        (2, 9) => &PARAMS_DST_OCD,
+        (2, 6) => &PARAMS_DST_ORG,
+        (2, 7) => &PARAMS_DST_METAL,
+        (2, 8) => &PARAMS_DST_PBOX,
+        (2, 9) => &PARAMS_DST_OBSIDIAN,
         (2, 11) => &PARAMS_DST_BLUES,
-        (2, 12) => &PARAMS_DST_MORNG,
-        (2, _) => &PARAMS_DST_TS,
+        (2, 12) => &PARAMS_DST_DAWN,
+        (2, _) => &PARAMS_DST_GREEN,
         (3, _) => &PARAMS_NAM,
-        (4, 1) => &PARAMS_AMP_AC30,
-        (4, 2) => &PARAMS_AMP_JCM800,
-        (4, 3) => &PARAMS_AMP_OR120,
-        (4, 4) => &PARAMS_AMP_SLO100,
-        (4, 5) => &PARAMS_AMP_RECTO1,
-        (4, 6) => &PARAMS_AMP_RECTO2,
-        (4, 7) => &PARAMS_AMP_RECTO3,
-        (4, _) => &PARAMS_AMP_TWIN,
+        (4, 1) => &PARAMS_AMP_CHIM30,
+        (4, 2) => &PARAMS_AMP_STK800,
+        (4, 3) => &PARAMS_AMP_CT120,
+        (4, 4) => &PARAMS_AMP_SOL100,
+        (4, 5) => &PARAMS_AMP_TRDCH1,
+        (4, 6) => &PARAMS_AMP_TRDCH2,
+        (4, 7) => &PARAMS_AMP_TRDCH3,
+        (4, _) => &PARAMS_AMP_DBLCAL,
         (5, _) => &PARAMS_NR,
         (6, _) => &PARAMS_CAB,
         (7, 2) => &PARAMS_EQ_MIDBST,
@@ -2267,15 +2267,15 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
         | ParamUnit::CompMode
         | ParamUnit::PhaserStage
         | ParamUnit::RotarySpeed
-        | ParamUnit::AmpTwinChan
-        | ParamUnit::AmpAc30Chan
-        | ParamUnit::AmpAc30Rect
+        | ParamUnit::AmpCalChan
+        | ParamUnit::AmpChimeChan
+        | ParamUnit::AmpChimeRect
         | ParamUnit::AmpHiLo
-        | ParamUnit::AmpOrFac
-        | ParamUnit::AmpSloChan
-        | ParamUnit::AmpRectoCh1Mode
-        | ParamUnit::AmpRectoMode
-        | ParamUnit::AmpRectifier
+        | ParamUnit::AmpCitrusFac
+        | ParamUnit::AmpSoloChan
+        | ParamUnit::AmpTreadCh1Mode
+        | ParamUnit::AmpTreadMode
+        | ParamUnit::AmpTreadRect
         | ParamUnit::AmpPowerTube
         | ParamUnit::AmpPowerVariac
         | ParamUnit::AmpCabLoad
@@ -2291,16 +2291,16 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
         | ParamUnit::WahVoice
         | ParamUnit::AutoWahDir
         | ParamUnit::AutoWahMode
-        | ParamUnit::TsClip
-        | ParamUnit::Sd1Clip
-        | ParamUnit::RatMode
-        | ParamUnit::MuffToneMode
-        | ParamUnit::MuffVoice
-        | ParamUnit::KlonClip
-        | ParamUnit::Ds1Mod
-        | ParamUnit::OcdPeak
-        | ParamUnit::BbComp
-        | ParamUnit::MgGain
+        | ParamUnit::G9Clip
+        | ParamUnit::AsymOdClip
+        | ParamUnit::RodentMode
+        | ParamUnit::PiFuzzToneMode
+        | ParamUnit::PiFuzzVoice
+        | ParamUnit::MythosClip
+        | ParamUnit::OrgDstMod
+        | ParamUnit::ObsidianPeak
+        | ParamUnit::BlkBoxComp
+        | ParamUnit::DawnGain
         | ParamUnit::GateAttack
         | ParamUnit::EqVoice
         | ParamUnit::ChorusMode
@@ -2449,19 +2449,19 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::AmpTwinChan => {
+        ParamUnit::AmpCalChan => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"VIBR" } else { b"NORM" });
         }
-        ParamUnit::AmpAc30Chan => {
-            push_bytes(out, &mut pos, if v >= 0.5 { b"NORM" } else { b"TPBST" });
+        ParamUnit::AmpChimeChan => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"NORM" } else { b"CHIME" });
         }
-        ParamUnit::AmpAc30Rect => {
-            push_bytes(out, &mut pos, if v >= 0.5 { b"GZ34" } else { b"TIGHT" });
+        ParamUnit::AmpChimeRect => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"TUBE" } else { b"TIGHT" });
         }
         ParamUnit::AmpHiLo => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"LOW" } else { b"HIGH" });
         }
-        ParamUnit::AmpOrFac => {
+        ParamUnit::AmpCitrusFac => {
             let s = match (v + 0.5) as usize {
                 0 => b"1:470p" as &[u8],
                 1 => b"2:1.0n",
@@ -2472,7 +2472,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::AmpSloChan => {
+        ParamUnit::AmpSoloChan => {
             let s = match (v + 0.5) as usize {
                 1 => b"CRNCH" as &[u8],
                 2 => b"CLEAN",
@@ -2480,10 +2480,10 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::AmpRectoCh1Mode => {
+        ParamUnit::AmpTreadCh1Mode => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"PUSHED" } else { b"CLEAN" });
         }
-        ParamUnit::AmpRectoMode => {
+        ParamUnit::AmpTreadMode => {
             let s = match (v + 0.5) as usize {
                 0 => b"RAW" as &[u8],
                 1 => b"VINTG",
@@ -2491,7 +2491,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::AmpRectifier => {
+        ParamUnit::AmpTreadRect => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"5U4TUB" } else { b"DIODE" });
         }
         ParamUnit::AmpPowerTube => {
@@ -2502,8 +2502,8 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         }
         ParamUnit::AmpCabLoad => {
             let s = match (v + 0.5) as usize {
-                1 => b"4x12V3" as &[u8],
-                2 => b"4x12GB",
+                1 => b"4x12VC" as &[u8],
+                2 => b"4x12GC",
                 3 => b"4x12OS",
                 4 => b"2x12OB",
                 5 => b"FLAT",
@@ -2537,7 +2537,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         }
         ParamUnit::BoostVoice => {
             let s = match (v + 0.5) as usize {
-                1 => b"EPWRM" as &[u8],
+                1 => b"TPWRM" as &[u8],
                 2 => b"MIDPS",
                 _ => b"FLAT",
             };
@@ -2561,13 +2561,13 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             push_bytes(out, &mut pos, if v >= 0.5 { b"FUZZ" } else { b"OCT+FZ" });
         }
         ParamUnit::OctVoice => {
-            push_bytes(out, &mut pos, if v >= 0.5 { b"SCOOP" } else { b"TYCO" });
+            push_bytes(out, &mut pos, if v >= 0.5 { b"SCOOP" } else { b"OCTVO" });
         }
         ParamUnit::WahVoice => {
             let s = match (v + 0.5) as usize {
                 1 => b"YELW" as &[u8],
                 2 => b"WIDE",
-                _ => b"REDF",
+                _ => b"REDI",
             };
             push_bytes(out, &mut pos, s);
         }
@@ -2577,13 +2577,13 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         ParamUnit::AutoWahMode => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"LP" } else { b"BP" });
         }
-        ParamUnit::TsClip => {
+        ParamUnit::G9Clip => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"ASYM3" } else { b"SYM2" });
         }
-        ParamUnit::Sd1Clip => {
+        ParamUnit::AsymOdClip => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"SYM2" } else { b"ASYM3" });
         }
-        ParamUnit::RatMode => {
+        ParamUnit::RodentMode => {
             let s = match (v + 0.5) as usize {
                 1 => b"TURBO" as &[u8],
                 2 => b"DIRTY",
@@ -2591,7 +2591,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::MuffToneMode => {
+        ParamUnit::PiFuzzToneMode => {
             let s = match (v + 0.5) as usize {
                 1 => b"FLAT" as &[u8],
                 2 => b"BYPAS",
@@ -2599,29 +2599,29 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::MuffVoice => {
+        ParamUnit::PiFuzzVoice => {
             let s = match (v + 0.5) as usize {
-                1 => b"RUSSN" as &[u8],
-                2 => b"RAMHD",
-                _ => b"NYC",
+                1 => b"SIBER" as &[u8],
+                2 => b"HORND",
+                _ => b"CITY",
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::KlonClip => {
+        ParamUnit::MythosClip => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"SiMOD" } else { b"1N34A" });
         }
-        ParamUnit::Ds1Mod => {
+        ParamUnit::OrgDstMod => {
             let s = match (v + 0.5) as usize {
-                1 => b"SEEYE" as &[u8],
-                2 => b"ULTRA",
+                1 => b"BRTLD" as &[u8],
+                2 => b"DUALL",
                 _ => b"STOCK",
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::OcdPeak => {
+        ParamUnit::ObsidianPeak => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"HP13k" } else { b"LP33k" });
         }
-        ParamUnit::BbComp => {
+        ParamUnit::BlkBoxComp => {
             let s = match (v + 0.5) as usize {
                 1 => b"OPEN" as &[u8],
                 2 => b"TIGHT",
@@ -2629,7 +2629,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::MgGain => {
+        ParamUnit::DawnGain => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"RED" } else { b"BLUE" });
         }
         ParamUnit::GateAttack => {
@@ -2640,12 +2640,12 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         }
         ParamUnit::ChorusMode => {
             let s = match (v + 0.5) as usize {
-                1 => b"CE1Ch" as &[u8],
-                2 => b"CE1Vb",
-                3 => b"Dim I",
-                4 => b"DimII",
-                5 => b"Dim3",
-                6 => b"DimIV",
+                1 => b"CLSCh" as &[u8],
+                2 => b"CLSVb",
+                3 => b"Spc I",
+                4 => b"SpcII",
+                5 => b"Spc 3",
+                6 => b"SpcIV",
                 _ => b"TriCh",
             };
             push_bytes(out, &mut pos, s);

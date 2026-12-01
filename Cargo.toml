@@ -25,12 +25,16 @@ name = "gp150-suite"
 path = "src/bin/gp150-suite.rs"
 
 [dependencies]
+btleplug = "0.11"
 eframe = "0.31"
+futures = "0.3"
 midir = "0.10"
 opengp150-core = { path = "crates/opengp150-core" }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+uuid = "1"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

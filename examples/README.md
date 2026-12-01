@@ -1,13 +1,13 @@
 # OpenGP150 Examples
 
-## `Orange_OR120_Whitebox.amp`
+## `Citrus_Roar120_Whitebox.amp`
 
-Amplex-style clean-room whitebox circuit netlist tuned for the GP-150 whitebox modeling engine (`crates/opengp150-core/src/whitebox.rs`), representing a British `Orange OR120` 4-stage `12AX7` + `EL34` crunch circuit.
+Clean-room whitebox circuit netlist tuned for the GP-150 whitebox modeling engine (`crates/opengp150-core/src/whitebox.rs`), representing a classic British `Citrus Roar 120` 4-stage `12AX7` + `EL34` crunch circuit.
 
 Inspect or test it with the host CLI:
 
 ```bash
-cargo run --release -- --inspect-whitebox examples/Orange_OR120_Whitebox.amp
+cargo run --release -- --inspect-whitebox examples/Citrus_Roar120_Whitebox.amp
 ```
 
 ### `.amp` Format Sections

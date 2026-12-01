@@ -78,6 +78,9 @@ mod bare_metal {
     #[unsafe(link_section = ".sdram_bss")]
     static SYSEX_FRAME_BUF: StaticCell<[u8; 2048]> = StaticCell::new([0u8; 2048]);
     #[unsafe(link_section = ".sdram_bss")]
+    static BLE_SYX_BATCH: StaticCell<([[u8; 512]; 4], [usize; 4])> =
+        StaticCell::new(([[0u8; 512]; 4], [0usize; 4]));
+    #[unsafe(link_section = ".sdram_bss")]
     static TUNER_DEC4_BUF: StaticCell<[f32; 256]> = StaticCell::new([0.0; 256]);
     const DMA_TX_WORDS: usize = AUDIO_BLOCK_SAMPLES * 4;  // 2 halves x 64 stereo frames (2 words/frame)
     const DMA_RX_WORDS: usize = AUDIO_BLOCK_SAMPLES * 12; // 2 halves x 64 3-line RX frames ([L0,L1,L2,R0,R1,R2] = 6 words/frame)
@@ -1191,6 +1194,24 @@ mod bare_metal {
         }
     }
 
+    unsafe fn emit_pc_feedback_if_enabled(node: &mut FwNode, bt: &mut BtLinkState) {
+        if !node.global.midi_tx_feedback {
+            return;
+        }
+        let ch = if node.global.midi_channel == 0 {
+            0
+        } else {
+            (node.global.midi_channel - 1) & 0x0F
+        };
+        let pgm = (node.active_slot.saturating_sub(1) as u8) & 0x7F;
+        let msg = [0xC0 | ch, pgm];
+        let _ = unsafe { usb1::send_midi_short(&msg) };
+        if bt.link_up {
+            let _ = bt.queue_ble_midi_tx(&msg);
+        }
+        node.midi_router.usb_tx_cnt = node.midi_router.usb_tx_cnt.wrapping_add(1);
+    }
+
     unsafe fn send_midi_outcome_feedback(bt: &mut BtLinkState, outcome: &MidiProcessOutcome) {
         let len = (outcome.feedback_len as usize).min(3);
         if len > 0 {
@@ -2109,18 +2130,19 @@ mod bare_metal {
                     ui_dirty = true;
                 }
 
-                // 2) Service JieLi (U12) Bluetooth Audio + BLE MIDI over LPSPI1 Slave DMA (drain up to 4 frames per burst).
+                // 2) Service JieLi (U12) Bluetooth Audio + BLE MIDI over LPSPI1 Slave DMA.
                 let now_tick_fast = TICK_MS.load(Ordering::Relaxed);
                 let mut rx_dma = [0u8; opengp150_core::bt_proto::LPSPI1_DMA_FRAME_LEN];
-                for _ in 0..4 {
+                let ble_burst = if bt.ble_connected { 8 } else { 4 };
+                let ble_batch = BLE_SYX_BATCH.borrow_mut();
+                for _ in 0..ble_burst {
                     if !lpspi::lpspi1_service(now_tick_fast, bt, &mut rx_dma) {
                         break;
                     }
                     did_work = true;
                     let mut raw_midi = [0u8; 64];
                     let mut raw_midi_len = 0usize;
-                    let mut syx_pkt = [0u8; 512];
-                    let mut syx_pkt_len = 0usize;
+                    let mut syx_cnt = 0usize;
                     let _ = bt.on_rx_dma_frame_raw(
                         &rx_dma,
                         |b| {
@@ -2130,9 +2152,10 @@ mod bare_metal {
                             }
                         },
                         |ble_syx| {
-                            if ble_syx.len() <= syx_pkt.len() {
-                                syx_pkt[..ble_syx.len()].copy_from_slice(ble_syx);
-                                syx_pkt_len = ble_syx.len();
+                            if syx_cnt < 4 && ble_syx.len() <= 512 {
+                                ble_batch.0[syx_cnt][..ble_syx.len()].copy_from_slice(ble_syx);
+                                ble_batch.1[syx_cnt] = ble_syx.len();
+                                syx_cnt += 1;
                             }
                         },
                     );
@@ -2152,36 +2175,35 @@ mod bare_metal {
                             );
                         }
                     }
-                    if syx_pkt_len > 0 {
-                        let mut reply_buf = [[0u8; 264]; 8];
-                        let mut reply_lens = [0usize; 8];
-                        let mut reply_cnt = 0usize;
+                    for syx_i in 0..syx_cnt {
+                        let syx_len = ble_batch.1[syx_i];
+                        let syx_slice = &ble_batch.0[syx_i][..syx_len];
                         let is_preset_sw = with_irq_off(|| {
-                            FwSysExReceiver::sysex_needs_muted_switch_for_node(node, &syx_pkt[..syx_pkt_len])
+                            FwSysExReceiver::sysex_needs_muted_switch_for_node(node, syx_slice)
                         });
                         if is_preset_sw {
                             flush_pending_bank_save(node, &mut pending_bank_save);
                             begin_preset_switch(node);
                         }
+                        let mut prev_wb = [0u8; opengp150_core::whitebox::OWBX_WIRE_LEN];
                         let mut run_ble_sysex = || {
                             let ps = node.active_slot;
                             let pg = node.global;
-                            let pp = node.active_preset;
+                            let pc = node.ctrl_map;
                             let pm = node.midi_cfg;
+                            let pp = node.active_preset;
+                            let pfw = node.fw_status.state;
+                            node.dsp.whitebox.spec.encode(&mut prev_wb);
                             let _ = ble_rx.process_sysex(
                                 node,
-                                &syx_pkt[..syx_pkt_len],
+                                syx_slice,
                                 |reply| {
-                                    if reply_cnt < 8 && reply.len() <= 264 {
-                                        reply_buf[reply_cnt][..reply.len()].copy_from_slice(reply);
-                                        reply_lens[reply_cnt] = reply.len();
-                                        reply_cnt += 1;
-                                    }
+                                    let _ = bt.queue_ble_midi_tx(reply);
                                 },
                             );
-                            (ps, pg, pp, pm)
+                            (ps, pg, pc, pm, pp, pfw)
                         };
-                        let (prev_s, prev_g, prev_p, prev_m) = if is_preset_sw {
+                        let (prev_s, prev_g, prev_c, prev_m, prev_p, prev_fw) = if is_preset_sw {
                             run_ble_sysex()
                         } else {
                             with_irq_off(run_ble_sysex)
@@ -2199,19 +2221,15 @@ mod bare_metal {
                             let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                             sync_panel_param_menu_eid(&mut panel, eid, false);
                         }
+                        let mut cur_wb = [0u8; opengp150_core::whitebox::OWBX_WIRE_LEN];
+                        node.dsp.whitebox.spec.encode(&mut cur_wb);
+                        let wb_changed = cur_wb != prev_wb;
                         if let Some(en) = with_irq_off(|| node.bt_enabled_req.take()) {
                             panel.bt_active = en;
                             BT_AUDIO_ACTIVE.store(en, Ordering::Release);
                             bt.set_bt_enabled(en);
                         }
-                        if node.dirty_factory_reset.is_some() {
-                            handle_dirty_factory_reset(node, &mut pending_bank_save, &mut global_save_due_ms);
-                            apply_global_hw_pins(&node.global);
-                            bt.set_trrs_mic_active(
-                                iomuxc::gpio_read_pin(iomuxc::GPIO1_BASE, 22)
-                                    && node.global.hp_mode == 1,
-                            );
-                        } else if node.global != prev_g || node.active_slot != prev_s {
+                        if node.global != prev_g {
                             if node.global.footswitch_mode != prev_g.footswitch_mode {
                                 panel.page = if node.global.footswitch_mode != 0 {
                                     lpspi::UiPage::StompGig
@@ -2226,15 +2244,32 @@ mod bare_metal {
                                 iomuxc::gpio_read_pin(iomuxc::GPIO1_BASE, 22)
                                     && node.global.hp_mode == 1,
                             );
-                            global_save_due_ms = Some(now_tick_fast.wrapping_add(800));
                         }
-                        if node.active_slot != prev_s {
+                        if node.fw_status.state == 1 && prev_fw != 1 {
+                            usb1::request_bootloader_reboot();
+                        }
+                        if node.dirty_factory_reset.is_some() {
+                            handle_dirty_factory_reset(node, &mut pending_bank_save, &mut global_save_due_ms);
+                        } else if let Some(save_slot) = node.dirty_save_slot.take() {
+                            let _ = persist_bank_slot(node, save_slot);
+                            persist_globals(node);
+                            pending_bank_save = None;
+                            node.flash_diag = flexspi::flash_diag_bytes();
+                        } else if node.global != prev_g || node.active_slot != prev_s || wb_changed {
+                            persist_globals(node);
+                        }
+                        if node.dirty_cab_mask != 0 || node.dirty_nam_mask != 0 {
+                            persist_dirty_banks(node);
+                            let _ = persist_active_bank(node);
+                            pending_bank_save = None;
+                            node.flash_diag = flexspi::flash_diag_bytes();
+                        } else if node.active_slot != prev_s {
                             flush_pending_bank_save(node, &mut pending_bank_save);
-                        } else if node.active_preset != prev_p || node.midi_cfg != prev_m {
+                        } else if node.ctrl_map != prev_c
+                            || node.midi_cfg != prev_m
+                            || node.active_preset != prev_p
+                        {
                             pending_bank_save = Some((node.active_slot, now_tick_fast.wrapping_add(600)));
-                        }
-                        for r_idx in 0..reply_cnt {
-                            let _ = bt.queue_ble_midi_tx(&reply_buf[r_idx][..reply_lens[r_idx]]);
                         }
                         ui_dirty = true;
                     }
@@ -3051,6 +3086,7 @@ mod bare_metal {
                                         flush_pending_bank_save(node, &mut pending_bank_save);
                                         let delta = if fs_pending == controls_uart::SW_FS_A { -1 } else { 1 };
                                         step_preset_glitch_free(node, delta);
+                                        emit_pc_feedback_if_enabled(node, bt);
                                         let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
                                         let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                                         sync_panel_param_menu_eid(&mut panel, eid, false);
@@ -3540,6 +3576,7 @@ mod bare_metal {
                             flush_pending_bank_save(node, &mut pending_bank_save);
                             let delta = if pend == controls_uart::SW_FS_A { -1 } else { 1 };
                             step_preset_glitch_free(node, delta);
+                            emit_pc_feedback_if_enabled(node, bt);
                             let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
                             let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                             sync_panel_param_menu_eid(&mut panel, eid, false);

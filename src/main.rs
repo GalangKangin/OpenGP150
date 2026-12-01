@@ -3,11 +3,24 @@
 
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use opengp150::ble::scan_ble_devices;
 use opengp150::firmware::{
     FirmwarePackage, FirmwarePreflightReport, FlashSafetyVerdict, format_fw_display,
 };
 use opengp150::link::{Link, TargetLink, VirtualFirmware, discover_ports};
+
+static CLI_USE_BLE: AtomicBool = AtomicBool::new(false);
+
+fn cli_connect() -> Result<Link, String> {
+    if CLI_USE_BLE.load(Ordering::Relaxed) || std::env::var_os("OPENGP150_BLE").is_some() {
+        Link::connect_ble(None)
+    } else {
+        Link::connect(None)
+    }
+}
 use opengp150::model::{
     SLOT_SHORT_NAMES, effects_db, inspect_builtin_whitebox, inspect_custom_whitebox,
     prepare_whitebox_effect,
@@ -22,8 +35,10 @@ fn print_help() {
          Open-source controller, preset/IR/NAM librarian, custom firmware builder & HTFW inspector for Valeton GP-150.\n\n\
          USAGE:\n  \
            opengp150                          Launch custom hardware UI\n  \
-           opengp150 --ports                  List paired MIDI ports\n  \
-           opengp150 --probe [1..99]          Read preset & IR/NAM slots from USB-MIDI\n  \
+           opengp150 --ports                  List paired USB-MIDI ports\n  \
+           opengp150 --scan-ble               Scan for Bluetooth LE MIDI devices (GP-150 BLE)\n  \
+           opengp150 --ble <cmd>              Connect any hardware command wirelessly via BLE\n  \
+           opengp150 --probe [1..99]          Read preset & IR/NAM slots from GP-150\n  \
            opengp150 --flash-diag             Read live SPI NOR JEDEC/SR1-3/FlexSPI1 diagnostics\n  \
            opengp150 --audio-diag             Read live SAI1/eDMA/codec + NAM + MIDI runtime telemetry\n  \
            opengp150 --midi-diag              Read live USB/BLE/TRS MIDI & Stomp diagnostics\n  \
@@ -66,6 +81,31 @@ fn cmd_ports() -> i32 {
         }
         Err(e) => {
             eprintln!("Error scanning MIDI ports: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_scan_ble() -> i32 {
+    println!("Scanning for Bluetooth LE MIDI peripherals (2.5s)...");
+    match scan_ble_devices(Duration::from_millis(2500)) {
+        Ok(devs) => {
+            if devs.is_empty() {
+                println!("No BLE MIDI peripherals found (ensure Bluetooth is ON in GLOBAL SETUP).");
+            } else {
+                for d in devs {
+                    println!(
+                        "{} [{}]{}",
+                        d.name,
+                        d.id,
+                        if d.is_gp150 { " (GP-150 match)" } else { "" }
+                    );
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Error scanning BLE devices: {e}");
             1
         }
     }
@@ -147,7 +187,7 @@ fn print_bt_diag(d: &[u8; 32]) {
 }
 
 fn cmd_bt(enabled: bool) -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -168,7 +208,7 @@ fn cmd_bt(enabled: bool) -> i32 {
 }
 
 fn cmd_flash_diag() -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -293,7 +333,7 @@ fn print_ext_diag(e: &CustomExtDiag) {
 }
 
 fn cmd_audio_diag() -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -362,11 +402,15 @@ fn print_midi_diag(md: &opengp150::protocol::MidiDiagSnapshot) {
         1 => "ExtEXP",
         _ => "TRSMidi",
     };
-    let tr_name = match md.last_transport {
-        0 => "TRS",
-        1 => "USB",
-        2 => "BLE",
-        _ => "-",
+    let tr_name = if md.last_status == 0 {
+        "-"
+    } else {
+        match md.last_transport {
+            0 => "USB",
+            1 => "BLE",
+            2 => "TRS",
+            _ => "-",
+        }
     };
     let learn = opengp150::protocol::MidiLearnState::decode(&md.learn_wire)
         .unwrap_or(opengp150::protocol::MidiLearnState::Idle);
@@ -391,7 +435,7 @@ fn print_midi_diag(md: &opengp150::protocol::MidiDiagSnapshot) {
 }
 
 fn cmd_midi_diag() -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -431,7 +475,7 @@ fn cmd_send_midi(hex_args: &[String]) -> i32 {
         eprintln!("--send-midi requires at least 1 hex byte (e.g. \"C0 01\" or \"B0 14 7F\")");
         return 2;
     }
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -456,7 +500,7 @@ fn cmd_send_midi(hex_args: &[String]) -> i32 {
 }
 
 fn cmd_ext_jack(mode: u8) -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -490,7 +534,7 @@ fn cmd_ext_jack(mode: u8) -> i32 {
 }
 
 fn cmd_probe(slot: Option<u16>) -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -961,7 +1005,7 @@ fn cmd_inspect_whitebox(arg: &str) -> i32 {
             Ok(b) => b,
             Err(e) => {
                 eprintln!(
-                    "Failed reading '{arg}': {e}\nHint: pass a built-in amp name (twin, ac30tb, jcm800, or120, slo100) or path to an .amp/.wbx/.json file."
+                    "Failed reading '{arg}': {e}\nHint: pass a built-in amp name (dblcal, chim30, stk800, ct120, sol100, trdch1..3) or path to an .amp/.wbx/.json file."
                 );
                 return 1;
             }
@@ -1003,7 +1047,7 @@ fn cmd_inspect_whitebox(arg: &str) -> i32 {
 }
 
 fn cmd_switch_stress(iterations: usize) -> i32 {
-    let mut link = match Link::connect(None) {
+    let mut link = match cli_connect() {
         Ok(l) => TargetLink::Hardware(l),
         Err(e) => {
             eprintln!("Connect failed: {e}");
@@ -1121,7 +1165,14 @@ fn cmd_switch_stress(iterations: usize) -> i32 {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    for a in std::env::args().skip(1) {
+        if a == "--ble" {
+            CLI_USE_BLE.store(true, Ordering::Relaxed);
+        } else {
+            args.push(a);
+        }
+    }
     if let Some(first) = args.first() {
         let code = match first.as_str() {
             "-h" | "--help" => {
@@ -1129,6 +1180,7 @@ fn main() {
                 0
             }
             "--ports" => cmd_ports(),
+            "--scan-ble" => cmd_scan_ble(),
             "--flash-diag" => cmd_flash_diag(),
             "--audio-diag" => cmd_audio_diag(),
             "--midi-diag" => cmd_midi_diag(),
@@ -1168,7 +1220,7 @@ fn main() {
             "--inspect-whitebox" => {
                 let Some(arg) = args.get(1) else {
                     eprintln!(
-                        "--inspect-whitebox requires a built-in amp name (twin, ac30tb, jcm800, or120, slo100) or .amp path"
+                        "--inspect-whitebox requires a built-in amp name (dblcal, chim30, stk800, ct120, sol100, trdch1..3) or .amp path"
                     );
                     process::exit(2);
                 };

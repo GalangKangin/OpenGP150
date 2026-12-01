@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// OpenGP150 — Helix (HX Edit) / Quad Cortex inspired controller UI for Valeton GP-150 (eframe/egui).
+// OpenGP150 — Studio Grid controller UI for Valeton GP-150 (eframe/egui).
 
 use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
@@ -15,15 +16,17 @@ use opengp150_core::pmu::PmuChargeState;
 use opengp150_core::whitebox::{BUILTIN_AMP_COUNT, BUILTIN_AMP_METAS, BuiltinAmpId};
 use opengp150_core::{
     CAB_IR_BANK, NAM_BANK, PRESET_SLOT_MAX, PRESET_SLOT_MIN, apply_exp_curve, decode_cstr,
-    effect_category_from_id, effect_id_for_model, effect_model_from_id, normalize_preset_slot,
+    effect_category_from_id, effect_id_for_model, effect_model_from_id, effect_param_descs,
+    normalize_preset_slot,
 };
 
+use crate::ble::{BleDeviceInfo, scan_ble_devices};
 use crate::firmware::{FirmwarePackage, FlashSafetyVerdict};
 use crate::link::{Link, PortPair, TargetLink, VirtualFirmware, discover_ports};
 use crate::model::{
     EffectDef, EffectsDb, ModuleState, PRESET_LEN, ParamDef, ParamUnit, Preset, SLOT_SHORT_NAMES,
-    SlotEntry, default_params_for, effects_db, export_whitebox_amplex_text, export_whitebox_json,
-    inspect_builtin_whitebox, inspect_custom_whitebox, parse_whitebox_amplex_text,
+    SlotEntry, default_params_for, effects_db, export_whitebox_netlist_text, export_whitebox_json,
+    inspect_builtin_whitebox, inspect_custom_whitebox, parse_whitebox_netlist_text,
     prepare_ir_wav, prepare_nam_a2_lite, prepare_whitebox_effect,
 };
 use crate::protocol::{
@@ -44,7 +47,7 @@ enum FwFlashEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeKind {
     DarkStudio,
-    ValetonAmber,
+    WarmAmber,
     OledMono,
 }
 
@@ -67,7 +70,7 @@ impl ThemeKind {
                 warn: Color32::from_rgb(232, 197, 71),
                 danger: Color32::from_rgb(229, 57, 53),
             },
-            Self::ValetonAmber => Palette {
+            Self::WarmAmber => Palette {
                 canvas: Color32::from_rgb(10, 9, 8),
                 bg: Color32::from_rgb(21, 18, 16),
                 card: Color32::from_rgb(31, 27, 24),
@@ -156,7 +159,7 @@ pub struct ChainLayout {
 }
 
 /// Splits the active chain into serial pre, dual-parallel Path A / Path B (when `Amp Mix` is enabled),
-/// and serial post segments for HX Edit / Quad Cortex style routing visualization.
+/// and serial post segments for Studio Grid style routing visualization.
 pub fn build_chain_layout(preset: &Preset) -> ChainLayout {
     let ordered: Vec<usize> = preset.order.iter().map(|&s| (s as usize).min(11)).collect();
     let mix_pos = ordered.iter().position(|&s| {
@@ -237,8 +240,15 @@ pub struct OpenGp150App {
     ui_scale: f32,
     ports: Vec<PortPair>,
     selected_port: Option<String>,
+    ble_devices: Vec<BleDeviceInfo>,
+    selected_ble: Option<String>,
+    ble_scan_rx: Option<mpsc::Receiver<Result<Vec<BleDeviceInfo>, String>>>,
+    ble_connect_rx: Option<mpsc::Receiver<Result<Link, String>>>,
     link: Option<TargetLink>,
     demo_mode: bool,
+    midi_test_ch: u8,
+    midi_test_cc: u8,
+    midi_test_val: u8,
 
     preset: Preset,
     target_slot: u16,
@@ -389,8 +399,8 @@ impl Default for OpenGp150App {
             custom_dsp_report: None,
             audio_cfg: AudioEngineConfig::default(),
             whitebox: WhiteboxSpec::preset(0),
-            whitebox_name: "Amplex Plexi50".to_string(),
-            whitebox_text: export_whitebox_amplex_text(&WhiteboxSpec::preset(0)),
+            whitebox_name: "Brit Gold 50".to_string(),
+            whitebox_text: export_whitebox_netlist_text(&WhiteboxSpec::preset(0)),
             whitebox_text_err: None,
             whitebox_inspect_choice: 0,
             global: GlobalSettings::defaults(),
@@ -422,6 +432,13 @@ impl Default for OpenGp150App {
             last_ui_edit_at: None,
             last_drag_send_at: None,
             deferred_drag_updates: Vec::new(),
+            ble_devices: Vec::new(),
+            selected_ble: None,
+            ble_scan_rx: None,
+            ble_connect_rx: None,
+            midi_test_ch: 1,
+            midi_test_cc: 21,
+            midi_test_val: 127,
         };
         if has_gp150 {
             app.connect_hardware();
@@ -659,7 +676,7 @@ impl OpenGp150App {
             if let Ok(wb) = target.get_whitebox() {
                 self.whitebox_name = wb.name_str().to_string();
                 self.whitebox = wb;
-                self.whitebox_text = export_whitebox_amplex_text(&self.whitebox);
+                self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                 self.whitebox_text_err = None;
             }
             if let Ok(g) = target.get_global() {
@@ -754,6 +771,70 @@ impl OpenGp150App {
         }
     }
 
+    fn start_ble_scan(&mut self) {
+        if self.ble_scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.ble_scan_rx = Some(rx);
+        self.status_msg = "Scanning Bluetooth LE MIDI devices (GP-150 BLE)...".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_ble_devices(std::time::Duration::from_millis(2400)));
+        });
+    }
+
+    fn connect_ble_hardware(&mut self) {
+        if self.ble_connect_rx.is_some() {
+            return;
+        }
+        let filter = self.selected_ble.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ble_connect_rx = Some(rx);
+        self.status_msg = "Connecting wirelessly via Bluetooth LE MIDI...".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(Link::connect_ble(filter.as_deref()));
+        });
+    }
+
+    fn poll_ble_tasks(&mut self, ctx: &egui::Context) {
+        if self.ble_scan_rx.is_some() || self.ble_connect_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        if let Some(rx) = self.ble_scan_rx.as_ref()
+            && let Ok(res) = rx.try_recv()
+        {
+            self.ble_scan_rx = None;
+            match res {
+                Ok(devs) => {
+                    self.selected_ble = devs
+                        .iter()
+                        .find(|d| d.is_gp150)
+                        .or_else(|| devs.first())
+                        .map(|d| d.name.clone());
+                    self.status_msg = if devs.is_empty() {
+                        "No BLE MIDI devices found (enable Bluetooth on GP-150 in GLOBAL SETUP)."
+                            .to_string()
+                    } else {
+                        format!("Found {} BLE MIDI peripheral(s).", devs.len())
+                    };
+                    self.ble_devices = devs;
+                }
+                Err(e) => {
+                    self.status_msg = format!("BLE scan error: {e}");
+                }
+            }
+        }
+        if let Some(rx) = self.ble_connect_rx.as_ref()
+            && let Ok(res) = rx.try_recv()
+        {
+            self.ble_connect_rx = None;
+            match res {
+                Ok(link) => self.activate_link(TargetLink::Hardware(link)),
+                Err(e) => self.status_msg = format!("BLE connect error: {e}"),
+            }
+        }
+    }
+
     fn connect_virtual_fw(&mut self) {
         self.activate_link(TargetLink::Virtual(VirtualFirmware::default()));
         self.workspace_view = WorkspaceView::Rig;
@@ -800,7 +881,14 @@ impl OpenGp150App {
             return;
         }
         let custom_connected = self.custom_info.is_some();
-        let interval_ms = if custom_connected { 90 } else { 250 };
+        let ble_connected = self.link.as_ref().is_some_and(|l| l.is_ble());
+        let interval_ms = if ble_connected {
+            350
+        } else if custom_connected {
+            90
+        } else {
+            250
+        };
         ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         if self.last_sync_at.elapsed() < std::time::Duration::from_millis(interval_ms)
             || ctx.is_using_pointer()
@@ -1237,6 +1325,7 @@ impl eframe::App for OpenGp150App {
             }
         }
         self.poll_fw_flash(ctx);
+        self.poll_ble_tasks(ctx);
         self.poll_live_hardware_sync(ctx);
 
         let (zoom_delta, do_undo, do_redo, do_save, toggle_space) = ctx.input(|i| {
@@ -1323,6 +1412,9 @@ impl eframe::App for OpenGp150App {
                     let (badge_col, badge_txt) = match &self.link {
                         _ if self.fw_flash_rx.is_some() => (pal.warn, "FLASHING FW"),
                         Some(TargetLink::Virtual(_)) => (pal.ok, "VIRTUAL FW"),
+                        Some(TargetLink::Hardware(l)) if l.is_ble() => {
+                            (Color32::from_rgb(56, 189, 248), "GP-150 BLE")
+                        }
                         Some(TargetLink::Hardware(_)) if self.custom_info.is_some() => {
                             (pal.ok, "OPENGP150 LIVE")
                         }
@@ -1721,6 +1813,9 @@ impl OpenGp150App {
             }
 
             let (conn_txt, conn_col) = match &self.link {
+                Some(TargetLink::Hardware(l)) if l.is_ble() => {
+                    ("BLE ●", Color32::from_rgb(56, 189, 248))
+                }
                 Some(TargetLink::Hardware(_)) if self.custom_info.is_some() => ("GP-150 ●", pal.ok),
                 Some(TargetLink::Hardware(l)) if l.session_mode == Some(0) => ("DFU ●", pal.warn),
                 Some(TargetLink::Hardware(_)) => ("USB ●", pal.ok),
@@ -1728,11 +1823,12 @@ impl OpenGp150App {
                 None => ("Offline", pal.muted),
             };
             ui.menu_button(RichText::new(conn_txt).strong().color(conn_col), |ui| {
-                ui.set_min_width(240.0);
-                let port_label = self.selected_port.as_deref().unwrap_or("No MIDI port");
+                ui.set_min_width(270.0);
+                ui.label(RichText::new("USB-MIDI").small().strong().color(pal.muted));
+                let port_label = self.selected_port.as_deref().unwrap_or("No USB-MIDI port");
                 egui::ComboBox::from_id_salt("midi_port_combo")
                     .selected_text(port_label)
-                    .width(210.0)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         for p in &self.ports {
                             ui.selectable_value(
@@ -1743,19 +1839,75 @@ impl OpenGp150App {
                         }
                     });
                 ui.horizontal(|ui| {
-                    let flashing = self.fw_flash_rx.is_some();
-                    if ui.add_enabled(!flashing, egui::Button::new("Scan")).clicked() {
+                    let busy = self.fw_flash_rx.is_some() || self.ble_connect_rx.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new("Scan USB")).clicked() {
                         self.refresh_ports();
                     }
                     if self.link.is_none() {
-                        if ui.add_enabled(!flashing, egui::Button::new("Connect USB")).clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new("Connect USB")).clicked() {
                             self.connect_hardware();
                         }
-                        if ui.add_enabled(!flashing, egui::Button::new("Virtual")).clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new("Virtual")).clicked() {
                             self.connect_virtual_fw();
                         }
-                    } else if ui.add_enabled(!flashing, egui::Button::new("Disconnect")).clicked() {
+                    } else if ui.add_enabled(!busy, egui::Button::new("Disconnect")).clicked() {
                         self.disconnect_hardware();
+                    }
+                });
+
+                ui.separator();
+                ui.label(
+                    RichText::new("Bluetooth LE (Wireless Tone, MIDI, NAM & IR Upload)")
+                        .small()
+                        .strong()
+                        .color(pal.muted),
+                );
+                let ble_label = self
+                    .selected_ble
+                    .as_deref()
+                    .unwrap_or("GP-150 BLE (auto-find)");
+                egui::ComboBox::from_id_salt("ble_port_combo")
+                    .selected_text(ble_label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for d in &self.ble_devices {
+                            ui.selectable_value(
+                                &mut self.selected_ble,
+                                Some(d.name.clone()),
+                                if d.is_gp150 {
+                                    format!("{} (GP-150)", d.name)
+                                } else {
+                                    d.name.clone()
+                                },
+                            );
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    let scanning = self.ble_scan_rx.is_some();
+                    let connecting = self.ble_connect_rx.is_some();
+                    let flashing = self.fw_flash_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            !scanning && !connecting && !flashing,
+                            egui::Button::new(if scanning { "Scanning..." } else { "Scan BLE" }),
+                        )
+                        .clicked()
+                    {
+                        self.start_ble_scan();
+                    }
+                    if self.link.is_none()
+                        && ui
+                            .add_enabled(
+                                !scanning && !connecting && !flashing,
+                                egui::Button::new(if connecting {
+                                    "Connecting..."
+                                } else {
+                                    "Connect BLE"
+                                }),
+                            )
+                            .clicked()
+                    {
+                        self.connect_ble_hardware();
                     }
                 });
                 ui.separator();
@@ -1775,13 +1927,13 @@ impl OpenGp150App {
                     ui.label("Theme:");
                     egui::ComboBox::from_id_salt("theme_combo")
                         .selected_text(match self.theme {
-                            ThemeKind::DarkStudio => "HX / QC Obsidian",
-                            ThemeKind::ValetonAmber => "Valeton Amber",
+                            ThemeKind::DarkStudio => "Studio Obsidian",
+                            ThemeKind::WarmAmber => "Warm Amber",
                             ThemeKind::OledMono => "OLED Pure",
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.theme, ThemeKind::DarkStudio, "HX / QC Obsidian");
-                            ui.selectable_value(&mut self.theme, ThemeKind::ValetonAmber, "Valeton Amber");
+                            ui.selectable_value(&mut self.theme, ThemeKind::DarkStudio, "Studio Obsidian");
+                            ui.selectable_value(&mut self.theme, ThemeKind::WarmAmber, "Warm Amber");
                             ui.selectable_value(&mut self.theme, ThemeKind::OledMono, "OLED Pure");
                         });
                 });
@@ -3171,6 +3323,80 @@ impl OpenGp150App {
         }
     }
 
+    fn render_quick_midi_test_strip(&mut self, ui: &mut Ui, pal: Palette) {
+        let mut raw_to_send: Option<[u8; 3]> = None;
+        let mut pc_to_send: Option<u8> = None;
+        Frame::new()
+            .fill(pal.card)
+            .corner_radius(CornerRadius::same(6))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Test MIDI TX:").small().strong().color(pal.muted));
+                    let cur_slot = self.preset.slot.clamp(1, 99) as u8;
+                    if ui.small_button("Prev PC").clicked() {
+                        pc_to_send = Some(cur_slot.saturating_sub(2));
+                    }
+                    if ui.small_button("Next PC").clicked() {
+                        pc_to_send = Some(cur_slot.min(98));
+                    }
+                    for (lbl, cc) in [
+                        ("CC21 DST", 21u8),
+                        ("CC24 DLY", 24),
+                        ("CC26 Tap", 26),
+                        ("CC27 Tuner", 27),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            let ch0 = self.midi_test_ch.saturating_sub(1) & 0x0F;
+                            raw_to_send = Some([0xB0 | ch0, cc, 127]);
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Ch");
+                    ui.add(egui::DragValue::new(&mut self.midi_test_ch).range(1..=16));
+                    ui.label("CC");
+                    ui.add(egui::DragValue::new(&mut self.midi_test_cc).range(0..=127));
+                    ui.label("Val");
+                    ui.add(egui::DragValue::new(&mut self.midi_test_val).range(0..=127));
+                    if ui.small_button("Send CC").clicked() {
+                        let ch0 = self.midi_test_ch.saturating_sub(1) & 0x0F;
+                        raw_to_send =
+                            Some([0xB0 | ch0, self.midi_test_cc & 0x7F, self.midi_test_val & 0x7F]);
+                    }
+                });
+            });
+        if let Some(pc) = pc_to_send
+            && let Some(link) = self.link.as_mut()
+        {
+            let ch0 = self.midi_test_ch.saturating_sub(1) & 0x0F;
+            match link.send_raw_midi(&[0xC0 | ch0, pc & 0x7F]) {
+                Ok(()) => {
+                    if let Ok(md) = link.get_midi_diag() {
+                        self.midi_diag = md;
+                    }
+                    self.status_msg = format!("Sent MIDI PC {} -> P{:03}.", pc, pc + 1);
+                }
+                Err(e) => self.status_msg = format!("MIDI TX error: {e}"),
+            }
+        } else if let Some(msg) = raw_to_send
+            && let Some(link) = self.link.as_mut()
+        {
+            match link.send_raw_midi(&msg) {
+                Ok(()) => {
+                    if let Ok(md) = link.get_midi_diag() {
+                        self.midi_diag = md;
+                    }
+                    self.status_msg = format!(
+                        "Sent MIDI {:02X} {:02X} {:02X}.",
+                        msg[0], msg[1], msg[2]
+                    );
+                }
+                Err(e) => self.status_msg = format!("MIDI TX error: {e}"),
+            }
+        }
+    }
+
     fn stomp_tile_color(&self, st: &StompAssign, pal: Palette) -> Color32 {
         match st.led_color {
             1 => Color32::from_rgb(229, 57, 53),
@@ -3279,9 +3505,11 @@ impl OpenGp150App {
                 });
                 ui.add_space(6.0);
                 self.render_midi_learn_banner(ui, pal);
+                ui.add_space(4.0);
+                self.render_quick_midi_test_strip(ui, pal);
                 ui.add_space(6.0);
 
-                // 3x4 Helix/Quad-Cortex stomp tile grid
+                // 3x4 Studio Grid stomp tile grid
                 let avail_w = ui.available_width();
                 let card_w = ((avail_w - 36.0) / 4.0).clamp(150.0, 260.0);
                 let mut trigger_idx: Option<usize> = None;
@@ -3586,11 +3814,15 @@ impl OpenGp150App {
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        let tr = match md.last_transport {
-                            0 => "TRS MIDI IN",
-                            1 => "USB-MIDI",
-                            2 => "BLE MIDI",
-                            _ => "None",
+                        let tr = if md.last_status == 0 {
+                            "None"
+                        } else {
+                            match md.last_transport {
+                                0 => "USB-MIDI",
+                                1 => "BLE MIDI",
+                                2 => "TRS MIDI IN",
+                                _ => "None",
+                            }
                         };
                         let jack = match md.jack_mode {
                             0 => "Dual FS",
@@ -3629,6 +3861,8 @@ impl OpenGp150App {
                     });
                 ui.add_space(6.0);
                 self.render_midi_learn_banner(ui, pal);
+                ui.add_space(4.0);
+                self.render_quick_midi_test_strip(ui, pal);
                 ui.add_space(6.0);
 
                 let mut learn_req: Option<(u8, u8, u8)> = None;
@@ -3695,7 +3929,51 @@ impl OpenGp150App {
                                                 "Input Gain",
                                             );
                                         });
-                                    ui.add(egui::DragValue::new(&mut m.param_idx).range(0..=14));
+                                    let is_global_target = m.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL
+                                        || m.block_slot == MidiCcParamMap::SLOT_GLOBAL_INPUT;
+                                    if is_global_target {
+                                        let g_lbl = if m.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL {
+                                            "Master Vol"
+                                        } else {
+                                            "Input Gain"
+                                        };
+                                        ui.label(RichText::new(g_lbl).small().color(pal.muted));
+                                    } else {
+                                        let bslot = (m.block_slot as usize).min(11);
+                                        let eid = self.preset.modules[bslot].effect_id;
+                                        let descs = if opengp150_core::is_effect_empty(eid) {
+                                            &[][..]
+                                        } else {
+                                            effect_param_descs(eid, bslot)
+                                        };
+                                        let param_lbl = descs
+                                            .iter()
+                                            .find(|d| d.param_idx == m.param_idx)
+                                            .map(|d| format!("{}: {}", d.param_idx, d.name))
+                                            .unwrap_or_else(|| format!("Param {}", m.param_idx));
+                                        egui::ComboBox::from_id_salt(("cc_prm", i))
+                                            .width(116.0)
+                                            .selected_text(param_lbl)
+                                            .show_ui(ui, |ui| {
+                                                if descs.is_empty() {
+                                                    for pi in 0..15u8 {
+                                                        ui.selectable_value(
+                                                            &mut m.param_idx,
+                                                            pi,
+                                                            format!("Param {pi}"),
+                                                        );
+                                                    }
+                                                } else {
+                                                    for d in descs {
+                                                        ui.selectable_value(
+                                                            &mut m.param_idx,
+                                                            d.param_idx,
+                                                            format!("{}: {}", d.param_idx, d.name),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                    }
                                     ui.add(
                                         egui::DragValue::new(&mut m.min_pct)
                                             .range(0..=100)
@@ -3783,7 +4061,7 @@ impl OpenGp150App {
                 if self.link.is_some() {
                     read_slots_now = true;
                 } else {
-                    self.status_msg = "Connect GP-150 via USB-MIDI to read hardware IR/NAM slots.".to_string();
+                    self.status_msg = "Connect GP-150 via USB-MIDI or Bluetooth LE to read hardware IR/NAM slots.".to_string();
                 }
             }
         });
@@ -3826,7 +4104,7 @@ impl OpenGp150App {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Pick WAV / NAM / AMP / WBX...").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("IR / NAM / Amplex / Whitebox", &["wav", "nam", "amp", "txt", "wbx", "json"])
+                    .add_filter("IR / NAM / Whitebox Netlist", &["wav", "nam", "amp", "txt", "wbx", "json"])
                     .pick_file()
                 {
                     let stem = path
@@ -3876,7 +4154,7 @@ impl OpenGp150App {
                                     self.upload_name = stem;
                                     self.upload_file_path = Some(path);
                                     self.upload_payload = Some(wb_buf);
-                                    self.status_msg = "Compiled Whitebox / Amplex Effect -> OWBX payload.".to_string();
+                                    self.status_msg = "Compiled Whitebox Netlist -> OWBX payload.".to_string();
                                 }
                                 Err(e) => self.status_msg = format!("Whitebox load error: {e}"),
                             }
@@ -4314,7 +4592,7 @@ impl OpenGp150App {
 
     fn render_whitebox_tab(&mut self, ui: &mut Ui, pal: Palette) {
         ui.label(
-            RichText::new("Whitebox Analog Circuit Modeler (Amplex VST-Style Config)")
+            RichText::new("Whitebox Analog Circuit Modeler (Whitebox Netlist Config)")
                 .strong()
                 .color(pal.accent),
         );
@@ -4333,10 +4611,10 @@ impl OpenGp150App {
             }
             ui.separator();
             for (idx, lbl) in [
-                (0u8, "Amplex Plexi"),
-                (1u8, "Tweed 5E3"),
+                (0u8, "Brit Gold 50"),
+                (1u8, "Vintage 5E3"),
                 (2u8, "Modern 4S"),
-                (3u8, "SD-Asym"),
+                (3u8, "Asym OD"),
                 (4u8, "Ge Fuzz"),
             ] {
                 if ui.button(lbl).clicked() {
@@ -4455,21 +4733,21 @@ impl OpenGp150App {
         });
 
         if sync_text_from_spec {
-            self.whitebox_text = export_whitebox_amplex_text(&self.whitebox);
+            self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
             self.whitebox_text_err = None;
         }
 
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Amplex VST-Style Text Config (.amp):").strong().color(pal.accent));
+            ui.label(RichText::new("Whitebox Netlist Text Config (.amp):").strong().color(pal.accent));
             if let Some(err) = &self.whitebox_text_err {
                 ui.colored_label(Color32::from_rgb(235, 95, 95), err);
             } else {
-                ui.colored_label(Color32::from_rgb(100, 210, 140), "Valid Amplex syntax");
+                ui.colored_label(Color32::from_rgb(100, 210, 140), "Valid Whitebox Netlist syntax");
             }
         });
         egui::ScrollArea::vertical()
-            .id_salt("whitebox_amplex_text_scroll")
+            .id_salt("whitebox_netlist_text_scroll")
             .max_height(155.0)
             .show(ui, |ui| {
                 let text_resp = ui.add(
@@ -4479,31 +4757,31 @@ impl OpenGp150App {
                         .desired_width(f32::INFINITY),
                 );
                 if text_resp.changed() {
-                    self.whitebox_text_err = parse_whitebox_amplex_text(&self.whitebox_text).err();
+                    self.whitebox_text_err = parse_whitebox_netlist_text(&self.whitebox_text).err();
                 }
             });
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Apply Text -> Live FW").clicked() {
-                match parse_whitebox_amplex_text(&self.whitebox_text) {
+                match parse_whitebox_netlist_text(&self.whitebox_text) {
                     Ok(spec) => {
                         self.whitebox_name = spec.name_str().to_string();
                         self.whitebox = spec;
-                        self.whitebox_text = export_whitebox_amplex_text(&self.whitebox);
+                        self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                         self.whitebox_text_err = None;
                         push_now = true;
-                        self.status_msg = format!("Applied Amplex text config '{}'.", self.whitebox_name);
+                        self.status_msg = format!("Applied Whitebox text config '{}'.", self.whitebox_name);
                     }
                     Err(e) => {
                         self.whitebox_text_err = Some(e.clone());
-                        self.status_msg = format!("Amplex text error: {e}");
+                        self.status_msg = format!("Whitebox text error: {e}");
                     }
                 }
             }
             if ui.button("Reset Text from Sliders").clicked() {
                 self.whitebox.set_name(&self.whitebox_name);
-                self.whitebox_text = export_whitebox_amplex_text(&self.whitebox);
+                self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                 self.whitebox_text_err = None;
             }
             if ui.button("Push Live to Firmware").clicked() {
@@ -4539,9 +4817,9 @@ impl OpenGp150App {
                     .set_file_name(format!("{}.amp", self.whitebox_name.replace(' ', "_")))
                     .save_file()
             {
-                let txt = export_whitebox_amplex_text(&self.whitebox);
+                let txt = export_whitebox_netlist_text(&self.whitebox);
                 match fs::write(&path, txt) {
-                    Ok(()) => self.status_msg = format!("Exported Amplex config to {}", path.display()),
+                    Ok(()) => self.status_msg = format!("Exported Whitebox Netlist config to {}", path.display()),
                     Err(e) => self.status_msg = format!("Export failed: {e}"),
                 }
             }
@@ -4558,7 +4836,7 @@ impl OpenGp150App {
             }
             if ui.button("Import .amp/.txt/.json/.wbx...").clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Amplex / Whitebox Model", &["amp", "txt", "json", "wbx"])
+                    .add_filter("Whitebox Netlist Model", &["amp", "txt", "json", "wbx"])
                     .pick_file()
             {
                 match fs::read(&path)
@@ -4569,7 +4847,7 @@ impl OpenGp150App {
                     Ok(spec) => {
                         self.whitebox_name = spec.name_str().to_string();
                         self.whitebox = spec;
-                        self.whitebox_text = export_whitebox_amplex_text(&self.whitebox);
+                        self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                         self.whitebox_text_err = None;
                         push_now = true;
                         self.status_msg = format!("Loaded Whitebox '{}'.", self.whitebox_name);
@@ -4581,7 +4859,7 @@ impl OpenGp150App {
 
         ui.separator();
         ui.label(
-            RichText::new("Whitebox Circuit Inspector (Amplex Netlist & M7F Cycles)")
+            RichText::new("Whitebox Circuit Inspector (Netlist & M7F Cycles)")
                 .strong()
                 .color(pal.accent),
         );
@@ -4612,7 +4890,7 @@ impl OpenGp150App {
         );
         ui.colored_label(pal.muted, format!("Topology: {}", report.topology));
         ui.add_space(4.0);
-        // Visual horizontal Stage-by-Stage Schematic Chain (Helix / Quad Cortex circuit flow)
+        // Visual horizontal Stage-by-Stage Schematic Chain (Studio Grid circuit flow)
         egui::ScrollArea::horizontal()
             .id_salt("whitebox_stage_chain_scroll")
             .show(ui, |ui| {
@@ -4726,7 +5004,7 @@ impl OpenGp150App {
                 match link.set_whitebox(&self.whitebox) {
                     Ok(ack) => {
                         self.whitebox = ack;
-                        self.whitebox_text = export_whitebox_amplex_text(&self.whitebox);
+                        self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                         self.whitebox_text_err = None;
                         self.preset.modules[4].enabled = ack.enabled;
                         self.poll_custom_telemetry();
@@ -5447,8 +5725,31 @@ impl OpenGp150App {
                                     }
                                 }
                             });
-                            ui.label("");
-                            ui.label("");
+                            ui.label("Global CCs:");
+                            ui.horizontal(|ui| {
+                                fn cc_opt_drag(ui: &mut Ui, label: &str, cc: &mut u8) -> bool {
+                                    ui.label(label);
+                                    let mut v = if *cc == 0xFF { -1i16 } else { (*cc & 0x7F) as i16 };
+                                    let resp = ui.add(
+                                        egui::DragValue::new(&mut v).range(-1..=127).custom_formatter(
+                                            |x, _| {
+                                                if (x as i16) < 0 {
+                                                    "Off".to_string()
+                                                } else {
+                                                    format!("CC{}", x as i16)
+                                                }
+                                            },
+                                        ),
+                                    );
+                                    if resp.changed() {
+                                        *cc = if v < 0 { 0xFF } else { (v as u8) & 0x7F };
+                                    }
+                                    widget_committed(&resp)
+                                }
+                                changed |= cc_opt_drag(ui, "Vol", &mut self.global.global_cc_vol);
+                                changed |= cc_opt_drag(ui, "In", &mut self.global.global_cc_gain);
+                                changed |= cc_opt_drag(ui, "Stomp", &mut self.global.global_cc_stomp_mode);
+                            });
                             ui.end_row();
                         });
                 });
