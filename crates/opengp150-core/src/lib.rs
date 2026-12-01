@@ -122,9 +122,42 @@ pub struct CustomFwInfo {
     pub arch: [u8; 16],
 }
 
-pub const FW_VERSION: [u8; 3] = [0, 1, 0]; // Wire/HTFW numeric [0, 1, 0] -> display "0.1.0-alpha"
-pub const FW_VERSION_BYTES: &[u8; 7] = b"v0.1.0a";
-pub const FW_VERSION_STR: &str = "0.1.0-alpha";
+const fn parse_pkg_ver_u8(s: &str) -> u8 {
+    let bytes = s.as_bytes();
+    let mut val = 0u16;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            val = val * 10 + (b - b'0') as u16;
+        }
+        i += 1;
+    }
+    if val > 255 { 255 } else { val as u8 }
+}
+
+const fn pkg_pre_suffix(pre: &str) -> u8 {
+    let b = pre.as_bytes();
+    if b.is_empty() { b' ' } else { b[0] }
+}
+
+/// Wire/HTFW numeric `[major, minor, patch]` automatically synced to Cargo package version.
+pub const FW_VERSION: [u8; 3] = [
+    parse_pkg_ver_u8(env!("CARGO_PKG_VERSION_MAJOR")),
+    parse_pkg_ver_u8(env!("CARGO_PKG_VERSION_MINOR")),
+    parse_pkg_ver_u8(env!("CARGO_PKG_VERSION_PATCH")),
+];
+const FW_VER_BYTES_VAL: [u8; 7] = [
+    b'v',
+    b'0' + (FW_VERSION[0] % 10),
+    b'.',
+    b'0' + (FW_VERSION[1] % 10),
+    b'.',
+    b'0' + (FW_VERSION[2] % 10),
+    pkg_pre_suffix(env!("CARGO_PKG_VERSION_PRE")),
+];
+pub const FW_VERSION_BYTES: &[u8; 7] = &FW_VER_BYTES_VAL;
+pub const FW_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
 impl CustomFwInfo {
     pub const WIRE_LEN: usize = 44;

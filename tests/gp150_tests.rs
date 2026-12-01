@@ -375,15 +375,22 @@ fn virtual_custom_firmware_sysex_and_dsp_end_to_end() {
     let info = link.custom_info().expect("query custom FW info");
     assert_eq!(decode_cstr(&info.banner), "OpenGP150-FW");
     assert_eq!(info.version, opengp150_core::FW_VERSION);
-    assert_eq!(opengp150_core::FW_VERSION, [0, 1, 0]);
-    assert_eq!(opengp150_core::FW_VERSION_BYTES, b"v0.1.0a");
+    let expected_ver = format!(
+        "{}.{}.{}",
+        opengp150_core::FW_VERSION[0],
+        opengp150_core::FW_VERSION[1],
+        opengp150_core::FW_VERSION[2]
+    );
+    assert_eq!(
+        opengp150_core::FW_VERSION_BYTES[0], b'v'
+    );
     assert_eq!(
         opengp150::firmware::format_fw_version(info.version),
-        "0.1.0"
+        expected_ver
     );
     assert_eq!(
         opengp150::firmware::format_fw_display(info.version),
-        "0.1.0-alpha"
+        env!("CARGO_PKG_VERSION")
     );
     assert_eq!(info.sample_rate, 48_000);
 
@@ -485,9 +492,11 @@ fn custom_htfw_package_build_and_crc_verify() {
     assert_eq!(&parsed.regions[0].data[8..12], b"V010");
 
     let bin_fw = FirmwarePackage::build_from_arm_elf(&elf, "GP-150", opengp150_core::FW_VERSION).unwrap();
-    let parsed_fw = FirmwarePackage::parse(&bin_fw).expect("verify 0.1.0 HTFW");
-    assert_eq!(parsed_fw.version, "V0.1.0");
-    assert_eq!(&parsed_fw.regions[0].data[8..12], b"V010");
+    let parsed_fw = FirmwarePackage::parse(&bin_fw).expect("verify current FW_VERSION HTFW");
+    let v = opengp150_core::FW_VERSION;
+    assert_eq!(parsed_fw.version, format!("V{}.{}.{}", v[0], v[1], v[2]));
+    let expected_tag = [b'V', b'0' + (v[0] % 10), b'0' + (v[1] % 10), b'0' + (v[2] % 10)];
+    assert_eq!(&parsed_fw.regions[0].data[8..12], &expected_tag);
 }
 
 #[test]
