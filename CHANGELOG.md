@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.2.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.1.0-alpha...v0.2.0-alpha) (2026-12-01)
+
+
+### Features
+
+* add wireless Bluetooth Suite (NAM/IR upload), full MIDI control, and trademark-free gear catalog ([e5012da](https://github.com/GalangKangin/OpenGP150/commit/e5012da4378f93c7b899f453087a2ec87e5c67e5))
+
+
+### Bug Fixes
+
+* **ci:** fix release-please Rust workspace dependency parsing ([655bdf4](https://github.com/GalangKangin/OpenGP150/commit/655bdf4f16bc06d9eba2d588108c444d5e9ff9d0))
+* **fw:** derive firmware version constants dynamically from Cargo package version ([eb184ec](https://github.com/GalangKangin/OpenGP150/commit/eb184ec478d447f3e35f57a84cc0eb1d59b19ec7))
+
 ## [0.1.0-alpha] - 2026-11-30
 
 ### Licensing & Repository Preparation
