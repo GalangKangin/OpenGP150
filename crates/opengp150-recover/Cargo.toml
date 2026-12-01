@@ -5,5 +5,5 @@ edition = "2024"
 license = "GPL-3.0-only"
 description = "Clean-room OCRAM SDP FCB recovery payload for bricked Valeton GP-150 (i.MX RT106x)"
 
-[target.'cfg(target_os = "none")'.dependencies]
+[dependencies]
 opengp150-core = { path = "../opengp150-core" }

@@ -10,21 +10,6 @@
       "prerelease": false,
       "extra-files": [
         {
-          "type": "toml",
-          "path": "crates/opengp150-core/Cargo.toml",
-          "jsonpath": "$.package.version"
-        },
-        {
-          "type": "toml",
-          "path": "crates/opengp150-fw/Cargo.toml",
-          "jsonpath": "$.package.version"
-        },
-        {
-          "type": "toml",
-          "path": "crates/opengp150-recover/Cargo.toml",
-          "jsonpath": "$.package.version"
-        },
-        {
           "type": "generic",
           "path": "android/app/build.gradle.kts"
         }
