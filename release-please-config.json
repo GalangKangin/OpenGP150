@@ -1,0 +1,34 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "6d890b3e7e5fbaacb7ba30f76e385a94abc0f744",
+  "changelog-path": "CHANGELOG.md",
+  "include-component-in-tag": false,
+  "packages": {
+    ".": {
+      "release-type": "rust",
+      "package-name": "OpenGP150",
+      "prerelease": false,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "crates/opengp150-core/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "crates/opengp150-fw/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "crates/opengp150-recover/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "generic",
+          "path": "android/app/build.gradle.kts"
+        }
+      ]
+    }
+  }
+}

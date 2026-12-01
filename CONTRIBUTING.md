@@ -38,9 +38,9 @@ cargo build --release -p opengp150
 cd android && ./gradlew test assembleDebug
 ```
 
-## Multi-Platform CI & Optional Android Signing Secrets
+## Multi-Platform CI, Releases & Optional Android Signing Secrets
 
-Every push to `main`, pull request, and `v*` tag runs [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) across four parallel build jobs (`build-firmware`, `build-macos`, `build-windows`, `build-android`), plus `publish-release` on `v*` tags (producing unified `SHA256SUMS.txt`).
+Every push to `main`, pull request, and `v*` tag runs [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) across four parallel build jobs (`build-firmware`, `build-macos`, `build-windows`, `build-android`), plus `release-please` on `main` and `publish-release` (producing unified `SHA256SUMS.txt`). Use Conventional Commit prefixes (`feat:`, `fix:`, `chore:`) so merged PRs automatically feed `CHANGELOG.md` and the next Release PR.
 
 For signed release Android APKs in CI, configure these optional GitHub repository secrets:
 
