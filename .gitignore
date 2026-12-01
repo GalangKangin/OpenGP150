@@ -9,7 +9,7 @@
 *.dmg
 *.zip
 
-# Proprietary stock firmware dumps & personal captures (NEVER commit)
+# Personal captures (NEVER commit)
 GP-150 Firmware*/
 *Stock*Firmware*
 *.nam
