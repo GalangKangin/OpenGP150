@@ -1,5 +1,7 @@
 # Build outputs & firmware images
 /target/
+/dist/
+/release-dist/
 *.bin
 !assets/flashloader.bin
 !assets/recover_fcb.bin
@@ -8,6 +10,18 @@
 *.app/
 *.dmg
 *.zip
+*.exe
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Android / Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.local
 
 # Personal captures (NEVER commit)
 GP-150 Firmware*/

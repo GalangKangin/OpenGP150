@@ -13,7 +13,7 @@ use opengp150::model::{
     prepare_whitebox_effect,
 };
 use opengp150::protocol::{CustomExtDiag, CustomNamDiag, LibraryKind, WhiteboxSpec, normalize_preset_slot};
-use opengp150::ui::OpenGp150App;
+use opengp150::ui::launch_suite_gui;
 use opengp150_core::whitebox::parse_builtin_amp_name;
 
 fn print_help() {
@@ -25,7 +25,10 @@ fn print_help() {
            opengp150 --ports                  List paired MIDI ports\n  \
            opengp150 --probe [1..99]          Read preset & IR/NAM slots from USB-MIDI\n  \
            opengp150 --flash-diag             Read live SPI NOR JEDEC/SR1-3/FlexSPI1 diagnostics\n  \
-           opengp150 --audio-diag             Read live SAI1/eDMA/codec + NAM runtime telemetry\n  \
+           opengp150 --audio-diag             Read live SAI1/eDMA/codec + NAM + MIDI runtime telemetry\n  \
+           opengp150 --midi-diag              Read live USB/BLE/TRS MIDI & Stomp diagnostics\n  \
+           opengp150 --send-midi <hex...>     Send raw USB-MIDI bytes (e.g. \"C0 01\" or \"B0 14 7F\")\n  \
+           opengp150 --ext-jack <0|1|2>       Set EXP/FS jack mode (0=DualFS, 1=ExtEXP, 2=TRSMidi)\n  \
            opengp150 --switch-stress [N]      Run N rapid NAM <-> non-NAM switches & check rec==0\n  \
            opengp150 --bt <on|off>            Enable or disable Bluetooth (Classic A2DP + BLE)\n  \
            opengp150 --inspect-whitebox <amp|file.amp>\n  \
@@ -340,7 +343,150 @@ fn cmd_audio_diag() -> i32 {
         Ok(ed) => print_ext_diag(&ed),
         Err(e) => println!("ExtDiag: err={e}"),
     }
+    match link.get_midi_diag() {
+        Ok(md) => print_midi_diag(&md),
+        Err(e) => println!("MidiDiag: err={e}"),
+    }
     0
+}
+
+fn print_midi_diag(md: &opengp150::protocol::MidiDiagSnapshot) {
+    let src_name = match md.midi_in_source {
+        0 => "TRS",
+        1 => "USB",
+        2 => "BLE",
+        _ => "All",
+    };
+    let jack_name = match md.jack_mode {
+        0 => "DualFS",
+        1 => "ExtEXP",
+        _ => "TRSMidi",
+    };
+    let tr_name = match md.last_transport {
+        0 => "TRS",
+        1 => "USB",
+        2 => "BLE",
+        _ => "-",
+    };
+    let learn = opengp150::protocol::MidiLearnState::decode(&md.learn_wire)
+        .unwrap_or(opengp150::protocol::MidiLearnState::Idle);
+    println!(
+        "MidiDiag: usb_rx={} ble_rx={} trs_rx={} tx={} | last=({} {:02X} {:02X} {:02X}) | ch={} src={} jack={} fs_mode={} stomp_mask=0x{:03X} clk_bpm={}({}) learn={learn:?}",
+        md.usb_midi_rx,
+        md.ble_midi_rx,
+        md.trs_midi_rx,
+        md.usb_midi_tx,
+        tr_name,
+        md.last_status,
+        md.last_d1,
+        md.last_d2,
+        md.midi_ch,
+        src_name,
+        jack_name,
+        if md.footswitch_mode == 0 { "Patch" } else { "Stomp" },
+        md.stomp_active_mask,
+        md.clock_bpm,
+        if md.clock_locked { "lock" } else { "idle" },
+    );
+}
+
+fn cmd_midi_diag() -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.get_midi_diag() {
+        Ok(md) => {
+            print_midi_diag(&md);
+            0
+        }
+        Err(e) => {
+            eprintln!("MidiDiag failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_send_midi(hex_args: &[String]) -> i32 {
+    let mut bytes = Vec::new();
+    for part in hex_args {
+        for tok in part.split(|c: char| c.is_whitespace() || c == ',') {
+            let t = tok.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if t.is_empty() {
+                continue;
+            }
+            match u8::from_str_radix(t, 16) {
+                Ok(b) => bytes.push(b),
+                Err(e) => {
+                    eprintln!("Invalid hex byte '{t}': {e}");
+                    return 2;
+                }
+            }
+        }
+    }
+    if bytes.is_empty() {
+        eprintln!("--send-midi requires at least 1 hex byte (e.g. \"C0 01\" or \"B0 14 7F\")");
+        return 2;
+    }
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = link.send_raw_midi(&bytes) {
+        eprintln!("send_raw_midi failed: {e}");
+        return 1;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    match link.get_midi_diag() {
+        Ok(md) => {
+            print_midi_diag(&md);
+            0
+        }
+        Err(e) => {
+            eprintln!("MidiDiag after send failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_ext_jack(mode: u8) -> i32 {
+    let mut link = match Link::connect(None) {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    let mut g = match link.get_global() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("get_global failed: {e}");
+            return 1;
+        }
+    };
+    g.ext_jack_mode = mode.min(2);
+    if g.ext_jack_mode != 1 {
+        g.exp_source = 0;
+    }
+    match link.set_global(&g) {
+        Ok(rb) => {
+            println!(
+                "ext_jack_mode={} exp_source={} midi_in_source={} footswitch_mode={}",
+                rb.ext_jack_mode, rb.exp_source, rb.midi_in_source, rb.footswitch_mode
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("set_global failed: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_probe(slot: Option<u16>) -> i32 {
@@ -385,7 +531,7 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
             }
             if let Ok(g) = link.get_global() {
                 println!(
-                    "Global: output_vol={} input_db={} hp_mode={} no_cab=({},{}) eq_en={} eq_post={} | bt_vol={} usb_audio_vol={} usb_rec_vol={} usb_mode={} usb_charge={} lcd_brt={}% exp_src={} ext_jack={}",
+                    "Global: output_vol={} input_db={} hp_mode={} no_cab=({},{}) eq_en={} eq_post={} | bt_vol={} usb_audio_vol={} usb_rec_vol={} usb_mode={} usb_charge={} lcd_brt={}% exp_src={} ext_jack={} midi_ch={} midi_src={} fs_mode={} midi_tx_fb={} midi_clk={}",
                     g.output_vol,
                     g.input_level_db,
                     g.hp_mode,
@@ -400,7 +546,12 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                     g.usb_charge,
                     g.lcd_brightness,
                     g.exp_source,
-                    g.ext_jack_mode
+                    g.ext_jack_mode,
+                    g.midi_channel,
+                    g.midi_in_source,
+                    g.footswitch_mode,
+                    g.midi_tx_feedback,
+                    g.midi_clock_sync,
                 );
             }
         }
@@ -980,6 +1131,21 @@ fn main() {
             "--ports" => cmd_ports(),
             "--flash-diag" => cmd_flash_diag(),
             "--audio-diag" => cmd_audio_diag(),
+            "--midi-diag" => cmd_midi_diag(),
+            "--send-midi" => {
+                if args.len() < 2 {
+                    eprintln!("--send-midi requires hex bytes (e.g. \"C0 01\" or \"B0 14 7F\")");
+                    process::exit(2);
+                }
+                cmd_send_midi(&args[1..])
+            }
+            "--ext-jack" => {
+                let Some(val) = args.get(1).and_then(|s| s.parse::<u8>().ok()).filter(|&v| v <= 2) else {
+                    eprintln!("--ext-jack requires <0|1|2> (0=DualFS, 1=ExtEXP, 2=TRSMidi)");
+                    process::exit(2);
+                };
+                cmd_ext_jack(val)
+            }
             "--switch-stress" => {
                 let count = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(24);
                 cmd_switch_stress(count.clamp(2, 100))
@@ -1060,22 +1226,7 @@ fn main() {
         process::exit(code);
     }
 
-    let title = format!(
-        "OpenGP150 Suite v{} — Valeton GP-150 Controller (GPL-3.0)",
-        opengp150_core::FW_VERSION_STR
-    );
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([640.0, 460.0])
-            .with_title(title),
-        ..Default::default()
-    };
-    if let Err(e) = eframe::run_native(
-        "OpenGP150",
-        options,
-        Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
-    ) {
+    if let Err(e) = launch_suite_gui() {
         eprintln!("Failed to start OpenGP150 UI: {e}");
         process::exit(1);
     }

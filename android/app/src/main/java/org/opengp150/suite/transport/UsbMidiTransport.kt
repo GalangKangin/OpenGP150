@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package org.opengp150.suite.transport
+
+import android.content.Context
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.opengp150.suite.protocol.CmdBuilders
+import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.protocol.MidiCcParamMap
+import org.opengp150.suite.protocol.MidiDiagSnapshot
+import org.opengp150.suite.protocol.MidiLearnState
+import org.opengp150.suite.protocol.PresetSnapshot
+import org.opengp150.suite.protocol.ProtocolConst
+import org.opengp150.suite.protocol.RxEvent
+import org.opengp150.suite.protocol.StompAssign
+import org.opengp150.suite.protocol.SysExFramer
+import org.opengp150.suite.protocol.SysExParser
+import org.opengp150.suite.protocol.TunerState
+import org.opengp150.suite.protocol.UsbMidiPackets
+
+class UsbMidiTransport private constructor(
+    private val conn: UsbDeviceConnection,
+    private val iface: UsbInterface,
+    private val epOut: UsbEndpoint,
+    private val epIn: UsbEndpoint,
+    override val label: String,
+) : Gp150Transport {
+
+    override val kind: TransportKind = TransportKind.USB_OTG
+    override val isConnected: Boolean = true
+
+    private val ioMutex = Mutex()
+    private val parser = SysExParser()
+    private var nextTag = 1
+
+    private suspend fun exchange(
+        sub: Int,
+        cmd: Int,
+        payload: ByteArray,
+        expectReply: Boolean = true,
+        timeoutMs: Int = 1800,
+    ): RxEvent.Packet? = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val tag = nextTag
+            nextTag = (nextTag % 127) + 1
+            val frames = SysExFramer.buildCommandFrames(sub, cmd, payload, tag)
+            for (f in frames) {
+                val pkts = UsbMidiPackets.packSysEx(f)
+                conn.bulkTransfer(epOut, pkts, pkts.size, 800)
+            }
+            if (!expectReply) return@withLock null
+            val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
+            val syx = mutableListOf<Byte>()
+            var inSyx = false
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val n = conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 150)
+                if (n <= 0) continue
+                val bytes = UsbMidiPackets.extractBytes(rxBuf, n)
+                for (b in bytes) {
+                    val u = b.toInt() and 0xFF
+                    if (u == 0xF0) {
+                        syx.clear()
+                        syx.add(b)
+                        inSyx = true
+                    } else if (inSyx) {
+                        syx.add(b)
+                        if (u == 0xF7) {
+                            inSyx = false
+                            val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
+                            if (ev is RxEvent.Packet) {
+                                return@withLock ev
+                            }
+                        }
+                    }
+                }
+            }
+            null
+        }
+    }
+
+    override suspend fun openSession(): Boolean {
+        exchange(0, ProtocolConst.CMD_SESSION_OPEN, byteArrayOf(0x01), expectReply = true)
+        return true
+    }
+
+    override suspend fun readPreset(slot: Int?): PresetSnapshot? {
+        val pkt = exchange(3, ProtocolConst.CMD_PRESET_READ, CmdBuilders.presetRead(slot)) ?: return null
+        return PresetSnapshot.decode(pkt.body)
+    }
+
+    override suspend fun setBlockPower(slot: Int, enabled: Boolean) {
+        exchange(0, ProtocolConst.CMD_FX_POWER, CmdBuilders.fxPower(slot, enabled), expectReply = false)
+    }
+
+    override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {
+        exchange(0, ProtocolConst.CMD_FX_PARAM, CmdBuilders.fxParam(slot, effectId, paramIdx, value), expectReply = false)
+    }
+
+    override suspend fun getGlobal(): GlobalSettings? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(0)) ?: return null
+        return GlobalSettings.decode(pkt.body)
+    }
+
+    override suspend fun setGlobal(g: GlobalSettings): GlobalSettings? {
+        val req = byteArrayOf(1) + g.encode()
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_GLOBAL, req) ?: return null
+        return GlobalSettings.decode(pkt.body)
+    }
+
+    override suspend fun getTuner(): TunerState? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(0)) ?: return null
+        return TunerState.decode(pkt.body)
+    }
+
+    override suspend fun setTuner(t: TunerState): TunerState? {
+        val req = byteArrayOf(1) + t.encode()
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_TUNER, req) ?: return null
+        return TunerState.decode(pkt.body)
+    }
+
+    private fun decodeStompReply(body: ByteArray): Pair<Int, List<StompAssign>>? {
+        if (body.size < 1 + 12 * StompAssign.WIRE_LEN) return null
+        val fm = (body[0].toInt() and 0xFF).coerceIn(0, 1)
+        val list = List(12) { i -> StompAssign.decode(body, 1 + i * StompAssign.WIRE_LEN) ?: StompAssign() }
+        return fm to list
+    }
+
+    private fun decodeCcReply(body: ByteArray): Pair<MidiLearnState, List<MidiCcParamMap>>? {
+        if (body.size < MidiLearnState.WIRE_LEN + 12 * MidiCcParamMap.WIRE_LEN) return null
+        val learn = MidiLearnState.decode(body, 0) ?: MidiLearnState.Idle
+        val list = List(12) { i -> MidiCcParamMap.decode(body, MidiLearnState.WIRE_LEN + i * MidiCcParamMap.WIRE_LEN) ?: MidiCcParamMap() }
+        return learn to list
+    }
+
+    override suspend fun getStompConfig() =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(0))?.let { decodeStompReply(it.body) }
+
+    override suspend fun setStompSlot(idx: Int, assign: StompAssign) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(1, idx.toByte()) + assign.encode())?.let { decodeStompReply(it.body) }
+
+    override suspend fun setFootswitchMode(mode: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(3, mode.coerceIn(0, 1).toByte()))?.let { decodeStompReply(it.body) }
+
+    override suspend fun triggerStomp(idx: Int, pressed: Boolean) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(4, idx.toByte(), if (pressed) 1 else 0))?.let { decodeStompReply(it.body) }
+
+    override suspend fun getCcMaps() =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(0))?.let { decodeCcReply(it.body) }
+
+    override suspend fun setCcMap(idx: Int, map: MidiCcParamMap) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(1, idx.toByte()) + map.encode())?.let { decodeCcReply(it.body) }
+
+    override suspend fun armMidiLearnStomp(slot: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 1, slot.toByte()))?.let { decodeCcReply(it.body) }
+
+    override suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 2, mapIdx.toByte(), blockSlot.toByte(), paramIdx.toByte()))?.let { decodeCcReply(it.body) }
+
+    override suspend fun cancelMidiLearn() =
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 0))?.let { decodeCcReply(it.body) }
+
+    override suspend fun getMidiDiag(): MidiDiagSnapshot? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0)) ?: return null
+        return MidiDiagSnapshot.decode(pkt.body)
+    }
+
+    override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
+        val cmd = if (isNam) ProtocolConst.CMD_SLOTS_NAM else ProtocolConst.CMD_SLOTS_CAB
+        val payload = byteArrayOf((cmd and 0xFF).toByte(), 0x10, 0x02, 0x00)
+        val pkt = exchange(3, cmd, payload) ?: return List(10) { it to "(Empty)" }
+        return List(10) { i ->
+            val off = i * 20 + 2
+            val raw = if (off + 16 <= pkt.body.size) {
+                String(pkt.body, off, 16, Charsets.UTF_8).trimEnd('\u0000', ' ')
+            } else ""
+            i to raw.ifEmpty { "(Empty)" }
+        }
+    }
+
+    override suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean {
+        val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
+        val cleanName = name.toByteArray(Charsets.UTF_8).copyOf(16)
+        val header = byteArrayOf(slot.coerceIn(0, 9).toByte(), 0, 0, 0) + cleanName
+        val pkt = exchange(0, cmd, header + rawBytes.take(ProtocolConst.MAX_PAYLOAD_LEN - 24).toByteArray(), expectReply = true)
+        return pkt != null
+    }
+
+    override fun close() {
+        runCatching {
+            conn.releaseInterface(iface)
+            conn.close()
+        }
+    }
+
+    companion object {
+        fun findDevice(context: Context): UsbDevice? {
+            val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
+            return mgr.deviceList.values.firstOrNull {
+                it.vendorId == ProtocolConst.VID_VALETON && it.productId == ProtocolConst.PID_GP150
+            }
+        }
+
+        fun open(context: Context, device: UsbDevice): UsbMidiTransport? {
+            val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
+            if (!mgr.hasPermission(device)) return null
+            for (i in 0 until device.interfaceCount) {
+                val iface = device.getInterface(i)
+                if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO && iface.interfaceSubclass == 3) {
+                    var epIn: UsbEndpoint? = null
+                    var epOut: UsbEndpoint? = null
+                    for (e in 0 until iface.endpointCount) {
+                        val ep = iface.getEndpoint(e)
+                        if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                            if (ep.direction == UsbConstants.USB_DIR_IN) epIn = ep else epOut = ep
+                        }
+                    }
+                    if (epIn != null && epOut != null) {
+                        val conn = mgr.openDevice(device) ?: return null
+                        if (conn.claimInterface(iface, true)) {
+                            return UsbMidiTransport(
+                                conn = conn,
+                                iface = iface,
+                                epOut = epOut,
+                                epIn = epIn,
+                                label = "GP-150 USB-C (${device.productName ?: "OTG"})",
+                            )
+                        }
+                        conn.close()
+                    }
+                }
+            }
+            return null
+        }
+    }
+}

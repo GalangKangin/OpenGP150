@@ -792,10 +792,11 @@ pub enum UiPage {
     EditChain,
     GlobalMenu,
     ExpMenu,
+    StompGig,
     SavePrompt,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 22;
+pub const GLOBAL_MENU_ITEMS: usize = 25;
 pub const EXP_MENU_ITEMS: usize = 13;
 
 /// Snapshot passed to the ST7789V status UI renderer.
@@ -845,6 +846,10 @@ pub struct LcdUiState<'a> {
     pub meter_clip: bool,
     pub battery_pct: u8,
     pub battery_charging: bool,
+    pub stomp_active_mask: u16,
+    pub midi_learn_active: bool,
+    pub clock_bpm: u16,
+    pub midi_cfg: &'a opengp150_core::midi::PresetMidiConfig,
 }
 
 /// Dims an RGB565 color to ~37% brightness for bypassed block styling.
@@ -1048,6 +1053,16 @@ struct CachedUiState {
     meter_clip: bool,
     battery_pct: u8,
     battery_charging: bool,
+    stomp_active_mask: u16,
+    midi_learn_active: bool,
+    clock_bpm: u16,
+    stomp_cfg_hash: u16,
+}
+
+fn stomp_cfg_digest(cfg: &opengp150_core::midi::PresetMidiConfig) -> u16 {
+    let mut raw = [0u8; opengp150_core::midi::PresetMidiConfig::WIRE_LEN];
+    cfg.encode(&mut raw);
+    opengp150_core::crc16_modbus(&raw)
 }
 
 static mut PREV_UI: Option<CachedUiState> = None;
@@ -1121,6 +1136,9 @@ fn global_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_
         18 => a.usb_charge == b.usb_charge,
         19 => a.cpu_mode == b.cpu_mode,
         20 => a.lcd_brightness == b.lcd_brightness,
+        21 => a.footswitch_mode == b.footswitch_mode,
+        22 => a.midi_tx_feedback == b.midi_tx_feedback,
+        23 => a.midi_clock_sync == b.midi_clock_sync,
         _ => true,
     }
 }
@@ -1347,6 +1365,10 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         meter_clip: state.meter_clip,
         battery_pct: state.battery_pct,
         battery_charging: state.battery_charging,
+        stomp_active_mask: state.stomp_active_mask,
+        midi_learn_active: state.midi_learn_active,
+        clock_bpm: state.clock_bpm,
+        stomp_cfg_hash: stomp_cfg_digest(state.midi_cfg),
     };
 
     unsafe {
@@ -1402,6 +1424,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     UiPage::EditChain => b"CHAIN EDITOR",
                     UiPage::GlobalMenu => b"GLOBAL SETUP",
                     UiPage::ExpMenu => b"EXP PEDAL   ",
+                    UiPage::StompGig => b"STOMP DECK  ",
                     UiPage::SavePrompt => b"SAVE PRESET ",
                 };
                 lcd_draw_bytes(6, 6, title, CYAN, TOP_BG, 2);
@@ -1821,7 +1844,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     if panel_fresh {
                         lcd_draw_bytes(12, 219, b"PARA:Ed EDIT:On Hold:Chn", MUTED, TOP_BG, 1);
                         lcd_draw_bytes(
-                            214,
+                            238,
                             219,
                             if state.sample_rate >= 46_000 { b"48k" } else { b"44k" },
                             MUTED,
@@ -1839,13 +1862,31 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             format_u16_pad(state.drum_bpm as u16, &mut dbuf[3..6], 3);
                         }
                         lcd_draw_bytes(
-                            162,
+                            158,
                             219,
                             &dbuf,
                             if state.drum_enabled { GREEN } else { EMPTY_COL },
                             TOP_BG,
                             1,
                         );
+                    }
+                    if panel_fresh
+                        || state.midi_learn_active != prev.midi_learn_active
+                        || state.global.footswitch_mode != prev.global.footswitch_mode
+                        || state.clock_bpm != prev.clock_bpm
+                    {
+                        let (badge, bfg, bbg) = if state.midi_learn_active {
+                            (*b"LEARN!", BG, AMBER)
+                        } else if state.global.footswitch_mode != 0 {
+                            (*b"[STMP]", GREEN, TOP_BG)
+                        } else if state.clock_bpm >= 40 {
+                            let mut cb = *b"CK:000";
+                            format_u16_pad(state.clock_bpm.min(999), &mut cb[3..6], 3);
+                            (cb, CYAN, TOP_BG)
+                        } else {
+                            (*b"[PTCH]", MUTED, TOP_BG)
+                        };
+                        lcd_draw_bytes(198, 219, &badge, bfg, bbg, 1);
                     }
                 }
             }
@@ -2281,7 +2322,12 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         7 => (b"Bluetooth ", fmt_bool_8(state.bt_active)),
                         8 => (b"BT Vol    ", fmt_i32_8(g.bt_vol as i32)),
                         9 => (b"MIDI Ch   ", if g.midi_channel == 0 { *b"Omni    " } else { fmt_i32_8(g.midi_channel as i32) }),
-                        10 => (b"MIDI Src  ", match g.midi_in_source { 0 => *b"USB     ", 1 => *b"MIDI IN ", _ => *b"BT MIDI " }),
+                        10 => (b"MIDI Src  ", match g.midi_in_source {
+                            0 => *b"TRS IN  ",
+                            1 => *b"USB     ",
+                            2 => *b"BT MIDI ",
+                            _ => *b"All     ",
+                        }),
                         11 => (b"Global EQ ", fmt_bool_8(g.eq_enabled)),
                         12 => (b"EQ Pos    ", if g.eq_post { *b"Post    " } else { *b"Pre     " }),
                         13 => (b"EQ Low dB ", fmt_i32_8(g.eq_low_db as i32)),
@@ -2298,6 +2344,9 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             _ => *b"TRB 792 ",
                         }),
                         20 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
+                        21 => (b"FS Mode   ", if g.footswitch_mode == 0 { *b"Patch   " } else { *b"Stomp   " }),
+                        22 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
+                        23 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
                         _ => (b"DFU Mode  ", *b"REBOOT >"),
                     };
 
@@ -2326,7 +2375,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         !global_item_eq(idx, g, &prev.global)
                     };
                     if row_bg_changed || val_changed {
-                        let val_col = if idx == 16 || idx >= 21 {
+                        let val_col = if idx == 16 || idx >= 24 {
                             AMBER
                         } else if is_cur {
                             CYAN
@@ -2507,7 +2556,11 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             ),
                             1 => (
                                 b"EXP/FS IN ",
-                                if g.ext_jack_mode == 0 { *b"Ext FS  " } else { *b"Ext EXP " },
+                                match g.ext_jack_mode {
+                                    0 => *b"Dual FS ",
+                                    1 => *b"Ext EXP ",
+                                    _ => *b"TRS MIDI",
+                                },
                             ),
                             2 => (b"EXP1 Tgt  ", fmt_target(g.exp_target)),
                             3 => (b"EXP1 Min  ", fmt_i32_8(g.exp_cal_min as i32)),
@@ -2560,6 +2613,177 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             lcd_draw_bytes(204, y + 8, &val_txt, val_col, row_bg, 2);
                         }
                     }
+                }
+            }
+            UiPage::StompGig => {
+                if redraw_all
+                    || state.slot != prev.slot
+                    || preset_name != prev.preset_name
+                    || state.global.footswitch_mode != prev.global.footswitch_mode
+                    || state.midi_learn_active != prev.midi_learn_active
+                    || state.clock_bpm != prev.clock_bpm
+                {
+                    lcd_draw_rect(6, 28, 308, 17, TOP_BG);
+                    let mut pbuf = [b'P', b'0', b'0', b'1', b' '];
+                    format_u16_pad(
+                        opengp150_core::normalize_preset_slot(state.slot),
+                        &mut pbuf[1..4],
+                        3,
+                    );
+                    lcd_draw_bytes(10, 32, &pbuf[..4], AMBER, TOP_BG, 1);
+                    lcd_draw_bytes(40, 32, &preset_name[..10], WHITE, TOP_BG, 1);
+                    if state.midi_learn_active {
+                        lcd_draw_bytes(112, 32, b"MIDI LEARN: PRESS!", BG, AMBER, 1);
+                    } else if state.global.footswitch_mode != 0 {
+                        lcd_draw_bytes(112, 32, b"[STOMP MODE]      ", GREEN, TOP_BG, 1);
+                    } else {
+                        lcd_draw_bytes(112, 32, b"[PATCH MODE]      ", MUTED, TOP_BG, 1);
+                    }
+                    let mut clk_buf = *b"CLK:---";
+                    if state.clock_bpm >= 40 {
+                        format_u16_pad(state.clock_bpm.min(999), &mut clk_buf[4..7], 3);
+                    }
+                    lcd_draw_bytes(
+                        262,
+                        32,
+                        &clk_buf,
+                        if state.clock_bpm >= 40 { CYAN } else { EMPTY_COL },
+                        TOP_BG,
+                        1,
+                    );
+                }
+
+                let hash_changed = cur_snap.stomp_cfg_hash != prev.stomp_cfg_hash;
+                for idx in 0..opengp150_core::midi::STOMP_SLOT_COUNT {
+                    let bit = 1u16 << idx;
+                    let on = (state.stomp_active_mask & bit) != 0;
+                    let was_on = (prev.stomp_active_mask & bit) != 0;
+                    if !redraw_all && !hash_changed && on == was_on {
+                        continue;
+                    }
+                    let stomp = &state.midi_cfg.stomps[idx];
+                    let col = (idx % 4) as u16;
+                    let row = (idx / 4) as u16;
+                    let tx = 6 + col * 78;
+                    let ty = 48 + row * 58;
+                    let t0 = stomp.targets[0];
+                    let base_col = match stomp.led_color {
+                        1 => RED,
+                        2 => GREEN,
+                        3 => AMBER,
+                        4 => BLUE,
+                        5 => AMP_MIX_COL,
+                        6 => CYAN,
+                        _ => match t0.kind {
+                            1 | 2 | 3 => BLOCK_COLORS[(state.block_categories[t0.slot.min(11) as usize] as usize).min(11)],
+                            4 | 9 => GREEN,
+                            5 => AMBER,
+                            _ => CYAN,
+                        },
+                    };
+                    let en = stomp.enabled;
+                    let active_visual = en && on;
+                    let led_col = if !en {
+                        EMPTY_COL
+                    } else if active_visual {
+                        base_col
+                    } else {
+                        dim_rgb565(base_col)
+                    };
+                    let tile_bg = if active_visual { TILE_BG } else { TILE_BYP_BG };
+                    let frame_col = if active_visual { base_col } else { BORDER };
+
+                    lcd_draw_rect(tx, ty, 74, 54, tile_bg);
+                    draw_box_outline(tx, ty, 74, 54, 1, frame_col);
+                    lcd_draw_rect(tx + 1, ty + 1, 72, 5, led_col);
+
+                    let mut hdr = [b' '; 11];
+                    match idx {
+                        0 => hdr[..4].copy_from_slice(b"FS A"),
+                        1 => hdr[..4].copy_from_slice(b"FS B"),
+                        _ => {
+                            hdr[0] = b'M';
+                            format_u16_pad((idx + 1) as u16, &mut hdr[1..3], 2);
+                        }
+                    }
+                    if stomp.trigger_kind == 0 && idx < 2 {
+                        hdr[8..10].copy_from_slice(b"HW");
+                    } else {
+                        hdr[6] = if stomp.trigger_kind == 2 { b'N' } else { b'C' };
+                        format_u16_pad(stomp.trigger_num as u16, &mut hdr[7..10], 3);
+                    }
+                    lcd_draw_bytes(tx + 5, ty + 9, &hdr, if en { AMBER } else { EMPTY_COL }, tile_bg, 1);
+
+                    let mut mid = [b' '; 11];
+                    if !en {
+                        copy_label(&mut mid, b"Disabled");
+                    } else {
+                        match t0.kind {
+                            1 => {
+                                let bname = BLOCK_NAMES[(state.block_categories[t0.slot.min(11) as usize] as usize).min(11)];
+                                mid[..3].copy_from_slice(bname);
+                                let extra = stomp.targets[1..].iter().filter(|t| t.kind != 0).count();
+                                if extra > 0 {
+                                    mid[4..6].copy_from_slice(b"+ ");
+                                    mid[5] = b'0' + (extra as u8);
+                                } else if t0.invert {
+                                    mid[4..7].copy_from_slice(b"INV");
+                                }
+                            }
+                            2 => copy_label(&mut mid, b"AMP A/B"),
+                            3 => copy_label(&mut mid, b"BLK MODE"),
+                            4 => copy_label(&mut mid, b"TAP BPM"),
+                            5 => copy_label(&mut mid, b"TUNER"),
+                            6 => copy_label(&mut mid, b"FS MODE"),
+                            7 => copy_label(&mut mid, b"PRESET +"),
+                            8 => copy_label(&mut mid, b"PRESET -"),
+                            9 => copy_label(&mut mid, b"DRUMS"),
+                            _ => copy_label(&mut mid, b"Unmapped"),
+                        }
+                    }
+                    lcd_draw_bytes(
+                        tx + 5,
+                        ty + 23,
+                        &mid,
+                        if active_visual { WHITE } else if en { MUTED } else { EMPTY_COL },
+                        tile_bg,
+                        1,
+                    );
+
+                    let mut foot = *b"[OFF]     L";
+                    if !en {
+                        foot.copy_from_slice(b"---     ---");
+                    } else {
+                        if active_visual {
+                            foot[..5].copy_from_slice(b"[ON ]");
+                        } else {
+                            foot[..5].copy_from_slice(b"[BYP]");
+                        }
+                        foot[10] = match stomp.behavior {
+                            1 => b'M',
+                            2 => b'T',
+                            _ => b'L',
+                        };
+                    }
+                    lcd_draw_bytes(
+                        tx + 5,
+                        ty + 38,
+                        &foot,
+                        if active_visual { GREEN } else if en { MUTED } else { EMPTY_COL },
+                        tile_bg,
+                        1,
+                    );
+                }
+
+                if redraw_all {
+                    lcd_draw_bytes(
+                        8,
+                        224,
+                        b"FSA+B(Hold):Mode  PARA:Rig  BACK:Home",
+                        MUTED,
+                        BG,
+                        1,
+                    );
                 }
             }
             UiPage::SavePrompt => {

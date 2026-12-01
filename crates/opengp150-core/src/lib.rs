@@ -11,6 +11,7 @@ pub mod dataxfer;
 pub mod dsp;
 pub mod fcb;
 pub mod fw_node;
+pub mod midi;
 pub mod nam;
 pub mod pmu;
 pub mod simd_arm;
@@ -70,11 +71,14 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+pub const CMD_CUSTOM_MIDI_STOMP: u32 = 0x330E8;
+pub const CMD_CUSTOM_MIDI_CC_MAP: u32 = 0x330E9;
 pub const CMD_CUSTOM_SLOT_NAMES: u32 = 0x330EA;
 pub const CMD_CUSTOM_EXT_DIAG: u32 = 0x330EB;
 pub const CMD_CUSTOM_NAM_DIAG: u32 = 0x330EC;
 pub const CMD_CUSTOM_BT_DIAG: u32 = 0x330ED;
 pub const CMD_CUSTOM_AUDIO_DIAG: u32 = 0x330EE;
+pub const CMD_CUSTOM_MIDI_DIAG: u32 = 0x330EF;
 pub const CMD_CUSTOM_INFO: u32 = 0x330F0;
 pub const CMD_CUSTOM_TELEMETRY: u32 = 0x330F1;
 pub const CMD_CUSTOM_DSP_TEST: u32 = 0x330F2;
@@ -649,7 +653,7 @@ pub struct GlobalSettings {
     pub usb_mode: u8, // 0=Normal, 1=Dry, 2=Reamp
     pub bt_vol: u8,
     pub midi_channel: u8,   // 0=Omni, 1..=16
-    pub midi_in_source: u8, // 0=USB, 1=MIDI IN, 2=BT MIDI
+    pub midi_in_source: u8, // 0=TRS, 1=USB, 2=BLE, 3=All (USB+BLE+TRS)
     pub eq_enabled: bool,
     pub eq_post: bool,
     pub eq_low_db: i8,
@@ -663,13 +667,19 @@ pub struct GlobalSettings {
     pub cpu_mode: u8,   // 0=Auto-Boost (528-720), 1=Eco (528), 2=Stock (600), 3=Boost (720), 4=Turbo (Auto 528-792)
     pub lcd_brightness: u8, // 10..=100 (%)
     pub exp_source: u8,     // 0=Built-In, 1=Ext EXP, 2=Both
-    pub ext_jack_mode: u8,  // 0=Ext FS, 1=Ext EXP
+    pub ext_jack_mode: u8,  // 0=Dual FS, 1=Ext EXP, 2=TRS MIDI
     pub exp2_target: u8,    // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off
     pub exp2_cal_min: u16,
     pub exp2_cal_max: u16,
-    pub exp_curve: u8,       // 0=Linear, 1=Log, 2=Exp, 3=S-Curve
-    pub exp_invert: bool,    // true = flip Heel/Toe polarity
-    pub exp_auto_engage: u8, // 0=Off, 1..=100 auto-engage threshold %
+    pub exp_curve: u8,           // 0=Linear, 1=Log, 2=Exp, 3=S-Curve
+    pub exp_invert: bool,        // true = flip Heel/Toe polarity
+    pub exp_auto_engage: u8,     // 0=Off, 1..=100 auto-engage threshold %
+    pub footswitch_mode: u8,     // 0=Patch Mode, 1=Stomp Mode
+    pub midi_tx_feedback: bool,  // Send CC/PC feedback on stomp/preset changes
+    pub midi_clock_sync: bool,   // Lock preset/delay BPM to incoming MIDI Clock (0xF8)
+    pub global_cc_vol: u8,       // 0..=127 or 0xFF=Off (Global Output Volume CC#)
+    pub global_cc_gain: u8,      // 0..=127 or 0xFF=Off (Global Input Gain CC#)
+    pub global_cc_stomp_mode: u8,// 0..=127 or 0xFF=Off (Toggle Patch/Stomp Mode CC#)
 }
 
 impl Default for GlobalSettings {
@@ -706,7 +716,7 @@ pub fn apply_exp_curve(norm: f32, curve: u8, invert: bool) -> f32 {
 }
 
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 34;
+    pub const WIRE_LEN: usize = 40;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -740,6 +750,12 @@ impl GlobalSettings {
             exp_curve: 0,
             exp_invert: false,
             exp_auto_engage: 0,
+            footswitch_mode: 0,
+            midi_tx_feedback: false,
+            midi_clock_sync: false,
+            global_cc_vol: 0xFF,
+            global_cc_gain: 0xFF,
+            global_cc_stomp_mode: 0xFF,
         }
     }
 
@@ -754,7 +770,7 @@ impl GlobalSettings {
             usb_mode: 0,
             bt_vol: 80,
             midi_channel: 0,
-            midi_in_source: 0,
+            midi_in_source: 3, // All (USB + BLE + TRS)
             eq_enabled: false,
             eq_post: true,
             eq_low_db: 0,
@@ -775,6 +791,12 @@ impl GlobalSettings {
             exp_curve: 0,
             exp_invert: false,
             exp_auto_engage: 0,
+            footswitch_mode: 0,
+            midi_tx_feedback: true,
+            midi_clock_sync: true,
+            global_cc_vol: 0xFF,
+            global_cc_gain: 0xFF,
+            global_cc_stomp_mode: 0xFF,
         }
     }
 
@@ -789,7 +811,7 @@ impl GlobalSettings {
         out[6] = self.usb_mode.min(2);
         out[7] = self.bt_vol.min(100);
         out[8] = self.midi_channel.min(16);
-        out[9] = self.midi_in_source.min(2);
+        out[9] = self.midi_in_source.min(3);
         out[10] = u8::from(self.eq_enabled);
         out[11] = u8::from(self.eq_post);
         out[12] = self.eq_low_db as u8;
@@ -803,13 +825,19 @@ impl GlobalSettings {
         out[22] = self.cpu_mode.min(4);
         out[23] = self.lcd_brightness.clamp(10, 100);
         out[24] = self.exp_source.min(2);
-        out[25] = self.ext_jack_mode.min(1);
+        out[25] = self.ext_jack_mode.min(2);
         out[26] = self.exp2_target.min(6);
         out[27..29].copy_from_slice(&self.exp2_cal_min.min(4095).to_le_bytes());
         out[29..31].copy_from_slice(&self.exp2_cal_max.min(4095).to_le_bytes());
         out[31] = self.exp_curve.min(3);
         out[32] = u8::from(self.exp_invert);
         out[33] = self.exp_auto_engage.min(100);
+        out[34] = self.footswitch_mode.min(1);
+        out[35] = u8::from(self.midi_tx_feedback);
+        out[36] = u8::from(self.midi_clock_sync);
+        out[37] = if self.global_cc_vol == 0xFF { 0xFF } else { self.global_cc_vol & 0x7F };
+        out[38] = if self.global_cc_gain == 0xFF { 0xFF } else { self.global_cc_gain & 0x7F };
+        out[39] = if self.global_cc_stomp_mode == 0xFF { 0xFF } else { self.global_cc_stomp_mode & 0x7F };
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -837,6 +865,12 @@ impl GlobalSettings {
         } else {
             (raw_e2_min.min(4095), raw_e2_max.min(4095))
         };
+        let cc_opt = |idx: usize| -> u8 {
+            match bytes.get(idx).copied() {
+                None | Some(0xFF) => 0xFF,
+                Some(v) => v & 0x7F,
+            }
+        };
         Some(Self {
             input_level_db: (bytes[0] as i8).clamp(-20, 20),
             output_vol: bytes[1].min(100),
@@ -847,7 +881,11 @@ impl GlobalSettings {
             usb_mode: bytes[6].min(2),
             bt_vol: bytes[7].min(100),
             midi_channel: bytes[8].min(16),
-            midi_in_source: bytes[9].min(2),
+            midi_in_source: if bytes.len() < 35 {
+                3 // Migrate legacy <35-byte v0.1.0-alpha flash (0=USB) to All (USB+BLE+TRS)
+            } else {
+                bytes[9].min(3)
+            },
             eq_enabled: bytes[10] != 0,
             eq_post: bytes[11] != 0,
             eq_low_db: (bytes[12] as i8).clamp(-12, 12),
@@ -861,13 +899,19 @@ impl GlobalSettings {
             cpu_mode: bytes.get(22).copied().unwrap_or(0).min(4),
             lcd_brightness,
             exp_source: bytes.get(24).copied().unwrap_or(0).min(2),
-            ext_jack_mode: bytes.get(25).copied().unwrap_or(0).min(1),
+            ext_jack_mode: bytes.get(25).copied().unwrap_or(0).min(2),
             exp2_target: bytes.get(26).copied().unwrap_or(0).min(6),
             exp2_cal_min,
             exp2_cal_max,
             exp_curve: bytes.get(31).copied().unwrap_or(0).min(3),
             exp_invert: bytes.get(32).copied().unwrap_or(0) != 0,
             exp_auto_engage: bytes.get(33).copied().unwrap_or(0).min(100),
+            footswitch_mode: bytes.get(34).copied().unwrap_or(0).min(1),
+            midi_tx_feedback: bytes.get(35).copied().map(|v| v != 0).unwrap_or(true),
+            midi_clock_sync: bytes.get(36).copied().map(|v| v != 0).unwrap_or(true),
+            global_cc_vol: cc_opt(37),
+            global_cc_gain: cc_opt(38),
+            global_cc_stomp_mode: cc_opt(39),
         })
     }
 }

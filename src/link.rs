@@ -16,6 +16,7 @@ use crate::protocol::{
     CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
     CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
     CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
+    CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
     CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
     CMD_CUSTOM_TUNER,
     CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
@@ -25,14 +26,43 @@ use crate::protocol::{
     ControlFrame, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
     DrumState,
     FRAME_SIZE_DEFAULT, FwUpdateStatus, GlobalSettings, HTFW_MAX_RETRIES, HTFW_NIBBLE_CHUNK,
-    LibraryKind, MODE2_FW_BLOCK_SIZE, OWBX_WIRE_LEN, Packet, Parser, PresetControlMap, RxEvent,
-    TunerState, WhiteboxSpec, ack_sysex, build_chain_order, build_custom_dsp_test, build_fx_param,
-    build_fx_power, build_fx_select, build_htfw_region_start, build_mode2_fw_block,
+    LibraryKind, MIDI_CC_MAP_COUNT, MODE2_FW_BLOCK_SIZE, MidiCcParamMap, MidiDiagSnapshot,
+    MidiLearnState, OWBX_WIRE_LEN, Packet, Parser, PresetControlMap, RxEvent, STOMP_SLOT_COUNT,
+    StompAssign, TunerState, WhiteboxSpec, ack_sysex, build_chain_order, build_custom_dsp_test,
+    build_fx_param, build_fx_power, build_fx_select, build_htfw_region_start, build_mode2_fw_block,
     build_mode2_fw_head, build_mode2_region_spec, build_preset_read, build_preset_rename,
     build_preset_save, build_slots_read, build_syn_ack_sysex, build_syn_sysex, crc16_modbus,
     validate_mode2_step_reply,
     encode_custom_write, encode_ht_midi_frame, frames, parse_ht_midi_ack, to_sysex,
 };
+
+fn decode_stomp_reply(bytes: &[u8]) -> Option<(u8, [StompAssign; STOMP_SLOT_COUNT])> {
+    if bytes.len() < 1 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN {
+        return None;
+    }
+    let fs_mode = bytes[0].min(1);
+    let mut stomps = [StompAssign::zeroed(); STOMP_SLOT_COUNT];
+    for (i, s) in stomps.iter_mut().enumerate() {
+        let off = 1 + i * StompAssign::WIRE_LEN;
+        *s = StompAssign::decode(&bytes[off..off + StompAssign::WIRE_LEN])?;
+    }
+    Some((fs_mode, stomps))
+}
+
+fn decode_cc_map_reply(
+    bytes: &[u8],
+) -> Option<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT])> {
+    if bytes.len() < MidiLearnState::WIRE_LEN + MIDI_CC_MAP_COUNT * MidiCcParamMap::WIRE_LEN {
+        return None;
+    }
+    let learn = MidiLearnState::decode(&bytes[..MidiLearnState::WIRE_LEN])?;
+    let mut maps = [MidiCcParamMap::zeroed(); MIDI_CC_MAP_COUNT];
+    for (i, m) in maps.iter_mut().enumerate() {
+        let off = MidiLearnState::WIRE_LEN + i * MidiCcParamMap::WIRE_LEN;
+        *m = MidiCcParamMap::decode(&bytes[off..off + MidiCcParamMap::WIRE_LEN])?;
+    }
+    Some((learn, maps))
+}
 
 #[derive(Debug, Clone)]
 pub struct PortPair {
@@ -462,6 +492,12 @@ impl Link {
         Err(format!("timed out waiting for GP-150 reply to 0x{cmd:05x}"))
     }
 
+    pub fn send_raw_midi(&mut self, msg: &[u8]) -> Result<(), String> {
+        self.out_conn
+            .send(msg)
+            .map_err(|e| format!("MIDI send error: {e}"))
+    }
+
     pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
         let mut last_err = "timed out waiting for HTFW ACK".to_string();
@@ -578,6 +614,20 @@ impl VirtualFirmware {
             return Err(format!("missing OpenGP150-FW reply for 0x{cmd:05x}"));
         }
         Ok(reply_pkt)
+    }
+
+    pub fn send_raw_midi(&mut self, msg: &[u8]) -> Result<(), String> {
+        let mut p = opengp150_core::midi::MidiByteParser::new();
+        for &b in msg {
+            if let Some(m) = p.feed_byte(b) {
+                let _ = self.node.process_midi_message(
+                    opengp150_core::midi::MidiTransport::Usb,
+                    m,
+                    0,
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
@@ -924,6 +974,100 @@ impl TargetLink {
     pub fn set_whitebox(&mut self, spec: &WhiteboxSpec) -> Result<WhiteboxSpec, String> {
         let req = encode_custom_write::<OWBX_WIRE_LEN>(|b| spec.encode(b));
         self.custom_exchange(CMD_CUSTOM_WHITEBOX, &req, WhiteboxSpec::decode)
+    }
+
+    pub fn send_raw_midi(&mut self, msg: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Hardware(l) => l.send_raw_midi(msg),
+            Self::Virtual(v) => v.send_raw_midi(msg),
+        }
+    }
+
+    pub fn get_midi_diag(&mut self) -> Result<MidiDiagSnapshot, String> {
+        self.custom_exchange(CMD_CUSTOM_MIDI_DIAG, &[0], MidiDiagSnapshot::decode)
+    }
+
+    pub fn get_stomp_config(&mut self) -> Result<(u8, [StompAssign; STOMP_SLOT_COUNT]), String> {
+        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &[0], decode_stomp_reply)
+    }
+
+    pub fn set_stomp_slot(
+        &mut self,
+        idx: usize,
+        st: &StompAssign,
+    ) -> Result<(u8, [StompAssign; STOMP_SLOT_COUNT]), String> {
+        let mut req = [0u8; 2 + StompAssign::WIRE_LEN];
+        req[0] = 1;
+        req[1] = (idx.min(STOMP_SLOT_COUNT - 1)) as u8;
+        st.encode(&mut req[2..]);
+        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &req, decode_stomp_reply)
+    }
+
+    pub fn set_footswitch_mode(
+        &mut self,
+        mode: u8,
+    ) -> Result<(u8, [StompAssign; STOMP_SLOT_COUNT]), String> {
+        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &[3, mode.min(1)], decode_stomp_reply)
+    }
+
+    pub fn trigger_stomp(
+        &mut self,
+        idx: usize,
+        pressed: bool,
+    ) -> Result<(u8, [StompAssign; STOMP_SLOT_COUNT]), String> {
+        self.custom_exchange(
+            CMD_CUSTOM_MIDI_STOMP,
+            &[4, (idx.min(STOMP_SLOT_COUNT - 1)) as u8, u8::from(pressed)],
+            decode_stomp_reply,
+        )
+    }
+
+    pub fn get_cc_maps(
+        &mut self,
+    ) -> Result<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT]), String> {
+        self.custom_exchange(CMD_CUSTOM_MIDI_CC_MAP, &[0], decode_cc_map_reply)
+    }
+
+    pub fn set_cc_map(
+        &mut self,
+        idx: usize,
+        m: &MidiCcParamMap,
+    ) -> Result<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT]), String> {
+        let mut req = [0u8; 2 + MidiCcParamMap::WIRE_LEN];
+        req[0] = 1;
+        req[1] = (idx.min(MIDI_CC_MAP_COUNT - 1)) as u8;
+        m.encode(&mut req[2..]);
+        self.custom_exchange(CMD_CUSTOM_MIDI_CC_MAP, &req, decode_cc_map_reply)
+    }
+
+    pub fn arm_midi_learn_stomp(
+        &mut self,
+        slot: u8,
+    ) -> Result<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT]), String> {
+        self.custom_exchange(
+            CMD_CUSTOM_MIDI_CC_MAP,
+            &[3, 1, slot.min((STOMP_SLOT_COUNT - 1) as u8)],
+            decode_cc_map_reply,
+        )
+    }
+
+    pub fn arm_midi_learn_param(
+        &mut self,
+        map_idx: u8,
+        block_slot: u8,
+        param_idx: u8,
+    ) -> Result<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT]), String> {
+        self.custom_exchange(
+            CMD_CUSTOM_MIDI_CC_MAP,
+            &[3, 2, map_idx.min((MIDI_CC_MAP_COUNT - 1) as u8), block_slot, param_idx.min(14)],
+            decode_cc_map_reply,
+        )
+    }
+
+    pub fn cancel_midi_learn(
+        &mut self,
+    ) -> Result<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT]), String> {
+        self.custom_exchange(CMD_CUSTOM_MIDI_CC_MAP, &[3, 0], decode_cc_map_reply)
     }
 
     fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {

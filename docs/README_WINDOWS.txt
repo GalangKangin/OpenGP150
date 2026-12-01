@@ -1,0 +1,43 @@
+OpenGP150 Suite for Windows (x64)
+====================================
+
+Overview
+--------
+This package contains the GPLv3 open-source desktop suite and CLI tools for the
+Valeton GP-150 multi-effects processor:
+
+- gp150-suite.exe  -- Desktop GUI controller (opens without a console window)
+- opengp150.exe    -- Command-line tool for PowerShell / Command Prompt
+- LICENSE          -- GNU General Public License v3.0
+- Orange_OR120_Whitebox.amp -- Example schematic Whitebox amp netlist
+
+Plug-and-Play Drivers (No Zadig / No WinUSB / No libusb-1.0.dll Required)
+-------------------------------------------------------------------------
+The OpenGP150 firmware exposes class-compliant USB endpoints that work
+out-of-the-box on Windows 10 and Windows 11 using inbox Microsoft drivers:
+
+1. USB-MIDI 1.0 (`midir` -> Windows Multimedia `winmm.dll`) for patch control,
+   rig editing, IR/NAM uploads, Stomp Deck, MIDI Learn, and firmware updates.
+2. USB Audio Class 2.0 (`usbaudio2.sys`) for 6-in / 2-out 48 kHz studio audio.
+
+Do NOT replace the device driver with WinUSB/Zadig when using gp150-suite.exe
+or opengp150.exe over USB-MIDI.
+
+MIDI Client Note on Windows
+---------------------------
+Windows WinMM USB-MIDI drivers often allow only one application at a time to
+open the GP-150 MIDI IN/OUT port. Close any DAW (Reaper, Ableton Live, Cubase,
+FL Studio, etc.) holding the "GP-150" MIDI port before launching
+`gp150-suite.exe` or running `opengp150.exe` CLI commands.
+
+Quick CLI Usage (PowerShell / CMD)
+----------------------------------
+  .\opengp150.exe --ports
+  .\opengp150.exe --probe 1
+  .\opengp150.exe --audio-diag
+  .\opengp150.exe --verify-fw OpenGP150-FW-<ver>.bin
+  .\opengp150.exe --flash-fw OpenGP150-FW-<ver>.bin
+
+Note: Low-level NXP ROM SDP sector-0 brick recovery (`--recover-fcb`) currently
+requires macOS IOKit. Normal `--flash-fw` firmware updates over Mode 2 USB-MIDI
+work directly on Windows 10/11.

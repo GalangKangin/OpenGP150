@@ -29,9 +29,11 @@ use crate::model::{
 use crate::protocol::{
     AudioEngineConfig, CMD_CHAIN_ORDER, CMD_CUSTOM_SLOT_ROUTES, CMD_FX_PARAM, CMD_FX_POWER,
     CMD_FX_SELECT, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag,
-    CustomTelemetry, DrumState, FwUpdateStatus, GlobalSettings, LibraryKind, OWBX_WIRE_LEN,
-    PresetControlMap, TunerState, WhiteboxSpec, WhiteboxTopology, build_chain_order,
-    build_fx_param, build_fx_power, build_fx_select, frames, to_sysex,
+    CustomTelemetry, DrumState, FwUpdateStatus, GlobalSettings, LibraryKind, MIDI_CC_MAP_COUNT,
+    MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, OWBX_WIRE_LEN, PresetControlMap,
+    PresetMidiConfig, STOMP_SLOT_COUNT, StompAssign, StompTargetKind, TunerState, WhiteboxSpec,
+    WhiteboxTopology, build_chain_order, build_fx_param, build_fx_power, build_fx_select, frames,
+    to_sysex,
 };
 
 enum FwFlashEvent {
@@ -123,6 +125,8 @@ struct Palette {
 enum WorkspaceView {
     Rig,
     Vault,
+    Stomps,
+    MidiMap,
     Inspector,
     System,
 }
@@ -283,6 +287,11 @@ pub struct OpenGp150App {
     tuner: TunerState,
     drum: DrumState,
     ctrl_map: PresetControlMap,
+    midi_cfg: PresetMidiConfig,
+    midi_diag: MidiDiagSnapshot,
+    midi_learn: MidiLearnState,
+    selected_stomp_idx: usize,
+    last_midi_rx_total: u64,
     exp_cal_step: u8,
     exp_cal_target: u8,
     exp_preview_pos: f32,
@@ -388,6 +397,11 @@ impl Default for OpenGp150App {
             tuner: TunerState::default(),
             drum: DrumState::default(),
             ctrl_map: PresetControlMap::default(),
+            midi_cfg: PresetMidiConfig::defaults(),
+            midi_diag: MidiDiagSnapshot::default(),
+            midi_learn: MidiLearnState::Idle,
+            selected_stomp_idx: 0,
+            last_midi_rx_total: 0,
             exp_cal_step: 0,
             exp_cal_target: 0,
             exp_preview_pos: 0.5,
@@ -660,6 +674,19 @@ impl OpenGp150App {
             if let Ok(m) = target.get_ctrl_map() {
                 self.ctrl_map = m;
             }
+            if let Ok((fs_mode, stomps)) = target.get_stomp_config() {
+                self.global.footswitch_mode = fs_mode;
+                self.midi_cfg.stomps = stomps;
+            }
+            if let Ok((learn, maps)) = target.get_cc_maps() {
+                self.midi_learn = learn;
+                self.midi_cfg.cc_maps = maps;
+            }
+            if let Ok(md) = target.get_midi_diag() {
+                self.last_midi_rx_total =
+                    md.usb_midi_rx as u64 + md.ble_midi_rx as u64 + md.trs_midi_rx as u64;
+                self.midi_diag = md;
+            }
             if let Ok(bt) = target.bt_diag() {
                 self.apply_bt_diag(&bt);
             }
@@ -812,18 +839,71 @@ impl OpenGp150App {
                 self.custom_telemetry = Some(t);
             }
 
-            if !ui_busy && (hw_state_changed || (self.sync_tick % 4 == 0)) {
+            let mut midi_activity_refresh = false;
+            if self.custom_info.is_some()
+                && (self.sync_tick % 2 == 0
+                    || matches!(
+                        self.midi_learn,
+                        MidiLearnState::ArmedStomp { .. } | MidiLearnState::ArmedParam { .. }
+                    )
+                    || matches!(self.workspace_view, WorkspaceView::Stomps | WorkspaceView::MidiMap))
+            {
+                if let Ok(md) = link.get_midi_diag() {
+                    let rx_total =
+                        md.usb_midi_rx as u64 + md.ble_midi_rx as u64 + md.trs_midi_rx as u64;
+                    let learn_now =
+                        MidiLearnState::decode(&md.learn_wire).unwrap_or(MidiLearnState::Idle);
+                    let just_captured = matches!(
+                        (&self.midi_learn, &learn_now),
+                        (
+                            MidiLearnState::ArmedStomp { .. } | MidiLearnState::ArmedParam { .. },
+                            MidiLearnState::Captured { .. }
+                        )
+                    );
+                    if rx_total != self.last_midi_rx_total
+                        || md.stomp_active_mask != self.midi_diag.stomp_active_mask
+                        || just_captured
+                    {
+                        self.last_midi_rx_total = rx_total;
+                        midi_activity_refresh = true;
+                    }
+                    if just_captured {
+                        if let MidiLearnState::Captured { mode, ch, num, is_note, .. } = learn_now {
+                            let tag = if is_note { "Note" } else { "CC" };
+                            let kind = if mode == 1 { "Stomp" } else { "Param" };
+                            self.status_msg = format!(
+                                "MIDI Learn bound {kind} -> Ch {ch} {tag} #{num}"
+                            );
+                        }
+                    }
+                    self.midi_learn = learn_now;
+                    self.midi_diag = md;
+                }
+            }
+            if !ui_busy && (hw_state_changed || midi_activity_refresh || (self.sync_tick % 4 == 0)) {
                 if let Ok(p) = link.read_preset(None) {
                     let slot_changed = p.slot != self.preset.slot;
-                    if slot_changed {
-                        self.target_slot = p.slot;
-                        self.preset_dirty = false;
-                        self.undo_stack.clear();
-                        self.redo_stack.clear();
-                        if self.custom_info.is_some()
-                            && let Ok(m) = link.get_ctrl_map()
-                        {
-                            self.ctrl_map = m;
+                    if slot_changed || midi_activity_refresh {
+                        if slot_changed {
+                            self.target_slot = p.slot;
+                            self.preset_dirty = false;
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            if self.custom_info.is_some()
+                                && let Ok(m) = link.get_ctrl_map()
+                            {
+                                self.ctrl_map = m;
+                            }
+                        }
+                        if self.custom_info.is_some() {
+                            if let Ok((fs_mode, stomps)) = link.get_stomp_config() {
+                                self.global.footswitch_mode = fs_mode;
+                                self.midi_cfg.stomps = stomps;
+                            }
+                            if let Ok((learn, maps)) = link.get_cc_maps() {
+                                self.midi_learn = learn;
+                                self.midi_cfg.cc_maps = maps;
+                            }
                         }
                     }
                     if (slot_changed || p.name != self.preset.name)
@@ -1313,6 +1393,12 @@ impl eframe::App for OpenGp150App {
                     ui.add_space(10.0);
                     self.render_module_deck(ui, pal);
                 }
+                WorkspaceView::Stomps => {
+                    self.render_stomps_view(ui, pal);
+                }
+                WorkspaceView::MidiMap => {
+                    self.render_midi_map_view(ui, pal);
+                }
                 WorkspaceView::Vault => {
                     Frame::new()
                         .fill(pal.bg)
@@ -1718,6 +1804,8 @@ impl OpenGp150App {
                 for (view, lbl) in [
                     (WorkspaceView::System, "System"),
                     (WorkspaceView::Inspector, "Circuit Inspector"),
+                    (WorkspaceView::MidiMap, "MIDI Mapper"),
+                    (WorkspaceView::Stomps, "Stomp Deck"),
                     (WorkspaceView::Vault, "NAM / IR Vault"),
                     (WorkspaceView::Rig, "Rig"),
                 ] {
@@ -2783,9 +2871,33 @@ impl OpenGp150App {
                     let mut pending_updates: Vec<(u8, f32)> = Vec::new();
                     let mut live_drag_updates: Vec<(u8, f32)> = Vec::new();
                     let mut any_param_changed = false;
+                    let mut learn_req: Option<u8> = None;
                     egui::ScrollArea::vertical()
                         .id_salt(("fx_params_scroll", slot_idx, mod_state.effect_id))
                         .show(ui, |ui| {
+                            if let MidiLearnState::ArmedParam { block_slot, param_idx, .. } = self.midi_learn {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "MIDI LEARN ARMED for {} param #{param_idx} — twist any hardware MIDI CC knob!",
+                                            SLOT_SHORT_NAMES.get(block_slot as usize).copied().unwrap_or("BLK")
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(pal.warn),
+                                    );
+                                    if ui.small_button("Cancel").clicked() {
+                                        if let Some(link) = self.link.as_mut()
+                                            && let Ok((learn, maps)) = link.cancel_midi_learn()
+                                        {
+                                            self.midi_learn = learn;
+                                            self.midi_cfg.cc_maps = maps;
+                                        } else {
+                                            self.midi_learn = MidiLearnState::Idle;
+                                        }
+                                    }
+                                });
+                            }
                             let avail = ui.available_width();
                             let cols = ((avail / 122.0).floor() as usize).max(1);
                             let card_w = ((avail - ((cols.saturating_sub(1)) as f32 * 8.0) - 8.0)
@@ -2828,25 +2940,59 @@ impl OpenGp150App {
                                         }
                                         let p_eff = dyn_param.as_ref().unwrap_or(p);
                                         let prev_val = self.preset.modules[slot_idx].params[idx];
-                                        let val_ref =
-                                            &mut self.preset.modules[slot_idx].params[idx];
-                                        let committed =
-                                            render_param_control(ui, p_eff, val_ref, slot_col, pal, card_w);
-                                        let new_val = *val_ref;
-                                        if (new_val - prev_val).abs() > 1e-4 {
-                                            any_param_changed = true;
-                                            if !committed {
-                                                live_drag_updates.push((p.index, new_val));
+                                        let is_learning = matches!(
+                                            self.midi_learn,
+                                            MidiLearnState::ArmedParam { block_slot, param_idx, .. }
+                                            if block_slot == slot_idx as u8 && param_idx == p.index
+                                        );
+                                        let bound_cc = self.midi_cfg.cc_maps.iter().find(|m| {
+                                            m.enabled && m.block_slot == slot_idx as u8 && m.param_idx == p.index
+                                        }).map(|m| m.cc_num);
+                                        ui.vertical(|ui| {
+                                            let val_ref =
+                                                &mut self.preset.modules[slot_idx].params[idx];
+                                            let committed =
+                                                render_param_control(ui, p_eff, val_ref, slot_col, pal, card_w);
+                                            let new_val = *val_ref;
+                                            if (new_val - prev_val).abs() > 1e-4 {
+                                                any_param_changed = true;
+                                                if !committed {
+                                                    live_drag_updates.push((p.index, new_val));
+                                                }
                                             }
-                                        }
-                                        if committed {
-                                            pending_updates.push((p.index, new_val));
-                                        }
+                                            if committed {
+                                                pending_updates.push((p.index, new_val));
+                                            }
+                                            let lrn_lbl = if is_learning {
+                                                "Learning...".to_string()
+                                            } else if let Some(cc) = bound_cc {
+                                                format!("MIDI CC#{cc}")
+                                            } else {
+                                                "MIDI Learn".to_string()
+                                            };
+                                            let lrn_btn = egui::Button::new(
+                                                RichText::new(lrn_lbl).small().color(if is_learning {
+                                                    pal.canvas
+                                                } else if bound_cc.is_some() {
+                                                    pal.accent
+                                                } else {
+                                                    pal.muted
+                                                }),
+                                            )
+                                            .fill(if is_learning { pal.warn } else { pal.card_alt })
+                                            .corner_radius(CornerRadius::same(4));
+                                            if ui.add_sized([card_w + 16.0, 18.0], lrn_btn).clicked() {
+                                                learn_req = Some(p.index);
+                                            }
+                                        });
                                     }
                                 });
                                 ui.add_space(8.0);
                             }
                         });
+                    if let Some(param_idx) = learn_req {
+                        self.arm_param_midi_learn(slot_idx as u8, param_idx);
+                    }
                     if any_param_changed {
                         self.last_ui_edit_at = Some(std::time::Instant::now());
                         self.preset_dirty = true;
@@ -2882,6 +3028,745 @@ impl OpenGp150App {
                         self.deferred_drag_updates
                             .retain(|&(s, p, _)| !(s == slot_idx && p == p_idx));
                         self.send_fx_param(slot_idx, p_idx, v);
+                    }
+                }
+            });
+    }
+
+    fn arm_param_midi_learn(&mut self, block_slot: u8, param_idx: u8) {
+        let map_idx = self
+            .midi_cfg
+            .cc_maps
+            .iter()
+            .position(|m| m.enabled && m.block_slot == block_slot && m.param_idx == param_idx)
+            .or_else(|| self.midi_cfg.cc_maps.iter().position(|m| !m.enabled))
+            .unwrap_or(0) as u8;
+        if let Some(link) = self.link.as_mut() {
+            match link.arm_midi_learn_param(map_idx, block_slot, param_idx) {
+                Ok((learn, maps)) => {
+                    self.midi_learn = learn;
+                    self.midi_cfg.cc_maps = maps;
+                    self.status_msg = format!(
+                        "MIDI Learn armed (Map #{} -> param #{param_idx}): move a hardware MIDI CC knob...",
+                        map_idx + 1
+                    );
+                }
+                Err(e) => self.status_msg = format!("MIDI Learn failed: {e}"),
+            }
+        } else {
+            self.midi_learn = MidiLearnState::ArmedParam {
+                map_idx,
+                block_slot,
+                param_idx,
+            };
+        }
+    }
+
+    fn render_midi_learn_banner(&mut self, ui: &mut Ui, pal: Palette) {
+        match self.midi_learn {
+            MidiLearnState::Idle => {}
+            MidiLearnState::ArmedStomp { slot } => {
+                Frame::new()
+                    .fill(pal.warn.linear_multiply(0.16))
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.2_f32, pal.warn))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "MIDI LEARN ARMED for Stomp #{}: Press an external MIDI CC switch (>=64) or Note On!",
+                                    slot + 1
+                                ))
+                                .strong()
+                                .color(pal.warn),
+                            );
+                            if ui.button("Cancel Learn").clicked() {
+                                if let Some(link) = self.link.as_mut()
+                                    && let Ok((learn, maps)) = link.cancel_midi_learn()
+                                {
+                                    self.midi_learn = learn;
+                                    self.midi_cfg.cc_maps = maps;
+                                } else {
+                                    self.midi_learn = MidiLearnState::Idle;
+                                }
+                            }
+                        });
+                    });
+            }
+            MidiLearnState::ArmedParam {
+                map_idx,
+                block_slot,
+                param_idx,
+            } => {
+                Frame::new()
+                    .fill(pal.warn.linear_multiply(0.16))
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.2_f32, pal.warn))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let blk = match block_slot {
+                                MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
+                                MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
+                                s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("Block"),
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "MIDI LEARN ARMED for Map #{} ({blk} P#{param_idx}) — Move any hardware MIDI knob/slider!",
+                                    map_idx + 1
+                                ))
+                                .strong()
+                                .color(pal.warn),
+                            );
+                            if ui.button("Cancel Learn").clicked() {
+                                if let Some(link) = self.link.as_mut()
+                                    && let Ok((learn, maps)) = link.cancel_midi_learn()
+                                {
+                                    self.midi_learn = learn;
+                                    self.midi_cfg.cc_maps = maps;
+                                } else {
+                                    self.midi_learn = MidiLearnState::Idle;
+                                }
+                            }
+                        });
+                    });
+            }
+            MidiLearnState::Captured {
+                mode,
+                ch,
+                num,
+                is_note,
+                ..
+            } => {
+                Frame::new()
+                    .fill(pal.ok.linear_multiply(0.15))
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, pal.ok))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let what = if mode == 1 { "Stomp" } else { "Parameter" };
+                            let kind = if is_note { "Note" } else { "CC" };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Captured {what}: Ch {ch} {kind} #{num}"
+                                ))
+                                .strong()
+                                .color(pal.ok),
+                            );
+                            if ui.small_button("Dismiss").clicked() {
+                                if let Some(link) = self.link.as_mut()
+                                    && let Ok((learn, maps)) = link.cancel_midi_learn()
+                                {
+                                    self.midi_learn = learn;
+                                    self.midi_cfg.cc_maps = maps;
+                                } else {
+                                    self.midi_learn = MidiLearnState::Idle;
+                                }
+                            }
+                        });
+                    });
+            }
+        }
+    }
+
+    fn stomp_tile_color(&self, st: &StompAssign, pal: Palette) -> Color32 {
+        match st.led_color {
+            1 => Color32::from_rgb(229, 57, 53),
+            2 => Color32::from_rgb(67, 209, 88),
+            3 => Color32::from_rgb(232, 197, 71),
+            4 => Color32::from_rgb(41, 182, 246),
+            5 => Color32::from_rgb(236, 64, 122),
+            6 => Color32::from_rgb(38, 166, 154),
+            _ => match StompTargetKind::from_u8(st.targets[0].kind) {
+                StompTargetKind::BlockBypass
+                | StompTargetKind::AmpMixAB
+                | StompTargetKind::AmpModeSwitch => {
+                    let s = (st.targets[0].slot as usize).min(11);
+                    block_color(self.preset.modules[s].effect_id, s)
+                }
+                StompTargetKind::TapTempo | StompTargetKind::DrumToggle => pal.ok,
+                StompTargetKind::Tuner => pal.warn,
+                _ => pal.accent,
+            },
+        }
+    }
+
+    fn stomp_target_summary(&self, st: &StompAssign) -> String {
+        if !st.enabled {
+            return "Disabled".to_string();
+        }
+        let mut parts = Vec::new();
+        for t in &st.targets {
+            let k = StompTargetKind::from_u8(t.kind);
+            if k == StompTargetKind::None {
+                continue;
+            }
+            let s = match k {
+                StompTargetKind::BlockBypass => format!(
+                    "{}{}",
+                    SLOT_SHORT_NAMES.get(t.slot as usize).copied().unwrap_or("BLK"),
+                    if t.invert { " (Inv)" } else { "" }
+                ),
+                StompTargetKind::AmpMixAB => "Amp Mix A/B".to_string(),
+                StompTargetKind::AmpModeSwitch => format!(
+                    "{} Mode",
+                    SLOT_SHORT_NAMES.get(t.slot as usize).copied().unwrap_or("BLK")
+                ),
+                _ => k.label().to_string(),
+            };
+            parts.push(s);
+        }
+        if parts.is_empty() {
+            "No Targets".to_string()
+        } else {
+            parts.join(" + ")
+        }
+    }
+
+    fn render_stomps_view(&mut self, ui: &mut Ui, pal: Palette) {
+        Frame::new()
+            .fill(pal.bg)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(14))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("STOMP / GIG DECK (2 ONBOARD + 10 EXTERNAL MIDI STOMPS)")
+                            .strong()
+                            .size(14.0)
+                            .color(pal.text),
+                    );
+                    ui.add_space(12.0);
+                    let mut mode_req = None;
+                    if ui
+                        .selectable_label(self.global.footswitch_mode == 0, "Patch Mode (Preset -/+)")
+                        .clicked()
+                    {
+                        mode_req = Some(0u8);
+                    }
+                    if ui
+                        .selectable_label(self.global.footswitch_mode == 1, "Stomp Mode (FS A/B Stomp)")
+                        .clicked()
+                    {
+                        mode_req = Some(1u8);
+                    }
+                    if let Some(m) = mode_req {
+                        self.global.footswitch_mode = m;
+                        if let Some(link) = self.link.as_mut() {
+                            if let Ok((fm, stomps)) = link.set_footswitch_mode(m) {
+                                self.global.footswitch_mode = fm;
+                                self.midi_cfg.stomps = stomps;
+                            }
+                            let _ = link.set_global(&self.global);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let bpm_txt = if self.midi_diag.clock_locked {
+                            format!("CLK: {} BPM", self.midi_diag.clock_bpm)
+                        } else {
+                            "CLK: --".to_string()
+                        };
+                        ui.label(
+                            RichText::new(bpm_txt)
+                                .small()
+                                .color(if self.midi_diag.clock_locked { pal.ok } else { pal.muted }),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                self.render_midi_learn_banner(ui, pal);
+                ui.add_space(6.0);
+
+                // 3x4 Helix/Quad-Cortex stomp tile grid
+                let avail_w = ui.available_width();
+                let card_w = ((avail_w - 36.0) / 4.0).clamp(150.0, 260.0);
+                let mut trigger_idx: Option<usize> = None;
+
+                for row in 0..3usize {
+                    ui.horizontal(|ui| {
+                        for col in 0..4usize {
+                            let idx = row * 4 + col;
+                            let st = self.midi_cfg.stomps[idx];
+                            let active = st.enabled && ((self.midi_diag.stomp_active_mask >> idx) & 1) != 0;
+                            let selected = self.selected_stomp_idx == idx;
+                            let led_col = self.stomp_tile_color(&st, pal);
+                            let bar_col = if !st.enabled {
+                                pal.empty
+                            } else if active {
+                                led_col
+                            } else {
+                                led_col.linear_multiply(0.32)
+                            };
+                            let border_col = if selected {
+                                pal.text
+                            } else if active {
+                                led_col
+                            } else {
+                                pal.border
+                            };
+
+                            let resp = Frame::new()
+                                .fill(if active { pal.card } else { pal.canvas })
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(if selected { 2.0_f32 } else { 1.1_f32 }, border_col))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w);
+                                    ui.set_min_height(88.0);
+                                    let (bar_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(card_w - 4.0, 6.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter_at(bar_r).rect_filled(bar_r, 3.0, bar_col);
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let slot_tag = match idx {
+                                            0 => "FS A".to_string(),
+                                            1 => "FS B".to_string(),
+                                            n => format!("MIDI M{:02}", n + 1),
+                                        };
+                                        ui.label(
+                                            RichText::new(slot_tag)
+                                                .strong()
+                                                .color(if selected { pal.accent } else { pal.warn }),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let trig_txt = if st.trigger_kind == 0 && idx < 2 {
+                                                    "HW Switch".to_string()
+                                                } else if st.trigger_kind == 2 {
+                                                    format!("Note #{}", st.trigger_num)
+                                                } else {
+                                                    format!("CC #{}", st.trigger_num)
+                                                };
+                                                ui.label(RichText::new(trig_txt).small().color(pal.muted));
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(truncate_label(&self.stomp_target_summary(&st), 26))
+                                            .strong()
+                                            .color(if active { pal.text } else { pal.muted }),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let bhv = match st.behavior {
+                                            1 => "Momentary",
+                                            2 => "Threshold",
+                                            _ => "Latch",
+                                        };
+                                        ui.label(RichText::new(bhv).small().color(pal.muted));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let sw_btn = egui::Button::new(
+                                                    RichText::new(if active { "ON" } else { "BYPASS" })
+                                                        .small()
+                                                        .strong()
+                                                        .color(if active { pal.canvas } else { pal.muted }),
+                                                )
+                                                .fill(if active { led_col } else { pal.card_alt });
+                                                if ui.add_enabled(st.enabled, sw_btn).clicked() {
+                                                    trigger_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
+                                self.selected_stomp_idx = idx;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                if let Some(t_idx) = trigger_idx {
+                    if let Some(link) = self.link.as_mut() {
+                        match link.trigger_stomp(t_idx, true) {
+                            Ok((fm, stomps)) => {
+                                self.global.footswitch_mode = fm;
+                                self.midi_cfg.stomps = stomps;
+                                if let Ok(md) = link.get_midi_diag() {
+                                    self.midi_diag = md;
+                                }
+                                if let Ok(p) = link.read_preset(None) {
+                                    self.preset = p;
+                                }
+                            }
+                            Err(e) => self.status_msg = format!("Stomp trigger error: {e}"),
+                        }
+                    } else {
+                        self.midi_diag.stomp_active_mask ^= 1u16 << t_idx;
+                    }
+                }
+
+                ui.add_space(6.0);
+                // Bottom Selected Stomp Inspector
+                let s_idx = self.selected_stomp_idx.min(STOMP_SLOT_COUNT - 1);
+                let mut st = self.midi_cfg.stomps[s_idx];
+                let orig = st;
+                let mut arm_learn_stomp = false;
+
+                Frame::new()
+                    .fill(pal.card)
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let name = match s_idx {
+                                0 => "Edit Onboard FS A",
+                                1 => "Edit Onboard FS B",
+                                _ => "Edit External MIDI Stomp",
+                            };
+                            ui.label(
+                                RichText::new(format!("{name} (Slot #{})", s_idx + 1))
+                                    .strong()
+                                    .color(pal.accent),
+                            );
+                            ui.checkbox(&mut st.enabled, "Enabled");
+                            if ui.button("MIDI Learn Trigger").clicked() {
+                                arm_learn_stomp = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Trigger:");
+                            egui::ComboBox::from_id_salt(("stomp_trig", s_idx))
+                                .selected_text(match st.trigger_kind {
+                                    0 => "HW Footswitch",
+                                    2 => "MIDI Note",
+                                    _ => "MIDI CC",
+                                })
+                                .show_ui(ui, |ui| {
+                                    if s_idx < 2 {
+                                        ui.selectable_value(&mut st.trigger_kind, 0, "HW Footswitch");
+                                    }
+                                    ui.selectable_value(&mut st.trigger_kind, 1, "MIDI CC");
+                                    ui.selectable_value(&mut st.trigger_kind, 2, "MIDI Note");
+                                });
+                            if st.trigger_kind != 0 {
+                                ui.label("Ch (0=Omni):");
+                                ui.add(egui::DragValue::new(&mut st.midi_ch).range(0..=16));
+                                ui.label(if st.trigger_kind == 2 { "Note#:" } else { "CC#:" });
+                                ui.add(egui::DragValue::new(&mut st.trigger_num).range(0..=127));
+                            }
+                            ui.label("Behavior:");
+                            egui::ComboBox::from_id_salt(("stomp_bhv", s_idx))
+                                .selected_text(match st.behavior {
+                                    1 => "Momentary Hold",
+                                    2 => "CC Threshold (>=64 ON)",
+                                    _ => "Latch Toggle",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut st.behavior, 0, "Latch Toggle");
+                                    ui.selectable_value(&mut st.behavior, 1, "Momentary Hold");
+                                    ui.selectable_value(&mut st.behavior, 2, "CC Threshold (>=64 ON)");
+                                });
+                            ui.label("LED:");
+                            const COLORS: [&str; 7] =
+                                ["Auto Cat", "Red", "Green", "Amber", "Blue", "Magenta", "Cyan"];
+                            egui::ComboBox::from_id_salt(("stomp_col", s_idx))
+                                .selected_text(COLORS[(st.led_color as usize).min(6)])
+                                .show_ui(ui, |ui| {
+                                    for (ci, clbl) in COLORS.iter().enumerate() {
+                                        ui.selectable_value(&mut st.led_color, ci as u8, *clbl);
+                                    }
+                                });
+                        });
+                        ui.add_space(6.0);
+                        for (ti, tgt) in st.targets.iter_mut().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("Target {}:", ti + 1)).strong().color(pal.muted));
+                                let kind_now = StompTargetKind::from_u8(tgt.kind);
+                                egui::ComboBox::from_id_salt(("stomp_tgt_kind", s_idx, ti))
+                                    .selected_text(kind_now.label())
+                                    .show_ui(ui, |ui| {
+                                        for kv in 0..=9u8 {
+                                            ui.selectable_value(
+                                                &mut tgt.kind,
+                                                kv,
+                                                StompTargetKind::from_u8(kv).label(),
+                                            );
+                                        }
+                                    });
+                                if matches!(tgt.kind, 1 | 2 | 3) {
+                                    ui.label("Block:");
+                                    egui::ComboBox::from_id_salt(("stomp_tgt_slot", s_idx, ti))
+                                        .selected_text(
+                                            SLOT_SHORT_NAMES
+                                                .get(tgt.slot as usize)
+                                                .copied()
+                                                .unwrap_or("BLK"),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
+                                                ui.selectable_value(&mut tgt.slot, si as u8, *sn);
+                                            }
+                                        });
+                                }
+                                if tgt.kind == 3 {
+                                    ui.label("Param#:");
+                                    ui.add(egui::DragValue::new(&mut tgt.param).range(0..=14));
+                                }
+                                if tgt.kind != 0 {
+                                    ui.checkbox(&mut tgt.invert, "Invert Polarity");
+                                }
+                            });
+                        }
+                    });
+
+                if st != orig {
+                    self.midi_cfg.stomps[s_idx] = st;
+                    self.preset_dirty = true;
+                    if let Some(link) = self.link.as_mut()
+                        && let Ok((fm, stomps)) = link.set_stomp_slot(s_idx, &st)
+                    {
+                        self.global.footswitch_mode = fm;
+                        self.midi_cfg.stomps = stomps;
+                    }
+                }
+                if arm_learn_stomp {
+                    if let Some(link) = self.link.as_mut() {
+                        if let Ok((learn, maps)) = link.arm_midi_learn_stomp(s_idx as u8) {
+                            self.midi_learn = learn;
+                            self.midi_cfg.cc_maps = maps;
+                        }
+                    } else {
+                        self.midi_learn = MidiLearnState::ArmedStomp { slot: s_idx as u8 };
+                    }
+                }
+            });
+    }
+
+    fn render_midi_map_view(&mut self, ui: &mut Ui, pal: Palette) {
+        Frame::new()
+            .fill(pal.bg)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(14))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("MIDI CC PARAMETER MAPPER & LIVE MIDI MONITOR")
+                            .strong()
+                            .size(14.0)
+                            .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh MIDI Monitor").clicked()
+                            && let Some(link) = self.link.as_mut()
+                        {
+                            if let Ok(md) = link.get_midi_diag() {
+                                self.midi_diag = md;
+                            }
+                            if let Ok((learn, maps)) = link.get_cc_maps() {
+                                self.midi_learn = learn;
+                                self.midi_cfg.cc_maps = maps;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                // Live MIDI Monitor strip
+                let md = self.midi_diag;
+                Frame::new()
+                    .fill(pal.card)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        let tr = match md.last_transport {
+                            0 => "TRS MIDI IN",
+                            1 => "USB-MIDI",
+                            2 => "BLE MIDI",
+                            _ => "None",
+                        };
+                        let jack = match md.jack_mode {
+                            0 => "Dual FS",
+                            1 => "Ext EXP",
+                            _ => "TRS MIDI",
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "RX Counters — USB: {} | BLE: {} | TRS: {} | TX: {}",
+                                    md.usb_midi_rx, md.ble_midi_rx, md.trs_midi_rx, md.usb_midi_tx
+                                ))
+                                .strong()
+                                .color(pal.accent),
+                            );
+                            ui.separator();
+                            ui.label(format!(
+                                "Last: {tr} [{:02X} {:02X} {:02X}]",
+                                md.last_status, md.last_d1, md.last_d2
+                            ));
+                            ui.separator();
+                            ui.label(format!(
+                                "Jack: {jack} | Ch: {} | Clock: {}",
+                                if md.midi_ch == 0 {
+                                    "Omni".to_string()
+                                } else {
+                                    md.midi_ch.to_string()
+                                },
+                                if md.clock_locked {
+                                    format!("{} BPM", md.clock_bpm)
+                                } else {
+                                    "Idle".to_string()
+                                }
+                            ));
+                        });
+                    });
+                ui.add_space(6.0);
+                self.render_midi_learn_banner(ui, pal);
+                ui.add_space(6.0);
+
+                let mut learn_req: Option<(u8, u8, u8)> = None;
+                let mut changed_maps: Vec<(usize, MidiCcParamMap)> = Vec::new();
+                egui::ScrollArea::vertical()
+                    .id_salt("midi_cc_mapper_scroll")
+                    .show(ui, |ui| {
+                        egui::Grid::new("midi_cc_maps_grid")
+                            .striped(true)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    "On", "Map", "CC#", "14b LSB", "Ch", "Target Block", "Param#",
+                                    "Min%", "Max%", "Curve", "Inv", "Mode", "Learn", "Clr",
+                                ] {
+                                    ui.label(RichText::new(h).small().strong().color(pal.muted));
+                                }
+                                ui.end_row();
+
+                                for i in 0..MIDI_CC_MAP_COUNT {
+                                    let mut m = self.midi_cfg.cc_maps[i];
+                                    let orig = m;
+                                    ui.checkbox(&mut m.enabled, "");
+                                    ui.label(format!("#{}", i + 1));
+                                    ui.add(egui::DragValue::new(&mut m.cc_num).range(0..=127));
+                                    let mut lsb_i16 = if m.cc_lsb == 0xFF { -1i16 } else { m.cc_lsb as i16 };
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut lsb_i16)
+                                                .range(-1..=127)
+                                                .custom_formatter(|v, _| {
+                                                    if (v as i16) < 0 {
+                                                        "Off".to_string()
+                                                    } else {
+                                                        format!("{}", v as i16)
+                                                    }
+                                                }),
+                                        )
+                                        .changed()
+                                    {
+                                        m.cc_lsb = if lsb_i16 < 0 { 0xFF } else { lsb_i16 as u8 };
+                                    }
+                                    ui.add(egui::DragValue::new(&mut m.midi_ch).range(0..=16));
+                                    let blk_name = match m.block_slot {
+                                        MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
+                                        MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
+                                        s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("BLK"),
+                                    };
+                                    egui::ComboBox::from_id_salt(("cc_blk", i))
+                                        .width(88.0)
+                                        .selected_text(blk_name)
+                                        .show_ui(ui, |ui| {
+                                            for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
+                                                ui.selectable_value(&mut m.block_slot, si as u8, *sn);
+                                            }
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_GLOBAL_VOL,
+                                                "Global Vol",
+                                            );
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_GLOBAL_INPUT,
+                                                "Input Gain",
+                                            );
+                                        });
+                                    ui.add(egui::DragValue::new(&mut m.param_idx).range(0..=14));
+                                    ui.add(
+                                        egui::DragValue::new(&mut m.min_pct)
+                                            .range(0..=100)
+                                            .suffix("%"),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut m.max_pct)
+                                            .range(0..=100)
+                                            .suffix("%"),
+                                    );
+                                    egui::ComboBox::from_id_salt(("cc_crv", i))
+                                        .width(64.0)
+                                        .selected_text(match m.curve {
+                                            1 => "Log",
+                                            2 => "Exp",
+                                            _ => "Linear",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut m.curve, 0, "Linear");
+                                            ui.selectable_value(&mut m.curve, 1, "Log");
+                                            ui.selectable_value(&mut m.curve, 2, "Exp");
+                                        });
+                                    ui.checkbox(&mut m.invert, "");
+                                    egui::ComboBox::from_id_salt(("cc_mode", i))
+                                        .width(86.0)
+                                        .selected_text(match m.mode {
+                                            1 => "Rel 2sComp",
+                                            2 => "Rel Off64",
+                                            _ => "Absolute",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut m.mode, 0, "Absolute");
+                                            ui.selectable_value(&mut m.mode, 1, "Rel 2sComp");
+                                            ui.selectable_value(&mut m.mode, 2, "Rel Off64");
+                                        });
+                                    if ui.small_button("Learn").clicked() {
+                                        learn_req = Some((i as u8, m.block_slot, m.param_idx));
+                                    }
+                                    if ui.small_button("Reset").clicked() {
+                                        m = MidiCcParamMap::zeroed();
+                                    }
+                                    if m != orig {
+                                        changed_maps.push((i, m));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                for (idx, m) in changed_maps {
+                    self.midi_cfg.cc_maps[idx] = m;
+                    self.preset_dirty = true;
+                    if let Some(link) = self.link.as_mut()
+                        && let Ok((learn, maps)) = link.set_cc_map(idx, &m)
+                    {
+                        self.midi_learn = learn;
+                        self.midi_cfg.cc_maps = maps;
+                    }
+                }
+                if let Some((mi, bs, pi)) = learn_req {
+                    if let Some(link) = self.link.as_mut() {
+                        if let Ok((learn, maps)) = link.arm_midi_learn_param(mi, bs, pi) {
+                            self.midi_learn = learn;
+                            self.midi_cfg.cc_maps = maps;
+                        }
+                    } else {
+                        self.midi_learn = MidiLearnState::ArmedParam {
+                            map_idx: mi,
+                            block_slot: bs,
+                            param_idx: pi,
+                        };
                     }
                 }
             });
@@ -4503,11 +5388,11 @@ impl OpenGp150App {
                             );
                             ui.label("MIDI In / Ch:");
                             ui.horizontal(|ui| {
-                                const MIDI_SRCS: [&str; 3] = ["USB", "MIDI IN", "BT MIDI"];
+                                const MIDI_SRCS: [&str; 4] = ["TRS IN", "USB", "BT MIDI", "All"];
                                 egui::ComboBox::from_id_salt("g_midi_src")
                                     .width(74.0)
                                     .selected_text(
-                                        MIDI_SRCS[(self.global.midi_in_source as usize).min(2)],
+                                        MIDI_SRCS[(self.global.midi_in_source as usize).min(3)],
                                     )
                                     .show_ui(ui, |ui| {
                                         for (i, &lbl) in MIDI_SRCS.iter().enumerate() {
@@ -4528,6 +5413,42 @@ impl OpenGp150App {
                                     ),
                                 );
                             });
+                            ui.end_row();
+
+                            ui.label("Footswitch Mode:");
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .selectable_value(&mut self.global.footswitch_mode, 0, "Patch")
+                                    .changed();
+                                changed |= ui
+                                    .selectable_value(&mut self.global.footswitch_mode, 1, "Stomp")
+                                    .changed();
+                            });
+                            ui.label("MIDI Sync & TX:");
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .checkbox(&mut self.global.midi_tx_feedback, "TX Feedback")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.global.midi_clock_sync, "Clock BPM")
+                                    .changed();
+                            });
+                            ui.label("EXP/FS Jack:");
+                            ui.horizontal(|ui| {
+                                for (m, lbl) in [(0u8, "Dual FS"), (1, "Ext EXP"), (2, "TRS MIDI")] {
+                                    if ui
+                                        .selectable_value(&mut self.global.ext_jack_mode, m, lbl)
+                                        .changed()
+                                    {
+                                        if m != 1 {
+                                            self.global.exp_source = 0;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.label("");
+                            ui.label("");
                             ui.end_row();
                         });
                 });
@@ -5142,11 +6063,12 @@ impl OpenGp150App {
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        let modes: [(u8, u8, &str, &str); 4] = [
+                        let modes: [(u8, u8, &str, &str); 5] = [
                             (0, 0, "Built-In Optical + Ext FS", "EXP1 internal + external dual footswitch"),
                             (0, 1, "Built-In Optical Only", "EXP1 internal optical pedal"),
                             (1, 1, "External TRS (EXP/FS IN)", "External TRS expression pedal only"),
                             (2, 1, "Dual (Built-In + Ext TRS)", "Run EXP1 + EXP2 simultaneously"),
+                            (0, 2, "TRS MIDI IN (LPUART1)", "6.35mm EXP/FS jack -> 31,250 baud TRS MIDI"),
                         ];
                         for (src, jack, title, sub) in modes {
                             let active = self.global.exp_source == src && self.global.ext_jack_mode == jack;
@@ -6299,4 +7221,25 @@ fn find_stock_firmware_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Launches the desktop OpenGP150 Suite GUI window.
+pub fn launch_suite_gui() -> Result<(), String> {
+    let title = format!(
+        "OpenGP150 Suite v{} — Valeton GP-150 Controller (GPL-3.0)",
+        opengp150_core::FW_VERSION_STR
+    );
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 740.0])
+            .with_min_inner_size([640.0, 460.0])
+            .with_title(title),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OpenGP150",
+        options,
+        Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
+    )
+    .map_err(|e| e.to_string())
 }

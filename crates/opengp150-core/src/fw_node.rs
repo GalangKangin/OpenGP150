@@ -3,22 +3,28 @@
 
 use crate::dataxfer::{ByteRing, RMT_DSP, RMT_MIDI};
 use crate::dsp::DspEngine;
+use crate::midi::{
+    MIDI_CC_MAP_COUNT, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, MidiMessage, MidiRouter,
+    MidiTransport, PresetMidiConfig, STOMP_SLOT_COUNT, StompAssign, StompTargetKind,
+    bank_pc_to_preset_slot, channel_matches, is_discrete_unit, transport_allowed,
+};
 use crate::whitebox::{OWBX_WIRE_LEN, WhiteboxSpec};
 use crate::{
     AudioEngineConfig, BLOCK_COUNT, CMD_CHAIN_ORDER, CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG,
     CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
-    CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
-    CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
-    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER,
-    CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END, CMD_FW_UPDATE_REGION,
-    CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT, CMD_PRESET_READ,
-    CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT, CMD_SLOTS_CAB,
-    CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB, CMD_UPLOAD_NAM,
-    CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings,
-    PRESET_BPM_OFFSET, PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SLOT_COUNT,
-    PRESET_SLOT_MAX, PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN,
-    TunerState, crc8, decode_cstr, sanitize_model_display_name, CAB_IR_BANK,
-    CAB_IR_BANK_TAPS, CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_SLOT_PARAM_IDX,
+    CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET, CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS,
+    CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG,
+    CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES,
+    CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO,
+    CMD_FW_UPDATE_END, CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER,
+    CMD_FX_SELECT, CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN,
+    CMD_SLOTS_ALT, CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT,
+    CMD_UPLOAD_CAB, CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
+    DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SLOT_COUNT, PRESET_SLOT_MAX, PRESET_SLOT_MIN,
+    PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8, decode_cstr,
+    sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
+    CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_SLOT_PARAM_IDX,
     default_params_for_effect, effect_category_from_id, effect_id_for_model, effect_model_from_id,
     effect_param_descs, migrate_legacy_preset_bytes, norm_to_param, normalize_preset_slot,
 };
@@ -73,6 +79,27 @@ unsafe impl Sync for SdramNamBank {}
 #[unsafe(link_section = ".sdram_bss")]
 static SDRAM_NAM_BANK: SdramNamBank =
     SdramNamBank(core::cell::UnsafeCell::new([[0u8; OPNM_WIRE_LEN]; NAM_BANK]));
+
+#[cfg(target_os = "none")]
+struct SdramBankMidiCfg(core::cell::UnsafeCell<[PresetMidiConfig; BANK_CACHE_SLOTS]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramBankMidiCfg {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_BANK_MIDI_CFG: SdramBankMidiCfg =
+    SdramBankMidiCfg(core::cell::UnsafeCell::new([PresetMidiConfig::zeroed(); BANK_CACHE_SLOTS]));
+
+/// Outcome summary produced by `FwNode::process_midi_message`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MidiProcessOutcome {
+    pub handled: bool,
+    pub switched_preset: bool,
+    pub dirty_preset: bool,
+    pub dirty_global: bool,
+    pub need_ui_redraw: bool,
+    pub feedback_len: u8,
+    pub feedback: [u8; 3],
+}
 
 /// Complete fixed-memory custom GP-150 firmware state machine (`FwNode`).
 ///
@@ -140,6 +167,11 @@ pub struct FwNode {
     pub drum: DrumState,
     pub ctrl_map: PresetControlMap,
     bank_ctrl_maps: [PresetControlMap; BANK_CACHE_SLOTS],
+    pub midi_cfg: PresetMidiConfig,
+    #[cfg(not(target_os = "none"))]
+    bank_midi_cfgs: [PresetMidiConfig; BANK_CACHE_SLOTS],
+    pub midi_router: MidiRouter,
+    pub last_tap_ms: u32,
     pub fw_status: FwUpdateStatus,
     pub battery_pct: u8,
     pub battery_charging: bool,
@@ -217,6 +249,11 @@ impl FwNode {
             drum: DrumState::zeroed(),
             ctrl_map: PresetControlMap::zeroed(),
             bank_ctrl_maps: [PresetControlMap::zeroed(); BANK_CACHE_SLOTS],
+            midi_cfg: PresetMidiConfig::zeroed(),
+            #[cfg(not(target_os = "none"))]
+            bank_midi_cfgs: [PresetMidiConfig::zeroed(); BANK_CACHE_SLOTS],
+            midi_router: MidiRouter::new(),
+            last_tap_ms: 0,
             fw_status: FwUpdateStatus::zeroed(),
             battery_pct: 255,
             battery_charging: false,
@@ -234,6 +271,12 @@ impl FwNode {
         self.drum = DrumState::default();
         self.ctrl_map = PresetControlMap::default();
         self.bank_ctrl_maps = [PresetControlMap::default(); BANK_CACHE_SLOTS];
+        self.midi_cfg = PresetMidiConfig::defaults();
+        for cfg in self.bank_midi_cfgs_mut().iter_mut() {
+            *cfg = PresetMidiConfig::defaults();
+        }
+        self.midi_router = MidiRouter::new();
+        self.last_tap_ms = 0;
         self.fw_status = FwUpdateStatus::zeroed();
         self.battery_pct = 100;
         self.battery_charging = false;
@@ -612,6 +655,18 @@ impl FwNode {
         }
     }
 
+    #[inline]
+    pub fn bank_midi_cfgs_mut(&mut self) -> &mut [PresetMidiConfig; BANK_CACHE_SLOTS] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_BANK_MIDI_CFG.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.bank_midi_cfgs
+        }
+    }
+
     pub fn bank_slot_mut(&mut self, idx: usize) -> Option<(&mut [u8; PRESET_LEN], &mut PresetControlMap)> {
         if idx < BANK_CACHE_SLOTS {
             #[cfg(target_os = "none")]
@@ -637,23 +692,8 @@ impl FwNode {
 
     pub fn toggle_slot_power(&mut self, slot_idx: usize) {
         let s = slot_idx.min(BLOCK_COUNT - 1);
-        if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
-            self.dsp.slots[s].enabled = false;
-            self.active_preset[0x84 + s * 0x44] = 0;
-            self.active_preset[0x84 + s * 0x44 + 1] = 0;
-            return;
-        }
-        let en = !self.dsp.slots[s].enabled;
-        self.dsp.slots[s].enabled = en;
-        self.active_preset[0x84 + s * 0x44] = u8::from(en);
-        if !en {
-            let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
-            let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
-                || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
-            if !trails {
-                self.dsp.clear_slot_state(s);
-            }
-        }
+        let en = !crate::is_effect_empty(self.dsp.slots[s].effect_id) && !self.dsp.slots[s].enabled;
+        self.set_slot_power(s, en);
     }
 
     pub fn set_slot_param(&mut self, slot_idx: usize, param_idx: usize, val: f32) {
@@ -1110,6 +1150,610 @@ impl FwNode {
         }
     }
 
+    fn sync_bpm_to_delays(&mut self, bpm: u16) {
+        let clamped_bpm = bpm.clamp(40, 250);
+        self.dsp.tempo_bpm = clamped_bpm;
+        self.drum.bpm = clamped_bpm;
+        self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
+            .copy_from_slice(&clamped_bpm.to_le_bytes());
+        let quarter_ms = (60_000.0f32 / (clamped_bpm as f32)).clamp(80.0, 1800.0);
+        for s in 0..BLOCK_COUNT {
+            if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 9
+            {
+                self.dsp.queue_midi_smooth_param(s, 2, quarter_ms, false);
+                let off = 0x84 + s * 0x44 + 8 + 2 * 4;
+                self.active_preset[off..off + 4].copy_from_slice(&quarter_ms.to_le_bytes());
+            }
+        }
+    }
+
+    fn apply_tap_tempo(&mut self, target_slot: usize, now_ms: u32) {
+        let dt = now_ms.saturating_sub(self.last_tap_ms);
+        self.last_tap_ms = now_ms;
+        if (240..=1500).contains(&dt) {
+            let bpm = ((60_000u32 + dt / 2) / dt).clamp(40, 250) as u16;
+            self.sync_bpm_to_delays(bpm);
+            return;
+        }
+        // Fallback when tapped standalone without a prior tap window: step target Delay slot ms.
+        let s = target_slot.min(BLOCK_COUNT - 1);
+        if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+            && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 9
+        {
+            let cur_ms = self.dsp.slots[s].params[2].clamp(1.0, 2000.0);
+            let next_ms = if cur_ms < 180.0 {
+                420.0
+            } else {
+                (cur_ms * 0.85).clamp(80.0, 1800.0)
+            };
+            self.dsp.queue_midi_smooth_param(s, 2, next_ms, false);
+            let off = 0x84 + s * 0x44 + 8 + 2 * 4;
+            self.active_preset[off..off + 4].copy_from_slice(&next_ms.to_le_bytes());
+        }
+    }
+
+    pub fn set_slot_power(&mut self, slot_idx: usize, enabled: bool) {
+        let s = slot_idx.min(BLOCK_COUNT - 1);
+        if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
+            self.dsp.slots[s].enabled = false;
+            self.active_preset[0x84 + s * 0x44] = 0;
+            self.active_preset[0x84 + s * 0x44 + 1] = 0;
+            return;
+        }
+        self.dsp.slots[s].enabled = enabled;
+        self.active_preset[0x84 + s * 0x44] = u8::from(enabled);
+        if !enabled {
+            let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
+            let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
+                || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
+            if !trails {
+                self.dsp.clear_slot_state(s);
+            }
+        }
+    }
+
+    /// Computes live 12-bit stomp tile illumination bitmask reflecting actual block/state polarity.
+    pub fn stomp_active_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (i, st) in self.midi_cfg.stomps.iter().enumerate() {
+            if !st.enabled {
+                continue;
+            }
+            let t0 = st.targets[0];
+            let on = match StompTargetKind::from_u8(t0.kind) {
+                StompTargetKind::BlockBypass => {
+                    let s = (t0.slot as usize).min(BLOCK_COUNT - 1);
+                    let en = !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                        && self.dsp.slots[s].enabled;
+                    en ^ t0.invert
+                }
+                StompTargetKind::AmpMixAB => {
+                    let mix_slot = self.find_amp_mix_slot().unwrap_or(t0.slot as usize);
+                    let b_on = self.dsp.slots[mix_slot].params[8] >= 50.0;
+                    b_on ^ t0.invert
+                }
+                StompTargetKind::Tuner => self.tuner.enabled ^ t0.invert,
+                StompTargetKind::DrumToggle => self.drum.enabled ^ t0.invert,
+                StompTargetKind::TogglePatchStompMode => (self.global.footswitch_mode == 1) ^ t0.invert,
+                _ => ((self.midi_router.stomp_latched >> i) & 1) != 0,
+            };
+            if on {
+                mask |= 1u16 << i;
+            }
+        }
+        mask
+    }
+
+    fn find_amp_mix_slot(&self) -> Option<usize> {
+        for i in 0..BLOCK_COUNT {
+            let eid = self.dsp.slots[i].effect_id;
+            if !crate::is_effect_empty(eid)
+                && effect_category_from_id(eid, i) == 7
+                && effect_model_from_id(eid, i) == 4
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Executes Stomp slot `idx` (`0..12`). Returns `MidiProcessOutcome` including optional MIDI TX feedback.
+    pub fn trigger_stomp_slot(
+        &mut self,
+        idx: usize,
+        pressed: bool,
+        explicit_state: Option<bool>,
+        now_ms: u32,
+    ) -> MidiProcessOutcome {
+        let mut out = MidiProcessOutcome::default();
+        if idx >= STOMP_SLOT_COUNT {
+            return out;
+        }
+        let stomp = self.midi_cfg.stomps[idx];
+        if !stomp.enabled {
+            return out;
+        }
+        // Behavior 0 = LatchToggle: ignore release events; flip current logical state on press.
+        // Behavior 1 = MomentaryHold: press = ON, release = OFF.
+        // Behavior 2 = CcThreshold: >=64 = ON, <64 = OFF.
+        let want_active = match stomp.behavior {
+            1 => pressed,
+            2 => explicit_state.unwrap_or(pressed),
+            _ => {
+                if !pressed {
+                    return out;
+                }
+                let cur_mask = self.stomp_active_mask();
+                ((cur_mask >> idx) & 1) == 0
+            }
+        };
+        if want_active {
+            self.midi_router.stomp_latched |= 1u16 << idx;
+        } else {
+            self.midi_router.stomp_latched &= !(1u16 << idx);
+        }
+
+        out.handled = true;
+        out.need_ui_redraw = true;
+
+        for t in stomp.targets {
+            match StompTargetKind::from_u8(t.kind) {
+                StompTargetKind::None => {}
+                StompTargetKind::BlockBypass => {
+                    self.set_slot_power(t.slot as usize, want_active ^ t.invert);
+                    out.dirty_preset = true;
+                }
+                StompTargetKind::AmpMixAB => {
+                    if let Some(s) = self.find_amp_mix_slot() {
+                        let b_sel = want_active ^ t.invert;
+                        let blend = if b_sel { 100.0 } else { 0.0 };
+                        self.dsp.slots[s].enabled = true;
+                        self.active_preset[0x84 + s * 0x44] = 1;
+                        self.dsp.queue_midi_smooth_param(s, 8, blend, false);
+                        let off = 0x84 + s * 0x44 + 8 + 8 * 4;
+                        self.active_preset[off..off + 4].copy_from_slice(&blend.to_le_bytes());
+                        out.dirty_preset = true;
+                    }
+                }
+                StompTargetKind::AmpModeSwitch => {
+                    if !pressed && stomp.behavior == 1 && !want_active {
+                        continue;
+                    }
+                    let s = (t.slot as usize).min(BLOCK_COUNT - 1);
+                    let eid = self.dsp.slots[s].effect_id;
+                    if !crate::is_effect_empty(eid) {
+                        let descs = effect_param_descs(eid, s);
+                        if let Some(desc) = descs.iter().find(|d| d.param_idx == t.param) {
+                            let p = desc.param_idx as usize;
+                            let cur = self.dsp.slots[s].params[p];
+                            let next = if cur + 0.5 >= desc.max {
+                                desc.min
+                            } else {
+                                step_param_value(desc, cur, 1)
+                            };
+                            self.set_slot_param(s, p, next);
+                            out.dirty_preset = true;
+                        }
+                    }
+                }
+                StompTargetKind::TapTempo => {
+                    if pressed {
+                        self.apply_tap_tempo(t.slot as usize, now_ms);
+                        out.dirty_preset = true;
+                    }
+                }
+                StompTargetKind::Tuner => {
+                    self.tuner.enabled = want_active ^ t.invert;
+                }
+                StompTargetKind::TogglePatchStompMode => {
+                    if pressed || stomp.behavior != 0 {
+                        self.global.footswitch_mode = u8::from(want_active ^ t.invert);
+                        out.dirty_global = true;
+                    }
+                }
+                StompTargetKind::PresetUp => {
+                    if pressed {
+                        self.step_preset(1);
+                        out.switched_preset = true;
+                    }
+                }
+                StompTargetKind::PresetDown => {
+                    if pressed {
+                        self.step_preset(-1);
+                        out.switched_preset = true;
+                    }
+                }
+                StompTargetKind::DrumToggle => {
+                    self.drum.enabled = want_active ^ t.invert;
+                }
+            }
+        }
+
+        if out.dirty_preset {
+            self.save_active_to_bank();
+        }
+        if self.global.midi_tx_feedback && stomp.trigger_kind == 1 {
+            let ch = if stomp.midi_ch > 0 {
+                (stomp.midi_ch - 1) & 0x0F
+            } else if self.global.midi_channel > 0 {
+                (self.global.midi_channel - 1) & 0x0F
+            } else {
+                0
+            };
+            out.feedback_len = 3;
+            out.feedback = [0xB0 | ch, stomp.trigger_num & 0x7F, if want_active { 127 } else { 0 }];
+            self.midi_router.usb_tx_cnt = self.midi_router.usb_tx_cnt.wrapping_add(1);
+        }
+        out
+    }
+
+    pub fn midi_diag(&self) -> MidiDiagSnapshot {
+        let mut learn_wire = [0u8; 8];
+        self.midi_router.learn.encode(&mut learn_wire);
+        MidiDiagSnapshot {
+            usb_midi_rx: self.midi_router.usb_rx_cnt,
+            ble_midi_rx: self.midi_router.ble_rx_cnt,
+            trs_midi_rx: self.midi_router.trs_rx_cnt,
+            usb_midi_tx: self.midi_router.usb_tx_cnt,
+            last_transport: self.midi_router.last_transport,
+            last_status: self.midi_router.last_status,
+            last_d1: self.midi_router.last_d1,
+            last_d2: self.midi_router.last_d2,
+            midi_ch: self.global.midi_channel,
+            midi_in_source: self.global.midi_in_source,
+            jack_mode: self.global.ext_jack_mode,
+            footswitch_mode: self.global.footswitch_mode,
+            stomp_active_mask: self.stomp_active_mask(),
+            clock_bpm: self.midi_router.clock.locked_bpm,
+            clock_locked: self.midi_router.clock.active,
+            bank_msb: self.midi_router.bank_msb,
+            learn_wire,
+        }
+    }
+
+    /// Unified router fed concurrently by USB-MIDI, BLE-MIDI, and 6.35mm TRS MIDI IN.
+    pub fn process_midi_message(
+        &mut self,
+        transport: MidiTransport,
+        msg: MidiMessage,
+        now_ms: u32,
+    ) -> MidiProcessOutcome {
+        let mut out = MidiProcessOutcome::default();
+        self.midi_router.record_rx(transport, msg);
+
+        if matches!(msg, MidiMessage::Clock) {
+            if self.global.midi_clock_sync
+                && let Some(bpm) = self.midi_router.clock.on_clock(now_ms)
+            {
+                let prev_bpm = self.dsp.tempo_bpm;
+                self.sync_bpm_to_delays(bpm);
+                out.handled = true;
+                out.need_ui_redraw = prev_bpm != bpm;
+            }
+            return out;
+        }
+        if !transport_allowed(self.global.midi_in_source, transport) {
+            return out;
+        }
+
+        // One-tap MIDI Learn capture runs before normal routing so twisting any knob or
+        // pressing any external footswitch binds cleanly regardless of active channel filter.
+        match self.midi_router.learn {
+            MidiLearnState::ArmedStomp { slot } => {
+                let captured = match msg {
+                    MidiMessage::ControlChange { ch, cc, val } if val >= 64 => {
+                        Some((ch, cc, false))
+                    }
+                    MidiMessage::NoteOn { ch, note, vel } if vel > 0 => Some((ch, note, true)),
+                    _ => None,
+                };
+                if let Some((ch0, num, is_note)) = captured {
+                    let s = (slot as usize).min(STOMP_SLOT_COUNT - 1);
+                    let ch1 = (ch0 & 0x0F) + 1;
+                    self.midi_cfg.stomps[s].enabled = true;
+                    self.midi_cfg.stomps[s].trigger_kind = if is_note { 2 } else { 1 };
+                    self.midi_cfg.stomps[s].midi_ch = ch1;
+                    self.midi_cfg.stomps[s].trigger_num = num & 0x7F;
+                    self.save_active_to_bank();
+                    self.midi_router.learn = MidiLearnState::Captured {
+                        mode: 1,
+                        slot_or_map: s as u8,
+                        block_slot: 0,
+                        param_idx: 0,
+                        transport,
+                        ch: ch1,
+                        num: num & 0x7F,
+                        is_note,
+                    };
+                    out.handled = true;
+                    out.dirty_preset = true;
+                    out.need_ui_redraw = true;
+                    return out;
+                }
+            }
+            MidiLearnState::ArmedParam {
+                map_idx,
+                block_slot,
+                param_idx,
+            } => {
+                if let MidiMessage::ControlChange { ch, cc, .. } = msg {
+                    let m = (map_idx as usize).min(MIDI_CC_MAP_COUNT - 1);
+                    let ch1 = (ch & 0x0F) + 1;
+                    self.midi_cfg.cc_maps[m] = MidiCcParamMap {
+                        enabled: true,
+                        cc_num: cc & 0x7F,
+                        cc_lsb: 0xFF,
+                        midi_ch: ch1,
+                        block_slot,
+                        param_idx: param_idx.min(14),
+                        min_pct: 0,
+                        max_pct: 100,
+                        curve: 0,
+                        invert: false,
+                        mode: 0,
+                    };
+                    self.save_active_to_bank();
+                    self.midi_router.learn = MidiLearnState::Captured {
+                        mode: 2,
+                        slot_or_map: m as u8,
+                        block_slot,
+                        param_idx: param_idx.min(14),
+                        transport,
+                        ch: ch1,
+                        num: cc & 0x7F,
+                        is_note: false,
+                    };
+                    out.handled = true;
+                    out.dirty_preset = true;
+                    out.need_ui_redraw = true;
+                    return out;
+                }
+            }
+            MidiLearnState::Idle | MidiLearnState::Captured { .. } => {}
+        }
+
+        let Some(ch0) = msg.channel() else {
+            return out;
+        };
+
+        // 1) Process per-preset MIDI Stomps (`0..12`) that may listen on their own channel (`0=Omni, 1..=16`).
+        let mut any_stomp_or_map_handled = false;
+        match msg {
+            MidiMessage::ControlChange { ch, cc, val } => {
+                for i in 0..STOMP_SLOT_COUNT {
+                    let st = self.midi_cfg.stomps[i];
+                    if st.enabled
+                        && st.trigger_kind == 1
+                        && st.trigger_num == (cc & 0x7F)
+                        && channel_matches(st.midi_ch, ch)
+                    {
+                        let r = self.trigger_stomp_slot(i, val >= 64, Some(val >= 64), now_ms);
+                        out.handled |= r.handled;
+                        out.switched_preset |= r.switched_preset;
+                        out.dirty_preset |= r.dirty_preset;
+                        out.dirty_global |= r.dirty_global;
+                        out.need_ui_redraw |= r.need_ui_redraw;
+                        if r.feedback_len > 0 {
+                            out.feedback_len = r.feedback_len;
+                            out.feedback = r.feedback;
+                        }
+                        any_stomp_or_map_handled = true;
+                    }
+                }
+                // Cache CC 0..31 MSBs for optional 14-bit CC pairs (`cc_lsb` = 32..63)
+                if (cc as usize) < 32 {
+                    self.midi_router.cc_msb_cache[cc as usize] = val & 0x7F;
+                }
+                for m_idx in 0..MIDI_CC_MAP_COUNT {
+                    let map = self.midi_cfg.cc_maps[m_idx];
+                    if !map.enabled || !channel_matches(map.midi_ch, ch) {
+                        continue;
+                    }
+                    let is_14bit = map.cc_lsb != 0xFF
+                        && ((cc & 0x7F) == map.cc_num || (cc & 0x7F) == map.cc_lsb);
+                    if !is_14bit && (cc & 0x7F) != map.cc_num {
+                        continue;
+                    }
+                    let val14: u16 = if is_14bit {
+                        let msb = if (cc & 0x7F) == map.cc_num {
+                            val & 0x7F
+                        } else if (map.cc_num as usize) < 32 {
+                            self.midi_router.cc_msb_cache[map.cc_num as usize]
+                        } else {
+                            0
+                        };
+                        let lsb = if (cc & 0x7F) == map.cc_lsb {
+                            val & 0x7F
+                        } else {
+                            0
+                        };
+                        ((msb as u16) << 7) | (lsb as u16)
+                    } else {
+                        (val & 0x7F) as u16
+                    };
+                    if map.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL {
+                        let norm = map.shape_norm(if is_14bit {
+                            val14 as f32 / 16383.0
+                        } else {
+                            (val & 0x7F) as f32 / 127.0
+                        });
+                        self.global.output_vol = (norm * 100.0 + 0.5) as u8;
+                        out.handled = true;
+                        out.dirty_global = true;
+                        out.need_ui_redraw = true;
+                        any_stomp_or_map_handled = true;
+                    } else if map.block_slot == MidiCcParamMap::SLOT_GLOBAL_INPUT {
+                        let norm = map.shape_norm(if is_14bit {
+                            val14 as f32 / 16383.0
+                        } else {
+                            (val & 0x7F) as f32 / 127.0
+                        });
+                        self.global.input_level_db =
+                            (-20.0 + norm * 40.0).clamp(-20.0, 20.0) as i8;
+                        out.handled = true;
+                        out.dirty_global = true;
+                        out.need_ui_redraw = true;
+                        any_stomp_or_map_handled = true;
+                    } else {
+                        let s = (map.block_slot as usize).min(BLOCK_COUNT - 1);
+                        let eid = self.dsp.slots[s].effect_id;
+                        if !crate::is_effect_empty(eid) {
+                            let descs = effect_param_descs(eid, s);
+                            if let Some(desc) = descs.iter().find(|d| d.param_idx == map.param_idx) {
+                                let p = desc.param_idx as usize;
+                                let target = if map.mode == 0 {
+                                    map.eval_absolute(desc, val14, is_14bit)
+                                } else {
+                                    map.eval_relative(desc, self.dsp.slots[s].params[p], val)
+                                };
+                                let discrete = is_discrete_unit(desc.unit);
+                                if p == MODEL_PARAM_IDX {
+                                    self.set_slot_param(s, p, target);
+                                } else {
+                                    self.dsp.queue_midi_smooth_param(s, p, target, discrete);
+                                    let off = 0x84 + s * 0x44 + 8 + p * 4;
+                                    self.active_preset[off..off + 4]
+                                        .copy_from_slice(&target.to_le_bytes());
+                                }
+                                out.handled = true;
+                                out.dirty_preset = true;
+                                out.need_ui_redraw = true;
+                                any_stomp_or_map_handled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            MidiMessage::NoteOn { ch, note, vel } => {
+                for i in 0..STOMP_SLOT_COUNT {
+                    let st = self.midi_cfg.stomps[i];
+                    if st.enabled
+                        && st.trigger_kind == 2
+                        && st.trigger_num == (note & 0x7F)
+                        && channel_matches(st.midi_ch, ch)
+                    {
+                        let r = self.trigger_stomp_slot(i, vel > 0, Some(vel > 0), now_ms);
+                        out.handled |= r.handled;
+                        out.switched_preset |= r.switched_preset;
+                        out.dirty_preset |= r.dirty_preset;
+                        out.dirty_global |= r.dirty_global;
+                        out.need_ui_redraw |= r.need_ui_redraw;
+                        any_stomp_or_map_handled = true;
+                    }
+                }
+            }
+            MidiMessage::NoteOff { ch, note, .. } => {
+                for i in 0..STOMP_SLOT_COUNT {
+                    let st = self.midi_cfg.stomps[i];
+                    if st.enabled
+                        && st.trigger_kind == 2
+                        && st.behavior == 1
+                        && st.trigger_num == (note & 0x7F)
+                        && channel_matches(st.midi_ch, ch)
+                    {
+                        let r = self.trigger_stomp_slot(i, false, Some(false), now_ms);
+                        out.handled |= r.handled;
+                        out.dirty_preset |= r.dirty_preset;
+                        out.need_ui_redraw |= r.need_ui_redraw;
+                        any_stomp_or_map_handled = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // 2) Device MIDI channel (`global.midi_channel`: 0 = Omni, 1..=16) governs PC, Bank, Global & legacy CCs.
+        if !channel_matches(self.global.midi_channel, ch0) {
+            if out.dirty_preset {
+                self.save_active_to_bank();
+            }
+            return out;
+        }
+
+        match msg {
+            MidiMessage::ProgramChange { ch, pgm } => {
+                let slot = bank_pc_to_preset_slot(self.midi_router.bank_msb, pgm);
+                self.switch_preset(slot);
+                out.handled = true;
+                out.switched_preset = true;
+                out.need_ui_redraw = true;
+                if self.global.midi_tx_feedback && out.feedback_len == 0 {
+                    out.feedback_len = 2;
+                    out.feedback = [0xC0 | (ch & 0x0F), ((slot - 1) as u8) & 0x7F, 0];
+                    self.midi_router.usb_tx_cnt = self.midi_router.usb_tx_cnt.wrapping_add(1);
+                }
+            }
+            MidiMessage::ControlChange { cc, val, .. } => {
+                let c = cc & 0x7F;
+                if c == 0 {
+                    self.midi_router.bank_msb = val & 0x7F;
+                    out.handled = true;
+                } else if c == 32 && !any_stomp_or_map_handled {
+                    self.midi_router.bank_lsb = val & 0x7F;
+                    out.handled = true;
+                }
+                if self.global.global_cc_vol != 0xFF && c == self.global.global_cc_vol {
+                    self.global.output_vol = ((val as u16) * 100 / 127) as u8;
+                    out.handled = true;
+                    out.dirty_global = true;
+                    out.need_ui_redraw = true;
+                } else if self.global.global_cc_gain != 0xFF && c == self.global.global_cc_gain {
+                    self.global.input_level_db =
+                        (-20.0 + ((val as f32) / 127.0) * 40.0).clamp(-20.0, 20.0) as i8;
+                    out.handled = true;
+                    out.dirty_global = true;
+                    out.need_ui_redraw = true;
+                } else if self.global.global_cc_stomp_mode != 0xFF
+                    && c == self.global.global_cc_stomp_mode
+                    && val >= 64
+                {
+                    self.global.footswitch_mode = u8::from(self.global.footswitch_mode == 0);
+                    out.handled = true;
+                    out.dirty_global = true;
+                    out.need_ui_redraw = true;
+                } else if !any_stomp_or_map_handled {
+                    match c {
+                        1 | 7 | 11 => {
+                            let pct = ((val as u16) * 100 / 127) as u8;
+                            self.apply_exp_pedal(0, pct);
+                            out.handled = true;
+                            out.need_ui_redraw = true;
+                        }
+                        48..=59 if val >= 64 => {
+                            let s = (c - 48) as usize;
+                            let next = !self.dsp.slots[s].enabled;
+                            self.set_slot_power(s, next);
+                            self.save_active_to_bank();
+                            out.handled = true;
+                            out.dirty_preset = true;
+                            out.need_ui_redraw = true;
+                        }
+                        80..=82 if val >= 64 => {
+                            let prev = self.active_slot;
+                            self.trigger_ctrl_footswitch((c - 80) as usize);
+                            let sw = self.active_slot != prev;
+                            if !sw {
+                                self.save_active_to_bank();
+                            }
+                            out.handled = true;
+                            out.switched_preset = sw;
+                            out.dirty_preset = !sw;
+                            out.need_ui_redraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if out.dirty_preset {
+            self.save_active_to_bank();
+        }
+        out
+    }
+
     pub fn save_active_to_bank(&mut self) {
         let slot = normalize_preset_slot(self.active_slot);
         self.active_slot = slot;
@@ -1121,6 +1765,7 @@ impl FwNode {
         let preset_copy = self.active_preset;
         self.bank_presets_mut()[slot as usize] = preset_copy;
         self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
+        self.bank_midi_cfgs_mut()[slot as usize] = self.midi_cfg;
     }
 
     fn find_slot_by_category(&self, cat: usize) -> Option<usize> {
@@ -1388,6 +2033,7 @@ impl FwNode {
                 let preset_copy = self.active_preset;
                 self.bank_presets_mut()[slot as usize] = preset_copy;
                 self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
+                self.bank_midi_cfgs_mut()[slot as usize] = self.midi_cfg;
                 self.dirty_save_slot = Some(slot);
                 emit_ack(tag, true, &mut emit_sysex);
             }
@@ -1685,6 +2331,10 @@ impl FwNode {
                         self.dsp.reset_defaults();
                         self.ctrl_map = PresetControlMap::default();
                         self.bank_ctrl_maps = [PresetControlMap::default(); BANK_CACHE_SLOTS];
+                        self.midi_cfg = PresetMidiConfig::defaults();
+                        for cfg in self.bank_midi_cfgs_mut().iter_mut() {
+                            *cfg = PresetMidiConfig::defaults();
+                        }
                         self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
                         let active_copy = self.active_preset;
                         let bank_presets = self.bank_presets_mut();
@@ -1777,6 +2427,96 @@ impl FwNode {
                 let mut reply = [0u8; CustomExtDiag::WIRE_LEN];
                 self.ext_diag().encode(&mut reply);
                 self.emit_packet(3, CMD_CUSTOM_EXT_DIAG, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_MIDI_STOMP => {
+                match body.first().copied().unwrap_or(0) {
+                    1 if body.len() >= 2 + StompAssign::WIRE_LEN => {
+                        let idx = (body[1] as usize).min(STOMP_SLOT_COUNT - 1);
+                        if let Some(st) = StompAssign::decode(&body[2..2 + StompAssign::WIRE_LEN]) {
+                            self.midi_cfg.stomps[idx] = st;
+                            self.save_active_to_bank();
+                        }
+                    }
+                    2 if body.len() >= 2 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN => {
+                        self.global.footswitch_mode = body[1].min(1);
+                        let mut off = 2usize;
+                        for s in &mut self.midi_cfg.stomps {
+                            if let Some(st) = StompAssign::decode(&body[off..off + StompAssign::WIRE_LEN]) {
+                                *s = st;
+                            }
+                            off += StompAssign::WIRE_LEN;
+                        }
+                        self.save_active_to_bank();
+                    }
+                    3 if body.len() >= 2 => {
+                        self.global.footswitch_mode = body[1].min(1);
+                    }
+                    4 if body.len() >= 3 => {
+                        let idx = (body[1] as usize).min(STOMP_SLOT_COUNT - 1);
+                        let pressed = body[2] != 0;
+                        let _ = self.trigger_stomp_slot(idx, pressed, None, 0);
+                    }
+                    _ => {}
+                }
+                let mut reply = [0u8; 1 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN];
+                reply[0] = self.global.footswitch_mode.min(1);
+                for (i, s) in self.midi_cfg.stomps.iter().enumerate() {
+                    let off = 1 + i * StompAssign::WIRE_LEN;
+                    s.encode(&mut reply[off..off + StompAssign::WIRE_LEN]);
+                }
+                self.emit_packet(3, CMD_CUSTOM_MIDI_STOMP, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_MIDI_CC_MAP => {
+                match body.first().copied().unwrap_or(0) {
+                    1 if body.len() >= 2 + MidiCcParamMap::WIRE_LEN => {
+                        let idx = (body[1] as usize).min(MIDI_CC_MAP_COUNT - 1);
+                        if let Some(m) = MidiCcParamMap::decode(&body[2..2 + MidiCcParamMap::WIRE_LEN]) {
+                            self.midi_cfg.cc_maps[idx] = m;
+                            self.save_active_to_bank();
+                        }
+                    }
+                    2 if body.len() >= 1 + MIDI_CC_MAP_COUNT * MidiCcParamMap::WIRE_LEN => {
+                        let mut off = 1usize;
+                        for m in &mut self.midi_cfg.cc_maps {
+                            if let Some(dec) = MidiCcParamMap::decode(&body[off..off + MidiCcParamMap::WIRE_LEN]) {
+                                *m = dec;
+                            }
+                            off += MidiCcParamMap::WIRE_LEN;
+                        }
+                        self.save_active_to_bank();
+                    }
+                    3 => match body.get(1).copied().unwrap_or(3) {
+                        0 => self.midi_router.learn = MidiLearnState::Idle,
+                        1 if body.len() >= 3 => {
+                            self.midi_router.learn = MidiLearnState::ArmedStomp {
+                                slot: body[2].min((STOMP_SLOT_COUNT - 1) as u8),
+                            };
+                        }
+                        2 if body.len() >= 5 => {
+                            self.midi_router.learn = MidiLearnState::ArmedParam {
+                                map_idx: body[2].min((MIDI_CC_MAP_COUNT - 1) as u8),
+                                block_slot: body[3],
+                                param_idx: body[4].min(14),
+                            };
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                let mut reply = [0u8; MidiLearnState::WIRE_LEN + MIDI_CC_MAP_COUNT * MidiCcParamMap::WIRE_LEN];
+                let mut learn_w = [0u8; MidiLearnState::WIRE_LEN];
+                self.midi_router.learn.encode(&mut learn_w);
+                reply[..MidiLearnState::WIRE_LEN].copy_from_slice(&learn_w);
+                for (i, m) in self.midi_cfg.cc_maps.iter().enumerate() {
+                    let off = MidiLearnState::WIRE_LEN + i * MidiCcParamMap::WIRE_LEN;
+                    m.encode(&mut reply[off..off + MidiCcParamMap::WIRE_LEN]);
+                }
+                self.emit_packet(3, CMD_CUSTOM_MIDI_CC_MAP, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_MIDI_DIAG => {
+                let mut reply = [0u8; MidiDiagSnapshot::WIRE_LEN];
+                self.midi_diag().encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_MIDI_DIAG, &reply, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_SLOT_NAMES => {
                 if body.len() >= 4 && body[0] == 1 {
@@ -1948,8 +2688,10 @@ impl FwNode {
         let slot = normalize_preset_slot(slot);
         let idx = slot as usize;
         let loaded = self.bank_presets_mut()[idx];
+        let loaded_midi_cfg = self.bank_midi_cfgs_mut()[idx];
         self.active_preset = loaded;
         self.ctrl_map = self.bank_ctrl_maps[idx];
+        self.midi_cfg = loaded_midi_cfg;
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.dsp.clear_fx_states();
@@ -2151,6 +2893,13 @@ impl FwSysExReceiver {
                     }
                     _ => false,
                 }
+            }
+            CMD_CUSTOM_MIDI_STOMP if take_n >= 14 && hdr[12] == 4 => {
+                let idx = (hdr[13] as usize).min(STOMP_SLOT_COUNT - 1);
+                node.midi_cfg.stomps[idx].targets.iter().any(|t| {
+                    matches!(t.kind, 7 | 8)
+                        || (matches!(t.kind, 1 | 2 | 3) && slot_is_heavy(t.slot as usize))
+                })
             }
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
             _ => false,

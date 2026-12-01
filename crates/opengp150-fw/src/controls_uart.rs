@@ -504,9 +504,29 @@ unsafe fn lpuart_drain_and_clear(base: usize, ring: &UartRxRing) {
     }
 }
 
-/// Services LPUART1 (DIN MIDI 31.25 kbps) RX interrupt and clears status flags.
+/// Services LPUART1 (DIN/TRS MIDI 31.25 kbps) RX interrupt and clears status flags.
 pub unsafe fn handle_lpuart1_irq() {
     unsafe { lpuart_drain_and_clear(LPUART1_BASE, &UART1_RX_RING) };
+}
+
+/// Enables or disables LPUART1 (`0x4018_4000`) RX + interrupt at runtime (used when switching
+/// `EXP/FS` jack between `Dual FS` / `Ext EXP` and `TRS MIDI IN`). Clears stale FIFO/error flags.
+pub unsafe fn set_lpuart1_rx_enabled(enabled: bool) {
+    unsafe {
+        let mask = (1u32 << 18) | (1u32 << 21); // RE | RIE
+        if enabled {
+            mmio_write32(LPUART1_BASE + LPUART_STAT, 0x001F_0000);
+            while (mmio_read32(LPUART1_BASE + LPUART_STAT) & (1 << 21)) != 0 {
+                let _ = mmio_read32(LPUART1_BASE + LPUART_DATA);
+            }
+            while UART1_RX_RING.pop().is_some() {}
+            mmio_modify32(LPUART1_BASE + LPUART_CTRL, |c| c | mask);
+        } else {
+            mmio_modify32(LPUART1_BASE + LPUART_CTRL, |c| c & !mask);
+            mmio_write32(LPUART1_BASE + LPUART_STAT, 0x001F_0000);
+            while UART1_RX_RING.pop().is_some() {}
+        }
+    }
 }
 
 /// Services LPUART5 (115.2 kbps PMU UART) RX interrupt and clears status flags.

@@ -9,7 +9,8 @@ pub use opengp150_core::{
     CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST, CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
     CMD_CUSTOM_FL_CLEAR_SR,
     CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FL_REBOOT_BL, CMD_CUSTOM_FL_TEST_SECTOR, CMD_CUSTOM_FW_STATUS,
-    CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES,
+    CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG,
+    CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES,
     CMD_CUSTOM_SLOT_ROUTES,
     CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_FW_UPDATE_END,
     CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START,
@@ -20,6 +21,10 @@ pub use opengp150_core::{
     CustomTelemetry,
     DrumState, ExpAssign, FwUpdateStatus, GlobalSettings, PRESET_SLOT_MAX, PRESET_SLOT_MIN,
     PresetControlMap, TunerState, crc8, crc16_modbus, normalize_preset_slot,
+    midi::{
+        MIDI_CC_MAP_COUNT, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, PresetMidiConfig,
+        STOMP_SLOT_COUNT, StompAssign, StompTarget, StompTargetKind,
+    },
     whitebox::{OWBX_WIRE_LEN, WhiteboxSpec, WhiteboxTopology},
 };
 

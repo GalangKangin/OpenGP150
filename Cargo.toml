@@ -12,9 +12,17 @@ version = "0.1.0-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Open-source controller, librarian, custom firmware suite & HTFW builder for the Valeton GP-150"
-repository = "https://github.com/<YOUR_GITHUB_USERNAME>/OpenGP150"
+repository = "https://github.com/GalangKangin/OpenGP150"
 keywords = ["guitar", "dsp", "embedded", "midi", "firmware"]
 categories = ["embedded", "multimedia::audio", "hardware-support"]
+
+[[bin]]
+name = "opengp150"
+path = "src/main.rs"
+
+[[bin]]
+name = "gp150-suite"
+path = "src/bin/gp150-suite.rs"
 
 [dependencies]
 eframe = "0.31"
@@ -23,6 +31,9 @@ opengp150-core = { path = "crates/opengp150-core" }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

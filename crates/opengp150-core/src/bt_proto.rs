@@ -121,22 +121,29 @@ impl BleMidiParser {
         }
     }
 
-    pub fn feed_bytes<FShort, FSysex>(
+    /// Strips BLE-MIDI RFC 7612 timestamps and feeds clean raw MIDI bytes (`on_midi_byte`)
+    /// plus complete SysEx frames (`0xF0..0xF7`, `on_sysex`).
+    pub fn feed_bytes_raw<FByte, FSysex>(
         &mut self,
         bytes: &[u8],
-        mut on_short: FShort,
+        mut on_midi_byte: FByte,
         mut on_sysex: FSysex,
     ) where
-        FShort: FnMut(BleMidiShortEvent),
+        FByte: FnMut(u8),
         FSysex: FnMut(&[u8]),
     {
-        // If a raw packet is not SysEx and starts with a BLE-MIDI header byte (bit 7 = 1, bit 6 = 1, i.e. 0x80..0xBF)
-        // followed by a timestamp byte (bit 7 = 1), skip the 1-byte header so timestamps aren't misread as MIDI status.
+        if bytes.is_empty() {
+            return;
+        }
+        // BLE-MIDI packet format (RFC 7612 / Apple BLE-MIDI):
+        // Byte 0: Header byte `10xxxxxx` (`0x80..0xBF`) when first event follows or inside packet.
+        // Byte 1+: Either Timestamp `1xxxxxxx` (`0x80..0xFF`) followed by MIDI Status (`0x80..0xFF`),
+        //          OR MIDI data byte (`0x00..0x7F`, running status / SysEx continuation).
         let mut i = 0usize;
-        if bytes.len() >= 3
+        if !self.in_sysex
+            && bytes.len() >= 2
             && (bytes[0] & 0xC0) == 0x80
-            && (bytes[1] & 0x80) != 0
-            && (bytes[2] & 0x80) != 0
+            && ((bytes[1] & 0x80) != 0 || self.status != 0)
         {
             i = 1;
         }
@@ -168,14 +175,13 @@ impl BleMidiParser {
                         self.in_sysex = false;
                         self.sysex_len = 0;
                     }
-                } else {
-                    // BLE-MIDI interleaves a timestamp byte (`0x80..0xFF`) right before `0xF7` or at packet boundaries; ignore it inside SysEx.
                 }
                 continue;
             }
 
             if (b & 0x80) != 0 {
-                // If followed immediately by another status byte (`0x80..0xF7`), `b` was a BLE-MIDI timestamp byte.
+                // If followed immediately by another status byte (`0x80..0xF7` or real-time `0xF8..0xFF`),
+                // `b` is a BLE-MIDI timestamp byte -> skip it.
                 if i < bytes.len() && (bytes[i] & 0x80) != 0 && bytes[i] != 0xF7 {
                     continue;
                 }
@@ -183,27 +189,55 @@ impl BleMidiParser {
                     self.status = b & 0xF0;
                     self.have_data0 = false;
                 }
+                on_midi_byte(b);
                 continue;
             }
 
-            match self.status {
-                0xC0 => {
-                    on_short(BleMidiShortEvent::ProgramChange(b & 0x7F));
-                }
-                0xB0 => {
-                    if !self.have_data0 {
-                        self.data0 = b & 0x7F;
-                        self.have_data0 = true;
-                    } else {
-                        self.have_data0 = false;
-                        on_short(BleMidiShortEvent::ControlChange(self.data0, b & 0x7F));
-                    }
-                }
-                _ => {
-                    self.have_data0 = false;
-                }
-            }
+            on_midi_byte(b);
         }
+    }
+
+    pub fn feed_bytes<FShort, FSysex>(
+        &mut self,
+        bytes: &[u8],
+        mut on_short: FShort,
+        on_sysex: FSysex,
+    ) where
+        FShort: FnMut(BleMidiShortEvent),
+        FSysex: FnMut(&[u8]),
+    {
+        let mut cur_status = self.status;
+        let mut have_d0 = self.have_data0;
+        let mut d0 = self.data0;
+        self.feed_bytes_raw(
+            bytes,
+            |b| {
+                if (b & 0x80) != 0 {
+                    if b < 0xF0 {
+                        cur_status = b & 0xF0;
+                        have_d0 = false;
+                    }
+                    return;
+                }
+                match cur_status {
+                    0xC0 => on_short(BleMidiShortEvent::ProgramChange(b & 0x7F)),
+                    0xB0 => {
+                        if !have_d0 {
+                            d0 = b & 0x7F;
+                            have_d0 = true;
+                        } else {
+                            have_d0 = false;
+                            on_short(BleMidiShortEvent::ControlChange(d0, b & 0x7F));
+                        }
+                    }
+                    _ => have_d0 = false,
+                }
+            },
+            on_sysex,
+        );
+        self.status = cur_status;
+        self.have_data0 = have_d0;
+        self.data0 = d0;
     }
 }
 
@@ -538,6 +572,14 @@ impl BtLinkState {
         self.queue_small_rmt(0x03, RMT_SYS, 0x0004, &[0, 0, 0, 0]);
     }
 
+    /// Stock `RMT_SYS` 36-byte BT Audio (`0x0002`) / BLE (`0x0008`) device name announcement (`0x2dc86`/`0x2db38`).
+    fn queue_sys_name_36(&mut self, cmd: u16, name: &[u8]) {
+        let mut payload = [0u8; 32];
+        let n = name.len().min(31);
+        payload[..n].copy_from_slice(&name[..n]);
+        self.queue_small_rmt(0x01, RMT_SYS, cmd, &payload);
+    }
+
     fn start_tx_rmt_body(&mut self, body: &[u8]) -> bool {
         if self.tx_msg_len > 0 || 4 + body.len() > BT_MSG_BUF_MAX {
             return false;
@@ -597,20 +639,26 @@ impl BtLinkState {
         if self.tx_msg_len > 0 {
             return false;
         }
-        let needs_ble_sysex_wrap =
-            self.active_midi_channel == RMT_MIDI && midi_bytes.first() == Some(&0xF0);
-        let payload_len = if needs_ble_sysex_wrap {
-            let tail_f7 = usize::from(midi_bytes.last() == Some(&0xF7));
-            let body_bytes = &midi_bytes[1..midi_bytes.len().saturating_sub(tail_f7)];
-            // RFC 7612 BLE-MIDI packet: [0x80 hdr, 0x80 ts, 0xF0, body..., 0x80 ts, 0xF7]
-            self.tx_msg_buf[12] = 0x80;
-            self.tx_msg_buf[13] = 0x80;
-            self.tx_msg_buf[14] = 0xF0;
-            self.tx_msg_buf[15..15 + body_bytes.len()].copy_from_slice(body_bytes);
-            let end = 15 + body_bytes.len();
-            self.tx_msg_buf[end] = 0x80;
-            self.tx_msg_buf[end + 1] = 0xF7;
-            5 + body_bytes.len()
+        let payload_len = if self.active_midi_channel == RMT_MIDI {
+            if midi_bytes.first() == Some(&0xF0) {
+                let tail_f7 = usize::from(midi_bytes.last() == Some(&0xF7));
+                let body_bytes = &midi_bytes[1..midi_bytes.len().saturating_sub(tail_f7)];
+                // RFC 7612 BLE-MIDI packet: [0x80 hdr, 0x80 ts, 0xF0, body..., 0x80 ts, 0xF7]
+                self.tx_msg_buf[12] = 0x80;
+                self.tx_msg_buf[13] = 0x80;
+                self.tx_msg_buf[14] = 0xF0;
+                self.tx_msg_buf[15..15 + body_bytes.len()].copy_from_slice(body_bytes);
+                let end = 15 + body_bytes.len();
+                self.tx_msg_buf[end] = 0x80;
+                self.tx_msg_buf[end + 1] = 0xF7;
+                5 + body_bytes.len()
+            } else {
+                // RFC 7612 short MIDI packet: [0x80 hdr, 0x80 ts, status, d1?, d2?]
+                self.tx_msg_buf[12] = 0x80;
+                self.tx_msg_buf[13] = 0x80;
+                self.tx_msg_buf[14..14 + midi_bytes.len()].copy_from_slice(midi_bytes);
+                2 + midi_bytes.len()
+            }
         } else {
             self.tx_msg_buf[12..12 + midi_bytes.len()].copy_from_slice(midi_bytes);
             midi_bytes.len()
@@ -667,9 +715,10 @@ impl BtLinkState {
             return;
         }
 
-        // Exact stock V1.1.1 normal boot sequence (4 steps, 30 ms apart, no 0x0000 reset on boot):
-        // 0: 0x001D (TRRS mic switch), 1: 0x0004 (BT fw ver query), 2: 0x0001 (BT Audio), 3: 0x0007 (BLE)
-        if self.init_step < 4
+        // Exact stock V1.1.1 normal boot sequence (6 steps, 30 ms apart, no 0x0000 reset on boot):
+        // 0: 0x001D (TRRS mic), 1: 0x0004 (FW ver), 2: 0x0002 (BT name), 3: 0x0008 (BLE name),
+        // 4: 0x0001 (BT Audio), 5: 0x0007 (BLE GATT / MIDI)
+        if self.init_step < 6
             && now_ms.wrapping_sub(self.last_init_ms) >= 30
             && self.rmt_q_count < 4
         {
@@ -684,13 +733,21 @@ impl BtLinkState {
                     self.init_step = 2;
                 }
                 2 => {
-                    self.queue_sys_u8_padded(0x0001, u8::from(self.bt_enabled));
+                    self.queue_sys_name_36(0x0002, b"GP-150 Audio");
                     self.init_step = 3;
                 }
                 3 => {
+                    self.queue_sys_name_36(0x0008, b"GP-150 BLE");
+                    self.init_step = 4;
+                }
+                4 => {
+                    self.queue_sys_u8_padded(0x0001, u8::from(self.bt_enabled));
+                    self.init_step = 5;
+                }
+                5 => {
                     self.queue_sys_u8_padded(0x0007, u8::from(self.bt_enabled));
                     self.last_poll_status_ms = now_ms;
-                    self.init_step = 4;
+                    self.init_step = 6;
                 }
                 _ => {}
             }
@@ -699,7 +756,7 @@ impl BtLinkState {
 
         // Steady-state status synchronization with backoff (`0x2a0e8..0x2a124`), capped at 5 attempts so
         // non-changing JieLi statuses cannot trigger infinite SPI retry spam.
-        if self.init_step >= 4 && self.rmt_q_count == 0 && self.tx_msg_len == 0 {
+        if self.init_step >= 6 && self.rmt_q_count == 0 && self.tx_msg_len == 0 {
             let need_aud_sync = if self.bt_enabled {
                 self.bt_audio_status == 0
             } else {
@@ -738,7 +795,7 @@ impl BtLinkState {
 
     /// Returns `true` when BT is intentionally OFF, boot init finished, and nothing is queued.
     pub fn is_idle_off(&self) -> bool {
-        !self.bt_enabled && self.init_step >= 4 && !self.has_pending_tx()
+        !self.bt_enabled && self.init_step >= 6 && !self.has_pending_tx()
     }
 
     /// Formats the next 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]` into `out_dma`.
@@ -798,6 +855,25 @@ impl BtLinkState {
         false
     }
 
+    /// Processes a received 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]`, emitting raw
+    /// timestamp-stripped BLE-MIDI stream bytes (`on_midi_byte`) and complete SysEx frames (`on_sysex`).
+    pub fn on_rx_dma_frame_raw<FByte, FSysex>(
+        &mut self,
+        dma_frame: &[u8; LPSPI1_DMA_FRAME_LEN],
+        on_midi_byte: FByte,
+        on_sysex: FSysex,
+    ) -> bool
+    where
+        FByte: FnMut(u8),
+        FSysex: FnMut(&[u8]),
+    {
+        let wire_len = u16::from_le_bytes([dma_frame[0], dma_frame[1]]) as usize;
+        if !(8..=LPSPI1_WIRE_MAX).contains(&wire_len) {
+            return false;
+        }
+        self.on_rx_wire_inner(&dma_frame[2..2 + wire_len], on_midi_byte, on_sysex)
+    }
+
     /// Processes a received 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]`.
     pub fn on_rx_dma_frame<FShort, FSysex>(
         &mut self,
@@ -820,11 +896,52 @@ impl BtLinkState {
     pub fn on_rx_wire<FShort, FSysex>(
         &mut self,
         wire: &[u8],
-        on_short: FShort,
+        mut on_short: FShort,
         on_sysex: FSysex,
     ) -> bool
     where
         FShort: FnMut(BleMidiShortEvent),
+        FSysex: FnMut(&[u8]),
+    {
+        let mut st = 0u8;
+        let mut have_d0 = false;
+        let mut d0 = 0u8;
+        self.on_rx_wire_inner(
+            wire,
+            |b| {
+                if (b & 0x80) != 0 {
+                    if b < 0xF0 {
+                        st = b & 0xF0;
+                        have_d0 = false;
+                    }
+                    return;
+                }
+                match st {
+                    0xC0 => on_short(BleMidiShortEvent::ProgramChange(b & 0x7F)),
+                    0xB0 => {
+                        if !have_d0 {
+                            d0 = b & 0x7F;
+                            have_d0 = true;
+                        } else {
+                            have_d0 = false;
+                            on_short(BleMidiShortEvent::ControlChange(d0, b & 0x7F));
+                        }
+                    }
+                    _ => have_d0 = false,
+                }
+            },
+            on_sysex,
+        )
+    }
+
+    fn on_rx_wire_inner<FByte, FSysex>(
+        &mut self,
+        wire: &[u8],
+        on_midi_byte: FByte,
+        on_sysex: FSysex,
+    ) -> bool
+    where
+        FByte: FnMut(u8),
         FSysex: FnMut(&[u8]),
     {
         if wire.len() < 8 || wire[0] != 0x7F {
@@ -1011,7 +1128,7 @@ impl BtLinkState {
                 } else {
                     payload
                 };
-                self.ble_midi.feed_bytes(midi_slice, on_short, on_sysex);
+                self.ble_midi.feed_bytes_raw(midi_slice, on_midi_byte, on_sysex);
             }
             _ => {}
         }

@@ -1,0 +1,335 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-firmware:
+    name: Build & Verify GP-150 Firmware
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build & ARM verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils-arm-none-eabi \
+            pkg-config \
+            libudev-dev \
+            libusb-1.0-0-dev \
+            libasound2-dev \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev
+
+      - name: Install Rust toolchain & Cortex-M7F target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run clippy
+        run: cargo clippy -p opengp150-core -p opengp150 --all-targets
+
+      - name: Run host unit & integration tests
+        run: cargo test -p opengp150-core -p opengp150 --release
+
+      - name: Build host CLI (opengp150)
+        run: cargo build --release --bin opengp150
+
+      - name: Build ARM Cortex-M7F firmware
+        run: |
+          cargo build --release --manifest-path crates/opengp150-fw/Cargo.toml --target thumbv7em-none-eabihf
+          cargo build --release -p opengp150-recover --target thumbv7em-none-eabihf
+
+      - name: Enforce ARM ELF RAM & OCRAM DMA budgets
+        run: |
+          ELF="target/thumbv7em-none-eabihf/release/opengp150-fw"
+          arm-none-eabi-size -A "${ELF}"
+          python3 - << 'PYEOF'
+          import re, subprocess, sys
+
+          elf = "target/thumbv7em-none-eabihf/release/opengp150-fw"
+          out = subprocess.check_output(["arm-none-eabi-size", "-A", elf], text=True)
+          sizes = {}
+          for line in out.splitlines():
+              m = re.match(r"^\s*(\S+)\s+(\d+)\s+", line)
+              if m:
+                  sizes[m.group(1)] = int(m.group(2))
+
+          dtcm = sizes.get(".data", 0) + sizes.get(".bss", 0)
+          ocram_dma = sizes.get(".ocram_dma", 0)
+          print(f"DTCM (.data + .bss): {dtcm} / 16384 B")
+          print(f"OCRAM DMA (.ocram_dma): {ocram_dma} / 16384 B")
+
+          if dtcm > 16384:
+              sys.exit(f"DTCM budget exceeded: {dtcm} > 16384 B")
+          if ocram_dma > 16384:
+              sys.exit(f"OCRAM DMA budget exceeded: {ocram_dma} > 16384 B")
+          PYEOF
+
+      - name: Pack, verify & virtual-flash HTFW firmware image
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          mkdir -p dist
+          FW_BIN="dist/OpenGP150-FW-${VERSION}.bin"
+          ./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "${FW_BIN}"
+          VERIFY_OUT="$(./target/release/opengp150 --verify-fw "${FW_BIN}")"
+          echo "${VERIFY_OUT}"
+          echo "${VERIFY_OUT}" | grep -q "SAFE FOR PHYSICAL GP-150 HARDWARE"
+          ./target/release/opengp150 --flash-fw "${FW_BIN}" --virtual
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-bin
+          path: dist/OpenGP150-FW-*.bin
+
+  build-macos:
+    name: Build macOS Suite (arm64)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build macOS Suite & CLI binaries
+        run: cargo build --release -p opengp150
+
+      - name: Package & ad-hoc sign GP-150 Custom Suite.app
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          BUNDLE_VER="${VERSION%%-*}"
+          mkdir -p dist
+          APP="dist/GP-150 Custom Suite.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+
+          cp target/release/gp150-suite "${APP}/Contents/MacOS/gp150-suite"
+          cp target/release/opengp150 "${APP}/Contents/MacOS/opengp150"
+          cp target/release/opengp150 "${APP}/Contents/MacOS/gp150"
+          cp LICENSE "${APP}/Contents/Resources/LICENSE"
+          cp examples/Orange_OR120_Whitebox.amp "${APP}/Contents/Resources/Orange_OR120_Whitebox.amp"
+
+          cat > "${APP}/Contents/Info.plist" << PLISTEOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleExecutable</key>
+              <string>gp150-suite</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.valeton.gp150.customsuite</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>GP-150 Custom Suite</string>
+              <key>CFBundleDisplayName</key>
+              <string>GP-150 Custom Suite</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION}</string>
+              <key>CFBundleVersion</key>
+              <string>${BUNDLE_VER}</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+          </dict>
+          </plist>
+          PLISTEOF
+
+          codesign --force --deep --sign - "${APP}"
+          codesign --verify --deep --strict "${APP}"
+          ditto -c -k --keepParent "${APP}" "dist/OpenGP150-Suite-${VERSION}-macos-arm64.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-suite
+          path: dist/OpenGP150-Suite-*-macos-arm64.zip
+
+  build-windows:
+    name: Build Windows Suite (x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Run Windows tests
+        run: cargo test -p opengp150-core -p opengp150 --release
+
+      - name: Build Windows GUI & CLI binaries
+        run: cargo build --release -p opengp150
+
+      - name: Package Windows Suite archive
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $stage = "dist\OpenGP150-Suite-${ver}-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\gp150-suite.exe" "$stage\gp150-suite.exe"
+          Copy-Item "target\release\opengp150.exe" "$stage\opengp150.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+          Copy-Item "examples\Orange_OR120_Whitebox.amp" "$stage\Orange_OR120_Whitebox.amp"
+          Copy-Item "docs\README_WINDOWS.txt" "$stage\README_WINDOWS.txt"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\OpenGP150-Suite-${ver}-windows-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-suite
+          path: dist/OpenGP150-Suite-*-windows-x64.zip
+
+  build-android:
+    name: Build Android Companion APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew test
+
+      - name: Build Android APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > /tmp/release.keystore
+            export ANDROID_KEYSTORE_PATH="/tmp/release.keystore"
+            ./gradlew assembleRelease
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          else
+            echo "Android signing secrets not configured; building debug APK."
+            ./gradlew assembleDebug
+            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          mkdir -p ../dist
+          cp "${APK_SRC}" "../dist/OpenGP150-Suite-${{ steps.ver.outputs.version }}-android.apk"
+          rm -f /tmp/release.keystore
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-suite
+          path: dist/OpenGP150-Suite-*-android.apk
+
+  publish-release:
+    name: Publish Multi-Platform Release
+    needs: [build-firmware, build-macos, build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-dist
+          sha256sum OpenGP150-FW-*.bin OpenGP150-Suite-*.zip OpenGP150-Suite-*.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            release-dist/OpenGP150-FW-*.bin
+            release-dist/OpenGP150-Suite-*.zip
+            release-dist/OpenGP150-Suite-*.apk
+            release-dist/SHA256SUMS.txt

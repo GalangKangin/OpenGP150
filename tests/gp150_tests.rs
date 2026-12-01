@@ -1174,7 +1174,7 @@ fn mode2_firmware_update_packets_encode_and_reassemble() {
 
 #[test]
 fn global_hp_mode_trs_trrs_wire_roundtrip() {
-    assert_eq!(GlobalSettings::WIRE_LEN, 34);
+    assert_eq!(GlobalSettings::WIRE_LEN, 40);
     let mut g = GlobalSettings::default();
     assert_eq!(g.hp_mode, 0);
     assert_eq!(g.usb_charge, 0);
@@ -3240,10 +3240,10 @@ fn bt_proto_stock_6byte_cmds_lzo_rx_and_ble_midi_roundtrip() {
     pack_spi_dma_frame(&hs, &mut dma);
     assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
 
-    // Advance full 4-step stock normal boot sequence (`0x2a0e0..0x2a124`):
-    // 0x001D, 0x0004 (8B flags=0x03), 0x0001(1), 0x0007(1)
+    // Advance full 6-step stock normal boot sequence (`0x2a0e0..0x2a124`):
+    // 0x001D, 0x0004, 0x0002 ("GP-150 Audio"), 0x0008 ("GP-150 BLE"), 0x0001, 0x0007
     let mut seen_cmds = Vec::new();
-    let times = [30u32, 60, 90, 120];
+    let times = [30u32, 60, 90, 120, 150, 180];
     for t in times {
         bt.tick_10ms(t);
         if bt.poll_next_tx_frame(t, &mut dma) {
@@ -3283,13 +3283,15 @@ fn bt_proto_stock_6byte_cmds_lzo_rx_and_ble_midi_roundtrip() {
         vec![
             (RMT_SYS, 0x001D, 0x01, 6, 0),
             (RMT_SYS, 0x0004, 0x03, 8, 0),
+            (RMT_SYS, 0x0002, 0x01, 36, b'G'),
+            (RMT_SYS, 0x0008, 0x01, 36, b'G'),
             (RMT_SYS, 0x0001, 0x01, 6, 0),
             (RMT_SYS, 0x0007, 0x01, 6, 0),
         ]
     );
     seen_cmds.clear();
     bt.set_bt_enabled(true);
-    let mut t_en = 120u32;
+    let mut t_en = 180u32;
     for _ in 0..8 {
         t_en += 30;
         bt.tick_10ms(t_en);
@@ -3475,10 +3477,10 @@ fn bt_proto_steady_state_sync_backoff_stops_spam() {
     let mut bt = BtLinkState::new();
     let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
 
-    // Bring link up and finish 4-step init.
+    // Bring link up and finish 6-step init.
     pack_spi_dma_frame(&build_handshake_wire(1, 0x03), &mut dma);
     assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
-    for t in [30u32, 60, 90, 120] {
+    for t in [30u32, 60, 90, 120, 150, 180] {
         bt.tick_10ms(t);
         while bt.poll_next_tx_frame(t, &mut dma) {
             if dec14(dma[4], dma[5]) > 0 {
@@ -3490,7 +3492,7 @@ fn bt_proto_steady_state_sync_backoff_stops_spam() {
 
     // Enable Bluetooth and drain its enable commands before testing steady-state aud=1, ble=0 backoff.
     bt.set_bt_enabled(true);
-    let mut drain_t = 120u32;
+    let mut drain_t = 180u32;
     for _ in 0..8 {
         drain_t += 30;
         bt.tick_10ms(drain_t);
@@ -4887,9 +4889,15 @@ fn eq_and_tone_stack_flat_unity_and_bt_boot_off_tests() {
     let mut dma = [0u8; LPSPI1_DMA_FRAME_LEN];
     pack_spi_dma_frame(&build_handshake_wire(1, 0x03), &mut dma);
     assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
-    for t in [30u32, 60, 90, 120] {
+    for t in [30u32, 60, 90, 120, 150, 180] {
         bt.tick_10ms(t);
-        let _ = bt.poll_next_tx_frame(t, &mut dma);
+        while bt.poll_next_tx_frame(t, &mut dma) {
+            if opengp150_core::bt_proto::dec14(dma[4], dma[5]) > 0 {
+                let ack = opengp150_core::bt_proto::build_data_ack_wire(dma[8]);
+                pack_spi_dma_frame(&ack, &mut dma);
+                assert!(bt.on_rx_dma_frame(&dma, |_| {}, |_| {}));
+            }
+        }
     }
     assert!(bt.is_idle_off(), "BT should report idle-off when disabled and synced OFF");
     bt.set_bt_enabled(true);
@@ -7033,7 +7041,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
         ..GlobalSettings::defaults()
     };
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
-    assert_eq!(GlobalSettings::WIRE_LEN, 34);
+    assert_eq!(GlobalSettings::WIRE_LEN, 40);
     g.encode(&mut wire);
 
     let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
@@ -7811,4 +7819,295 @@ fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
     assert_eq!(dec_legacy.exp1_raw, 0xFFFF);
     assert_eq!(dec_legacy.exp2_raw, 0xFFFF);
     assert_eq!(dec_legacy.pmu_chg_ma, 850);
+}
+
+#[test]
+fn global_settings_legacy_34b_migration_and_40b_roundtrip() {
+    let mut g = GlobalSettings::defaults();
+    assert_eq!(GlobalSettings::WIRE_LEN, 40);
+    assert_eq!(g.midi_in_source, 3);
+    assert_eq!(g.ext_jack_mode, 0);
+    assert_eq!(g.footswitch_mode, 0);
+    assert!(g.midi_tx_feedback);
+    assert!(g.midi_clock_sync);
+    assert_eq!(g.global_cc_vol, 0xFF);
+    assert_eq!(g.global_cc_gain, 0xFF);
+    assert_eq!(g.global_cc_stomp_mode, 0xFF);
+
+    g.ext_jack_mode = 2; // TRS MIDI
+    g.midi_in_source = 0; // TRS only
+    g.footswitch_mode = 1; // Stomp
+    g.midi_tx_feedback = false;
+    g.midi_clock_sync = false;
+    g.global_cc_vol = 7;
+    g.global_cc_gain = 14;
+    g.global_cc_stomp_mode = 85;
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    g.encode(&mut wire);
+    assert_eq!(GlobalSettings::decode(&wire), Some(g));
+
+    // Legacy 34-byte flash upgrade where midi_in_source=0 meant USB:
+    // must migrate to 3 (All) + preserve tx_feedback=true, clock_sync=true, global_cc=0xFF.
+    let mut legacy34 = [0u8; 34];
+    legacy34.copy_from_slice(&wire[..34]);
+    legacy34[9] = 0;
+    let migrated = GlobalSettings::decode(&legacy34).expect("decode legacy 34B");
+    assert_eq!(migrated.midi_in_source, 3);
+    assert!(migrated.midi_tx_feedback);
+    assert!(migrated.midi_clock_sync);
+    assert_eq!(migrated.global_cc_vol, 0xFF);
+    assert_eq!(migrated.global_cc_gain, 0xFF);
+    assert_eq!(migrated.global_cc_stomp_mode, 0xFF);
+}
+
+#[test]
+fn unified_midi_parser_running_status_bank_pc_and_clock_sync() {
+    use opengp150_core::midi::{MidiByteParser, MidiMessage, MidiTransport};
+
+    let mut parser = MidiByteParser::new();
+    // Test Running Status CC + inline real-time 0xF8 clock byte inside a CC stream
+    let bytes = [0xB2, 0x00, 0xF8, 0x00, 0x07, 0x7F, 0xC2, 0x04];
+    let mut msgs = Vec::new();
+    for b in bytes {
+        if let Some(m) = parser.feed_byte(b) {
+            msgs.push(m);
+        }
+    }
+    assert_eq!(
+        msgs,
+        vec![
+            MidiMessage::Clock,
+            MidiMessage::ControlChange { ch: 2, cc: 0, val: 0 },
+            MidiMessage::ControlChange { ch: 2, cc: 7, val: 127 },
+            MidiMessage::ProgramChange { ch: 2, pgm: 4 },
+        ]
+    );
+
+    let mut vf = VirtualFirmware::default();
+    vf.node.global.midi_channel = 3; // 1-based Ch 3 == 0-based ch 2
+    vf.node.global.midi_in_source = 0; // TRS only
+    // Wrong transport (USB) must be ignored while TRS is exclusive
+    let out_ignored = vf.node.process_midi_message(
+        MidiTransport::Usb,
+        MidiMessage::ProgramChange { ch: 2, pgm: 6 },
+        10,
+    );
+    assert!(!out_ignored.switched_preset);
+    assert_eq!(vf.node.active_slot, 1);
+
+    // Bank 0 + PC 6 over TRS Ch 3 switches to P007
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Trs,
+        MidiMessage::ControlChange { ch: 2, cc: 0, val: 0 },
+        15,
+    );
+    let out_ok = vf.node.process_midi_message(
+        MidiTransport::Trs,
+        MidiMessage::ProgramChange { ch: 2, pgm: 6 },
+        20,
+    );
+    assert!(out_ok.switched_preset);
+    assert_eq!(vf.node.active_slot, 7);
+
+    // 24 PPQN MIDI Clock at 20 ms/tick -> 480 ms/beat -> 125 BPM synced to DLY slot
+    vf.node.global.midi_in_source = 3; // All
+    vf.node.set_slot_effect_id(9, default_effect_id_for_category(9));
+    if !vf.node.dsp.slots[9].enabled {
+        vf.node.toggle_slot_power(9);
+    }
+    let mut locked = false;
+    for k in 0..=25u32 {
+        let res = vf.node.process_midi_message(MidiTransport::Usb, MidiMessage::Clock, 1000 + k * 20);
+        if vf.node.midi_router.clock.active {
+            locked = true;
+            let _ = res;
+        }
+    }
+    assert!(locked);
+    assert_eq!(vf.node.midi_router.clock.locked_bpm, 125);
+    assert_eq!(vf.node.dsp.tempo_bpm, 125);
+}
+
+#[test]
+fn stomp_mode_multiblock_invert_momentary_threshold_and_feedback() {
+    use opengp150_core::midi::{MidiMessage, MidiTransport, PresetMidiConfig, StompTarget, StompTargetKind};
+
+    let mut cfg = PresetMidiConfig::defaults();
+    cfg.stomps[0].enabled = true;
+    cfg.stomps[0].trigger_kind = 1; // MIDI CC feedback capable
+    cfg.stomps[0].trigger_num = 24;
+    cfg.stomps[0].behavior = 0; // Latch
+    cfg.stomps[0].targets = [
+        StompTarget { kind: StompTargetKind::BlockBypass as u8, slot: 2, param: 0, invert: false },
+        StompTarget { kind: StompTargetKind::BlockBypass as u8, slot: 10, param: 0, invert: true },
+        StompTarget::empty(),
+    ];
+    let mut wire = [0u8; PresetMidiConfig::WIRE_LEN];
+    cfg.encode(&mut wire);
+    assert_eq!(PresetMidiConfig::decode(&wire), Some(cfg));
+
+    let mut vf = VirtualFirmware::default();
+    vf.node.midi_cfg = cfg;
+    vf.node.set_slot_effect_id(2, default_effect_id_for_category(2));
+    vf.node.set_slot_effect_id(10, default_effect_id_for_category(10));
+    vf.node.set_slot_power(2, false);
+    vf.node.set_slot_power(10, true);
+    vf.node.global.midi_tx_feedback = true;
+
+    // Trigger Stomp 0 -> enables DST (slot 2), bypasses RVB (slot 10 inverted!), emits CC#24=127
+    let out = vf.node.trigger_stomp_slot(0, true, None, 100);
+    assert!(vf.node.dsp.slots[2].enabled);
+    assert!(!vf.node.dsp.slots[10].enabled);
+    assert_eq!(out.feedback_len, 3);
+    assert_eq!(out.feedback, [0xB0, 24, 127]);
+
+    // Momentary Hold stomp on slot 3 triggered by Note 60
+    vf.node.midi_cfg.stomps[3].enabled = true;
+    vf.node.midi_cfg.stomps[3].trigger_kind = 2; // Note
+    vf.node.midi_cfg.stomps[3].trigger_num = 60;
+    vf.node.midi_cfg.stomps[3].behavior = 1; // Momentary
+    vf.node.midi_cfg.stomps[3].targets[0] = StompTarget {
+        kind: StompTargetKind::BlockBypass as u8,
+        slot: 8,
+        param: 0,
+        invert: false,
+    };
+    vf.node.set_slot_effect_id(8, default_effect_id_for_category(8));
+    vf.node.set_slot_power(8, false);
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Ble,
+        MidiMessage::NoteOn { ch: 0, note: 60, vel: 100 },
+        200,
+    );
+    assert!(vf.node.dsp.slots[8].enabled);
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Ble,
+        MidiMessage::NoteOff { ch: 0, note: 60, vel: 0 },
+        350,
+    );
+    assert!(!vf.node.dsp.slots[8].enabled);
+
+    // CC Threshold stomp on slot 4 (CC#30: >=64 ON, <64 OFF)
+    vf.node.midi_cfg.stomps[4].enabled = true;
+    vf.node.midi_cfg.stomps[4].trigger_kind = 1;
+    vf.node.midi_cfg.stomps[4].trigger_num = 30;
+    vf.node.midi_cfg.stomps[4].behavior = 2; // Threshold
+    vf.node.midi_cfg.stomps[4].targets[0] = StompTarget {
+        kind: StompTargetKind::TogglePatchStompMode as u8,
+        slot: 0,
+        param: 0,
+        invert: false,
+    };
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Usb,
+        MidiMessage::ControlChange { ch: 0, cc: 30, val: 90 },
+        400,
+    );
+    assert_eq!(vf.node.global.footswitch_mode, 1);
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Usb,
+        MidiMessage::ControlChange { ch: 0, cc: 30, val: 20 },
+        450,
+    );
+    assert_eq!(vf.node.global.footswitch_mode, 0);
+}
+
+#[test]
+fn midi_cc_param_curves_14bit_relative_and_smooth_dsp() {
+    use opengp150_core::midi::{MidiCcParamMap, MidiMessage, MidiTransport};
+
+    let mut vf = VirtualFirmware::default();
+    vf.node.set_slot_effect_id(2, default_effect_id_for_category(2));
+    if !vf.node.dsp.slots[2].enabled {
+        vf.node.toggle_slot_power(2);
+    }
+
+    // 14-bit CC pair: MSB=16, LSB=48 targeting DST param 0 (0..100%)
+    vf.node.midi_cfg.cc_maps[0] = MidiCcParamMap {
+        enabled: true,
+        cc_num: 16,
+        cc_lsb: 48,
+        midi_ch: 0,
+        block_slot: 2,
+        param_idx: 0,
+        min_pct: 0,
+        max_pct: 100,
+        curve: 0,
+        invert: false,
+        mode: 0,
+    };
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Usb,
+        MidiMessage::ControlChange { ch: 0, cc: 48, val: 0 },
+        10,
+    );
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Usb,
+        MidiMessage::ControlChange { ch: 0, cc: 16, val: 64 },
+        12,
+    );
+    // Mid-point (64*128 / 16383 ~ 0.5000) -> check smoother ramps smoothly without discontinuity
+    let v_start = vf.node.dsp.slots[2].params[0];
+    let mut l = [0.0f32; 64];
+    let mut r = [0.0f32; 64];
+    for _ in 0..8 {
+        vf.node.dsp.process_stereo_block(&mut l, &mut r);
+    }
+    let v_mid = vf.node.dsp.slots[2].params[0];
+    assert!(
+        (v_mid - v_start).abs() > 0.01 && v_mid.is_finite(),
+        "smoother must advance toward MIDI target smoothly"
+    );
+
+    // Relative Offset64 mode on Global Master Vol
+    vf.node.midi_cfg.cc_maps[1] = MidiCcParamMap {
+        enabled: true,
+        cc_num: 20,
+        cc_lsb: 0xFF,
+        midi_ch: 0,
+        block_slot: MidiCcParamMap::SLOT_GLOBAL_VOL,
+        param_idx: 0,
+        min_pct: 0,
+        max_pct: 100,
+        curve: 0,
+        invert: false,
+        mode: 2, // Relative Offset64
+    };
+    vf.node.global.output_vol = 50;
+    let _ = vf.node.process_midi_message(
+        MidiTransport::Usb,
+        MidiMessage::ControlChange { ch: 0, cc: 20, val: 69 }, // +5 steps
+        20,
+    );
+    assert!(vf.node.global.output_vol > 50);
+}
+
+#[test]
+fn midi_learn_and_target_link_rpc_roundtrip() {
+    use opengp150_core::midi::{MidiLearnState, StompTargetKind};
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    // Arm param learn for block 2, param 1 on map #3
+    let (learn, _) = link.arm_midi_learn_param(3, 2, 1).expect("arm param learn");
+    assert!(matches!(learn, MidiLearnState::ArmedParam { map_idx: 3, block_slot: 2, param_idx: 1 }));
+    // Send raw CC#74 on Ch 4 (0xB3 0x4A 0x40)
+    link.send_raw_midi(&[0xB3, 74, 64]).expect("send raw CC");
+    let (learn_after, maps) = link.get_cc_maps().expect("get_cc_maps");
+    assert!(matches!(learn_after, MidiLearnState::Captured { mode: 2, slot_or_map: 3, ch: 4, num: 74, .. }));
+    assert!(maps[3].enabled && maps[3].cc_num == 74 && maps[3].midi_ch == 4);
+
+    // Configure Stomp slot 0 & test Footswitch mode RPC + trigger_stomp + MidiDiag
+    let (fm0, mut stomps) = link.set_footswitch_mode(1).expect("set stomp mode");
+    assert_eq!(fm0, 1);
+    stomps[0].enabled = true;
+    stomps[0].targets[0].kind = StompTargetKind::BlockBypass as u8;
+    stomps[0].targets[0].slot = 2;
+    let (_, rb) = link.set_stomp_slot(0, &stomps[0]).expect("set stomp 0");
+    assert_eq!(rb[0], stomps[0]);
+    let _ = link.trigger_stomp(0, true).expect("trigger stomp");
+    let md = link.get_midi_diag().expect("get_midi_diag");
+    assert_eq!(md.usb_midi_rx, 1);
+    assert_eq!(md.footswitch_mode, 1);
+    assert_eq!(md.last_status, 0xB3);
+    assert_eq!(md.last_d1, 74);
 }

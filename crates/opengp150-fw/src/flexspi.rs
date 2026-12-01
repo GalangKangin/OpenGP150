@@ -641,11 +641,11 @@ pub unsafe fn save_globals_with_whitebox_to_flash(
     false
 }
 
-/// Loads persisted `active_slot`, global settings, and optional `OWBX` Whitebox bytes from `0x00F0_0000`.
+/// Loads persisted `(active_slot, global_len)`, global settings, and optional `OWBX` Whitebox bytes from `0x00F0_0000`.
 pub unsafe fn load_globals_with_whitebox_from_flash(
     global_bytes: &mut [u8],
     whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
-) -> Option<u16> {
+) -> Option<(u16, usize)> {
     let mut buf = [0u8; 256];
     if !unsafe { ip_read(FLASH_SAVE_BASE, &mut buf) } {
         return None;
@@ -668,15 +668,22 @@ pub unsafe fn load_globals_with_whitebox_from_flash(
     {
         wb_dst.copy_from_slice(&buf[64..64 + opengp150_core::whitebox::OWBX_WIRE_LEN]);
     }
-    Some(u16::from_le_bytes([buf[4], buf[5]]))
+    Some((u16::from_le_bytes([buf[4], buf[5]]), len))
 }
 
-/// Persists preset bank slot (`1..=99`) and its control map in dedicated 4 KB sector `0x00F0_1000 + slot*4K`.
-pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u8]) -> bool {
+/// Persists preset bank slot (`1..=99`), control map, and optional `PresetMidiConfig` (`<= 512 B`)
+/// in dedicated 4 KB sector `0x00F0_1000 + slot*4K`.
+pub unsafe fn save_preset_with_midi_to_flash(
+    bank_idx: usize,
+    preset: &[u8],
+    ctrl_map: &[u8],
+    midi_cfg: Option<&[u8]>,
+) -> bool {
     if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
         || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
         || preset.len() > 2048
         || ctrl_map.len() > 512
+        || midi_cfg.is_some_and(|m| m.len() > 512)
     {
         return false;
     }
@@ -686,13 +693,13 @@ pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u
     page_hdr[4..6].copy_from_slice(&(preset.len() as u16).to_le_bytes());
     page_hdr[6..8].copy_from_slice(&(ctrl_map.len() as u16).to_le_bytes());
     let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..8]);
-    // Fold preset & ctrl_map CRCs together
+    // Fold preset & ctrl_map CRCs together (kept identical to legacy 3-arg format so legacy loaders match)
     crc ^= opengp150_core::crc16_modbus(preset);
     crc = crc.rotate_left(5) ^ opengp150_core::crc16_modbus(ctrl_map);
     page_hdr[8..10].copy_from_slice(&crc.to_le_bytes());
 
     for _attempt in 0..2 {
-        let ok = unsafe {
+        let mut ok = unsafe {
             erase_sector_4k(sec_addr)
                 && program_span(sec_addr, &page_hdr)
                 && program_span(sec_addr + 256, preset)
@@ -701,6 +708,12 @@ pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u
                 && verify_span_ip(sec_addr + 256, preset)
                 && verify_span_ip(sec_addr + 256 + 2048, ctrl_map)
         };
+        if ok && let Some(m) = midi_cfg {
+            ok = unsafe {
+                program_span(sec_addr + 256 + 2048 + 512, m)
+                    && verify_span_ip(sec_addr + 256 + 2048 + 512, m)
+            };
+        }
         if ok {
             return true;
         }
@@ -708,11 +721,17 @@ pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u
     false
 }
 
-/// Loads persisted preset & control map for `bank_idx` (`1..=99`) if CRC matches.
-pub unsafe fn load_preset_from_flash(
+/// Persists preset bank slot (`1..=99`) and its control map in dedicated 4 KB sector `0x00F0_1000 + slot*4K`.
+pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u8]) -> bool {
+    unsafe { save_preset_with_midi_to_flash(bank_idx, preset, ctrl_map, None) }
+}
+
+/// Loads persisted preset, control map, and optional self-CRC-checked `PresetMidiConfig` for `bank_idx` (`1..=99`).
+pub unsafe fn load_preset_with_midi_from_flash(
     bank_idx: usize,
     preset: &mut [u8],
     ctrl_map: &mut [u8],
+    midi_cfg_out: Option<&mut [u8]>,
 ) -> bool {
     if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
         || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
@@ -739,7 +758,25 @@ pub unsafe fn load_preset_from_flash(
     let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..8]);
     crc ^= opengp150_core::crc16_modbus(preset);
     crc = crc.rotate_left(5) ^ opengp150_core::crc16_modbus(ctrl_map);
-    crc == expected
+    if crc != expected {
+        return false;
+    }
+    if let Some(m_out) = midi_cfg_out
+        && m_out.len() <= 512
+        && !unsafe { ip_read(sec_addr + 256 + 2048 + 512, m_out) }
+    {
+        m_out.fill(0);
+    }
+    true
+}
+
+/// Loads persisted preset & control map for `bank_idx` (`1..=99`) if CRC matches.
+pub unsafe fn load_preset_from_flash(
+    bank_idx: usize,
+    preset: &mut [u8],
+    ctrl_map: &mut [u8],
+) -> bool {
+    unsafe { load_preset_with_midi_from_flash(bank_idx, preset, ctrl_map, None) }
 }
 
 /// Persists user Cab IR bank slot (`0..CAB_IR_BANK`) into dedicated 4 KB sector (`cab_slot_flash_addr`).

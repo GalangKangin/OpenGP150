@@ -803,6 +803,8 @@ pub struct DspEngine {
     tuner_idx: usize,
     tuner_buf: [f32; 1024],
     fx_lines: FxLinesHandle,
+    midi_smooth_active: [[bool; 15]; BLOCK_COUNT],
+    midi_smooth_target: [[f32; 15]; BLOCK_COUNT],
 }
 
 impl Default for DspEngine {
@@ -974,6 +976,8 @@ impl DspEngine {
             tuner_idx: 0,
             tuner_buf: [0.0; 1024],
             fx_lines: FxLinesHandle::zeroed(),
+            midi_smooth_active: [[false; 15]; BLOCK_COUNT],
+            midi_smooth_target: [[0.0; 15]; BLOCK_COUNT],
         }
     }
 
@@ -1377,6 +1381,7 @@ impl DspEngine {
 
     /// Clears transient filter, DC blocker, and delay/reverb tail state when switching presets.
     pub fn clear_fx_states(&mut self) {
+        self.midi_smooth_active = [[false; 15]; BLOCK_COUNT];
         self.comp_env_l.fill(0.0);
         self.comp_env_r.fill(0.0);
         self.comp_gain_smooth = 1.0;
@@ -1724,7 +1729,44 @@ impl DspEngine {
 
     /// Processes stereo `(left, right)` blocks (`<= 64` samples) through the 12-slot signal chain.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    /// Queues a zip-free parameter target update (continuous params glide via one-pole smoother;
+    /// discrete switches snap immediately).
+    #[inline]
+    pub fn queue_midi_smooth_param(&mut self, slot: usize, param: usize, target: f32, is_discrete: bool) {
+        let s = slot.min(BLOCK_COUNT - 1);
+        let p = param.min(14);
+        let safe = if target.is_finite() { target } else { 0.0 };
+        if is_discrete || !self.slots[s].enabled || !self.slots[s].params[p].is_finite() {
+            self.slots[s].params[p] = safe;
+            self.midi_smooth_active[s][p] = false;
+        } else {
+            self.midi_smooth_target[s][p] = safe;
+            self.midi_smooth_active[s][p] = true;
+        }
+    }
+
+    #[inline]
+    fn step_midi_param_smoothers(&mut self) {
+        for s in 0..BLOCK_COUNT {
+            for p in 0..15 {
+                if self.midi_smooth_active[s][p] {
+                    let tgt = self.midi_smooth_target[s][p];
+                    let cur = self.slots[s].params[p];
+                    let diff = tgt - cur;
+                    let eps = (tgt.abs() + 1.0) * 1.5e-4;
+                    if diff.abs() <= eps {
+                        self.slots[s].params[p] = tgt;
+                        self.midi_smooth_active[s][p] = false;
+                    } else {
+                        self.slots[s].params[p] = cur + diff * 0.20;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn process_stereo_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.step_midi_param_smoothers();
         let n = left.len().min(right.len()).min(64);
         let left = &mut left[..n];
         let right = &mut right[..n];

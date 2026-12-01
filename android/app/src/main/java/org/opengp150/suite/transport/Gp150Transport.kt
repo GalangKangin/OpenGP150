@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package org.opengp150.suite.transport
+
+import org.opengp150.suite.protocol.BlockCatalog
+import org.opengp150.suite.protocol.CmdBuilders
+import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.protocol.MidiCcParamMap
+import org.opengp150.suite.protocol.MidiDiagSnapshot
+import org.opengp150.suite.protocol.MidiLearnState
+import org.opengp150.suite.protocol.ModuleSnapshot
+import org.opengp150.suite.protocol.PresetMidiConfig
+import org.opengp150.suite.protocol.PresetSnapshot
+import org.opengp150.suite.protocol.ProtocolConst
+import org.opengp150.suite.protocol.StompAssign
+import org.opengp150.suite.protocol.TunerState
+
+enum class TransportKind(val label: String) {
+    DEMO("Demo Simulator"),
+    USB_OTG("USB-C OTG"),
+    BLE_MIDI("BLE MIDI"),
+}
+
+interface Gp150Transport {
+    val kind: TransportKind
+    val label: String
+    val isConnected: Boolean
+
+    suspend fun openSession(): Boolean
+    suspend fun readPreset(slot: Int? = null): PresetSnapshot?
+    suspend fun setBlockPower(slot: Int, enabled: Boolean)
+    suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float)
+    suspend fun getGlobal(): GlobalSettings?
+    suspend fun setGlobal(g: GlobalSettings): GlobalSettings?
+    suspend fun getTuner(): TunerState?
+    suspend fun setTuner(t: TunerState): TunerState?
+    suspend fun getStompConfig(): Pair<Int, List<StompAssign>>?
+    suspend fun setStompSlot(idx: Int, assign: StompAssign): Pair<Int, List<StompAssign>>?
+    suspend fun setFootswitchMode(mode: Int): Pair<Int, List<StompAssign>>?
+    suspend fun triggerStomp(idx: Int, pressed: Boolean): Pair<Int, List<StompAssign>>?
+    suspend fun getCcMaps(): Pair<MidiLearnState, List<MidiCcParamMap>>?
+    suspend fun setCcMap(idx: Int, map: MidiCcParamMap): Pair<MidiLearnState, List<MidiCcParamMap>>?
+    suspend fun armMidiLearnStomp(slot: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
+    suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
+    suspend fun cancelMidiLearn(): Pair<MidiLearnState, List<MidiCcParamMap>>?
+    suspend fun getMidiDiag(): MidiDiagSnapshot?
+    suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
+    suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean
+    fun close()
+}
+
+class DemoTransport : Gp150Transport {
+    override val kind: TransportKind = TransportKind.DEMO
+    override val label: String = "Offline GP-150 Simulator"
+    override val isConnected: Boolean = true
+
+    private var global = GlobalSettings()
+    private var tuner = TunerState(enabled = false, noteIdx = 4, octave = 2, cents = -3, freqHz = 82.41f)
+    private var midiCfg = PresetMidiConfig()
+    private var learn: MidiLearnState = MidiLearnState.Idle
+    private var stompMask = 0b0000_0000_0101
+    private var activeSlot = 1
+    private var modules = List(12) { s ->
+        val eid = when (s) {
+            2 -> 0xE402_0001L
+            3 -> 0xE403_0000L
+            4 -> 0xE404_0002L
+            6 -> 0xE406_0000L
+            9 -> 0xE409_0000L
+            10 -> 0xE40A_0001L
+            else -> 0xFFFFFFFFL
+        }
+        ModuleSnapshot(
+            slot = s,
+            enabled = s in listOf(2, 4, 6, 10),
+            effectId = eid,
+            params = FloatArray(15) { if (it == 0) 0.52f else 0.50f },
+        )
+    }.toMutableList()
+
+    private val namBank = MutableList(10) { i -> if (i == 0) "Twin Edge A2" else "(Empty)" }
+    private val cabBank = MutableList(10) { i -> if (i == 0) "V30 4x12" else "(Empty)" }
+
+    override suspend fun openSession(): Boolean = true
+
+    override suspend fun readPreset(slot: Int?): PresetSnapshot {
+        slot?.let { activeSlot = it.coerceIn(1, 99) }
+        return PresetSnapshot(
+            slot = activeSlot,
+            name = if (activeSlot == 1) "OpenGP150 Clean" else "Live Preset $activeSlot",
+            order = IntArray(12) { it },
+            routes = IntArray(12) { 0 },
+            modules = modules.map { it.copy(params = it.params.clone()) },
+        )
+    }
+
+    override suspend fun setBlockPower(slot: Int, enabled: Boolean) {
+        val m = modules.getOrNull(slot) ?: return
+        modules[slot] = m.copy(enabled = enabled)
+    }
+
+    override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {
+        val m = modules.getOrNull(slot) ?: return
+        m.params[paramIdx.coerceIn(0, 14)] = value
+    }
+
+    override suspend fun getGlobal(): GlobalSettings = global
+    override suspend fun setGlobal(g: GlobalSettings): GlobalSettings {
+        global = g
+        return global
+    }
+
+    override suspend fun getTuner(): TunerState = tuner
+    override suspend fun setTuner(t: TunerState): TunerState {
+        tuner = t
+        return tuner
+    }
+
+    override suspend fun getStompConfig() = global.footswitchMode to midiCfg.stomps
+
+    override suspend fun setStompSlot(idx: Int, assign: StompAssign): Pair<Int, List<StompAssign>> {
+        val list = midiCfg.stomps.toMutableList()
+        list[idx.coerceIn(0, 11)] = assign
+        midiCfg = midiCfg.copy(stomps = list)
+        return global.footswitchMode to midiCfg.stomps
+    }
+
+    override suspend fun setFootswitchMode(mode: Int): Pair<Int, List<StompAssign>> {
+        global = global.copy(footswitchMode = mode.coerceIn(0, 1))
+        return global.footswitchMode to midiCfg.stomps
+    }
+
+    override suspend fun triggerStomp(idx: Int, pressed: Boolean): Pair<Int, List<StompAssign>> {
+        if (pressed) {
+            stompMask = stompMask xor (1 shl idx.coerceIn(0, 11))
+            midiCfg.stomps.getOrNull(idx)?.targets?.forEach { t ->
+                if (t.kind == 1 && t.slot in 0..11) {
+                    val on = ((stompMask ushr idx) and 1) != 0
+                    modules[t.slot] = modules[t.slot].copy(enabled = on xor t.invert)
+                }
+            }
+        }
+        return global.footswitchMode to midiCfg.stomps
+    }
+
+    override suspend fun getCcMaps() = learn to midiCfg.ccMaps
+
+    override suspend fun setCcMap(idx: Int, map: MidiCcParamMap): Pair<MidiLearnState, List<MidiCcParamMap>> {
+        val list = midiCfg.ccMaps.toMutableList()
+        list[idx.coerceIn(0, 11)] = map
+        midiCfg = midiCfg.copy(ccMaps = list)
+        return learn to midiCfg.ccMaps
+    }
+
+    override suspend fun armMidiLearnStomp(slot: Int): Pair<MidiLearnState, List<MidiCcParamMap>> {
+        learn = MidiLearnState.ArmedStomp(slot)
+        return learn to midiCfg.ccMaps
+    }
+
+    override suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int): Pair<MidiLearnState, List<MidiCcParamMap>> {
+        learn = MidiLearnState.ArmedParam(mapIdx, blockSlot, paramIdx)
+        return learn to midiCfg.ccMaps
+    }
+
+    override suspend fun cancelMidiLearn(): Pair<MidiLearnState, List<MidiCcParamMap>> {
+        learn = MidiLearnState.Idle
+        return learn to midiCfg.ccMaps
+    }
+
+    override suspend fun getMidiDiag(): MidiDiagSnapshot = MidiDiagSnapshot(
+        midiCh = global.midiChannel,
+        midiInSource = global.midiInSource,
+        jackMode = global.extJackMode,
+        footswitchMode = global.footswitchMode,
+        stompActiveMask = stompMask,
+        clockBpm = 120,
+        clockLocked = false,
+        learn = learn,
+    )
+
+    override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
+        val list = if (isNam) namBank else cabBank
+        return list.mapIndexed { idx, nm -> idx to nm }
+    }
+
+    override suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean {
+        val bank = if (isNam) namBank else cabBank
+        val idx = slot.coerceIn(0, 9)
+        bank[idx] = name.ifBlank { BlockCatalog.SLOT_NAMES[if (isNam) 3 else 6] + " #$idx" }
+        return true
+    }
+
+    override fun close() {}
+}

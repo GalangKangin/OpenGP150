@@ -9,7 +9,7 @@ Thank you for helping improve **OpenGP150**! Every contribution must preserve ha
    // SPDX-License-Identifier: GPL-3.0-only
    ```
 2. **Clean-room policy:** Do **not** submit proprietary vendor firmware binaries, disassembled/decompiled vendor code, proprietary IR/NAM captures, or third-party licensed material incompatible with `GPL-3.0-only`.
-3. **No personal paths or binaries:** Never commit `/target/`, `*.app`, user-home paths, personal `.nam`/`.wav` files, or `.DS_Store`.
+3. **No personal paths or binaries:** Never commit `/target/`, `*.app`, `*.exe`, `*.apk`, `*.aab`, `*.jks`, `*.keystore`, user-home paths, personal `.nam`/`.wav` files, or `.DS_Store`.
 
 ## Hardware Safety Requirements (Bare-Metal Firmware)
 
@@ -34,4 +34,19 @@ cargo build --release -p opengp150
 ./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw /tmp/opengp150-check.bin
 ./target/release/opengp150 --verify-fw /tmp/opengp150-check.bin
 ./target/release/opengp150 --flash-fw /tmp/opengp150-check.bin --virtual
+
+cd android && ./gradlew test assembleDebug
 ```
+
+## Multi-Platform CI & Optional Android Signing Secrets
+
+Every push to `main`, pull request, and `v*` tag runs [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) across four parallel build jobs (`build-firmware`, `build-macos`, `build-windows`, `build-android`), plus `publish-release` on `v*` tags (producing unified `SHA256SUMS.txt`).
+
+For signed release Android APKs in CI, configure these optional GitHub repository secrets:
+
+- `ANDROID_KEYSTORE_BASE64`: Base64-encoded JKS/PKCS12 keystore
+- `ANDROID_KEYSTORE_PASSWORD`: Keystore password
+- `ANDROID_KEY_ALIAS`: Signing key alias
+- `ANDROID_KEY_PASSWORD`: Signing key password
+
+When these secrets are absent (such as on forks or pull requests), `build-android` automatically runs `./gradlew test` and falls back to `assembleDebug`.

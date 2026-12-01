@@ -16,7 +16,8 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 | **`crates/opengp150-core`** | `#![no_std]` | Shared firmware core: CRC-8 (`0x31`), `DataXfer` (`0xEFFE`) SPI1 framing, 12-slot stereo DSP engine (`48 kHz`, `64`-sample blocks), Official NAM A2-Lite WaveNet engine, UPOLS FFT cabinet IR engine, 8 built-in whitebox schematic amp models + custom `OWBX` v1 `.amp` loader, nibble-encoded USB-MIDI SysEx (`0x33011`..`0x330FF`), CH641 PMU / Jieli BT protocol, UAC2 USB audio, and FCB/FLASH layout definitions. |
 | **`crates/opengp150-fw`** | `thumbv7em-none-eabihf` | Bare-metal Cortex-M7F firmware targeting the GP-150 memory map (`ITCM @ 0x00000000`, `DTCM @ 0x20000000`, `OCRAM @ 0x20200000`, `XIP/SDRAM @ 0x80000000`) and peripherals (`FlexSPI1`, `SAI1` + `eDMA`, `LPSPI1` BT/PMU, `LPSPI4` TFT LCD, `USB1`, `IOMUXC`, `ADC`/`PWM`). |
 | **`crates/opengp150-recover`** | `thumbv7em-none-eabihf` | OCRAM recovery & RAM flash-loader payloads loaded via NXP ROM Serial Downloader Protocol (`SDP`, VID `0x1FC9` / PID `0x0135`) for Sector 0 FCB recovery and SPI NOR status diagnostics. |
-| **`opengp150`** (`src/`) | Host (`macOS` / `Linux` / `Windows`) | Desktop controller GUI (`eframe`/`egui`), CLI tools, LZO1X-1 compressor, `HTFW` v1 `.bin` builder/verifier (`--pack-fw` / `--verify-fw`), Mode 2 firmware flasher (`--flash-fw`), SDP recovery tools, `.wav` IR & `.nam` A2-Lite preparer, and `OpenGP150-FW (Virtual)` host testbed. |
+| **`opengp150`** (`src/`) | Host (`macOS` / `Linux` / `Windows`) | Desktop controller GUI (`gp150-suite`, `eframe`/`egui`), console CLI (`opengp150`), LZO1X-1 compressor, `HTFW` v1 `.bin` builder/verifier (`--pack-fw` / `--verify-fw`), Mode 2 firmware flasher (`--flash-fw`), SDP recovery tools, `.wav` IR & `.nam` A2-Lite preparer, and `OpenGP150-FW (Virtual)` host testbed. |
+| **`android/`** | Android (`minSdk 26`, `targetSdk 35`) | Native Kotlin + Jetpack Compose companion app (`OpenGP150 Companion`) supporting USB-C OTG Bulk EP3, Bluetooth LE MIDI, Demo simulator, Rig Editor, 3x4 Stomp Mode Deck, MIDI CC Mapper & Learn, NAM/IR Vault, and Tuner/Global Settings. |
 
 ---
 
@@ -24,16 +25,39 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 
 - **12-Block Real-Time Stereo DSP Engine (`48 kHz`, `64`-sample block):**
   - Clean-room effect chain with stereo L/R routing (`routes` per slot), glitch-free preset crossfading, standardized `-18 dBFS` RMS gain staging, tuner, drum machine, and expression pedal mapping.
+- **Unified MIDI Engine, 3x4 Stomp Mode & CC Mapper:**
+  - Simultaneous USB-MIDI, BLE MIDI, and TRS MIDI (`LPUART1` on `EXP/FS` jack mode `2`) with 1-click **MIDI Learn**, configurable per-slot Stomp Deck toggles/momentary switches (`FS A/B` and external switches), and clock sync.
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic amps: `FenderTwinAB763`, `VoxAc30TopBoost`, `MarshallJcm800_2203`, `OrangeOr120`, `SoldanoSlo100Lead`, plus 3 channels of `MesaDualRec` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
   - Supports user-editable Amplex-style `.amp` netlists — see [examples/Orange_OR120_Whitebox.amp](examples/Orange_OR120_Whitebox.amp) and [examples/README.md](examples/README.md).
 - **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support:**
   - Exact Official NAM Architecture 2 (`A2-Lite`, 23 layers x 3 channels) `.nam`/`.namb` and `SlimmableContainer` import (`OPNM` wire format) alongside `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
-- **USB-MIDI Controller & Virtual Firmware Engine:**
-  - Connects to a physical GP-150 over USB-MIDI (`midir`) or runs against `OpenGP150-FW (Virtual)` with zero hardware attached.
+- **Multi-Platform Controller Suite & Virtual Firmware Engine:**
+  - Connects to a physical GP-150 over USB-MIDI / USB OTG / BLE MIDI or runs against the built-in Virtual simulator with zero hardware attached.
   - Supports standard Valeton preset/FX/IR/NAM commands plus `OpenGP150` custom diagnostics (`0x330EA..0x330FF`).
 - **Safe Single-Region `HTFW` Packaging & Mode 2 Flashing:**
   - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-0.1.0-alpha.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
+
+---
+
+## Release Downloads & Verification
+
+Each tagged release publishes four assets alongside a unified `SHA256SUMS.txt`:
+
+| Asset | Platform | Notes |
+| :--- | :--- | :--- |
+| `OpenGP150-FW-<ver>.bin` | Valeton GP-150 | Verified `HTFW` v1 firmware package; always verify with `--verify-fw` before flashing. |
+| `OpenGP150-Suite-<ver>-macos-arm64.zip` | macOS (Apple Silicon) | Contains ad-hoc signed `GP-150 Custom Suite.app` (`gp150-suite`, `opengp150`, `gp150`). |
+| `OpenGP150-Suite-<ver>-windows-x64.zip` | Windows 10/11 (x64) | Contains windowless GUI (`gp150-suite.exe`), CLI (`opengp150.exe`), `README_WINDOWS.txt`, and `Orange_OR120_Whitebox.amp`. |
+| `OpenGP150-Suite-<ver>-android.apk` | Android 8.0+ (API 26+) | Native companion APK with USB-C OTG + BLE MIDI + Demo simulator. |
+
+1. **Verify download checksums:**
+   - macOS/Linux: `shasum -a 256 -c SHA256SUMS.txt` (or `sha256sum -c SHA256SUMS.txt`)
+   - Windows (PowerShell): `Get-FileHash OpenGP150-* -Algorithm SHA256` against `SHA256SUMS.txt`
+2. **Firmware (`OpenGP150-FW-<ver>.bin`):** Run `opengp150 --verify-fw OpenGP150-FW-<ver>.bin` and confirm `SAFE FOR PHYSICAL GP-150 HARDWARE` before flashing with `opengp150 --flash-fw OpenGP150-FW-<ver>.bin`.
+3. **macOS:** Extract `OpenGP150-Suite-<ver>-macos-arm64.zip`. If macOS Gatekeeper warns on an ad-hoc signed download, run `xattr -dr com.apple.quarantine "GP-150 Custom Suite.app"` before launching.
+4. **Windows:** Extract `OpenGP150-Suite-<ver>-windows-x64.zip` and double-click **`gp150-suite.exe`** (or run **`opengp150.exe`** from PowerShell/Terminal). OpenGP150 uses Windows class-compliant inbox drivers (`winmm.dll` USB-MIDI and `usbaudio2.sys` USB Audio Class 2.0) — **do not** install Zadig/WinUSB drivers and no external `.dll` files are required (see [docs/README_WINDOWS.txt](docs/README_WINDOWS.txt)).
+5. **Android:** Install `OpenGP150-Suite-<ver>-android.apk` and connect the GP-150 via a USB-C OTG cable (USB Bulk EP3) or Bluetooth LE MIDI (or test offline with Demo mode).
 
 ---
 
@@ -60,6 +84,14 @@ cargo build --release -p opengp150-fw -p opengp150-recover --target thumbv7em-no
 cargo build --release -p opengp150
 ```
 
+### Build & Test Android Companion App
+
+```bash
+cd opengp150/android
+./gradlew test assembleDebug
+# Debug APK output: app/build/outputs/apk/debug/app-debug.apk
+```
+
 ### Package, Verify, and Launch
 
 ```bash
@@ -76,8 +108,8 @@ cargo build --release -p opengp150
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
 ./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.1.0-alpha.bin"
 
-# Launch the OpenGP150 Suite GUI
-./target/release/opengp150
+# Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
+./target/release/gp150-suite
 ```
 
 ---
@@ -86,11 +118,14 @@ cargo build --release -p opengp150
 
 | Command | Description |
 | :--- | :--- |
-| `opengp150` | Launch the desktop Suite GUI |
+| `opengp150` / `gp150-suite` | Launch the desktop Suite GUI (`gp150-suite.exe` is windowless on Windows) |
 | `opengp150 --ports` | List paired USB-MIDI ports |
 | `opengp150 --probe [1..99]` | Read preset & IR/NAM library slots from GP-150 |
 | `opengp150 --flash-diag` | Query live SPI NOR JEDEC / SR1–SR3 / FlexSPI1 diagnostics |
-| `opengp150 --audio-diag` | Query live `SAI1`/eDMA/codec & NAM runtime telemetry |
+| `opengp150 --audio-diag` | Query live `SAI1`/eDMA/codec, NAM & `MidiDiag` telemetry |
+| `opengp150 --midi-diag` | Read live USB/BLE/TRS MIDI & Stomp diagnostics |
+| `opengp150 --send-midi <hex...>` | Send raw USB-MIDI bytes (e.g. `"C0 01"` or `"B0 14 7F"`) |
+| `opengp150 --ext-jack <0\|1\|2>` | Set EXP/FS jack mode (`0=DualFS`, `1=ExtEXP`, `2=TRSMidi`) |
 | `opengp150 --switch-stress [N]` | Stress-test `N` rapid NAM <-> non-NAM preset switches |
 | `opengp150 --bt <on\|off>` | Enable or disable Bluetooth module |
 | `opengp150 --inspect-whitebox <amp\|file.amp>` | Inspect built-in amp or `.amp` netlist |
