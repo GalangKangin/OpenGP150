@@ -353,12 +353,14 @@ jobs:
         if: needs.release-please.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release upload "${{ needs.release-please.outputs.tag_name }}" \
             release-dist/OpenGP150-FW-*.bin \
             release-dist/OpenGP150-Suite-*.zip \
             release-dist/OpenGP150-Suite-*.apk \
             release-dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
             --clobber
 
       - name: Create GitHub Release from manual tag
