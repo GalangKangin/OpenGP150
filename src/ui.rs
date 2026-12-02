@@ -7613,10 +7613,17 @@ fn find_stock_firmware_path() -> Option<PathBuf> {
 
 fn load_app_icon() -> egui::IconData {
     egui::IconData {
-        rgba: include_bytes!("../assets/window_icon_64.rgba").to_vec(),
-        width: 64,
-        height: 64,
+        rgba: include_bytes!("../assets/window_icon_256.rgba").to_vec(),
+        width: 256,
+        height: 256,
     }
+}
+
+fn running_inside_macos_app_bundle() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS"))
 }
 
 /// Launches the desktop OpenGP150 Suite GUI window.
@@ -7625,12 +7632,15 @@ pub fn launch_suite_gui() -> Result<(), String> {
         "OpenGP150 Suite v{} — Custom GP-150 Controller (GPL-3.0)",
         opengp150_core::FW_VERSION_STR
     );
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([640.0, 460.0])
+        .with_title(title);
+    if !running_inside_macos_app_bundle() {
+        viewport = viewport.with_icon(load_app_icon());
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([640.0, 460.0])
-            .with_icon(load_app_icon())
-            .with_title(title),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
