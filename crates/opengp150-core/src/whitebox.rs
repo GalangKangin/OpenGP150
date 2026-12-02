@@ -116,10 +116,7 @@ impl ReactiveCabLoad {
 
 /// Exact `no_std` IEEE-754 single-precision `sqrt` (single hardware `VSQRT.F32` on Cortex-M7F).
 #[inline(always)]
-pub fn fast_sqrt_wb(x: f32) -> f32 {
-    if x <= 0.0 || !x.is_finite() {
-        return 0.0;
-    }
+unsafe fn sqrt_pos_f32(x: f32) -> f32 {
     #[cfg(target_arch = "arm")]
     unsafe {
         let out: f32;
@@ -141,6 +138,14 @@ pub fn fast_sqrt_wb(x: f32) -> f32 {
     }
 }
 
+#[inline(always)]
+pub fn fast_sqrt_wb(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    unsafe { sqrt_pos_f32(x) }
+}
+
 /// Fast `no_std` `(sin(w), cos(w))` accurate to `< 1e-4` for `w in [0, pi]`.
 #[inline]
 pub(crate) fn fast_sin_cos_rad(w: f32) -> (f32, f32) {
@@ -156,30 +161,27 @@ pub(crate) fn fast_sin_cos_rad(w: f32) -> (f32, f32) {
 
 /// C2-continuous asymmetric antiderivative `F1(u)` of `f(u) = u / sqrt(1 + (u/cap)^2)`:
 /// `F1(u) = (sqrt(1 + (u/cap)^2) - 1) * cap^2`, with `f(0)=0, f'(0)=1, F1(0)=0`.
-#[inline(always)]
-fn asym_sat_val(u: f32, pos_cap: f32, neg_cap: f32) -> f32 {
-    let cap = if u >= 0.0 { pos_cap } else { neg_cap };
-    let r = u / cap;
-    u / fast_sqrt_wb(1.0 + r * r)
-}
-
-#[inline(always)]
-fn asym_sat_antideriv(u: f32, pos_cap: f32, neg_cap: f32) -> f32 {
-    let cap = if u >= 0.0 { pos_cap } else { neg_cap };
-    let r = u / cap;
-    (fast_sqrt_wb(1.0 + r * r) - 1.0) * (cap * cap)
-}
-
 /// 1st-order ADAA asymmetric triode/tube waveshaper (`1x VSQRT.F32` per sample, zero hard clamp corners).
 #[inline(always)]
 pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1: &mut f32) -> f32 {
     let uc = if u.is_finite() { u.clamp(-40.0, 40.0) } else { 0.0 };
-    let f1 = asym_sat_antideriv(uc, pos_cap, neg_cap);
+    if uc.abs() < 1.0e-6 && prev_u.abs() < 1.0e-6 {
+        let m = 0.5 * (uc + *prev_u);
+        *prev_u = uc;
+        *prev_f1 = 0.0;
+        return m;
+    }
+    let cap = if uc >= 0.0 { pos_cap } else { neg_cap };
+    let r = uc / cap;
+    let f1 = (unsafe { sqrt_pos_f32(1.0 + r * r) } - 1.0) * (cap * cap);
     let du = uc - *prev_u;
     let y = if du.abs() > 1.0e-4 {
         (f1 - *prev_f1) / du
     } else {
-        asym_sat_val(0.5 * (uc + *prev_u), pos_cap, neg_cap)
+        let m = 0.5 * (uc + *prev_u);
+        let m_cap = if m >= 0.0 { pos_cap } else { neg_cap };
+        let rm = m / m_cap;
+        m / unsafe { sqrt_pos_f32(1.0 + rm * rm) }
     };
     *prev_u = uc;
     *prev_f1 = f1;
@@ -190,13 +192,19 @@ pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1:
 #[inline(always)]
 pub fn adaa1_softclip(u: f32, prev_u: &mut f32, prev_f1: &mut f32) -> f32 {
     let uc = if u.is_finite() { u.clamp(-40.0, 40.0) } else { 0.0 };
-    let f1 = fast_sqrt_wb(1.0 + uc * uc) - 1.0;
+    if uc.abs() < 1.0e-6 && prev_u.abs() < 1.0e-6 {
+        let m = 0.5 * (uc + *prev_u);
+        *prev_u = uc;
+        *prev_f1 = 0.0;
+        return m;
+    }
+    let f1 = unsafe { sqrt_pos_f32(1.0 + uc * uc) } - 1.0;
     let du = uc - *prev_u;
     let y = if du.abs() > 1.0e-4 {
         (f1 - *prev_f1) / du
     } else {
         let m = 0.5 * (uc + *prev_u);
-        m / fast_sqrt_wb(1.0 + m * m)
+        m / unsafe { sqrt_pos_f32(1.0 + m * m) }
     };
     *prev_u = uc;
     *prev_f1 = f1;
@@ -1751,6 +1759,25 @@ pub struct WhiteboxEngine {
     pub last_out_peak: f32,
 }
 
+#[derive(Clone, Copy)]
+struct WhiteboxHoistedCoeffs {
+    drive: f32,
+    out_gain: f32,
+    hard: f32,
+    bias: f32,
+    sag_amt: f32,
+    bass_g: f32,
+    mid_g: f32,
+    treb_plus_pres_g: f32,
+    mix: f32,
+    dry_mix: f32,
+    bright_gain: f32,
+    tx_dry_wt: f32,
+    tx_drive: f32,
+    tx_wet_wt: f32,
+    topo: WhiteboxTopology,
+}
+
 impl WhiteboxEngine {
     pub const fn zeroed() -> Self {
         Self {
@@ -1882,22 +1909,16 @@ impl WhiteboxEngine {
     /// Processes one sample on channel `ch` (`0=L, 1=R`) with all 6 AMP panel knob offsets (`50.0` = neutral).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
-    pub fn process_sample_with_all_knobs(
-        &mut self,
-        ch: usize,
-        sample: f32,
+    #[inline(always)]
+    fn prepare_hoisted_coeffs(
+        &self,
         gain_knob: f32,
         bass_knob: f32,
         mid_knob: f32,
         treble_knob: f32,
         pres_knob: f32,
         master_knob: f32,
-    ) -> f32 {
-        if self.sample_rate == 0 {
-            self.recalc_coeffs(SAMPLE_RATE);
-        }
-        let ch = ch & 1;
-        let dry = if sample.is_finite() { sample } else { 0.0 };
+    ) -> WhiteboxHoistedCoeffs {
         let gain_knob = if gain_knob.is_finite() { gain_knob } else { 50.0 };
         let bass_knob = if bass_knob.is_finite() { bass_knob } else { 50.0 };
         let mid_knob = if mid_knob.is_finite() { mid_knob } else { 50.0 };
@@ -1930,13 +1951,36 @@ impl WhiteboxEngine {
         let pres_g = (eff_pres / 100.0 - 0.5) * 0.85;
         let mix = (self.spec.mix / 100.0).clamp(0.0, 1.0);
         let topo = WhiteboxTopology::from_u8(self.spec.topology);
+        let bright_wiper = 0.45 + 0.85 * (1.0 - gain_norm).max(0.0);
+
+        WhiteboxHoistedCoeffs {
+            drive,
+            out_gain,
+            hard,
+            bias,
+            sag_amt,
+            bass_g,
+            mid_g,
+            treb_plus_pres_g: treb_g + pres_g,
+            mix,
+            dry_mix: 1.0 - mix,
+            bright_gain: self.bright_lin * bright_wiper,
+            tx_dry_wt: 1.0 - 0.25 * tx_amt,
+            tx_drive: 1.0 + tx_amt * 2.5,
+            tx_wet_wt: 0.45 * tx_amt,
+            topo,
+        }
+    }
+
+    fn process_sample_hoisted(&mut self, ch: usize, sample: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
+        let ch = ch & 1;
+        let dry = if sample.is_finite() { sample } else { 0.0 };
 
         // Stage 1: Input RC tight HPF + wiper Bright cap (stronger treble bypass below noon, fades out at cranked Gain).
         self.hpf_state[ch] += self.hpf_alpha * (dry - self.hpf_state[ch]);
         let hpf = dry - self.hpf_state[ch];
         self.bright_lp[ch] += 0.14 * (hpf - self.bright_lp[ch]);
-        let bright_wiper = 0.45 + 0.85 * (1.0 - gain_norm).max(0.0);
-        let pre = hpf + (hpf - self.bright_lp[ch]) * (self.bright_lin * bright_wiper);
+        let pre = hpf + (hpf - self.bright_lp[ch]) * c.bright_gain;
 
         // Stage 2: Dynamic B+ power-supply rectifier sag + positive grid-conduction bias shift.
         let lvl = pre.abs();
@@ -1945,8 +1989,8 @@ impl WhiteboxEngine {
         } else {
             self.sag_env[ch] *= self.sag_decay;
         }
-        let rail = (1.0 - sag_amt * 0.52 * self.sag_env[ch]).clamp(0.45, 1.0);
-        let grid_excursion = ((pre * drive / rail) - 0.20).max(0.0);
+        let rail = (1.0 - c.sag_amt * 0.52 * self.sag_env[ch]).clamp(0.45, 1.0);
+        let grid_excursion = ((pre * c.drive / rail) - 0.20).max(0.0);
         if grid_excursion > self.wb_grid_bias[ch] {
             self.wb_grid_bias[ch] += 0.014 * (grid_excursion - self.wb_grid_bias[ch]);
         } else {
@@ -1957,21 +2001,21 @@ impl WhiteboxEngine {
         // Stage 3: 2x oversampled multi-stage physical circuit nonlinearity + interstage HPF.
         let pre_mid = 0.5 * (self.prev_pre[ch] + pre);
         self.prev_pre[ch] = pre;
-        let bias_sag = bias * (1.0 - sag_amt * 0.2 * self.sag_env[ch]) - 0.36 * self.wb_grid_bias[ch];
+        let bias_sag = c.bias * (1.0 - c.sag_amt * 0.2 * self.sag_env[ch]) - 0.36 * self.wb_grid_bias[ch];
         let y_mid = shape_multistage(
-            topo,
-            pre_mid * drive,
+            c.topo,
+            pre_mid * c.drive,
             bias_sag,
-            hard,
+            c.hard,
             rail,
             &mut self.inter_lp[ch],
             &mut self.inter_lp2[ch],
         );
         let y_cur = shape_multistage(
-            topo,
-            pre * drive,
+            c.topo,
+            pre * c.drive,
             bias_sag,
-            hard,
+            c.hard,
             rail,
             &mut self.inter_lp[ch],
             &mut self.inter_lp2[ch],
@@ -1986,8 +2030,8 @@ impl WhiteboxEngine {
 
         // Stage 4: Output transformer hysteresis saturation (LF warmth + push).
         self.tx_state[ch] += 0.08 * (self.dc_y[ch] - self.tx_state[ch]);
-        let tx = self.dc_y[ch] * (1.0 - 0.25 * tx_amt)
-            + fast_tanh_wb(self.tx_state[ch] * (1.0 + tx_amt * 2.5)) * (0.45 * tx_amt);
+        let tx = self.dc_y[ch] * c.tx_dry_wt
+            + fast_tanh_wb(self.tx_state[ch] * c.tx_drive) * c.tx_wet_wt;
 
         // Stage 5: Passive 3-band FMV + Presence tone stack.
         self.tone_low[ch] += self.tone_low_alpha * (tx - self.tone_low[ch]);
@@ -1995,18 +2039,48 @@ impl WhiteboxEngine {
         let mids = self.tone_hi[ch] - self.tone_low[ch];
         let highs = tx - self.tone_hi[ch];
         let toned =
-            (self.tone_low[ch] * bass_g + mids * mid_g + highs * (treb_g + pres_g)) * 0.58;
+            (self.tone_low[ch] * c.bass_g + mids * c.mid_g + highs * c.treb_plus_pres_g) * 0.58;
 
-        let wet = toned * out_gain;
-        soft_limit_wb(dry * (1.0 - mix) + wet * mix)
+        let wet = toned * c.out_gain;
+        soft_limit_wb(dry * c.dry_mix + wet * c.mix)
     }
 
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn process_sample_with_all_knobs(
+        &mut self,
+        ch: usize,
+        sample: f32,
+        gain_knob: f32,
+        bass_knob: f32,
+        mid_knob: f32,
+        treble_knob: f32,
+        pres_knob: f32,
+        master_knob: f32,
+    ) -> f32 {
+        if self.sample_rate == 0 {
+            self.recalc_coeffs(SAMPLE_RATE);
+        }
+        let c = self.prepare_hoisted_coeffs(
+            gain_knob,
+            bass_knob,
+            mid_knob,
+            treble_knob,
+            pres_knob,
+            master_knob,
+        );
+        self.process_sample_hoisted(ch, sample, &c)
+    }
+
+    #[inline(never)]
+    fn process_channel_hoisted(&mut self, ch: usize, buf: &mut [f32], c: &WhiteboxHoistedCoeffs) {
+        for s in buf.iter_mut() {
+            *s = self.process_sample_hoisted(ch, *s, c);
+        }
+    }
+
     pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32], slot_params: &[f32; 15]) {
         self.process_stereo_routed(left, right, slot_params, 0);
     }
 
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_stereo_routed(
         &mut self,
         left: &mut [f32],
@@ -2021,37 +2095,30 @@ impl WhiteboxEngine {
         if n == 0 {
             return;
         }
-        let g = slot_params[0];
-        let m = slot_params[1];
-        let b = slot_params[2];
-        let mid = slot_params[3];
-        let t = slot_params[4];
-        let pres = slot_params[5];
+        let c = self.prepare_hoisted_coeffs(
+            slot_params[0],
+            slot_params[2],
+            slot_params[3],
+            slot_params[4],
+            slot_params[5],
+            slot_params[1],
+        );
         if route == 1 {
-            for s in left[..n].iter_mut() {
-                *s = self.process_sample_with_all_knobs(0, *s, g, b, mid, t, pres, m);
-            }
+            self.process_channel_hoisted(0, &mut left[..n], &c);
             return;
         }
         if route == 2 {
-            for s in right[..n].iter_mut() {
-                *s = self.process_sample_with_all_knobs(1, *s, g, b, mid, t, pres, m);
-            }
+            self.process_channel_hoisted(1, &mut right[..n], &c);
             return;
         }
         if left[..n] == right[..n] && (self.dc_y[0] - self.dc_y[1]).abs() < 1e-5 {
-            for s in left[..n].iter_mut() {
-                *s = self.process_sample_with_all_knobs(0, *s, g, b, mid, t, pres, m);
-            }
+            self.process_channel_hoisted(0, &mut left[..n], &c);
             right[..n].copy_from_slice(&left[..n]);
             self.copy_ch0_to_ch1_state();
             return;
         }
-        for (ch, buf) in [(0usize, &mut left[..n]), (1usize, &mut right[..n])] {
-            for s in buf.iter_mut() {
-                *s = self.process_sample_with_all_knobs(ch, *s, g, b, mid, t, pres, m);
-            }
-        }
+        self.process_channel_hoisted(0, &mut left[..n], &c);
+        self.process_channel_hoisted(1, &mut right[..n], &c);
     }
 
     /// Processes a single audio sample through one of the 5 schematic-accurate built-in amps (`0..=4`)

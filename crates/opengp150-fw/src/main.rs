@@ -751,6 +751,9 @@ mod bare_metal {
             } else {
                 (node.dsp.isr_cycles * 7 + cyc_used) >> 3
             };
+            if cyc_used > node.dsp.isr_peak_cycles {
+                node.dsp.isr_peak_cycles = cyc_used;
+            }
             let block_pct = (((cyc_used as f32) * 100.0) / (budget_cyc as f32)).min(99.9);
             node.dsp.measured_cpu_pct = if node.dsp.measured_cpu_pct <= 0.0 {
                 block_pct
@@ -874,6 +877,7 @@ mod bare_metal {
             AUDIO_OVERRUN_STREAK.store(0, Ordering::Relaxed);
             AUDIO_OVERRUN_SKIP.store(0, Ordering::Relaxed);
             node.dsp.overrun_skips = 0;
+            node.dsp.isr_peak_cycles = 0;
             SWITCH_FADE_POS.store(0, Ordering::Release);
             // 3) Publish `FadingIn` (`Release`) so ISR starts new preset cleanly on the next block boundary.
             SWITCH_STATE.store(SW_FADING_IN, Ordering::Release);

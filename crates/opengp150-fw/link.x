@@ -3,7 +3,7 @@
 
 MEMORY
 {
-  ITCM      (rx)  : ORIGIN = 0x00000000, LENGTH = 256K
+  ITCM      (rx)  : ORIGIN = 0x00000000, LENGTH = 224K
   DTCM      (rwx) : ORIGIN = 0x20000000, LENGTH = 32K
   OCRAM     (rwx) : ORIGIN = 0x20200000, LENGTH = 512K
   XIP       (rx)  : ORIGIN = 0x80000000, LENGTH = 4M

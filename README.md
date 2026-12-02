@@ -1,6 +1,9 @@
 # OpenGP150
 
-**Status:** Alpha `0.1.0` (`v0.1.0-alpha`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
+[![Release](https://img.shields.io/github/v/release/GalangKangin/OpenGP150?include_prereleases&style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
+
+**Status:** Alpha `0.2.0` (`v0.2.0-alpha`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ 600 MHz).
 
@@ -30,19 +33,21 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
   - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
+- **Whitebox Cab Simulation, Studio Mics & Room Mic (`IR Slot = 0`):**
+  - Includes **`Matched Cab`** (automatically tracks the active built-in AMP + `Cab Load`) alongside 7 physical enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), 6 studio close-mic characters (`Dyn 57`, `Dyn 421`, `Ribbon 121`, `Cond 87`, `Dyn 906`, `Ribbon 160`) with continuous `Axis` & `Distance` modeling, and stereo **Room Mic** depth (`Iso Booth`, `Live Room`, `Studio Hall`) across both built-in Whitebox Cabs and user IRs.
 - **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support:**
   - Exact Official NAM Architecture 2 (`A2-Lite`, 23 layers x 3 channels) `.nam`/`.namb` and `SlimmableContainer` import (`OPNM` wire format) alongside `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
 - **Multi-Platform Controller Suite (USB + Wireless BLE-MIDI) & Virtual Firmware Engine:**
   - Connects to a physical GP-150 over USB-MIDI / USB OTG or wirelessly via **Bluetooth LE MIDI (`GP-150 BLE`)** for wireless preset editing, MIDI control, and NAM/IR uploads — or runs against the built-in Virtual simulator with zero hardware attached.
   - Supports standard Valeton preset/FX/IR/NAM commands plus `OpenGP150` custom diagnostics (`0x330EA..0x330FF`).
 - **Safe Single-Region `HTFW` Packaging & Mode 2 Flashing:**
-  - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-0.1.0-alpha.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
+  - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-<version>.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
 
 ---
 
 ## Release Downloads & Verification
 
-Each tagged release publishes four assets alongside a unified `SHA256SUMS.txt`:
+Download prebuilt binaries from [GitHub Releases](https://github.com/GalangKangin/OpenGP150/releases). Each tagged release publishes four assets alongside a unified `SHA256SUMS.txt`:
 
 | Asset | Platform | Notes |
 | :--- | :--- | :--- |
@@ -96,17 +101,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.1.0-alpha.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.2.0-alpha.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.1.0-alpha.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.2.0-alpha.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.1.0-alpha.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.1.0-alpha.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.2.0-alpha.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.2.0-alpha.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.1.0-alpha.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.2.0-alpha.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite

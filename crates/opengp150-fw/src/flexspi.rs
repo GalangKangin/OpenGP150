@@ -234,12 +234,22 @@ pub unsafe fn reload_sdram_app_from_nor() -> u8 {
                 while off < s2_len {
                     let rem = (s2_len - off) as usize;
                     let chunk_len = if rem < 128 { rem } else { 128 };
-                    if !exec_ip_cmd(
-                        LutSeq::FastReadSingle,
-                        s2_off + off,
-                        Some(&mut buf[..chunk_len]),
-                        None,
-                    ) {
+                    let mut read_ok = false;
+                    let mut attempt = 0u8;
+                    while attempt < 4 {
+                        if exec_ip_cmd(
+                            LutSeq::FastReadSingle,
+                            s2_off + off,
+                            Some(&mut buf[..chunk_len]),
+                            None,
+                        ) {
+                            read_ok = true;
+                            break;
+                        }
+                        let _ = wait_bus_idle();
+                        attempt += 1;
+                    }
+                    if !read_ok {
                         break;
                     }
                     let mut w = 0usize;

@@ -8388,3 +8388,515 @@ fn whitebox_matched_cab_mics_axis_distance_and_room_mic_simulation() {
     let stereo_diff: f32 = room_tail_l.iter().zip(room_tail_r.iter()).map(|(a, b)| (a - b).abs()).sum();
     assert!(stereo_diff > 0.05, "Room mic L/R must be truly stereo-decorrelated (diff={stereo_diff})");
 }
+
+fn gen_golden_guitar_stimulus(block_idx: usize) -> ([f32; 64], [f32; 64]) {
+    let mut l = [0.0f32; 64];
+    let mut r = [0.0f32; 64];
+    let sr = 48_000.0f32;
+    for i in 0..64 {
+        let idx = block_idx * 64 + i;
+        let v = if block_idx < 4 {
+            0.0 // silence settle
+        } else if block_idx == 4 {
+            if i == 0 { 0.5 } else { 0.0 } // impulse
+        } else if block_idx < 14 {
+            // -24 dBFS multi-tone harmonic guitar chord
+            let t = idx as f32 / sr;
+            let s = 0.42 * (std::f32::consts::TAU * 110.0 * t).sin()
+                + 0.28 * (std::f32::consts::TAU * 220.0 * t).sin()
+                + 0.16 * (std::f32::consts::TAU * 330.0 * t).sin()
+                + 0.10 * (std::f32::consts::TAU * 660.0 * t).sin()
+                + 0.06 * (std::f32::consts::TAU * 1480.0 * t).sin();
+            s * 0.0891
+        } else {
+            // Transient pick bursts on blocks 14, 18, 22
+            let local = ((block_idx - 14) % 4) * 64 + i;
+            let env = 0.65 * (-(local as f32) / 96.0).exp();
+            let t = idx as f32 / sr;
+            let s = 0.55 * (std::f32::consts::TAU * 164.81 * t).sin()
+                + 0.30 * (std::f32::consts::TAU * 493.88 * t).sin()
+                + 0.15 * (std::f32::consts::TAU * 1975.5 * t).sin();
+            s * env
+        };
+        l[i] = v;
+        r[i] = v;
+    }
+    (l, r)
+}
+
+fn synth_deterministic_ir_i16(taps: usize) -> Vec<i16> {
+    let mut out = Vec::with_capacity(taps);
+    for i in 0..taps {
+        let t = i as f32 / 48_000.0;
+        let env = (-t * 140.0).exp();
+        let body = (std::f32::consts::TAU * 115.0 * t).sin() * 0.45
+            + (std::f32::consts::TAU * 1950.0 * t).sin() * 0.35
+            + (std::f32::consts::TAU * 3400.0 * t).sin() * 0.20;
+        let delta = if i == 4 { 0.85 } else { 0.0 };
+        let v = (delta + body * env * 0.45).clamp(-0.99, 0.99);
+        out.push((v * 30_000.0) as i16);
+    }
+    out
+}
+
+fn golden_run_case(dsp: &mut DspEngine, blocks: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(blocks * 64 * 2);
+    for b in 0..blocks {
+        let (mut l, mut r) = gen_golden_guitar_stimulus(b);
+        dsp.process_stereo_block(&mut l, &mut r);
+        for i in 0..64 {
+            assert!(
+                l[i].is_finite() && r[i].is_finite(),
+                "non-finite sample in golden case blk={b} smp={i}"
+            );
+        }
+        out.extend_from_slice(&l);
+        out.extend_from_slice(&r);
+    }
+    out
+}
+
+fn golden_case_stats(stereo: &[f32]) -> (f32, f32, f32) {
+    let n = stereo.len().max(1) as f64;
+    let mut sum = 0.0f64;
+    let mut sq = 0.0f64;
+    let mut pk = 0.0f32;
+    for &v in stereo {
+        sum += v as f64;
+        sq += (v as f64) * (v as f64);
+        pk = pk.max(v.abs());
+    }
+    let rms = (sq / n).sqrt() as f32;
+    let dc = (sum / n) as f32;
+    let crest = if rms > 1e-9 { pk / rms } else { 1.0 };
+    (rms, crest, dc)
+}
+
+fn collect_golden_cases() -> Vec<(&'static str, f32, Vec<f32>)> {
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    let (opnm, _) = load_or_synth_a2lite_opnm();
+    let ir_taps = synth_deterministic_ir_i16(1024);
+    let mut cases: Vec<(&'static str, f32, Vec<f32>)> = Vec::new();
+
+    // Case 1: NAM A2-Lite at Gain = 20 / 50 / 85
+    for &(label, gain_pct) in &[
+        ("nam_a2lite_g20", 20.0f32),
+        ("nam_a2lite_g50", 50.0f32),
+        ("nam_a2lite_g85", 85.0f32),
+    ] {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 3;
+            dsp.routes[s] = 0;
+        }
+        dsp.nam.decode_opnm(&opnm).expect("decode golden A2-Lite");
+        let in_db = ((gain_pct - 50.0) * 0.4).clamp(-20.0, 20.0);
+        dsp.slots[3].effect_id = effect_id_for_model(3, 0);
+        dsp.slots[3].params = default_params_for_effect(dsp.slots[3].effect_id, 3);
+        dsp.slots[3].params[0] = in_db;
+        dsp.slots[3].params[1] = 0.0;
+        let out = golden_run_case(&mut dsp, 24);
+        cases.push((label, 1e-5, out));
+    }
+
+    // Case 2: 5 Built-in Whitebox Amps (DualTreadCh3 Modern, BritStack800, CaliDoubleClean, BritChime30, CitrusRoar120)
+    for &(label, amp_model, mode_p6) in &[
+        ("wb_dual_tread_ch3_modern", 7usize, 2.0f32),
+        ("wb_brit_stack_800", 2usize, 0.0f32),
+        ("wb_cali_double_clean", 0usize, 0.0f32),
+        ("wb_brit_chime_30", 1usize, 0.0f32),
+        ("wb_citrus_roar_120", 3usize, 0.0f32),
+    ] {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 4;
+            dsp.routes[s] = 0;
+        }
+        dsp.slots[4].effect_id = effect_id_for_model(4, amp_model);
+        dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
+        dsp.slots[4].params[0] = 65.0;
+        dsp.slots[4].params[1] = 55.0;
+        dsp.slots[4].params[6] = mode_p6;
+        let out = golden_run_case(&mut dsp, 24);
+        cases.push((label, 1e-4, out));
+    }
+
+    // Case 3: Dual Rig (Amp Mix): NAM A2-Lite (L) + Whitebox DualTreadCh3 (R) + Dual IR Cabs (L & R) @ 100% spread
+    {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = matches!(s, 3 | 6 | 7);
+            dsp.routes[s] = 0;
+        }
+        dsp.nam.decode_opnm(&opnm).expect("decode golden A2-Lite for dual rig");
+        dsp.slots[3].effect_id = effect_id_for_model(3, 0);
+        dsp.slots[3].params = default_params_for_effect(dsp.slots[3].effect_id, 3);
+        dsp.slots[3].params[0] = 4.0;
+
+        dsp.ir_taps = 1024;
+        dsp.ir_dyn_taps = 1024;
+        dsp.load_cab_ir_i16(&ir_taps);
+        dsp.slots[6].effect_id = effect_id_for_model(6, 0);
+        dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
+        dsp.slots[6].params[3] = 1.0;
+
+        dsp.slots[7].effect_id = effect_id_for_model(7, 4); // Amp Mix
+        dsp.slots[7].params = default_params_for_effect(dsp.slots[7].effect_id, 7);
+        dsp.slots[7].params[0] = 7.0; // Dual Tread Ch3
+        dsp.slots[7].params[1] = 65.0;
+        dsp.slots[7].params[5] = 58.0;
+        dsp.slots[7].params[6] = 2.0; // Modern
+        dsp.slots[7].params[7] = 1.0; // Cab B IR ON
+        dsp.slots[7].params[8] = 50.0; // Blend 50%
+        dsp.slots[7].params[9] = 100.0; // 100% Stereo Spread
+        let out = golden_run_case(&mut dsp, 24);
+        cases.push(("dual_rig_amp_mix_ir", 1e-4, out));
+    }
+
+    // Case 4a: Full FX Chain (Comp + OCD HP + Whitebox + IR + PEQ + Tri-Chorus + Tape Delay + Mod FDN Reverb)
+    {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = matches!(s, 0 | 2 | 4 | 6 | 7 | 8 | 9 | 10);
+            dsp.routes[s] = 0;
+        }
+        dsp.slots[0].effect_id = effect_id_for_model(0, 0); // Comp
+        dsp.slots[0].params = default_params_for_effect(dsp.slots[0].effect_id, 0);
+        dsp.slots[2].effect_id = effect_id_for_model(2, 9); // Obsessive Drive (OCD)
+        dsp.slots[2].params = default_params_for_effect(dsp.slots[2].effect_id, 2);
+        dsp.slots[2].params[0] = 45.0;
+        dsp.slots[2].params[3] = 1.0; // HP
+        dsp.slots[4].effect_id = effect_id_for_model(4, 2); // BritStack800
+        dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
+        dsp.ir_taps = 1024;
+        dsp.ir_dyn_taps = 1024;
+        dsp.load_cab_ir_i16(&ir_taps);
+        dsp.slots[6].effect_id = effect_id_for_model(6, 0);
+        dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
+        dsp.slots[6].params[3] = 1.0;
+        dsp.slots[6].params[10] = 35.0; // Whitebox Room Mic depth
+        dsp.slots[7].effect_id = effect_id_for_model(7, 3); // ParaEQ
+        dsp.slots[7].params = default_params_for_effect(dsp.slots[7].effect_id, 7);
+        dsp.slots[7].params[3] = 4.0;
+        dsp.slots[8].effect_id = effect_id_for_model(8, 0); // Tri-Chorus
+        dsp.slots[8].params = default_params_for_effect(dsp.slots[8].effect_id, 8);
+        dsp.slots[9].effect_id = effect_id_for_model(9, 3); // Tape Echo
+        dsp.slots[9].params = default_params_for_effect(dsp.slots[9].effect_id, 9);
+        dsp.slots[9].params[2] = 40.0;
+        dsp.slots[10].effect_id = effect_id_for_model(10, 1); // Dynamic Hall Modulated FDN
+        dsp.slots[10].params = default_params_for_effect(dsp.slots[10].effect_id, 10);
+        let out = golden_run_case(&mut dsp, 24);
+        cases.push(("full_fx_chain", 1e-4, out));
+    }
+
+    // Case 4b: Whitebox Matched Cab + Studio Mic + Room Mic standalone golden
+    {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = matches!(s, 4 | 6);
+            dsp.routes[s] = 0;
+        }
+        dsp.slots[4].effect_id = effect_id_for_model(4, 3); // CitrusRoar120
+        dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
+        dsp.cab_has_user_ir = false;
+        dsp.slots[6].effect_id = effect_id_for_model(6, 0);
+        dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
+        dsp.slots[6].params[6] = 0.0; // Matched
+        dsp.slots[6].params[7] = 2.0; // Ribbon 121
+        dsp.slots[6].params[8] = 35.0; // Axis
+        dsp.slots[6].params[9] = 25.0; // Dist
+        dsp.slots[6].params[10] = 40.0; // Room Mix
+        let out = golden_run_case(&mut dsp, 24);
+        cases.push(("wb_matched_cab_room_mic", 1e-4, out));
+    }
+
+    cases
+}
+
+#[test]
+fn golden_dsp_parity_regression() {
+    let cases = collect_golden_cases();
+
+    // Always verify intrinsic quality & phase/stereo invariants
+    for (name, _, samples) in &cases {
+        let (rms, crest, dc) = golden_case_stats(samples);
+        assert!(rms > 1e-3, "{name}: silent output rms={rms}");
+        assert!(crest >= 1.0 && crest < 25.0, "{name}: abnormal crest={crest}");
+        assert!(dc.abs() < 0.02, "{name}: excessive DC drift={dc}");
+        if *name == "dual_rig_amp_mix_ir" {
+            let mut lr_diff = 0.0f32;
+            for pair in samples.chunks_exact(128) {
+                for i in 0..64 {
+                    lr_diff = lr_diff.max((pair[i] - pair[64 + i]).abs());
+                }
+            }
+            assert!(lr_diff > 0.01, "dual_rig_amp_mix_ir must preserve L/R stereo separation ({lr_diff})");
+        }
+    }
+
+    // Also verify IR L/R phase alignment (lag = 0 peak correlation on identical stereo signal)
+    {
+        use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+        let ir_taps = synth_deterministic_ir_i16(1024);
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 6;
+            dsp.routes[s] = 0;
+        }
+        dsp.ir_taps = 1024;
+        dsp.ir_dyn_taps = 1024;
+        dsp.load_cab_ir_i16(&ir_taps);
+        dsp.slots[6].effect_id = effect_id_for_model(6, 0);
+        dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
+        dsp.slots[6].params[3] = 1.0;
+        dsp.slots[6].params[10] = 0.0;
+        let out = golden_run_case(&mut dsp, 24);
+        let mut max_lr = 0.0f32;
+        let mut energy = 0.0f64;
+        for blk in out.chunks_exact(128) {
+            for i in 0..64 {
+                max_lr = max_lr.max((blk[i] - blk[64 + i]).abs());
+                energy += (blk[i] as f64) * (blk[i] as f64);
+            }
+        }
+        assert!(energy > 1e-4 && max_lr <= 1e-6, "Mono IR lag=0 parity failed max_lr={max_lr}");
+    }
+
+    if let Ok(path_str) = std::env::var("OPENGP150_GOLDEN_PATH") {
+        let write_mode = std::env::var("OPENGP150_WRITE_GOLDEN").ok().as_deref() == Some("1");
+        if write_mode {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(cases.len() as u32).to_le_bytes());
+            for (name, _, data) in &cases {
+                let nb = name.as_bytes();
+                bytes.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(nb);
+                bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                for &f in data {
+                    bytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            if let Some(parent) = std::path::Path::new(&path_str).parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            std::fs::write(&path_str, &bytes).expect("write golden_dsp_ref.bin");
+            eprintln!("WROTE GOLDEN REFERENCE: {} cases -> {path_str} ({} bytes)", cases.len(), bytes.len());
+        } else {
+            let bytes = std::fs::read(&path_str).expect("read OPENGP150_GOLDEN_PATH");
+            let mut pos = 0usize;
+            let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            assert_eq!(count, cases.len(), "golden case count mismatch");
+            for (name, tol, cur) in &cases {
+                let nlen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let ref_name = std::str::from_utf8(&bytes[pos..pos + nlen]).unwrap();
+                pos += nlen;
+                assert_eq!(ref_name, *name, "golden case name mismatch");
+                let dlen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                assert_eq!(dlen, cur.len(), "{name}: sample len mismatch");
+                let mut max_err = 0.0f32;
+                for &c in cur {
+                    let r = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    max_err = max_err.max((c - r).abs());
+                }
+                let (rms_c, crest_c, _) = golden_case_stats(cur);
+                eprintln!("GOLDEN PARITY [{name:26}] max_err={max_err:.3e} tol={tol:.1e} rms={rms_c:.5} crest={crest_c:.3}");
+                assert!(max_err <= *tol, "PARITY FAILURE for {name}: max_err={max_err} > tol={tol}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical GP-150 connected over USB-C"]
+fn live_hw_torture_p099_benchmark() {
+    use opengp150::link::{Link, TargetLink};
+    use opengp150_core::{CAB_IR_SLOT_PARAM_IDX, NAM_SLOT_PARAM_IDX, effect_id_for_model};
+
+    let mut link = TargetLink::Hardware(Link::connect(None).expect("connect to live GP-150"));
+    let p1_orig = link.read_preset(Some(1)).expect("read P001 baseline");
+
+    // 1) Measure steady P001 BEFORE switching away
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let p1_diag = link.read_nam_diag().expect("P001 diag");
+    let p1_ahd = link.audio_hw_diag().expect("P001 audio_hw_diag");
+    eprintln!(
+        "LIVE P001 DIAG: clk={}MHz isr={}/{} (peak) nam={} wb={} cab={} ir_b={} rvb={} dly={} mod={} other={} overrun={} rec={}",
+        p1_diag.cpu_mhz, p1_diag.isr_cycles, p1_diag.isr_peak_cycles, p1_diag.nam_cycles,
+        p1_diag.wb_cycles, p1_diag.cab_cycles, p1_diag.ir_b_cycles, p1_diag.reverb_cycles,
+        p1_diag.delay_cycles, p1_diag.mod_cycles, p1_diag.other_fx_cycles,
+        p1_diag.overrun_skips, p1_ahd[1]
+    );
+
+    // 2) Configure Worst-Case Dual Rig in RAM on P099 (never saving over P001!)
+    let _ = link.read_preset(Some(99)).expect("switch to P099");
+    let slots_dual: [(u8, usize, usize); 9] = [
+        (0, 0, 0),  // Studio Comp
+        (1, 7, 3),  // 4-Band ParaEQ
+        (2, 2, 9),  // Obsessive Drive (OCD)
+        (3, 3, 0),  // NAM A2-Lite
+        (6, 6, 0),  // Cab IR A
+        (7, 7, 4),  // Amp Mix (Dual Amp + Cab B)
+        (8, 8, 0),  // Vintage Tri-Chorus
+        (9, 9, 3),  // Vintage Tape Echo
+        (10, 10, 1), // Dynamic Hall Reverb
+    ];
+    for s in 0..12u8 {
+        link.set_fx_power(s, false).unwrap();
+    }
+    let ampmix_id = effect_id_for_model(7, 4);
+    let nam_id = effect_id_for_model(3, 0);
+    let cab_id = effect_id_for_model(6, 0);
+    let ocd_id = effect_id_for_model(2, 9);
+    for &(slot, cat, model) in &slots_dual {
+        let eid = effect_id_for_model(cat, model);
+        link.select_fx(slot, eid).unwrap();
+        link.set_fx_power(slot, true).unwrap();
+    }
+    link.set_slot_routes(&[0; 12]).unwrap();
+    link.set_fx_param(2, ocd_id, 3, 1.0).unwrap(); // OCD HP
+    link.set_fx_param(3, nam_id, NAM_SLOT_PARAM_IDX as u8, 1.0).unwrap(); // NAM slot 1
+    link.set_fx_param(6, cab_id, CAB_IR_SLOT_PARAM_IDX as u8, 1.0).unwrap(); // Cab IR slot 1
+    link.set_fx_param(7, ampmix_id, 0, 7.0).unwrap(); // DualTreadCh3 on Path B
+    link.set_fx_param(7, ampmix_id, 6, 2.0).unwrap(); // Modern
+    link.set_fx_param(7, ampmix_id, 7, 1.0).unwrap(); // Cab B IR ON
+    link.set_fx_param(7, ampmix_id, 9, 100.0).unwrap(); // 100% stereo spread
+
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    let mut peak_isr = 0u32;
+    for sample in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let d = link.read_nam_diag().expect("P099 dual rig diag");
+        let ahd = link.audio_hw_diag().expect("P099 dual rig audio_hw");
+        peak_isr = peak_isr.max(d.isr_peak_cycles);
+        eprintln!(
+            "LIVE P099 DUAL[{sample}]: clk={}MHz isr={}/{} nam={} wb={} cab={} ir_b={} rvb={} dly={} mod={} other={} overrun={} rec={}",
+            d.cpu_mhz, d.isr_cycles, d.isr_peak_cycles, d.nam_cycles, d.wb_cycles,
+            d.cab_cycles, d.ir_b_cycles, d.reverb_cycles, d.delay_cycles, d.mod_cycles,
+            d.other_fx_cycles, d.overrun_skips, ahd[1]
+        );
+    }
+    assert!(peak_isr > 0);
+
+    // 3) Duplicate FX Isolation: 2x Reverbs + 2x Delays active simultaneously on P099
+    link.set_fx_power(3, false).unwrap();
+    link.set_fx_power(7, false).unwrap();
+    link.select_fx(4, effect_id_for_model(4, 2)).unwrap();
+    link.set_fx_power(4, true).unwrap();
+    link.select_fx(5, effect_id_for_model(9, 0)).unwrap(); // Delay #1 (Digital)
+    link.set_fx_power(5, true).unwrap();
+    link.select_fx(9, effect_id_for_model(9, 3)).unwrap(); // Delay #2 (Tape)
+    link.set_fx_power(9, true).unwrap();
+    link.select_fx(1, effect_id_for_model(10, 1)).unwrap(); // Reverb #1 (Hall)
+    link.set_fx_power(1, true).unwrap();
+    link.select_fx(10, effect_id_for_model(10, 2)).unwrap(); // Reverb #2 (Plate)
+    link.set_fx_power(10, true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let dup_d = link.read_nam_diag().expect("P099 2xRvb+2xDly diag");
+    let dup_ahd = link.audio_hw_diag().expect("P099 2xRvb+2xDly audio_hw");
+    eprintln!(
+        "LIVE P099 2xRVB+2xDLY: clk={}MHz isr={}/{} wb={} cab={} rvb={} dly={} mod={} other={} overrun={} rec={}",
+        dup_d.cpu_mhz, dup_d.isr_cycles, dup_d.isr_peak_cycles, dup_d.wb_cycles,
+        dup_d.cab_cycles, dup_d.reverb_cycles, dup_d.delay_cycles, dup_d.mod_cycles,
+        dup_d.other_fx_cycles, dup_d.overrun_skips, dup_ahd[1]
+    );
+
+    // Always restore P001 cleanly!
+    let p1_restored = link.read_preset(Some(1)).expect("restore P001");
+    assert_eq!(p1_restored.name, p1_orig.name);
+}
+
+#[test]
+fn dual_reverb_and_dual_delay_bank_isolation() {
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    // 1. Verify single reverb in slot 1 matches bank 0, while adding a 2nd reverb in slot 10
+    // uses isolated bank 1 (zero buffer aliasing or double-stepping).
+    let run_rvb = |two_reverbs: bool, two_delays: bool| -> Vec<f32> {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = false;
+            dsp.routes[s] = 0;
+        }
+        dsp.slots[1].enabled = true;
+        dsp.slots[1].effect_id = effect_id_for_model(10, 1); // Dynamic Hall
+        dsp.slots[1].params = default_params_for_effect(dsp.slots[1].effect_id, 10);
+        dsp.slots[1].params[0] = 40.0; // mix 40%
+        dsp.slots[1].params[2] = 15.0; // predelay 15 ms
+
+        if two_reverbs {
+            dsp.slots[10].enabled = true;
+            dsp.slots[10].effect_id = effect_id_for_model(10, 2); // Studio Plate
+            dsp.slots[10].params = default_params_for_effect(dsp.slots[10].effect_id, 10);
+            dsp.slots[10].params[0] = 0.0; // dry pass-through in bank 1 — MUST NOT corrupt bank 0!
+        }
+
+        if two_delays {
+            dsp.slots[5].enabled = true;
+            dsp.slots[5].effect_id = effect_id_for_model(9, 0); // Digital Delay
+            dsp.slots[5].params = default_params_for_effect(dsp.slots[5].effect_id, 9);
+            dsp.slots[5].params[0] = 45.0;
+            dsp.slots[5].params[1] = 40.0;
+            dsp.slots[5].params[2] = 25.0;
+
+            dsp.slots[9].enabled = true;
+            dsp.slots[9].effect_id = effect_id_for_model(9, 3); // Tape Delay
+            dsp.slots[9].params = default_params_for_effect(dsp.slots[9].effect_id, 9);
+            dsp.slots[9].params[0] = 35.0;
+            dsp.slots[9].params[1] = 35.0;
+            dsp.slots[9].params[2] = 40.0;
+        }
+
+        golden_run_case(&mut dsp, 48)
+    };
+
+    let ref_single = run_rvb(false, false);
+    let ref_with_zero_mix_second_rvb = run_rvb(true, false);
+    let max_bleed = ref_single
+        .iter()
+        .zip(ref_with_zero_mix_second_rvb.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_bleed <= 1e-6,
+        "2nd Reverb in slot 10 aliased or corrupted Bank 0 Reverb buffers! bleed={max_bleed}"
+    );
+
+    // 2. Active 2x Reverbs + 2x Delays at high mix/feedback stay strictly bounded & clean
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dsp.slots[s].enabled = matches!(s, 1 | 5 | 9 | 10);
+        dsp.routes[s] = 0;
+    }
+    dsp.slots[5].effect_id = effect_id_for_model(9, 0);
+    dsp.slots[5].params = default_params_for_effect(dsp.slots[5].effect_id, 9);
+    dsp.slots[5].params[0] = 50.0;
+    dsp.slots[5].params[1] = 65.0;
+    dsp.slots[5].params[2] = 20.0;
+    dsp.slots[9].effect_id = effect_id_for_model(9, 3);
+    dsp.slots[9].params = default_params_for_effect(dsp.slots[9].effect_id, 9);
+    dsp.slots[9].params[0] = 45.0;
+    dsp.slots[9].params[1] = 60.0;
+    dsp.slots[9].params[2] = 35.0;
+    dsp.slots[1].effect_id = effect_id_for_model(10, 1);
+    dsp.slots[1].params = default_params_for_effect(dsp.slots[1].effect_id, 10);
+    dsp.slots[1].params[0] = 40.0;
+    dsp.slots[10].effect_id = effect_id_for_model(10, 4); // Shimmer FDN
+    dsp.slots[10].params = default_params_for_effect(dsp.slots[10].effect_id, 10);
+    dsp.slots[10].params[0] = 35.0;
+    let out = golden_run_case(&mut dsp, 64);
+    let pk = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(pk > 0.01 && pk < 2.0, "2x Delay + 2x Reverb peak out of bounds: {pk}");
+}

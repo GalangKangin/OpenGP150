@@ -1912,45 +1912,80 @@ pub fn a2lite_res3x3_block(
         let mut xin_ptr = xin.as_ptr();
         let mut act_ptr = act.as_ptr();
         let mut dst_ptr = dst.as_mut_ptr();
-        let mut cnt = nf;
+        let mut pairs = nf >> 1;
+        let odd = nf & 1;
         // Safety: `nf * 3 <= min(xin.len(), act.len(), dst.len())`; `lw` has 9 floats, `lb` has 3.
         unsafe {
             core::arch::asm!(
                 "vldmia {lw}, {{s16, s17, s18, s19, s20, s21, s22, s23, s24}}",
                 "vldmia {lb}, {{s25, s26, s27}}",
+                "cbz {pairs}, 3f",
                 "2:",
-                "vldmia {xin}!, {{s0, s1, s2}}",
-                "vldmia {act}!, {{s4, s5, s6}}",
+                "vldmia {xin}!, {{s0, s1, s2, s3, s4, s5}}",
+                "vldmia {act}!, {{s6, s7, s8, s9, s10, s11}}",
                 "vadd.f32 s0, s0, s25",
                 "vadd.f32 s1, s1, s26",
                 "vadd.f32 s2, s2, s27",
-                "vfma.f32 s0, s4, s16",
-                "vfma.f32 s1, s4, s17",
-                "vfma.f32 s2, s4, s18",
-                "vfma.f32 s0, s5, s19",
-                "vfma.f32 s1, s5, s20",
-                "vfma.f32 s2, s5, s21",
-                "vfma.f32 s0, s6, s22",
-                "vfma.f32 s1, s6, s23",
-                "vfma.f32 s2, s6, s24",
-                "vstmia {dst}!, {{s0, s1, s2}}",
-                "subs {cnt}, {cnt}, #1",
+                "vadd.f32 s3, s3, s25",
+                "vadd.f32 s4, s4, s26",
+                "vadd.f32 s5, s5, s27",
+                "vfma.f32 s0, s6, s16",
+                "vfma.f32 s1, s6, s17",
+                "vfma.f32 s2, s6, s18",
+                "vfma.f32 s3, s9, s16",
+                "vfma.f32 s4, s9, s17",
+                "vfma.f32 s5, s9, s18",
+                "vfma.f32 s0, s7, s19",
+                "vfma.f32 s1, s7, s20",
+                "vfma.f32 s2, s7, s21",
+                "vfma.f32 s3, s10, s19",
+                "vfma.f32 s4, s10, s20",
+                "vfma.f32 s5, s10, s21",
+                "vfma.f32 s0, s8, s22",
+                "vfma.f32 s1, s8, s23",
+                "vfma.f32 s2, s8, s24",
+                "vfma.f32 s3, s11, s22",
+                "vfma.f32 s4, s11, s23",
+                "vfma.f32 s5, s11, s24",
+                "vstmia {dst}!, {{s0, s1, s2, s3, s4, s5}}",
+                "subs {pairs}, {pairs}, #1",
                 "bne 2b",
+                "3:",
+                "cbz {odd}, 4f",
+                "vldmia {xin}!, {{s0, s1, s2}}",
+                "vldmia {act}!, {{s6, s7, s8}}",
+                "vadd.f32 s0, s0, s25",
+                "vadd.f32 s1, s1, s26",
+                "vadd.f32 s2, s2, s27",
+                "vfma.f32 s0, s6, s16",
+                "vfma.f32 s1, s6, s17",
+                "vfma.f32 s2, s6, s18",
+                "vfma.f32 s0, s7, s19",
+                "vfma.f32 s1, s7, s20",
+                "vfma.f32 s2, s7, s21",
+                "vfma.f32 s0, s8, s22",
+                "vfma.f32 s1, s8, s23",
+                "vfma.f32 s2, s8, s24",
+                "vstmia {dst}!, {{s0, s1, s2}}",
+                "4:",
                 xin = inout(reg) xin_ptr,
                 act = inout(reg) act_ptr,
                 dst = inout(reg) dst_ptr,
-                cnt = inout(reg) cnt,
+                pairs = inout(reg) pairs,
+                odd = in(reg) odd,
                 lw = in(reg) lw.as_ptr(),
                 lb = in(reg) lb.as_ptr(),
                 out("s0") _, out("s1") _, out("s2") _,
-                out("s4") _, out("s5") _, out("s6") _,
+                out("s3") _, out("s4") _, out("s5") _,
+                out("s6") _, out("s7") _, out("s8") _,
+                out("s9") _, out("s10") _, out("s11") _,
                 out("s16") _, out("s17") _, out("s18") _, out("s19") _,
                 out("s20") _, out("s21") _, out("s22") _, out("s23") _,
                 out("s24") _, out("s25") _, out("s26") _, out("s27") _,
                 options(nostack),
             );
         }
-        let _ = (xin_ptr, act_ptr, dst_ptr, cnt);
+        let _ = (xin_ptr, act_ptr, dst_ptr, pairs);
     }
 
     #[cfg(not(target_arch = "arm"))]
@@ -1988,7 +2023,7 @@ pub fn a2lite_head_k16_quads(
         let mut out_ptr = out.as_mut_ptr();
         let mut q_cnt = n_quads;
         let hw_base = hw.as_ptr();
-        // Safety: sizes checked above; `hp` reads 12 floats (`k = 0..16`, `+48 B`) per quad.
+        // Safety: sizes checked above; 3 preloaded frames + 16 taps * 3 floats = (n + 15) * 3 floats max.
         unsafe {
             core::arch::asm!(
                 "1:",
@@ -1998,10 +2033,11 @@ pub fn a2lite_head_k16_quads(
                 "vmov.f32 s3, s19",
                 "mov {hp}, {hq}",
                 "mov {wp}, {hw}",
-                "movs {cnt}, #16",
+                "vldmia {hp}!, {{s4, s5, s6, s7, s8, s9, s10, s11, s12}}",
+                "movs {cnt}, #4",
                 "2:",
-                "vldmia {hp}, {{s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15}}",
-                "add {hp}, {hp}, #12",
+                // Tap +0: window s4..s6, s7..s9, s10..s12, s13..s15
+                "vldmia {hp}!, {{s13, s14, s15}}",
                 "vldmia {wp}!, {{s16, s17, s18}}",
                 "vfma.f32 s0, s4, s16",
                 "vfma.f32 s1, s7, s16",
@@ -2015,6 +2051,51 @@ pub fn a2lite_head_k16_quads(
                 "vfma.f32 s1, s9, s18",
                 "vfma.f32 s2, s12, s18",
                 "vfma.f32 s3, s15, s18",
+                // Tap +1: window s7..s9, s10..s12, s13..s15, s4..s6
+                "vldmia {hp}!, {{s4, s5, s6}}",
+                "vldmia {wp}!, {{s16, s17, s18}}",
+                "vfma.f32 s0, s7, s16",
+                "vfma.f32 s1, s10, s16",
+                "vfma.f32 s2, s13, s16",
+                "vfma.f32 s3, s4, s16",
+                "vfma.f32 s0, s8, s17",
+                "vfma.f32 s1, s11, s17",
+                "vfma.f32 s2, s14, s17",
+                "vfma.f32 s3, s5, s17",
+                "vfma.f32 s0, s9, s18",
+                "vfma.f32 s1, s12, s18",
+                "vfma.f32 s2, s15, s18",
+                "vfma.f32 s3, s6, s18",
+                // Tap +2: window s10..s12, s13..s15, s4..s6, s7..s9
+                "vldmia {hp}!, {{s7, s8, s9}}",
+                "vldmia {wp}!, {{s16, s17, s18}}",
+                "vfma.f32 s0, s10, s16",
+                "vfma.f32 s1, s13, s16",
+                "vfma.f32 s2, s4, s16",
+                "vfma.f32 s3, s7, s16",
+                "vfma.f32 s0, s11, s17",
+                "vfma.f32 s1, s14, s17",
+                "vfma.f32 s2, s5, s17",
+                "vfma.f32 s3, s8, s17",
+                "vfma.f32 s0, s12, s18",
+                "vfma.f32 s1, s15, s18",
+                "vfma.f32 s2, s6, s18",
+                "vfma.f32 s3, s9, s18",
+                // Tap +3: window s13..s15, s4..s6, s7..s9, s10..s12
+                "vldmia {hp}!, {{s10, s11, s12}}",
+                "vldmia {wp}!, {{s16, s17, s18}}",
+                "vfma.f32 s0, s13, s16",
+                "vfma.f32 s1, s4, s16",
+                "vfma.f32 s2, s7, s16",
+                "vfma.f32 s3, s10, s16",
+                "vfma.f32 s0, s14, s17",
+                "vfma.f32 s1, s5, s17",
+                "vfma.f32 s2, s8, s17",
+                "vfma.f32 s3, s11, s17",
+                "vfma.f32 s0, s15, s18",
+                "vfma.f32 s1, s6, s18",
+                "vfma.f32 s2, s9, s18",
+                "vfma.f32 s3, s12, s18",
                 "subs {cnt}, {cnt}, #1",
                 "bne 2b",
                 "vstmia {out}!, {{s0, s1, s2, s3}}",
@@ -2078,11 +2159,26 @@ pub fn fft_cmac_64_bins(x: &[f32; 128], h: &[f32; 128], acc: &mut [f32; 128]) {
         let mut xp = unsafe { x.as_ptr().add(2) };
         let mut hp = unsafe { h.as_ptr().add(2) };
         let mut ap = unsafe { acc.as_mut_ptr().add(2) };
-        let mut cnt = 63usize;
-        // Safety: `[2..128]` holds 63 `(re, im)` pairs.
+        let mut cnt = 31usize;
+        // Safety: `[2..128]` holds 63 `(re, im)` pairs (31 pairs + 1 odd bin).
         unsafe {
             core::arch::asm!(
                 "2:",
+                "vldmia {xp}!, {{s0, s1, s2, s3}}",
+                "vldmia {hp}!, {{s4, s5, s6, s7}}",
+                "vldmia {ap}, {{s8, s9, s10, s11}}",
+                "vfma.f32 s8, s0, s4",
+                "vfma.f32 s10, s2, s6",
+                "vfma.f32 s9, s0, s5",
+                "vfma.f32 s11, s2, s7",
+                "vfms.f32 s8, s1, s5",
+                "vfms.f32 s10, s3, s7",
+                "vfma.f32 s9, s1, s4",
+                "vfma.f32 s11, s3, s6",
+                "vstmia {ap}!, {{s8, s9, s10, s11}}",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                // Odd 63rd complex bin
                 "vldmia {xp}!, {{s0, s1}}",
                 "vldmia {hp}!, {{s2, s3}}",
                 "vldmia {ap}, {{s4, s5}}",
@@ -2091,14 +2187,13 @@ pub fn fft_cmac_64_bins(x: &[f32; 128], h: &[f32; 128], acc: &mut [f32; 128]) {
                 "vfma.f32 s5, s0, s3",
                 "vfma.f32 s5, s1, s2",
                 "vstmia {ap}!, {{s4, s5}}",
-                "subs {cnt}, {cnt}, #1",
-                "bne 2b",
                 xp = inout(reg) xp,
                 hp = inout(reg) hp,
                 ap = inout(reg) ap,
                 cnt = inout(reg) cnt,
-                out("s0") _, out("s1") _, out("s2") _,
-                out("s3") _, out("s4") _, out("s5") _,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
                 options(nostack),
             );
         }

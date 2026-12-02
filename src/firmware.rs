@@ -329,6 +329,7 @@ impl FirmwarePackage {
         let mut total_wire_frames = 2usize;
         let mut app_header = None;
         let mut has_stock_app_0x62 = false;
+        let mut itcm_too_large = false;
         let mut has_manifest_collision_0x64 = false;
 
         for r in &self.regions {
@@ -365,6 +366,14 @@ impl FirmwarePackage {
                             "Region 0x62 uses custom 'OGPF' header prefix instead of stock 0xFF*8."
                                 .to_string(),
                         );
+                    }
+                    const MAX_ITCM_BYTES: u32 = 224 * 1024;
+                    if info.s1_len > MAX_ITCM_BYTES {
+                        itcm_too_large = true;
+                        blocking_reasons.push(format!(
+                            "Region 0x62 ITCM segment ({} B) exceeds the 224 KiB ({} B) GP-150 hardware FlexRAM ITCM limit.",
+                            info.s1_len, MAX_ITCM_BYTES
+                        ));
                     }
                     has_stock_app_0x62 = r.load_addr == 0x0003_8000 && info.segments_in_bounds;
                     app_header = Some(info);
@@ -451,6 +460,7 @@ impl FirmwarePackage {
         } else if is_non_gp150_name
             || is_experimental_hdr
             || has_incomplete_vectors
+            || itcm_too_large
             || has_manifest_collision_0x64
             || !has_stock_app_0x62
         {

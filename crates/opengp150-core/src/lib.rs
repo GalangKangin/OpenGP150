@@ -409,10 +409,17 @@ pub struct CustomNamDiag {
     pub dc_offset: f32,
     pub bt_corr: [i8; 3], // lag -1, 0, +1 stereo cross-correlation (-127..=127 -> -1.0..=+1.0)
     pub bt_corr_valid: u8,
+    pub wb_cycles: u32,
+    pub ir_b_cycles: u32,
+    pub reverb_cycles: u32,
+    pub delay_cycles: u32,
+    pub mod_cycles: u32,
+    pub other_fx_cycles: u32,
+    pub isr_peak_cycles: u32,
 }
 
 impl CustomNamDiag {
-    pub const WIRE_LEN: usize = 48;
+    pub const WIRE_LEN: usize = 76;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -437,6 +444,13 @@ impl CustomNamDiag {
             dc_offset: 0.0,
             bt_corr: [0; 3],
             bt_corr_valid: 0,
+            wb_cycles: 0,
+            ir_b_cycles: 0,
+            reverb_cycles: 0,
+            delay_cycles: 0,
+            mod_cycles: 0,
+            other_fx_cycles: 0,
+            isr_peak_cycles: 0,
         }
     }
 
@@ -464,13 +478,20 @@ impl CustomNamDiag {
         out[45] = self.bt_corr[1] as u8;
         out[46] = self.bt_corr[2] as u8;
         out[47] = self.bt_corr_valid;
+        out[48..52].copy_from_slice(&self.wb_cycles.to_le_bytes());
+        out[52..56].copy_from_slice(&self.ir_b_cycles.to_le_bytes());
+        out[56..60].copy_from_slice(&self.reverb_cycles.to_le_bytes());
+        out[60..64].copy_from_slice(&self.delay_cycles.to_le_bytes());
+        out[64..68].copy_from_slice(&self.mod_cycles.to_le_bytes());
+        out[68..72].copy_from_slice(&self.other_fx_cycles.to_le_bytes());
+        out[72..76].copy_from_slice(&self.isr_peak_cycles.to_le_bytes());
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 36 {
             return None;
         }
-        let (weight_crc32, dc_offset, bt_corr, bt_corr_valid) = if bytes.len() >= Self::WIRE_LEN {
+        let (weight_crc32, dc_offset, bt_corr, bt_corr_valid) = if bytes.len() >= 48 {
             (
                 u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
                 f32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
@@ -480,6 +501,13 @@ impl CustomNamDiag {
         } else {
             (0, 0.0, [0; 3], 0)
         };
+        let (wb_cycles, ir_b_cycles, reverb_cycles, delay_cycles, mod_cycles, other_fx_cycles, isr_peak_cycles) =
+            if bytes.len() >= Self::WIRE_LEN {
+                let r32 = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+                (r32(48), r32(52), r32(56), r32(60), r32(64), r32(68), r32(72))
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
         Some(Self {
             nam_loaded: bytes[0] != 0,
             nam_active: bytes[1] != 0,
@@ -502,6 +530,13 @@ impl CustomNamDiag {
             dc_offset,
             bt_corr,
             bt_corr_valid,
+            wb_cycles,
+            ir_b_cycles,
+            reverb_cycles,
+            delay_cycles,
+            mod_cycles,
+            other_fx_cycles,
+            isr_peak_cycles,
         })
     }
 }

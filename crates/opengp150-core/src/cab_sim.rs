@@ -635,6 +635,7 @@ impl WhiteboxCabEngine {
 
     /// Processes stereo speaker + close-mic path in-place. Returns `true` if mono R channel
     /// was deduplicated verbatim from L.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn process_speaker_and_mic(
@@ -689,6 +690,7 @@ impl WhiteboxCabEngine {
 
     /// True stereo early-reflection + 4-line Householder FDN studio room-mic layer.
     /// Operates strictly in `.sdram_bss` room ring buffers and respects L/R routing.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn process_room_mic(

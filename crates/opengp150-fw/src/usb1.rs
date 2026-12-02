@@ -723,6 +723,7 @@ fn uac2_vol_q8_to_gain(vol_raw: u16) -> f32 {
 }
 
 /// Waits for `64` frames (1.33 ms) initial prefill to absorb USB microframe jitter without dropouts.
+#[unsafe(link_section = ".text.itcm_irq")]
 pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
     let n = left.len().min(right.len());
     if EP1_OUT_ALT.load(Ordering::Acquire) == 0 {
@@ -787,6 +788,7 @@ pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
 }
 
 /// Pushes a 64-sample block of 6-channel USB capture audio (`EP1 IN`: Ch 1/2 Main, Ch 3/4 Dry DI, Ch 5/6 Loopback).
+#[unsafe(link_section = ".text.itcm_irq")]
 pub fn uac2_push_capture(
     ch0_l: &[f32],
     ch1_r: &[f32],

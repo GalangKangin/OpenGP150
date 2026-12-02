@@ -6,7 +6,7 @@ labels: bug
 ---
 
 ## Environment
-- **OpenGP150 version:** (e.g. `0.1.0-alpha`)
+- **OpenGP150 version:** (e.g. `0.2.0-alpha`)
 - **Mode:** Physical Valeton GP-150 (USB-C) / Virtual Engine (`--virtual`)
 - **Host OS:** (e.g. macOS 15 arm64, Ubuntu 24.04)
 

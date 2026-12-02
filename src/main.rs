@@ -246,11 +246,12 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
     let nam_pct = (n.nam_cycles as f32) * (100.0 / budget);
     let cab_pct = (n.cab_cycles as f32) * (100.0 / budget);
     let isr_pct = (n.isr_cycles as f32) * (100.0 / budget);
+    let peak_pct = (n.isr_peak_cycles as f32) * (100.0 / budget);
     println!(
         "NamDiag: loaded={} active={} slot={} (blk_en={slot_en}) shape={}chx{}L act={} route={route} | \
          frames={} pkL={:.4} pkR={:.4} dc={:.5} wt_crc=0x{:08X} | overrun_skips={} rec={rec} fpscr_fz={fz} | \
-         nam_cyc={} ({nam_pct:.1}%) cab_cyc={} ({cab_pct:.1}% dedup={cab_dedup}) isr_cyc={} ({isr_pct:.1}%) cpu={cpu_pct:.1}% clk={}MHz temp={}C | \
-         bt_corr(m1,0,p1)=({},{},{}) valid={}",
+         nam_cyc={} ({nam_pct:.1}%) cab_cyc={} ({cab_pct:.1}% dedup={cab_dedup}) isr_cyc={} ({isr_pct:.1}%) isr_peak={} ({peak_pct:.1}%) cpu={cpu_pct:.1}% clk={}MHz temp={}C | \
+         sub_cyc: wb={} ir_b={} rvb={} dly={} mod={} other={} | bt_corr(m1,0,p1)=({},{},{}) valid={}",
         n.nam_loaded,
         n.nam_active,
         n.nam_slot,
@@ -266,8 +267,15 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
         n.nam_cycles,
         n.cab_cycles,
         n.isr_cycles,
+        n.isr_peak_cycles,
         n.cpu_mhz,
         n.die_temp_c,
+        n.wb_cycles,
+        n.ir_b_cycles,
+        n.reverb_cycles,
+        n.delay_cycles,
+        n.mod_cycles,
+        n.other_fx_cycles,
         n.bt_corr[0],
         n.bt_corr[1],
         n.bt_corr[2],

@@ -546,6 +546,13 @@ impl FwNode {
             dc_offset: self.dsp.nam.dc_offset_estimate,
             bt_corr: self.bt_corr,
             bt_corr_valid: u8::from(self.bt_corr_valid),
+            wb_cycles: self.dsp.wb_cycles,
+            ir_b_cycles: self.dsp.ir_b_cycles,
+            reverb_cycles: self.dsp.reverb_cycles,
+            delay_cycles: self.dsp.delay_cycles,
+            mod_cycles: self.dsp.mod_cycles,
+            other_fx_cycles: self.dsp.other_fx_cycles,
+            isr_peak_cycles: self.dsp.isr_peak_cycles,
         }
     }
 

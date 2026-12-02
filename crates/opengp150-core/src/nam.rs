@@ -1057,7 +1057,6 @@ impl NamA2LiteEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     fn process_chunk_ch4(
         &mut self,
@@ -1191,7 +1190,6 @@ impl NamA2LiteEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     fn process_chunk_ch8(
         &mut self,
@@ -1367,7 +1365,11 @@ fn a2lite_layer_run<const K: usize>(
         for k in 0..K {
             tap_byte_offs[k] = (tap_col[k] * 12) as u32;
         }
-        let mut act_buf = [0.0f32; NAM_BLOCK_MAX * 3];
+        use core::mem::MaybeUninit;
+        let mut act_uninit = MaybeUninit::<[f32; NAM_BLOCK_MAX * 3]>::uninit();
+        // Safety: `a2lite_conv_lrelu_head_quads` writes every float in `0..f * 3` (`n_quads * 12`).
+        let act_buf: &mut [f32] =
+            unsafe { core::slice::from_raw_parts_mut(act_uninit.as_mut_ptr() as *mut f32, f * 3) };
         a2lite_conv_lrelu_head_quads(
             &w[..K * 9],
             &cb,
@@ -1376,19 +1378,22 @@ fn a2lite_layer_run<const K: usize>(
             &tap_byte_offs,
             cond,
             head,
-            &mut act_buf,
+            act_buf,
             n_quads,
         );
         if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
             let mut lw_arr = [0.0f32; 9];
             lw_arr.copy_from_slice(lw);
-            let mut res_buf = [0.0f32; NAM_BLOCK_MAX * 3];
+            let mut res_uninit = MaybeUninit::<[f32; NAM_BLOCK_MAX * 3]>::uninit();
+            // Safety: `a2lite_res3x3_block` writes every float in `0..f * 3` (`nf = f`).
+            let res_buf: &mut [f32] =
+                unsafe { core::slice::from_raw_parts_mut(res_uninit.as_mut_ptr() as *mut f32, f * 3) };
             a2lite_res3x3_block(
                 &rb[last_tap_col * 3..],
-                &act_buf,
+                act_buf,
                 &lw_arr,
                 &lb,
-                &mut res_buf,
+                res_buf,
                 f,
             );
             let cols = *out_cols;
