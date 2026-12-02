@@ -23,6 +23,7 @@ import org.opengp150.suite.protocol.RxEvent
 import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.SysExFramer
 import org.opengp150.suite.protocol.SysExParser
+import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
 import org.opengp150.suite.protocol.UsbMidiPackets
 
@@ -171,6 +172,20 @@ class UsbMidiTransport private constructor(
     override suspend fun getMidiDiag(): MidiDiagSnapshot? {
         val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0)) ?: return null
         return MidiDiagSnapshot.decode(pkt.body)
+    }
+
+    override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot? {
+        val req = byteArrayOf(1, (grSlot?.takeIf { it in 0..11 } ?: 0xFF).toByte())
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_TELEMETRY, req) ?: return null
+        return TelemetrySnapshot.decode(pkt.body)
+    }
+
+    override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
+        val s = startSlot.coerceIn(1, 99)
+        val c = count.coerceIn(1, 16)
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_PRESET_NAMES, byteArrayOf(s.toByte(), c.toByte()))
+            ?: return emptyList()
+        return TelemetrySnapshot.decodePresetNamesBatch(pkt.body)
     }
 
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {

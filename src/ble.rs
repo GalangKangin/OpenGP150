@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // OpenGP150 — Native cross-platform Bluetooth LE MIDI transport (`btleplug`: CoreBluetooth / WinRT / BlueZ).
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use btleplug::api::{Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Adapter, Manager, Peripheral};
@@ -25,6 +26,98 @@ pub struct BleDeviceInfo {
     pub is_gp150: bool,
 }
 
+/// Global cooperative shutdown flag so BLE/USB background tasks and transports exit in `< 200 ms`
+/// without ever deadlocking AppKit / Win32 main-thread teardown.
+static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Signals all BLE workers and in-flight operations to abort immediately on app exit.
+pub fn signal_shutdown() {
+    SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+}
+
+/// Clears the shutdown flag (used in unit tests).
+pub fn reset_shutdown() {
+    SHUTDOWN_FLAG.store(false, Ordering::SeqCst);
+}
+
+/// Returns true once application shutdown has been requested.
+#[inline]
+pub fn is_shutting_down() -> bool {
+    SHUTDOWN_FLAG.load(Ordering::Acquire)
+}
+
+/// Coalesces rapid parameter edits (e.g., slider/knob drags) to a bounded rate (`min_interval`,
+/// typically `33 ms` = ~30 Hz) while guaranteeing the exact final value is flushed on release.
+#[derive(Debug)]
+pub struct ParamCoalescer {
+    min_interval: Duration,
+    last_sent: HashMap<(u8, u8), Instant>,
+    pending: HashMap<(u8, u8), (u32, f32)>,
+}
+
+impl ParamCoalescer {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_sent: HashMap::new(),
+            pending: HashMap::new(),
+        }
+    }
+
+    /// Submits a parameter update. Returns `Some((slot, effect_id, param_idx, value))` immediately
+    /// if the rate limit allows sending now; otherwise coalesces it for the next flush tick.
+    pub fn submit(
+        &mut self,
+        slot: u8,
+        effect_id: u32,
+        param_idx: u8,
+        value: f32,
+        now: Instant,
+    ) -> Option<(u8, u32, u8, f32)> {
+        let key = (slot, param_idx);
+        let ready = self
+            .last_sent
+            .get(&key)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= self.min_interval);
+        if ready {
+            self.pending.remove(&key);
+            self.last_sent.insert(key, now);
+            Some((slot, effect_id, param_idx, value))
+        } else {
+            self.pending.insert(key, (effect_id, value));
+            None
+        }
+    }
+
+    /// Drains any pending updates whose rate-limit interval has elapsed (`force = true` flushes all
+    /// immediately, e.g., on pointer release or commit).
+    pub fn drain_ready(&mut self, now: Instant, force: bool) -> Vec<(u8, u32, u8, f32)> {
+        let mut ready_keys = Vec::new();
+        for &key in self.pending.keys() {
+            let ok = force
+                || self
+                    .last_sent
+                    .get(&key)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= self.min_interval);
+            if ok {
+                ready_keys.push(key);
+            }
+        }
+        let mut out = Vec::with_capacity(ready_keys.len());
+        for key in ready_keys {
+            if let Some((effect_id, value)) = self.pending.remove(&key) {
+                self.last_sent.insert(key, now);
+                out.push((key.0, effect_id, key.1, value));
+            }
+        }
+        out
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
 fn ble_runtime() -> Result<&'static Runtime, String> {
     static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
     match RT.get_or_init(|| {
@@ -44,8 +137,8 @@ pub fn ble_chunk_size() -> usize {
     std::env::var("OPENGP150_BLE_CHUNK")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(20, 240))
-        .unwrap_or(120)
+        .map(|n| n.clamp(20, 512))
+        .unwrap_or(180)
 }
 
 /// Packs one raw MIDI message (SysEx `F0..F7` or short 1..3-byte channel/real-time message)
@@ -184,8 +277,10 @@ pub struct BleMidiTransport {
     peripheral: Peripheral,
     midi_char: Characteristic,
     last_tx: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
+    tx_queue: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     _worker: Option<tokio::task::JoinHandle<()>>,
+    _tx_worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl BleMidiTransport {
@@ -307,18 +402,65 @@ impl BleMidiTransport {
                 }
             });
 
+            let last_tx = Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+            let (tx_queue_tx, mut tx_queue_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let tx_peripheral = peripheral.clone();
+            let tx_char = midi_char.clone();
+            let tx_last = Arc::clone(&last_tx);
+            let tx_worker = tokio::spawn(async move {
+                const MIN_GAP: Duration = Duration::from_millis(6);
+                while let Some(pkt) = tx_queue_rx.recv().await {
+                    if is_shutting_down() {
+                        break;
+                    }
+                    let mut guard = tx_last.lock().await;
+                    if let Some(prev) = *guard {
+                        let elapsed = prev.elapsed();
+                        if elapsed < MIN_GAP {
+                            tokio::time::sleep(MIN_GAP - elapsed).await;
+                        }
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(300),
+                        tx_peripheral.write(&tx_char, &pkt, WriteType::WithoutResponse),
+                    )
+                    .await;
+                    *guard = Some(tokio::time::Instant::now());
+                }
+            });
+
             Ok(Self {
                 device_name: info.name,
                 peripheral,
                 midi_char,
-                last_tx: Arc::new(tokio::sync::Mutex::new(None)),
+                last_tx,
+                tx_queue: Some(tx_queue_tx),
                 shutdown_tx: Some(shutdown_tx),
                 _worker: Some(handle),
+                _tx_worker: Some(tx_worker),
             })
         })
     }
 
+    /// Queues a BLE-MIDI message onto the background async TX task without blocking the UI thread.
+    pub fn send_raw_nonblocking(&self, midi_bytes: &[u8]) -> Result<(), String> {
+        if is_shutting_down() {
+            return Err("BLE transport shutting down".to_string());
+        }
+        let Some(tx) = self.tx_queue.as_ref() else {
+            return Err("BLE TX queue closed".to_string());
+        };
+        for pkt in pack_ble_midi_packets(midi_bytes, ble_chunk_size()) {
+            tx.send(pkt)
+                .map_err(|_| "BLE background TX worker stopped".to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn send_raw(&self, midi_bytes: &[u8]) -> Result<(), String> {
+        if is_shutting_down() {
+            return Err("BLE transport shutting down".to_string());
+        }
         let rt = ble_runtime()?;
         let pkts = pack_ble_midi_packets(midi_bytes, ble_chunk_size());
         if pkts.is_empty() {
@@ -328,19 +470,25 @@ impl BleMidiTransport {
         let midi_char = self.midi_char.clone();
         let last_tx = Arc::clone(&self.last_tx);
         rt.block_on(async move {
-            const MIN_GAP: Duration = Duration::from_millis(35);
+            const MIN_GAP: Duration = Duration::from_millis(6);
             let mut guard = last_tx.lock().await;
             for pkt in &pkts {
+                if is_shutting_down() {
+                    return Err("BLE transport shutting down".to_string());
+                }
                 if let Some(prev) = *guard {
                     let elapsed = prev.elapsed();
                     if elapsed < MIN_GAP {
                         tokio::time::sleep(MIN_GAP - elapsed).await;
                     }
                 }
-                peripheral
-                    .write(&midi_char, pkt, WriteType::WithoutResponse)
-                    .await
-                    .map_err(|e| format!("BLE MIDI write failed: {e}"))?;
+                tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    peripheral.write(&midi_char, pkt, WriteType::WithoutResponse),
+                )
+                .await
+                .map_err(|_| "BLE MIDI write timed out".to_string())?
+                .map_err(|e| format!("BLE MIDI write failed: {e}"))?;
                 *guard = Some(tokio::time::Instant::now());
             }
             Ok(())
@@ -350,13 +498,23 @@ impl BleMidiTransport {
 
 impl Drop for BleMidiTransport {
     fn drop(&mut self) {
+        // Close TX queue & cancel RX notification task immediately (non-blocking).
+        self.tx_queue.take();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(h) = self._worker.take() {
+            h.abort();
+        }
+        if let Some(h) = self._tx_worker.take() {
+            h.abort();
+        }
+        // NEVER block the AppKit/UI main thread with `rt.block_on(p.disconnect())`!
+        // Fire-and-forget bounded disconnect on the background tokio runtime.
         if let Ok(rt) = ble_runtime() {
             let p = self.peripheral.clone();
-            let _ = rt.block_on(async move {
-                let _ = p.disconnect().await;
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(150), p.disconnect()).await;
             });
         }
     }

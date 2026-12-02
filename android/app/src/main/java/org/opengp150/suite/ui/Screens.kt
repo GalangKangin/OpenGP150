@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,17 +46,31 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 import org.opengp150.suite.MainViewModel
 import org.opengp150.suite.protocol.BlockCatalog
+import org.opengp150.suite.protocol.GlobalEqBand
+import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiLearnState
 import org.opengp150.suite.protocol.StompTarget
@@ -141,10 +157,13 @@ fun RigScreen(vm: MainViewModel) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "P%03d  %s".format(preset.slot, preset.name),
+                "P%03d%s  %s".format(preset.slot, if (vm.presetDirty) "*" else "", preset.name),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = StudioColors.Amber,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(onClick = { vm.switchPresetSlot((preset.slot - 1).coerceAtLeast(1)) }) {
@@ -233,46 +252,251 @@ fun RigScreen(vm: MainViewModel) {
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    if (mod.effectId != 0xFFFFFFFFL) {
-                        val paramOrder = when (mod.slot) {
-                            6 -> listOf(3, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 4, 5)
-                            else -> (0 until 6).toList()
-                        }
-                        for (pIdx in paramOrder) {
-                            val valNow = mod.params.getOrElse(pIdx) { 0f }.coerceIn(0f, 20000f)
-                            val maxRange = when {
-                                mod.slot == 6 && pIdx == 1 -> 2000f
-                                mod.slot == 6 && pIdx == 2 -> 20000f
-                                mod.slot == 6 && pIdx == 3 -> 10f
-                                mod.slot == 6 && pIdx == 4 -> 1f
-                                mod.slot == 6 && pIdx == 5 -> 20f
-                                mod.slot == 6 && pIdx == 6 -> 7f
-                                mod.slot == 6 && pIdx == 7 -> 5f
-                                mod.slot == 6 && pIdx == 12 -> 2f
-                                else -> 100f
-                            }
-                            val bound = vm.ccMaps.firstOrNull { it.enabled && it.blockSlot == mod.slot && it.paramIdx == pIdx }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
+                    if (BlockCatalog.isDynamicsEffect(mod.slot, mod.effectId)) {
+                        val grMag = (-vm.grDb).coerceIn(0f, 30f)
+                        val grFrac = (grMag / 30f).coerceIn(0f, 1f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "GR",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = StudioColors.Amber,
+                                modifier = Modifier.width(28.dp),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(10.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(StudioColors.Canvas)
+                                    .border(1.dp, StudioColors.Border, RoundedCornerShape(4.dp)),
+                                contentAlignment = Alignment.CenterEnd,
                             ) {
-                                Text(
-                                    BlockCatalog.paramLabel(mod.slot, pIdx),
-                                    modifier = Modifier.width(84.dp),
-                                    style = MaterialTheme.typography.bodySmall,
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(grFrac)
+                                        .height(10.dp)
+                                        .background(if (grMag >= 18f) StudioColors.Crimson else StudioColors.Amber),
                                 )
-                                Slider(
-                                    value = if (maxRange == 100f && valNow <= 1.5f) valNow * 100f else valNow.coerceIn(0f, maxRange),
-                                    onValueChange = { nv ->
-                                        val norm = if (maxRange == 100f && valNow <= 1.5f) nv / 100f else nv
-                                        vm.updateBlockParam(mod.slot, pIdx, norm)
-                                    },
-                                    valueRange = 0f..maxRange,
-                                    modifier = Modifier.weight(1f),
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "%.1f dB".format(-grMag),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (grMag > 0.1f) StudioColors.Amber else StudioColors.Muted,
+                                modifier = Modifier.width(56.dp),
+                            )
+                        }
+                    }
+                    if (mod.effectId != 0xFFFFFFFFL) {
+                        val modelIdx = (mod.effectId and 0xFFFFL).toInt()
+                        if (mod.slot == 7 && (modelIdx == 5 || modelIdx == 6)) {
+                            var selBand by remember(mod.effectId) { mutableIntStateOf(0) }
+                            val tags = if (modelIdx == 6) {
+                                listOf("50", "120", "400", "500", "800", "4.5k", "10k", "Lvl")
+                            } else {
+                                listOf("100", "200", "400", "800", "1.6k", "3.2k", "6.4k", "Lvl")
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().height(92.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                for (b in 0 until 8) {
+                                    val gDb = mod.params.getOrElse(b) { 0f }.coerceIn(-15f, 15f)
+                                    val norm = ((gDb + 15f) / 30f).coerceIn(0f, 1f)
+                                    val isSel = selBand == b
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier
+                                            .clickable { selBand = b }
+                                            .padding(horizontal = 4.dp),
+                                    ) {
+                                        Text("${gDb.roundToInt()}", style = MaterialTheme.typography.labelSmall)
+                                        Box(
+                                            modifier = Modifier
+                                                .width(18.dp)
+                                                .height(54.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(StudioColors.Canvas)
+                                                .border(
+                                                    1.dp,
+                                                    if (isSel) StudioColors.Amber else StudioColors.Border,
+                                                    RoundedCornerShape(4.dp),
+                                                ),
+                                            contentAlignment = Alignment.BottomCenter,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height((norm * 54f).coerceAtLeast(3f).dp)
+                                                    .background(if (b == 7) StudioColors.Amber else StudioColors.Teal),
+                                            )
+                                        }
+                                        Text(
+                                            tags[b],
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isSel) StudioColors.Amber else StudioColors.Muted,
+                                        )
+                                    }
+                                }
+                            }
+                            val bandVal = mod.params.getOrElse(selBand) { 0f }.coerceIn(-15f, 15f)
+                            Text("${tags[selBand]}: ${"%.1f".format(bandVal)} dB", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = bandVal,
+                                onValueChange = { nv -> vm.updateBlockParam(mod.slot, selBand, nv) },
+                                valueRange = -15f..15f,
+                            )
+                        } else if (mod.slot == 8 && modelIdx == 7) {
+                            val curMode = mod.params.getOrElse(2) { 0f }.roundToInt().coerceIn(0, 15)
+                            Text("Mode: ${BlockCatalog.WHAMMY_MODES[curMode]}", style = MaterialTheme.typography.labelMedium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                BlockCatalog.WHAMMY_MODES.forEachIndexed { idx, lbl ->
+                                    FilterChip(
+                                        selected = curMode == idx,
+                                        onClick = {
+                                            vm.updateBlockParam(mod.slot, 2, idx.toFloat())
+                                            vm.updateBlockParam(mod.slot, 0, if (idx >= 10) 50f else 100f)
+                                        },
+                                        label = { Text(lbl) },
+                                    )
+                                }
+                            }
+                            val pedalNow = mod.params.getOrElse(1) { 100f }.coerceIn(0f, 100f)
+                            Text("Pedal: ${pedalNow.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = pedalNow,
+                                onValueChange = { nv -> vm.updateBlockParam(mod.slot, 1, nv) },
+                                valueRange = 0f..100f,
+                            )
+                            val mixNow = mod.params.getOrElse(0) { 100f }.coerceIn(0f, 100f)
+                            Text("Mix: ${mixNow.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = mixNow,
+                                onValueChange = { nv -> vm.updateBlockParam(mod.slot, 0, nv) },
+                                valueRange = 0f..100f,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val smoothFeel = mod.params.getOrElse(3) { 0f } >= 0.5f
+                                FilterChip(
+                                    selected = smoothFeel,
+                                    onClick = { vm.updateBlockParam(mod.slot, 3, if (smoothFeel) 0f else 1f) },
+                                    label = { Text(if (smoothFeel) "Feel: Smooth" else "Feel: Classic") },
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                OutlinedButton(onClick = { vm.armLearnParam(mod.slot, pIdx) }) {
-                                    Text(if (bound != null) "CC#${bound.ccNum}" else "Learn")
+                                val invertDir = mod.params.getOrElse(4) { 0f } >= 0.5f
+                                FilterChip(
+                                    selected = invertDir,
+                                    onClick = { vm.updateBlockParam(mod.slot, 4, if (invertDir) 0f else 1f) },
+                                    label = { Text(if (invertDir) "Heel/Toe: Invert" else "Heel/Toe: Normal") },
+                                )
+                            }
+                        } else if (mod.slot == 3) {
+                            val mainIndices = listOf(8, 1, 2, 3, 4, 5, 6)
+                            for (pIdx in mainIndices) {
+                                val (lo, hi) = when (pIdx) {
+                                    1 -> -40f to 40f
+                                    5 -> 0f to 1f
+                                    6 -> 0f to 10f
+                                    else -> 0f to 10f
+                                }
+                                val valNow = mod.params.getOrElse(pIdx) { if (pIdx == 8 || pIdx in 2..4) 5f else 0f }.coerceIn(lo, hi)
+                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(BlockCatalog.paramLabel(3, pIdx, mod.effectId), modifier = Modifier.width(84.dp), style = MaterialTheme.typography.bodySmall)
+                                    Slider(
+                                        value = valNow,
+                                        onValueChange = { nv -> vm.updateBlockParam(3, pIdx, nv) },
+                                        valueRange = lo..hi,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text("HARDWARE CALIBRATION", style = MaterialTheme.typography.labelSmall, color = StudioColors.Amber, fontWeight = FontWeight.Bold)
+                            for (pIdx in listOf(9, 10, 0, 7)) {
+                                val (lo, hi, defV) = when (pIdx) {
+                                    9 -> Triple(-20f, 24f, 12f)
+                                    10 -> Triple(-20f, 24f, 0f)
+                                    0 -> Triple(-20f, 20f, 0f)
+                                    else -> Triple(0f, 1f, 1f)
+                                }
+                                val valNow = mod.params.getOrElse(pIdx) { defV }.coerceIn(lo, hi)
+                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(BlockCatalog.paramLabel(3, pIdx, mod.effectId), modifier = Modifier.width(84.dp), style = MaterialTheme.typography.bodySmall)
+                                    Slider(
+                                        value = valNow,
+                                        onValueChange = { nv -> vm.updateBlockParam(3, pIdx, nv) },
+                                        valueRange = lo..hi,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        } else {
+                            val paramOrder = when (mod.slot) {
+                                6 -> listOf(3, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 4, 5)
+                                else -> (0 until 6).toList()
+                            }
+                            val cabIrSlot = if (mod.slot == 6) mod.params.getOrElse(3) { 0f } else 0f
+                            for (pIdx in paramOrder) {
+                                val disabledForIr = BlockCatalog.isCabParamDisabledForIr(mod.slot, pIdx, cabIrSlot)
+                                val valNow = mod.params.getOrElse(pIdx) { 0f }.coerceIn(0f, 20000f)
+                                val maxRange = when {
+                                    mod.slot == 6 && pIdx == 1 -> 2000f
+                                    mod.slot == 6 && pIdx == 2 -> 20000f
+                                    mod.slot == 6 && pIdx == 3 -> 10f
+                                    mod.slot == 6 && pIdx == 4 -> 1f
+                                    mod.slot == 6 && pIdx == 5 -> 20f
+                                    mod.slot == 6 && pIdx == 6 -> 7f
+                                    mod.slot == 6 && pIdx == 7 -> 5f
+                                    mod.slot == 6 && pIdx == 12 -> 2f
+                                    else -> 100f
+                                }
+                                val bound = vm.ccMaps.firstOrNull { it.enabled && it.blockSlot == mod.slot && it.paramIdx == pIdx }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        BlockCatalog.paramLabel(mod.slot, pIdx, mod.effectId),
+                                        modifier = Modifier.width(84.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (disabledForIr) StudioColors.Muted else StudioColors.Text,
+                                    )
+                                    if (disabledForIr) {
+                                        Text(
+                                            "N/A (User IR)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = StudioColors.Muted,
+                                            modifier = Modifier.weight(1f).padding(vertical = 12.dp),
+                                        )
+                                    } else {
+                                        Slider(
+                                            value = if (maxRange == 100f && valNow <= 1.5f) valNow * 100f else valNow.coerceIn(0f, maxRange),
+                                            onValueChange = { nv ->
+                                                val norm = if (maxRange == 100f && valNow <= 1.5f) nv / 100f else nv
+                                                vm.updateBlockParam(mod.slot, pIdx, norm, commit = false)
+                                            },
+                                            onValueChangeFinished = {
+                                                val cur = mod.params.getOrElse(pIdx) { 0f }
+                                                vm.updateBlockParam(mod.slot, pIdx, cur, commit = true)
+                                            },
+                                            valueRange = 0f..maxRange,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    OutlinedButton(
+                                        enabled = !disabledForIr,
+                                        onClick = { vm.armLearnParam(mod.slot, pIdx) },
+                                    ) {
+                                        Text(if (bound != null) "CC#${bound.ccNum}" else "Learn")
+                                    }
                                 }
                             }
                         }
@@ -592,6 +816,11 @@ fun SettingsTunerScreen(
     onConnectBle: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    var showGlobalEq by remember { mutableStateOf(false) }
+    if (showGlobalEq) {
+        GlobalEqSubmenu(vm = vm, onBack = { showGlobalEq = false })
+        return
+    }
     val g = vm.global
     val tuner = vm.tuner
     val noteNames = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -730,6 +959,264 @@ fun SettingsTunerScreen(
                     onValueChange = { vm.updateGlobal(g.copy(outputVol = it.toInt())) },
                     valueRange = 0f..100f,
                 )
+
+                Text("EXP1 Target:", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BlockCatalog.EXP_TARGETS.forEachIndexed { idx, lbl ->
+                        FilterChip(
+                            selected = g.expTarget == idx,
+                            onClick = { vm.updateGlobal(g.copy(expTarget = idx)) },
+                            label = { Text(lbl) },
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text("GLOBAL PARAMETRIC EQ", fontWeight = FontWeight.Bold, color = StudioColors.Teal)
+                    Text(
+                        if (g.eqEnabled) "Active (${if (g.eqPost) "Post" else "Pre"}-Chain)" else "Bypassed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioColors.Muted,
+                    )
+                }
+                Button(onClick = { showGlobalEq = true }) {
+                    Text("Global EQ >")
+                }
+            }
+        }
+    }
+}
+
+private fun biquadMagDb(coeffs: FloatArray, w: Double): Double {
+    val c1 = cos(w)
+    val s1 = sin(w)
+    val c2 = 2.0 * c1 * c1 - 1.0
+    val s2 = 2.0 * s1 * c1
+    val nr = coeffs[0] + coeffs[1] * c1 + coeffs[2] * c2
+    val ni = -(coeffs[1] * s1 + coeffs[2] * s2)
+    val dr = 1.0 + coeffs[3] * c1 + coeffs[4] * c2
+    val di = -(coeffs[3] * s1 + coeffs[4] * s2)
+    val mag2 = ((nr * nr + ni * ni) / (dr * dr + di * di).coerceAtLeast(1e-12)).coerceAtLeast(1e-12)
+    return 10.0 * log10(mag2)
+}
+
+private fun evalGlobalEqMagDb(g: GlobalSettings, freqHz: Double): Float {
+    val sr = 48000.0
+    var accDb = 0.0
+    if (g.eqLowCutHz in 20..500) {
+        val w0 = 2.0 * PI * g.eqLowCutHz / sr
+        val c = cos(w0)
+        val alpha = sin(w0) / sqrt(2.0)
+        val inv = 1.0 / (1.0 + alpha)
+        val coeffs = floatArrayOf(
+            ((1.0 + c) * 0.5 * inv).toFloat(),
+            (-(1.0 + c) * inv).toFloat(),
+            ((1.0 + c) * 0.5 * inv).toFloat(),
+            (-2.0 * c * inv).toFloat(),
+            ((1.0 - alpha) * inv).toFloat(),
+        )
+        accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+    }
+    if (g.eqHighCutHz in 2000..20000) {
+        val w0 = 2.0 * PI * g.eqHighCutHz / sr
+        val c = cos(w0)
+        val alpha = sin(w0) / sqrt(2.0)
+        val inv = 1.0 / (1.0 + alpha)
+        val coeffs = floatArrayOf(
+            ((1.0 - c) * 0.5 * inv).toFloat(),
+            ((1.0 - c) * inv).toFloat(),
+            ((1.0 - c) * 0.5 * inv).toFloat(),
+            (-2.0 * c * inv).toFloat(),
+            ((1.0 - alpha) * inv).toFloat(),
+        )
+        accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+    }
+    g.eqBands.forEachIndexed { idx, b ->
+        val gdb = b.gainDb10 * 0.1
+        if (kotlin.math.abs(gdb) > 0.05) {
+            val f = b.freqHz.coerceIn(20, 20000).toDouble()
+            val q = (b.qX10.coerceIn(3, 100) * 0.1)
+            val a = 10.0.pow(gdb / 40.0)
+            val w0 = 2.0 * PI * f / sr
+            val c = cos(w0)
+            val s = sin(w0)
+            val alpha = s / (2.0 * q)
+            val coeffs = when {
+                idx == 0 && (g.eqBandTypes and 1) == 0 -> {
+                    val tsa = 2.0 * sqrt(a) * alpha
+                    val inv = 1.0 / ((a + 1.0) + (a - 1.0) * c + tsa)
+                    floatArrayOf(
+                        (a * ((a + 1.0) - (a - 1.0) * c + tsa) * inv).toFloat(),
+                        (2.0 * a * ((a - 1.0) - (a + 1.0) * c) * inv).toFloat(),
+                        (a * ((a + 1.0) - (a - 1.0) * c - tsa) * inv).toFloat(),
+                        (-2.0 * ((a - 1.0) + (a + 1.0) * c) * inv).toFloat(),
+                        (((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
+                    )
+                }
+                idx == 3 && (g.eqBandTypes and 2) == 0 -> {
+                    val tsa = 2.0 * sqrt(a) * alpha
+                    val inv = 1.0 / ((a + 1.0) - (a - 1.0) * c + tsa)
+                    floatArrayOf(
+                        (a * ((a + 1.0) + (a - 1.0) * c + tsa) * inv).toFloat(),
+                        (-2.0 * a * ((a - 1.0) + (a + 1.0) * c) * inv).toFloat(),
+                        (a * ((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
+                        (2.0 * ((a - 1.0) - (a + 1.0) * c) * inv).toFloat(),
+                        (((a + 1.0) - (a - 1.0) * c - tsa) * inv).toFloat(),
+                    )
+                }
+                else -> {
+                    val inv = 1.0 / (1.0 + alpha / a)
+                    floatArrayOf(
+                        ((1.0 + alpha * a) * inv).toFloat(),
+                        (-2.0 * c * inv).toFloat(),
+                        ((1.0 - alpha * a) * inv).toFloat(),
+                        (-2.0 * c * inv).toFloat(),
+                        ((1.0 - alpha / a) * inv).toFloat(),
+                    )
+                }
+            }
+            accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+        }
+    }
+    return accDb.toFloat().coerceIn(-12f, 12f)
+}
+
+@Composable
+private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
+    val g = vm.global
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(onClick = onBack) { Text("< Back") }
+            Text("GLOBAL PARAMETRIC EQ", fontWeight = FontWeight.Bold, color = StudioColors.Teal)
+            Switch(checked = g.eqEnabled, onCheckedChange = { vm.updateGlobal(g.copy(eqEnabled = it)) })
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !g.eqPost, onClick = { vm.updateGlobal(g.copy(eqPost = false)) }, label = { Text("Pre") })
+            FilterChip(selected = g.eqPost, onClick = { vm.updateGlobal(g.copy(eqPost = true)) }, label = { Text("Post") })
+            OutlinedButton(onClick = {
+                vm.updateGlobal(g.copy(eqLowCutHz = 0, eqHighCutHz = 0, eqBandTypes = 0, eqBands = GlobalEqBand.defaults()))
+            }) { Text("Flat") }
+        }
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.Canvas),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth().height(120.dp),
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
+                val midY = size.height * 0.5f
+                drawLine(StudioColors.Border, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 2f)
+                val path = Path()
+                for (i in 0 until 64) {
+                    val t = i / 63f
+                    val hz = 20.0 * 1000.0.pow(t.toDouble())
+                    val db = evalGlobalEqMagDb(g, hz)
+                    val x = t * size.width
+                    val y = ((12f - db) / 24f) * size.height
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path, if (g.eqEnabled) StudioColors.Teal else StudioColors.Muted, style = Stroke(width = 4f))
+            }
+        }
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Text("Low Cut: ${if (g.eqLowCutHz == 0) "Off" else "${g.eqLowCutHz} Hz"}")
+                Slider(
+                    value = g.eqLowCutHz.toFloat(),
+                    onValueChange = { v ->
+                        val hz = if (v < 20f) 0 else v.roundToInt().coerceIn(20, 500)
+                        vm.updateGlobal(g.copy(eqLowCutHz = hz))
+                    },
+                    valueRange = 0f..500f,
+                )
+                Text("High Cut: ${if (g.eqHighCutHz == 0) "Off" else "${g.eqHighCutHz} Hz"}")
+                Slider(
+                    value = if (g.eqHighCutHz == 0) 20000f else g.eqHighCutHz.toFloat(),
+                    onValueChange = { v ->
+                        val hz = if (v >= 19950f) 0 else v.roundToInt().coerceIn(2000, 20000)
+                        vm.updateGlobal(g.copy(eqHighCutHz = hz))
+                    },
+                    valueRange = 2000f..20000f,
+                )
+            }
+        }
+        val bands = g.eqBands.ifEmpty { GlobalEqBand.defaults() }
+        bands.forEachIndexed { idx, b ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                border = BorderStroke(1.dp, StudioColors.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Band ${idx + 1}: ${b.freqHz} Hz | ${"%.1f".format(b.gainDb10 * 0.1f)} dB | Q ${"%.1f".format(b.qX10 * 0.1f)}", fontWeight = FontWeight.Bold)
+                        if (idx == 0 || idx == 3) {
+                            val bit = if (idx == 0) 1 else 2
+                            val isPk = (g.eqBandTypes and bit) != 0
+                            FilterChip(
+                                selected = isPk,
+                                onClick = { vm.updateGlobal(g.copy(eqBandTypes = g.eqBandTypes xor bit)) },
+                                label = { Text(if (isPk) "Peak" else if (idx == 0) "LowShelf" else "HiShelf") },
+                            )
+                        }
+                    }
+                    Slider(
+                        value = b.freqHz.toFloat(),
+                        onValueChange = { nv ->
+                            val next = bands.toMutableList()
+                            next[idx] = b.copy(freqHz = nv.roundToInt().coerceIn(20, 20000))
+                            vm.updateGlobal(g.copy(eqBands = next))
+                        },
+                        valueRange = 20f..20000f,
+                    )
+                    Slider(
+                        value = b.gainDb10 * 0.1f,
+                        onValueChange = { nv ->
+                            val next = bands.toMutableList()
+                            next[idx] = b.copy(gainDb10 = (nv * 10f).roundToInt().coerceIn(-120, 120))
+                            vm.updateGlobal(g.copy(eqBands = next))
+                        },
+                        valueRange = -12f..12f,
+                    )
+                    Slider(
+                        value = b.qX10 * 0.1f,
+                        onValueChange = { nv ->
+                            val next = bands.toMutableList()
+                            next[idx] = b.copy(qX10 = (nv * 10f).roundToInt().coerceIn(3, 100))
+                            vm.updateGlobal(g.copy(eqBands = next))
+                        },
+                        valueRange = 0.3f..10f,
+                    )
+                }
             }
         }
     }

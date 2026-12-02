@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -168,11 +174,20 @@ class MainActivity : ComponentActivity() {
                                     )
                                     Spacer(Modifier.width(4.dp))
                                     Text(
-                                        if (isBle) "BLE ●" else "BLE",
+                                        "BLE",
                                         color = if (isBle) StudioColors.Green else StudioColors.Accent,
                                         fontWeight = FontWeight.Bold,
                                         style = MaterialTheme.typography.labelMedium,
                                     )
+                                    if (isBle) {
+                                        Spacer(Modifier.width(5.dp))
+                                        Box(
+                                            Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(StudioColors.Green)
+                                        )
+                                    }
                                 }
                             },
                         )
@@ -182,7 +197,10 @@ class MainActivity : ComponentActivity() {
                             tabs.forEachIndexed { idx, (label, icon) ->
                                 NavigationBarItem(
                                     selected = tab == idx,
-                                    onClick = { tab = idx },
+                                    onClick = {
+                                        tab = idx
+                                        vm.activeTab = idx
+                                    },
                                     icon = { Icon(icon, contentDescription = label) },
                                     label = { Text(label) },
                                 )
@@ -190,7 +208,14 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                 ) { padding ->
-                    Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(padding)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .imePadding(),
+                    ) {
                         Column(Modifier.fillMaxSize()) {
                             when (tab) {
                                 0 -> RigScreen(vm)

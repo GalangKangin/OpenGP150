@@ -38,6 +38,7 @@ import org.opengp150.suite.protocol.RxEvent
 import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.SysExFramer
 import org.opengp150.suite.protocol.SysExParser
+import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
 
 data class DiscoveredBleDevice(
@@ -174,7 +175,8 @@ class BleMidiTransport private constructor(
         val cb = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                    val requested = runCatching { g.requestMtu(247) }.getOrDefault(false)
+                    runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+                    val requested = runCatching { g.requestMtu(517) }.getOrDefault(false)
                     if (!requested) {
                         g.discoverServices()
                     }
@@ -186,8 +188,8 @@ class BleMidiTransport private constructor(
 
             override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
                 if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
-                    // JieLi AC6956 works cleanly with <= 120-byte ATT payloads once MTU >= 123
-                    maxBlePacketLen = (mtu - 3).coerceIn(20, 120)
+                    // Use negotiated ATT MTU up to 244 bytes for fast low-latency BLE-MIDI bursts
+                    maxBlePacketLen = (mtu - 3).coerceIn(20, 244)
                 }
                 g.discoverServices()
             }
@@ -386,6 +388,24 @@ class BleMidiTransport private constructor(
     override suspend fun getMidiDiag() =
         exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0))?.let { MidiDiagSnapshot.decode(it.body) }
 
+    override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot? {
+        val req = byteArrayOf(1, (grSlot?.takeIf { it in 0..11 } ?: 0xFF).toByte())
+        return exchange(3, ProtocolConst.CMD_CUSTOM_TELEMETRY, req, timeoutMs = 2500L)
+            ?.let { TelemetrySnapshot.decode(it.body) }
+    }
+
+    override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
+        val s = startSlot.coerceIn(1, 99)
+        val c = count.coerceIn(1, 16)
+        val pkt = exchange(
+            3,
+            ProtocolConst.CMD_CUSTOM_PRESET_NAMES,
+            byteArrayOf(s.toByte(), c.toByte()),
+            timeoutMs = 3500L,
+        ) ?: return emptyList()
+        return TelemetrySnapshot.decodePresetNamesBatch(pkt.body)
+    }
+
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
         val cmd = if (isNam) ProtocolConst.CMD_SLOTS_NAM else ProtocolConst.CMD_SLOTS_CAB
         val pkt = exchange(3, cmd, byteArrayOf((cmd and 0xFF).toByte(), 0x10, 0x02, 0x00), timeoutMs = 6000L)
@@ -420,7 +440,7 @@ class BleMidiTransport private constructor(
     }
 
     companion object {
-        private const val MIN_TX_GAP_MS = 35L
+        private const val MIN_TX_GAP_MS = 6L
 
         fun connect(context: Context, device: BluetoothDevice, displayName: String? = null): BleMidiTransport {
             val clean = displayName?.takeIf { it.isNotBlank() } ?: device.name?.takeIf { it.isNotBlank() } ?: device.address

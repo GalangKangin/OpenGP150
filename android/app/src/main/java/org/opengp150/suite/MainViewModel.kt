@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
@@ -21,6 +22,7 @@ import org.opengp150.suite.protocol.MidiLearnState
 import org.opengp150.suite.protocol.PresetMidiConfig
 import org.opengp150.suite.protocol.PresetSnapshot
 import org.opengp150.suite.protocol.StompAssign
+import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
 import org.opengp150.suite.transport.BleMidiScanner
 import org.opengp150.suite.transport.BleMidiTransport
@@ -56,6 +58,24 @@ class MainViewModel : ViewModel() {
         private set
     var selectedBlock by mutableIntStateOf(4)
     var selectedStomp by mutableIntStateOf(0)
+    var activeTab by mutableIntStateOf(0)
+
+    var presetDirty by mutableStateOf(false)
+        private set
+    var presetNames by mutableStateOf<Map<Int, String>>(emptyMap())
+        private set
+    var presetScanActive by mutableStateOf(false)
+        private set
+    var grDb by mutableStateOf(0f)
+        private set
+    var meterLevel by mutableStateOf(0f)
+        private set
+    var meterClip by mutableStateOf(false)
+        private set
+    private var meterClipUntilMs: Long = 0L
+    private var presetScanJob: Job? = null
+    private val paramLastTxMs = mutableMapOf<Pair<Int, Int>, Long>()
+    private val paramPending = mutableMapOf<Pair<Int, Int>, Triple<Long, Float, Job?>>()
 
     var global by mutableStateOf(GlobalSettings())
         private set
@@ -78,8 +98,37 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch {
             refreshAll()
             while (true) {
-                delay(250)
-                if (learnState is MidiLearnState.ArmedStomp || learnState is MidiLearnState.ArmedParam || connectionKind != TransportKind.DEMO) {
+                val pollDelay = if (connectionKind == TransportKind.BLE_MIDI) 180L else 120L
+                delay(pollDelay)
+                if (presetScanActive) continue
+                val selMod = preset.modules.getOrNull(selectedBlock)
+                val editGrSlot = if (
+                    activeTab == 0 && selMod != null && BlockCatalog.isDynamicsEffect(selMod.slot, selMod.effectId)
+                ) {
+                    selMod.slot
+                } else {
+                    null
+                }
+                if (connectionKind != TransportKind.DEMO || editGrSlot != null) {
+                    transport.getTelemetry(editGrSlot)?.let { t ->
+                        val now = System.currentTimeMillis()
+                        val pk = maxOf(t.inputPeak, t.outputPeak).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+                        meterLevel = pk
+                        if (t.outputClip || pk >= 0.999f) {
+                            meterClip = true
+                            meterClipUntilMs = now + 1500L
+                        } else if (meterClip && now >= meterClipUntilMs) {
+                            meterClip = false
+                        }
+                        grDb = if (editGrSlot != null && t.grDb.isFinite()) t.grDb.coerceIn(-30f, 0f) else 0f
+                        if (connectionKind != TransportKind.DEMO) {
+                            presetDirty = t.presetDirty
+                        }
+                    }
+                } else {
+                    grDb = 0f
+                }
+                if (learnState is MidiLearnState.ArmedStomp || learnState is MidiLearnState.ArmedParam) {
                     transport.getMidiDiag()?.let { md ->
                         val rxChanged = md.usbMidiRx != midiDiag.usbMidiRx ||
                             md.bleMidiRx != midiDiag.bleMidiRx ||
@@ -207,6 +256,31 @@ class MainViewModel : ViewModel() {
             transport.getTuner()?.let { tuner = it }
             namSlots = transport.getLibrarySlots(isNam = true)
             cabSlots = transport.getLibrarySlots(isNam = false)
+            startPresetNameScan()
+        }
+    }
+
+    /** Automatically scans all 99 preset names in fast batched 16-slot frames without blocking UI edits. */
+    fun startPresetNameScan() {
+        presetScanJob?.cancel()
+        presetScanJob = viewModelScope.launch {
+            presetScanActive = true
+            try {
+                val acc = presetNames.toMutableMap()
+                var slot = 1
+                while (slot <= 99) {
+                    val count = (100 - slot).coerceAtMost(16)
+                    val batch = transport.readPresetNamesBatch(slot, count)
+                    if (batch.isEmpty()) break
+                    for ((s, nm) in batch) {
+                        acc[s] = nm
+                    }
+                    presetNames = acc.toMap()
+                    slot += batch.size
+                }
+            } finally {
+                presetScanActive = false
+            }
         }
     }
 
@@ -225,7 +299,10 @@ class MainViewModel : ViewModel() {
 
     fun switchPresetSlot(slot: Int) {
         viewModelScope.launch {
-            transport.readPreset(slot.coerceIn(1, 99))?.let { preset = it }
+            transport.readPreset(slot.coerceIn(1, 99))?.let {
+                preset = it
+                presetDirty = false
+            }
             refreshPresetAndMidi()
         }
     }
@@ -235,14 +312,37 @@ class MainViewModel : ViewModel() {
         val next = !cur.enabled
         val updatedMods = preset.modules.map { if (it.slot == slot) it.copy(enabled = next) else it }
         preset = preset.copy(modules = updatedMods)
+        presetDirty = true
         viewModelScope.launch { transport.setBlockPower(slot, next) }
     }
 
-    fun updateBlockParam(slot: Int, paramIdx: Int, value: Float) {
+    /** Optimistically updates UI immediately and coalesces BLE/USB writes to ~30 Hz with guaranteed final commit. */
+    fun updateBlockParam(slot: Int, paramIdx: Int, value: Float, commit: Boolean = false) {
         val mod = preset.modules.getOrNull(slot) ?: return
-        mod.params[paramIdx] = value
+        val clean = if (value.isFinite()) (Math.round(value * 10f) / 10f) else 0f
+        mod.params[paramIdx] = clean
         preset = preset.copy(modules = preset.modules.toList())
-        viewModelScope.launch { transport.setBlockParam(slot, mod.effectId, paramIdx, value) }
+        presetDirty = true
+        val key = slot to paramIdx
+        val now = System.currentTimeMillis()
+        val last = paramLastTxMs[key] ?: 0L
+        if (commit || now - last >= 33L) {
+            paramPending.remove(key)?.third?.cancel()
+            paramLastTxMs[key] = now
+            val eid = mod.effectId
+            viewModelScope.launch { transport.setBlockParam(slot, eid, paramIdx, clean) }
+        } else {
+            val prevJob = paramPending[key]?.third
+            prevJob?.cancel()
+            val eid = mod.effectId
+            val delayed = viewModelScope.launch {
+                delay(35L)
+                paramPending.remove(key)
+                paramLastTxMs[key] = System.currentTimeMillis()
+                transport.setBlockParam(slot, eid, paramIdx, clean)
+            }
+            paramPending[key] = Triple(eid, clean, delayed)
+        }
     }
 
     fun updateGlobal(next: GlobalSettings) {

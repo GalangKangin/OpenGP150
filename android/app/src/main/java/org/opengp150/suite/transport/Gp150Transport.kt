@@ -12,6 +12,7 @@ import org.opengp150.suite.protocol.PresetMidiConfig
 import org.opengp150.suite.protocol.PresetSnapshot
 import org.opengp150.suite.protocol.ProtocolConst
 import org.opengp150.suite.protocol.StompAssign
+import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
 
 enum class TransportKind(val label: String) {
@@ -43,6 +44,8 @@ interface Gp150Transport {
     suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun cancelMidiLearn(): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun getMidiDiag(): MidiDiagSnapshot?
+    suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
+    suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
     suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean
     fun close()
@@ -176,6 +179,25 @@ class DemoTransport : Gp150Transport {
         clockLocked = false,
         learn = learn,
     )
+
+    override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot = TelemetrySnapshot(
+        activeSlot = activeSlot,
+        dspLoadPct = 18.0f,
+        inputPeak = 0.22f,
+        outputPeak = 0.25f,
+        grDb = if (grSlot == 0 || grSlot == 1) -4.2f else 0f,
+        presetDirty = false,
+        outputClip = false,
+    )
+
+    override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
+        val s = startSlot.coerceIn(1, 99)
+        val n = count.coerceIn(1, 16).coerceAtMost(100 - s)
+        return List(n) { i ->
+            val slot = s + i
+            slot to if (slot == 1) "OpenGP150 Clean" else "Live Preset $slot"
+        }
+    }
 
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
         val list = if (isNam) namBank else cabBank

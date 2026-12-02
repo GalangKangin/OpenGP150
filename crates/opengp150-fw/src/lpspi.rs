@@ -791,12 +791,14 @@ pub enum UiPage {
     BlockParams,
     EditChain,
     GlobalMenu,
+    GlobalEqMenu,
     ExpMenu,
     StompGig,
     SavePrompt,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 25;
+pub const GLOBAL_MENU_ITEMS: usize = 21;
+pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 13;
 
 /// Snapshot passed to the ST7789V status UI renderer.
@@ -831,6 +833,7 @@ pub struct LcdUiState<'a> {
     pub param_editing: bool,
     pub global: &'a opengp150_core::GlobalSettings,
     pub global_cursor: u8,
+    pub global_eq_cursor: u8,
     pub exp_cursor: u8,
     pub exp_pct: u8,
     pub exp_raw: u16,
@@ -844,6 +847,9 @@ pub struct LcdUiState<'a> {
     pub save_cursor: u8,
     pub meter_level: u8,
     pub meter_clip: bool,
+    pub preset_dirty: bool,
+    /// Active dynamics Gain Reduction in tenths of dB (`0..=300` = `0.0..=-30.0 dB`).
+    pub gr_db_x10: u16,
     pub battery_pct: u8,
     pub battery_charging: bool,
     pub stomp_active_mask: u16,
@@ -1038,6 +1044,7 @@ struct CachedUiState {
     param_editing: bool,
     global: opengp150_core::GlobalSettings,
     global_cursor: u8,
+    global_eq_cursor: u8,
     exp_cursor: u8,
     exp_pct: u8,
     exp_raw: u16,
@@ -1051,6 +1058,8 @@ struct CachedUiState {
     save_cursor: u8,
     meter_level: u8,
     meter_clip: bool,
+    preset_dirty: bool,
+    gr_db_x10: u16,
     battery_pct: u8,
     battery_charging: bool,
     stomp_active_mask: u16,
@@ -1126,21 +1135,105 @@ fn global_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_
         8 => a.bt_vol == b.bt_vol,
         9 => a.midi_channel == b.midi_channel,
         10 => a.midi_in_source == b.midi_in_source,
-        11 => a.eq_enabled == b.eq_enabled,
-        12 => a.eq_post == b.eq_post,
-        13 => a.eq_low_db == b.eq_low_db,
-        14 => a.eq_mid_db == b.eq_mid_db,
-        15 => a.eq_high_db == b.eq_high_db,
-        16 => true,
-        17 => a.hp_mode == b.hp_mode,
-        18 => a.usb_charge == b.usb_charge,
-        19 => a.cpu_mode == b.cpu_mode,
-        20 => a.lcd_brightness == b.lcd_brightness,
-        21 => a.footswitch_mode == b.footswitch_mode,
-        22 => a.midi_tx_feedback == b.midi_tx_feedback,
-        23 => a.midi_clock_sync == b.midi_clock_sync,
+        11 => {
+            a.eq_enabled == b.eq_enabled
+                && a.eq_post == b.eq_post
+                && a.eq_low_cut_hz == b.eq_low_cut_hz
+                && a.eq_high_cut_hz == b.eq_high_cut_hz
+                && a.eq_band_types == b.eq_band_types
+                && a.eq_bands == b.eq_bands
+        }
+        12 => true,
+        13 => a.hp_mode == b.hp_mode,
+        14 => a.usb_charge == b.usb_charge,
+        15 => a.cpu_mode == b.cpu_mode,
+        16 => a.lcd_brightness == b.lcd_brightness,
+        17 => a.footswitch_mode == b.footswitch_mode,
+        18 => a.midi_tx_feedback == b.midi_tx_feedback,
+        19 => a.midi_clock_sync == b.midi_clock_sync,
         _ => true,
     }
+}
+
+fn global_eq_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_core::GlobalSettings) -> bool {
+    match idx {
+        0 => a.eq_enabled == b.eq_enabled,
+        1 => a.eq_post == b.eq_post,
+        2 => a.eq_low_cut_hz == b.eq_low_cut_hz,
+        3 => a.eq_high_cut_hz == b.eq_high_cut_hz,
+        4 => (a.eq_band_types & 1) == (b.eq_band_types & 1),
+        5 => a.eq_bands[0].freq_hz == b.eq_bands[0].freq_hz,
+        6 => a.eq_bands[0].gain_db10 == b.eq_bands[0].gain_db10,
+        7 => a.eq_bands[0].q_x10 == b.eq_bands[0].q_x10,
+        8 => a.eq_bands[1].freq_hz == b.eq_bands[1].freq_hz,
+        9 => a.eq_bands[1].gain_db10 == b.eq_bands[1].gain_db10,
+        10 => a.eq_bands[1].q_x10 == b.eq_bands[1].q_x10,
+        11 => a.eq_bands[2].freq_hz == b.eq_bands[2].freq_hz,
+        12 => a.eq_bands[2].gain_db10 == b.eq_bands[2].gain_db10,
+        13 => a.eq_bands[2].q_x10 == b.eq_bands[2].q_x10,
+        14 => (a.eq_band_types & 2) == (b.eq_band_types & 2),
+        15 => a.eq_bands[3].freq_hz == b.eq_bands[3].freq_hz,
+        16 => a.eq_bands[3].gain_db10 == b.eq_bands[3].gain_db10,
+        17 => a.eq_bands[3].q_x10 == b.eq_bands[3].q_x10,
+        _ => true,
+    }
+}
+
+fn fmt_freq_8(hz: u16) -> [u8; 8] {
+    if hz == 0 {
+        return *b"OFF     ";
+    }
+    let mut b = [b' '; 8];
+    if hz >= 1000 {
+        let tenths = (hz + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if whole >= 10 {
+            b[0] = b'0' + ((whole / 10) as u8);
+            b[1] = b'0' + ((whole % 10) as u8);
+        } else {
+            b[1] = b'0' + (whole as u8);
+        }
+        b[2] = b'.';
+        b[3] = b'0' + (frac as u8);
+        b[4] = b'k';
+    } else {
+        format_i32_right(hz as i32, &mut b[..5]);
+        b[5] = b'H';
+        b[6] = b'z';
+    }
+    b
+}
+
+fn fmt_tenth_8(v_tenths: i32, signed: bool, suffix: &[u8]) -> [u8; 8] {
+    let mut b = [b' '; 8];
+    let neg = v_tenths < 0;
+    let abs = v_tenths.unsigned_abs();
+    let whole = abs / 10;
+    let frac = abs % 10;
+    let mut p = 0usize;
+    if neg {
+        b[p] = b'-';
+        p += 1;
+    } else if signed && v_tenths > 0 {
+        b[p] = b'+';
+        p += 1;
+    }
+    if whole >= 10 {
+        b[p] = b'0' + ((whole / 10).min(9) as u8);
+        p += 1;
+    }
+    b[p] = b'0' + ((whole % 10) as u8);
+    b[p + 1] = b'.';
+    b[p + 2] = b'0' + (frac as u8);
+    p += 3;
+    for &ch in suffix {
+        if p < 8 {
+            b[p] = ch;
+            p += 1;
+        }
+    }
+    b
 }
 
 fn exp_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_core::GlobalSettings) -> bool {
@@ -1168,9 +1261,11 @@ fn is_discrete_param_unit(unit: opengp150_core::ParamUnit) -> bool {
             | ParamUnit::Ms
             | ParamUnit::Hz
             | ParamUnit::Db
+            | ParamUnit::Dbu
             | ParamUnit::Ratio
             | ParamUnit::Degrees
             | ParamUnit::Q
+            | ParamUnit::Decimal1
             | ParamUnit::Plain
     )
 }
@@ -1192,21 +1287,17 @@ unsafe fn draw_mini_global_eq_curve(
         let mid_y = y + h / 2;
         lcd_draw_rect(x + 2, mid_y, w - 4, 1, border);
         let col = if g.eq_enabled { curve_col } else { muted };
-        let lo = g.eq_low_db as f32;
-        let md = g.eq_mid_db as f32;
-        let hi = g.eq_high_db as f32;
         let inner_w = (w - 4) as usize;
         let half_h = ((h as i32) / 2 - 2).max(1) as f32;
+        let denom = inner_w.saturating_sub(1).max(1) as f32;
         for i in 0..inner_w {
-            let t = (i as f32) / (inner_w.saturating_sub(1).max(1) as f32);
-            // Smooth 3-band approximation across log-frequency axis (Low ~0.22, Mid ~0.55, High ~0.82)
-            let d_lo = ((t - 0.12) * 5.0).max(0.0);
-            let w_lo = 1.0 / (1.0 + d_lo * d_lo);
-            let d_md = (t - 0.52) * 3.8;
-            let w_md = 1.0 / (1.0 + d_md * d_md);
-            let d_hi = ((0.85 - t) * 5.0).max(0.0);
-            let w_hi = 1.0 / (1.0 + d_hi * d_hi);
-            let db = (lo * w_lo + md * w_md + hi * w_hi).clamp(-12.0, 12.0);
+            let t = (i as f32) / denom;
+            let ex = t * 9.965_784; // log2(20000 / 20)
+            let ei = ex as u32;
+            let ef = ex - (ei as f32);
+            let ep = 1.0 + ef * (0.693_147 + ef * (0.240_227 + ef * 0.055_504));
+            let freq = 20.0 * f32::from_bits((ei + 127) << 23) * ep;
+            let db = opengp150_core::dsp::eval_global_eq_mag_db(g, freq, 48_000.0).clamp(-12.0, 12.0);
             let dy = ((db / 12.0) * half_h) as i32;
             let py = ((mid_y as i32) - dy).clamp((y + 1) as i32, (y + h - 3) as i32) as u16;
             lcd_draw_rect(x + 2 + i as u16, py, 1, 2, col);
@@ -1350,6 +1441,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         param_editing: state.param_editing,
         global: *state.global,
         global_cursor: state.global_cursor,
+        global_eq_cursor: state.global_eq_cursor,
         exp_cursor: state.exp_cursor,
         exp_pct: state.exp_pct,
         exp_raw: state.exp_raw,
@@ -1363,6 +1455,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         save_cursor: state.save_cursor,
         meter_level: state.meter_level.min(100),
         meter_clip: state.meter_clip,
+        preset_dirty: state.preset_dirty,
+        gr_db_x10: state.gr_db_x10.min(300),
         battery_pct: state.battery_pct,
         battery_charging: state.battery_charging,
         stomp_active_mask: state.stomp_active_mask,
@@ -1402,6 +1496,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         // Right (184..314): BT | USB | CPU mini bar | Battery icon + %
         if redraw_all
             || state.save_banner != prev.save_banner
+            || state.preset_dirty != prev.preset_dirty
             || page_changed
             || (state.page == UiPage::Home && (state.slot != prev.slot || preset_name != prev.preset_name))
         {
@@ -1409,20 +1504,36 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
             if state.save_banner {
                 lcd_draw_bytes(6, 6, b"SAVED FLASH!", GREEN, TOP_BG, 2);
             } else if state.page == UiPage::Home {
-                let mut slot_buf = [b'P', b'0', b'0', b'1'];
+                let mut slot_buf = [b'P', b'0', b'0', b'1', b' '];
                 format_u16_pad(
                     opengp150_core::normalize_preset_slot(state.slot),
                     &mut slot_buf[1..4],
                     3,
                 );
+                if state.preset_dirty {
+                    slot_buf[4] = b'*';
+                }
                 lcd_draw_bytes(6, 6, &slot_buf, AMBER, TOP_BG, 2);
-                lcd_draw_bytes(58, 6, &preset_name[..10], WHITE, TOP_BG, 2);
+                lcd_draw_bytes(68, 6, &preset_name[..9], WHITE, TOP_BG, 2);
             } else {
                 let title: &[u8] = match state.page {
                     UiPage::Home => b"OPENGP150   ",
-                    UiPage::BlockParams => b"BLOCK PARAMS",
-                    UiPage::EditChain => b"CHAIN EDITOR",
+                    UiPage::BlockParams => {
+                        if state.preset_dirty {
+                            b"BLOCK EDIT* "
+                        } else {
+                            b"BLOCK PARAMS"
+                        }
+                    }
+                    UiPage::EditChain => {
+                        if state.preset_dirty {
+                            b"CHAIN EDIT* "
+                        } else {
+                            b"CHAIN EDITOR"
+                        }
+                    }
                     UiPage::GlobalMenu => b"GLOBAL SETUP",
+                    UiPage::GlobalEqMenu => b"GLOBAL EQ   ",
                     UiPage::ExpMenu => b"EXP PEDAL   ",
                     UiPage::StompGig => b"STOMP DECK  ",
                     UiPage::SavePrompt => b"SAVE PRESET ",
@@ -1991,16 +2102,151 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     lcd_draw_rect(8, 68, 304, 166, BG);
                 }
 
+                let is_geq7 = sel_cat == 7
+                    && matches!(
+                        opengp150_core::effect_model_from_id(state.selected_effect_id, sel),
+                        5 | 6
+                    );
+                let is_dynamics = opengp150_core::is_dynamics_effect(state.selected_effect_id, sel);
+                let cab_ir_val = state.block_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
+                let prev_cab_ir_val = prev.block_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
+                let cab_ir_toggled = sel_cat == 6
+                    && ((cab_ir_val >= 0.5) != (prev_cab_ir_val >= 0.5));
                 if sel_empty || count == 0 {
                     if redraw_all || effect_changed {
                         lcd_draw_bytes(100, 124, b"EMPTY SLOT", MUTED, BG, 2);
                         lcd_draw_bytes(88, 150, b"Hold EDIT to assign FX", MUTED, BG, 1);
                     }
+                } else if is_geq7 {
+                    // 7-band vertical graphic EQ sliders (`y = 66..126`) + 3 parameter rows (`y = 132..228`)
+                    let geq_changed = redraw_all
+                        || effect_changed
+                        || cursor != prev_cursor
+                        || state.param_editing != prev.param_editing
+                        || (0..8).any(|i| {
+                            state.block_params[i].to_bits() != prev.block_params[i].to_bits()
+                        });
+                    if geq_changed {
+                        const GTR_BAND_TAGS: [&[u8; 3]; 7] = [b"100", b"200", b"400", b"800", b"1k6", b"3k2", b"6k4"];
+                        const BASS_BAND_TAGS: [&[u8; 3]; 7] = [b" 50", b"120", b"400", b"500", b"800", b"4k5", b"10k"];
+                        let model = opengp150_core::effect_model_from_id(state.selected_effect_id, sel);
+                        let tags = if model == 6 { &BASS_BAND_TAGS } else { &GTR_BAND_TAGS };
+                        lcd_draw_rect(8, 66, 304, 60, CARD_BG);
+                        draw_box_outline(8, 66, 304, 60, 1, BORDER);
+                        lcd_draw_rect(14, 92, 260, 1, BORDER);
+                        for b in 0..7usize {
+                            let sx = 16 + (b as u16) * 37;
+                            let g = state.block_params[b].clamp(-15.0, 15.0);
+                            let is_sel = cursor == b;
+                            lcd_draw_rect(sx + 13, 72, 4, 40, DIM_PILL);
+                            let cap_y = ((90.0 - (g / 15.0) * 18.0) as i32).clamp(72, 108) as u16;
+                            let cap_col = if is_sel && state.param_editing {
+                                AMBER
+                            } else if is_sel {
+                                WHITE
+                            } else {
+                                CYAN
+                            };
+                            lcd_draw_rect(sx + 9, cap_y, 12, 4, cap_col);
+                            lcd_draw_bytes(sx + 6, 115, tags[b], if is_sel { AMBER } else { MUTED }, CARD_BG, 1);
+                        }
+                        let lvl = state.block_params[7].clamp(-15.0, 15.0);
+                        let lvl_y = ((90.0 - (lvl / 15.0) * 18.0) as i32).clamp(72, 108) as u16;
+                        lcd_draw_rect(287, 72, 4, 40, DIM_PILL);
+                        lcd_draw_rect(283, lvl_y, 12, 4, if cursor == 7 { WHITE } else { GREEN });
+                        lcd_draw_bytes(279, 115, b"LVL", if cursor == 7 { AMBER } else { MUTED }, CARD_BG, 1);
+                    }
+                    let row_vis = 3usize;
+                    let geq_scroll = cursor.saturating_sub(row_vis - 1).min(count.saturating_sub(row_vis));
+                    for row in 0..row_vis {
+                        let y = 132 + (row as u16) * 33;
+                        let idx = geq_scroll + row;
+                        if idx >= count {
+                            lcd_draw_rect(8, y, 304, 30, BG);
+                            continue;
+                        }
+                        let d = descs[idx];
+                        let is_cur = idx == cursor;
+                        let row_bg = if is_cur && state.param_editing {
+                            EDIT_BG
+                        } else if is_cur {
+                            ROW_SEL_BG
+                        } else {
+                            CARD_BG
+                        };
+                        lcd_draw_rect(8, y, 304, 30, row_bg);
+                        if is_cur {
+                            draw_box_outline(8, y, 304, 30, 1, if state.param_editing { AMBER } else { WHITE });
+                        }
+                        let mut lbl = [b' '; 9];
+                        copy_label(&mut lbl, d.name.as_bytes());
+                        lcd_draw_bytes(18, y + 8, &lbl, WHITE, row_bg, 2);
+                        let val = state.block_params[d.param_idx as usize];
+                        let mut vbuf = [b' '; 10];
+                        format_param_right(&d, val, sel_cat, &mut vbuf);
+                        lcd_draw_bytes(
+                            184,
+                            y + 8,
+                            &vbuf,
+                            if state.param_editing && is_cur { AMBER } else if is_cur { WHITE } else { CYAN },
+                            row_bg,
+                            2,
+                        );
+                    }
                 } else {
-                    for row in 0..visible {
-                        let y = 68 + (row as u16) * 33;
-                        let idx = scroll + row;
-                        let prev_idx = prev_scroll + row;
+                    if is_dynamics
+                        && (redraw_all || effect_changed || cur_snap.gr_db_x10 != prev.gr_db_x10)
+                    {
+                        // Live Gain Reduction meter (active ONLY on dynamics Edit Screen)
+                        lcd_draw_rect(8, 66, 304, 22, CARD_BG);
+                        draw_box_outline(8, 66, 304, 22, 1, BORDER);
+                        lcd_draw_bytes(14, 73, b"GR", AMBER, CARD_BG, 1);
+                        // 184px right-to-left reduction bar (0..-30.0 dB)
+                        let gr = cur_snap.gr_db_x10.min(300);
+                        let fill = ((gr as u32 * 184) / 300) as u16;
+                        let empty = 184u16.saturating_sub(fill);
+                        if empty > 0 {
+                            lcd_draw_rect(34, 72, empty, 10, DIM_PILL);
+                        }
+                        if fill > 0 {
+                            let bar_col = if gr >= 180 { RED } else { AMBER };
+                            lcd_draw_rect(34 + empty, 72, fill, 10, bar_col);
+                        }
+                        let mut gbuf = *b" -0.0dB";
+                        let whole = gr / 10;
+                        let tenths = gr % 10;
+                        if whole >= 10 {
+                            gbuf[0] = b'-';
+                            gbuf[1] = b'0' + (whole / 10) as u8;
+                            gbuf[2] = b'0' + (whole % 10) as u8;
+                        } else {
+                            gbuf[0] = b' ';
+                            gbuf[1] = if gr > 0 { b'-' } else { b' ' };
+                            gbuf[2] = b'0' + whole as u8;
+                        }
+                        gbuf[3] = b'.';
+                        gbuf[4] = b'0' + tenths as u8;
+                        lcd_draw_bytes(224, 73, &gbuf, if gr > 0 { AMBER } else { MUTED }, CARD_BG, 1);
+                    }
+
+                    let row_vis = if is_dynamics { 4usize } else { visible };
+                    let row_y0 = if is_dynamics { 94u16 } else { 68u16 };
+                    let row_stride = if is_dynamics { 34u16 } else { 33u16 };
+                    let eff_scroll = if is_dynamics {
+                        cursor.saturating_sub(row_vis - 1).min(count.saturating_sub(row_vis))
+                    } else {
+                        scroll
+                    };
+                    let prev_eff_scroll = if is_dynamics {
+                        prev_cursor.saturating_sub(row_vis - 1).min(prev_count.saturating_sub(row_vis))
+                    } else {
+                        prev_scroll
+                    };
+
+                    for row in 0..row_vis {
+                        let y = row_y0 + (row as u16) * row_stride;
+                        let idx = eff_scroll + row;
+                        let prev_idx = prev_eff_scroll + row;
                         if idx >= count {
                             if redraw_all || effect_changed || prev_idx < prev_count {
                                 lcd_draw_rect(8, y, 304, 30, BG);
@@ -2008,9 +2254,16 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             continue;
                         }
                         let d = descs[idx];
-                        let is_cur = idx == cursor;
+                        let is_disabled = opengp150_core::is_cab_param_disabled_for_ir(
+                            sel_cat,
+                            d.param_idx,
+                            cab_ir_val,
+                        );
+                        let is_cur = idx == cursor && !is_disabled;
                         let was_cur = !redraw_all && !effect_changed && idx == prev_cursor;
-                        let row_bg = if is_cur && state.param_editing {
+                        let row_bg = if is_disabled {
+                            BG
+                        } else if is_cur && state.param_editing {
                             EDIT_BG
                         } else if is_cur {
                             ROW_SEL_BG
@@ -2020,14 +2273,17 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
 
                         let row_bg_changed = redraw_all
                             || effect_changed
-                            || scroll != prev_scroll
+                            || cab_ir_toggled
+                            || eff_scroll != prev_eff_scroll
                             || prev_idx >= prev_count
                             || (is_cur != was_cur)
                             || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
 
                         if row_bg_changed {
                             lcd_draw_rect(8, y, 304, 30, row_bg);
-                            if is_cur {
+                            if is_disabled {
+                                draw_box_outline(8, y, 304, 30, 1, DIM_PILL);
+                            } else if is_cur {
                                 draw_box_outline(
                                     8,
                                     y,
@@ -2037,18 +2293,27 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                                     if state.param_editing { AMBER } else { WHITE },
                                 );
                             }
-                            if row < 3 {
+                            if row < 3 && !is_disabled {
                                 let ktag = [b'K', b'1' + (row as u8)];
                                 lcd_draw_bytes(14, y + 11, &ktag, AMBER, row_bg, 1);
                             }
                             let mut lbl = [b' '; 9];
                             copy_label(&mut lbl, d.name.as_bytes());
-                            lcd_draw_bytes(36, y + 8, &lbl, WHITE, row_bg, 2);
+                            lcd_draw_bytes(
+                                36,
+                                y + 8,
+                                &lbl,
+                                if is_disabled { MUTED } else { WHITE },
+                                row_bg,
+                                2,
+                            );
                         }
 
                         let val = state.block_params[d.param_idx as usize];
                         if row_bg_changed || val.to_bits() != prev.block_params[d.param_idx as usize].to_bits() {
-                            if is_discrete_param_unit(d.unit) {
+                            if is_disabled {
+                                lcd_draw_bytes(176, y + 8, b"N/A (IR)", MUTED, row_bg, 2);
+                            } else if is_discrete_param_unit(d.unit) {
                                 // Discrete hardware toggle/selector: render crisp Studio pill badge
                                 let mut vbuf = [b' '; 11];
                                 format_param_right(&d, val, sel_cat, &mut vbuf);
@@ -2252,15 +2517,15 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 let g = state.global;
                 let cursor = (state.global_cursor as usize).min(GLOBAL_MENU_ITEMS - 1);
                 let prev_cursor = (prev.global_cursor as usize).min(GLOBAL_MENU_ITEMS - 1);
-                let show_eq_plot = (11..=15).contains(&cursor);
-                let prev_show_eq_plot = !redraw_all && (11..=15).contains(&prev_cursor);
+                let show_eq_plot = cursor == 11;
+                let prev_show_eq_plot = !redraw_all && prev_cursor == 11;
 
                 if redraw_all || state.param_editing != prev.param_editing || show_eq_plot != prev_show_eq_plot {
                     lcd_draw_rect(12, 36, 200, 22, CARD_BG);
                     let (hint, col): (&[u8; 32], u16) = if state.param_editing {
                         (b"EDITING VALUE (PARA/KNOB, Push) ", AMBER)
                     } else if show_eq_plot {
-                        (b"GLOBAL EQ (250Hz / 1.1k / 2.2k) ", CYAN)
+                        (b"GLOBAL PARAMETRIC EQ (Press>)   ", CYAN)
                     } else {
                         (b"GLOBAL MENU (PARA:Sel Push:Edit)", MUTED)
                     };
@@ -2270,10 +2535,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 if show_eq_plot {
                     if redraw_all
                         || !prev_show_eq_plot
-                        || g.eq_enabled != prev.global.eq_enabled
-                        || g.eq_low_db != prev.global.eq_low_db
-                        || g.eq_mid_db != prev.global.eq_mid_db
-                        || g.eq_high_db != prev.global.eq_high_db
+                        || !global_item_eq(11, g, &prev.global)
                     {
                         draw_mini_global_eq_curve(214, 36, 94, 22, g, DIM_PILL, BORDER, CYAN, MUTED);
                     }
@@ -2328,25 +2590,30 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             2 => *b"BT MIDI ",
                             _ => *b"All     ",
                         }),
-                        11 => (b"Global EQ ", fmt_bool_8(g.eq_enabled)),
-                        12 => (b"EQ Pos    ", if g.eq_post { *b"Post    " } else { *b"Pre     " }),
-                        13 => (b"EQ Low dB ", fmt_i32_8(g.eq_low_db as i32)),
-                        14 => (b"EQ Mid dB ", fmt_i32_8(g.eq_mid_db as i32)),
-                        15 => (b"EQ Hi dB  ", fmt_i32_8(g.eq_high_db as i32)),
-                        16 => (b"EXP Pedal ", *b"OPEN >  "),
-                        17 => (b"HP Out    ", if g.hp_mode == 0 { *b"TRS     " } else { *b"TRRS    " }),
-                        18 => (b"USB Chrg  ", match g.usb_charge { 0 => *b"Charge  ", 1 => *b"NoPower ", _ => *b"Reverse " }),
-                        19 => (b"CPU Mode  ", match g.cpu_mode {
+                        11 => (
+                            b"Global EQ ",
+                            if !g.eq_enabled {
+                                *b"OFF    >"
+                            } else if g.eq_post {
+                                *b"ON PST >"
+                            } else {
+                                *b"ON PRE >"
+                            },
+                        ),
+                        12 => (b"EXP Pedal ", *b"OPEN >  "),
+                        13 => (b"HP Out    ", if g.hp_mode == 0 { *b"TRS     " } else { *b"TRRS    " }),
+                        14 => (b"USB Chrg  ", match g.usb_charge { 0 => *b"Charge  ", 1 => *b"NoPower ", _ => *b"Reverse " }),
+                        15 => (b"CPU Mode  ", match g.cpu_mode {
                             0 => *b"AUTO    ",
                             1 => *b"ECO 528 ",
                             2 => *b"STK 600 ",
                             3 => *b"BST 720 ",
                             _ => *b"TRB 792 ",
                         }),
-                        20 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
-                        21 => (b"FS Mode   ", if g.footswitch_mode == 0 { *b"Patch   " } else { *b"Stomp   " }),
-                        22 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
-                        23 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
+                        16 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
+                        17 => (b"FS Mode   ", if g.footswitch_mode == 0 { *b"Patch   " } else { *b"Stomp   " }),
+                        18 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
+                        19 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
                         _ => (b"DFU Mode  ", *b"REBOOT >"),
                     };
 
@@ -2375,13 +2642,83 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         !global_item_eq(idx, g, &prev.global)
                     };
                     if row_bg_changed || val_changed {
-                        let val_col = if idx == 16 || idx >= 24 {
+                        let val_col = if matches!(idx, 11 | 12) || idx >= 20 {
                             AMBER
                         } else if is_cur {
                             CYAN
                         } else {
                             GREEN
                         };
+                        lcd_draw_bytes(204, y + 8, &val_txt, val_col, row_bg, 2);
+                    }
+                }
+            }
+            UiPage::GlobalEqMenu => {
+                let g = state.global;
+                let cursor = (state.global_eq_cursor as usize).min(GLOBAL_EQ_MENU_ITEMS - 1);
+                let prev_cursor = (prev.global_eq_cursor as usize).min(GLOBAL_EQ_MENU_ITEMS - 1);
+                if redraw_all || !global_item_eq(11, g, &prev.global) {
+                    draw_mini_global_eq_curve(8, 32, 304, 58, g, DIM_PILL, BORDER, CYAN, MUTED);
+                }
+                let visible = 4usize;
+                let scroll = cursor.saturating_sub(visible - 1);
+                let prev_scroll = prev_cursor.saturating_sub(visible - 1);
+                for row in 0..visible {
+                    let y = 96 + (row as u16) * 34;
+                    let idx = scroll + row;
+                    let is_cur = idx == cursor;
+                    let was_cur = !redraw_all && idx == prev_cursor;
+                    let row_bg = if is_cur && state.param_editing {
+                        EDIT_BG
+                    } else if is_cur {
+                        ROW_SEL_BG
+                    } else {
+                        CARD_BG
+                    };
+                    let row_bg_changed = redraw_all
+                        || scroll != prev_scroll
+                        || (is_cur != was_cur)
+                        || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
+                    let (name, val_txt): (&[u8], [u8; 8]) = match idx {
+                        0 => (b"EQ Enable ", fmt_bool_8(g.eq_enabled)),
+                        1 => (b"EQ Pos    ", if g.eq_post { *b"POST    " } else { *b"PRE     " }),
+                        2 => (b"Low Cut   ", fmt_freq_8(g.eq_low_cut_hz)),
+                        3 => (b"High Cut  ", fmt_freq_8(g.eq_high_cut_hz)),
+                        4 => (b"B1 Type   ", if (g.eq_band_types & 1) == 0 { *b"LowShlf " } else { *b"Peak    " }),
+                        5 => (b"B1 Freq   ", fmt_freq_8(g.eq_bands[0].freq_hz)),
+                        6 => (b"B1 Gain   ", fmt_tenth_8(g.eq_bands[0].gain_db10 as i32, true, b"dB")),
+                        7 => (b"B1 Q      ", fmt_tenth_8(g.eq_bands[0].q_x10 as i32, false, b"")),
+                        8 => (b"B2 Freq   ", fmt_freq_8(g.eq_bands[1].freq_hz)),
+                        9 => (b"B2 Gain   ", fmt_tenth_8(g.eq_bands[1].gain_db10 as i32, true, b"dB")),
+                        10 => (b"B2 Q      ", fmt_tenth_8(g.eq_bands[1].q_x10 as i32, false, b"")),
+                        11 => (b"B3 Freq   ", fmt_freq_8(g.eq_bands[2].freq_hz)),
+                        12 => (b"B3 Gain   ", fmt_tenth_8(g.eq_bands[2].gain_db10 as i32, true, b"dB")),
+                        13 => (b"B3 Q      ", fmt_tenth_8(g.eq_bands[2].q_x10 as i32, false, b"")),
+                        14 => (b"B4 Type   ", if (g.eq_band_types & 2) == 0 { *b"HiShlf  " } else { *b"Peak    " }),
+                        15 => (b"B4 Freq   ", fmt_freq_8(g.eq_bands[3].freq_hz)),
+                        16 => (b"B4 Gain   ", fmt_tenth_8(g.eq_bands[3].gain_db10 as i32, true, b"dB")),
+                        _ => (b"B4 Q      ", fmt_tenth_8(g.eq_bands[3].q_x10 as i32, false, b"")),
+                    };
+                    if row_bg_changed {
+                        lcd_draw_rect(8, y, 304, 30, row_bg);
+                        if is_cur {
+                            draw_box_outline(
+                                8,
+                                y,
+                                304,
+                                30,
+                                1,
+                                if state.param_editing { AMBER } else { CYAN },
+                            );
+                        }
+                        if row < 3 {
+                            let ktag = [b'K', b'1' + (row as u8)];
+                            lcd_draw_bytes(14, y + 11, &ktag, AMBER, row_bg, 1);
+                        }
+                        lcd_draw_bytes(38, y + 8, name, WHITE, row_bg, 2);
+                    }
+                    if row_bg_changed || !global_eq_item_eq(idx, g, &prev.global) {
+                        let val_col = if is_cur { CYAN } else { GREEN };
                         lcd_draw_bytes(204, y + 8, &val_txt, val_col, row_bg, 2);
                     }
                 }
@@ -2523,6 +2860,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             3 => *b"Out Vol ",
                             4 => *b"AmpGain ",
                             5 => *b"Dly Mix ",
+                            7 => *b"Whammy  ",
                             _ => *b"Off     ",
                         }
                     };

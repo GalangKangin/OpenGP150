@@ -18,7 +18,8 @@ use crate::protocol::{
     CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
     CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
     CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
-    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
+    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES,
+    CMD_CUSTOM_TELEMETRY,
     CMD_CUSTOM_TUNER,
     CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
     CMD_MODE2_FW_BLOCK,
@@ -154,6 +155,15 @@ impl LinkTransport {
             Self::BleGatt(ble) => ble.send_raw(bytes),
         }
     }
+
+    fn send_nonblocking(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::UsbMidi { out_conn, .. } => out_conn
+                .send(bytes)
+                .map_err(|e| format!("MIDI send error: {e}")),
+            Self::BleGatt(ble) => ble.send_raw_nonblocking(bytes),
+        }
+    }
 }
 
 fn send_syn_ack(transport: &mut LinkTransport, trace_midi: bool) {
@@ -218,7 +228,7 @@ fn send_sysex_frames(
         transport.send(&sysex)?;
         if total > 1 && start_seq + offset + 1 < total {
             std::thread::sleep(if ble {
-                Duration::from_millis(10)
+                Duration::from_millis(4)
             } else {
                 Duration::from_micros(800)
             });
@@ -226,7 +236,7 @@ fn send_sysex_frames(
     }
     if total > 1 {
         std::thread::sleep(if ble {
-            Duration::from_millis(12)
+            Duration::from_millis(5)
         } else {
             Duration::from_millis(2)
         });
@@ -458,16 +468,21 @@ impl Link {
 
         let raw_frames = frames(sub, cmd, payload, tag, FRAME_SIZE_DEFAULT)?;
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
-        send_sysex_frames(&mut self.transport, &raw_frames, 0, cmd, "PKT", trace_midi)?;
 
         if !expect_reply && !wait_ack {
+            for f in &raw_frames {
+                let sysex = to_sysex(f)?;
+                self.transport.send_nonblocking(&sysex)?;
+            }
             return Ok(None);
         }
+
+        send_sysex_frames(&mut self.transport, &raw_frames, 0, cmd, "PKT", trace_midi)?;
 
         let start = Instant::now();
         let deadline = start + timeout;
         let retry_interval = if self.is_ble() {
-            Duration::from_millis(2000)
+            Duration::from_millis(1200)
         } else {
             Duration::from_millis(1200)
         };
@@ -475,13 +490,16 @@ impl Link {
         let mut next_retry_at = start + retry_interval;
         let mut retries_left = 2u8;
         while Instant::now() < deadline {
+            if crate::ble::is_shutting_down() {
+                return Err("transport shutting down".to_string());
+            }
             if !got_ack && retries_left > 0 && Instant::now() >= next_retry_at {
                 retries_left -= 1;
                 next_retry_at = Instant::now() + retry_interval;
                 send_sysex_frames(&mut self.transport, &raw_frames, 0, cmd, "RETRY", trace_midi)?;
             }
             let remain = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(remain.min(Duration::from_millis(100))) {
+            match self.rx.recv_timeout(remain.min(Duration::from_millis(50))) {
                 Ok(Ok(RxEvent::Packet(pkt))) => {
                     let rx_tag = self.last_rx_tag.load(Ordering::Relaxed);
                     let ack = ack_sysex(rx_tag);
@@ -495,8 +513,10 @@ impl Link {
                         );
                         eprintln!("[MIDI TX ACK {}B] {:02x?}", ack.len(), ack);
                     }
-                    let _ = self.transport.send(&ack);
-                    std::thread::sleep(Duration::from_millis(2));
+                    let _ = self.transport.send_nonblocking(&ack);
+                    if !self.is_ble() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     if (expect_reply && pkt.cmd == cmd)
                         || (!expect_reply && wait_ack && pkt.cmd == cmd)
                     {
@@ -882,11 +902,57 @@ impl TargetLink {
     }
 
     pub fn custom_telemetry(&mut self) -> Result<CustomTelemetry, String> {
+        self.custom_telemetry_with_gr(None)
+    }
+
+    /// Queries live telemetry while optionally enabling edit-screen Dynamics Gain Reduction
+    /// metering on `gr_slot` (`None` disables host GR metering for zero idle DSP overhead).
+    pub fn custom_telemetry_with_gr(&mut self, gr_slot: Option<usize>) -> Result<CustomTelemetry, String> {
+        let req = match gr_slot {
+            Some(s) if s < opengp150_core::BLOCK_COUNT => [1u8, s as u8],
+            _ => [1u8, 0xFFu8],
+        };
         let pkt = self
-            .command(3, CMD_CUSTOM_TELEMETRY, &[], true)?
+            .command(3, CMD_CUSTOM_TELEMETRY, &req, true)?
             .ok_or_else(|| "missing custom telemetry reply".to_string())?;
         CustomTelemetry::decode(&pkt.body)
             .ok_or_else(|| "invalid CustomTelemetry reply".to_string())
+    }
+
+    /// Fetches up to `16` preset slot names starting at `start_slot` (1-based) in a single batched frame.
+    pub fn read_preset_names_batch(
+        &mut self,
+        start_slot: u16,
+        count: u8,
+    ) -> Result<Vec<(u16, String)>, String> {
+        let s = opengp150_core::normalize_preset_slot(start_slot) as u8;
+        let c = count.clamp(1, 16);
+        let pkt = self
+            .command(3, CMD_CUSTOM_PRESET_NAMES, &[s, c], true)?
+            .ok_or_else(|| "missing preset names batch reply".to_string())?;
+        if pkt.body.len() < 4 {
+            return Err("invalid preset names batch reply".to_string());
+        }
+        let first = pkt.body[0] as u16;
+        let n = pkt.body[1] as usize;
+        if pkt.body.len() < 4 + n * 16 {
+            return Err("truncated preset names batch reply".to_string());
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = 4 + i * 16;
+            let raw = opengp150_core::decode_cstr(&pkt.body[off..off + 16])
+                .trim()
+                .to_string();
+            let slot_id = first + i as u16;
+            let name = if raw.is_empty() {
+                format!("Preset {slot_id:03}")
+            } else {
+                raw
+            };
+            out.push((slot_id, name));
+        }
+        Ok(out)
     }
 
     pub fn flash_diag(&mut self) -> Result<[u8; 16], String> {

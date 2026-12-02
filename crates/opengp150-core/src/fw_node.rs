@@ -14,17 +14,19 @@ use crate::{
     CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
     CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET, CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS,
     CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG,
-    CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES,
+    CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES,
+    CMD_CUSTOM_SLOT_ROUTES,
     CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO,
     CMD_FW_UPDATE_END, CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER,
     CMD_FX_SELECT, CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN,
     CMD_SLOTS_ALT, CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT,
     CMD_UPLOAD_CAB, CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
     DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
-    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SLOT_COUNT, PRESET_SLOT_MAX, PRESET_SLOT_MIN,
-    PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8, decode_cstr,
-    sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
-    CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_SLOT_PARAM_IDX,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V4, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
+    PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
+    decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
+    CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
+    NAM_SLOT_PARAM_IDX,
     default_params_for_effect, effect_category_from_id, effect_id_for_model, effect_model_from_id,
     effect_param_descs, migrate_legacy_preset_bytes, norm_to_param, normalize_preset_slot,
 };
@@ -176,6 +178,13 @@ pub struct FwNode {
     pub battery_pct: u8,
     pub battery_charging: bool,
     pub defer_nam_prewarm: bool,
+    /// Edit-screen GR meter slot requested by Host Suite (`0` = inactive, `1..=12` = block slot + 1).
+    pub host_gr_slot_p1: u8,
+    /// Edit-screen GR meter slot active on GP-150 LCD (`0` = inactive, `1..=12` = block slot + 1).
+    pub lcd_gr_slot_p1: u8,
+    /// CRC-16 digest of the active preset when last loaded or explicitly saved.
+    saved_preset_hash: u16,
+    saved_preset_valid: bool,
     fw_crc16_acc: u16,
     fw_wire_prefix_left: u8,
     fw_wire_prefix_bad: bool,
@@ -258,6 +267,10 @@ impl FwNode {
             battery_pct: 255,
             battery_charging: false,
             defer_nam_prewarm: false,
+            host_gr_slot_p1: 0,
+            lcd_gr_slot_p1: 0,
+            saved_preset_hash: 0,
+            saved_preset_valid: false,
             fw_crc16_acc: 0,
             fw_wire_prefix_left: 0,
             fw_wire_prefix_bad: false,
@@ -280,6 +293,9 @@ impl FwNode {
         self.fw_status = FwUpdateStatus::zeroed();
         self.battery_pct = 100;
         self.battery_charging = false;
+        self.host_gr_slot_p1 = 0;
+        self.lcd_gr_slot_p1 = 0;
+        crate::dsp::set_gr_meter_active(false);
         self.fw_crc16_acc = 0xFFFF;
         self.fw_wire_prefix_left = 0;
         self.fw_wire_prefix_bad = false;
@@ -313,6 +329,7 @@ impl FwNode {
             bank_presets[i] = tmp;
         }
         self.sync_dsp_from_active();
+        self.mark_preset_saved();
     }
 
     fn write_preset_snapshot(&mut self, slot: u16, name: &[u8]) {
@@ -323,7 +340,7 @@ impl FwNode {
         self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let n = name.len().min(16);
@@ -457,6 +474,57 @@ impl FwNode {
         self.sync_amp_mix_assets();
     }
 
+    #[inline]
+    pub fn sync_gr_meter_gate(&self) {
+        let active = (self.host_gr_slot_p1 >= 1 && (self.host_gr_slot_p1 as usize) <= BLOCK_COUNT)
+            || (self.lcd_gr_slot_p1 >= 1 && (self.lcd_gr_slot_p1 as usize) <= BLOCK_COUNT);
+        crate::dsp::set_gr_meter_active(active);
+    }
+
+    #[inline]
+    pub fn set_lcd_gr_slot(&mut self, slot: Option<usize>) {
+        self.lcd_gr_slot_p1 = match slot {
+            Some(s) if s < BLOCK_COUNT => (s as u8) + 1,
+            _ => 0,
+        };
+        self.sync_gr_meter_gate();
+    }
+
+    #[inline]
+    pub fn set_host_gr_slot(&mut self, slot: Option<usize>) {
+        self.host_gr_slot_p1 = match slot {
+            Some(s) if s < BLOCK_COUNT => (s as u8) + 1,
+            _ => 0,
+        };
+        self.sync_gr_meter_gate();
+    }
+
+    /// Records the current `active_preset` bytes as clean/saved.
+    #[inline]
+    pub fn mark_preset_saved(&mut self) {
+        self.saved_preset_hash = crate::crc16_modbus(&self.active_preset);
+        self.saved_preset_valid = true;
+    }
+
+    /// Returns true if the active working preset differs from the last loaded or saved state.
+    pub fn preset_dirty(&self) -> bool {
+        self.saved_preset_valid && crate::crc16_modbus(&self.active_preset) != self.saved_preset_hash
+    }
+
+    /// Returns the active Gain Reduction in dB (`-30.0..=0.0`) for the edited dynamics slot (`0.0` when inactive).
+    pub fn active_gr_db(&self) -> f32 {
+        let slot_p1 = if self.host_gr_slot_p1 >= 1 && (self.host_gr_slot_p1 as usize) <= BLOCK_COUNT {
+            self.host_gr_slot_p1
+        } else if self.lcd_gr_slot_p1 >= 1 && (self.lcd_gr_slot_p1 as usize) <= BLOCK_COUNT {
+            self.lcd_gr_slot_p1
+        } else {
+            return 0.0;
+        };
+        let slot = (slot_p1 - 1) as usize;
+        let v = self.dsp.dynamics_gr_db[slot];
+        if v.is_finite() { v.clamp(-30.0, 0.0) } else { 0.0 }
+    }
+
     pub fn telemetry(&self) -> CustomTelemetry {
         let nam_slot_en = self
             .dsp
@@ -488,10 +556,13 @@ impl FwNode {
             } else {
                 self.dsp.estimated_cpu_pct()
             },
-            input_peak: self.dsp.input_peak,
-            output_peak: self.dsp.output_peak,
+            input_peak: crate::dsp::sanitize_meter_peak(self.dsp.input_peak),
+            output_peak: crate::dsp::sanitize_meter_peak(self.dsp.output_peak),
             battery_pct: self.battery_pct,
             battery_charging: self.battery_charging,
+            gr_db: self.active_gr_db(),
+            preset_dirty: self.preset_dirty(),
+            output_clip: self.dsp.output_clip,
         }
     }
 
@@ -664,6 +735,18 @@ impl FwNode {
     }
 
     #[inline]
+    pub fn bank_presets_ref(&self) -> &[[u8; PRESET_LEN]; BANK_CACHE_SLOTS] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &*SDRAM_BANK_PRESETS.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &self.bank_presets
+        }
+    }
+
+    #[inline]
     pub fn bank_presets_mut(&mut self) -> &mut [[u8; PRESET_LEN]; BANK_CACHE_SLOTS] {
         #[cfg(target_os = "none")]
         unsafe {
@@ -740,6 +823,16 @@ impl FwNode {
             self.select_nam_model((val.max(0.0) + 0.5) as usize);
         } else if cat == 7 && (p == 0 || p == 7 || p == MODEL_PARAM_IDX) {
             self.sync_amp_mix_assets();
+        } else if cat == 8
+            && effect_model_from_id(self.dsp.slots[s].effect_id, s) == 7
+            && p == 2
+        {
+            // Auto Mix: 100% for Whammy/DiveBomb (0..=9), 50% for Harmony/Detune (10..=15)
+            let mode = (val.clamp(0.0, 15.0) + 0.5) as usize;
+            let auto_mix = if mode >= 10 { 50.0 } else { 100.0 };
+            self.dsp.slots[s].params[0] = auto_mix;
+            let off0 = 0x84 + s * 0x44 + 8;
+            self.active_preset[off0..off0 + 4].copy_from_slice(&auto_mix.to_le_bytes());
         }
     }
 
@@ -879,18 +972,28 @@ impl FwNode {
         self.loaded_cab_slot = Some(eff_idx);
     }
 
-    /// Returns `(input_db, output_db)` of the active NAM slot (`(0.0, 0.0)` fallback).
+    /// Returns combined pre-NAM `(input_db, output_db)` of the active NAM slot (`(0.0, 0.0)` fallback).
     pub fn active_nam_knobs(&self) -> (f32, f32) {
         for i in 0..BLOCK_COUNT {
             if !crate::is_effect_empty(self.dsp.slots[i].effect_id)
                 && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 3
             {
-                let d = self.dsp.slots[i].params[0];
-                let l = self.dsp.slots[i].params[1];
-                return (
-                    if d.is_finite() { d.clamp(-20.0, 20.0) } else { 0.0 },
-                    if l.is_finite() { l.clamp(-40.0, 40.0) } else { 0.0 },
-                );
+                let p = &self.dsp.slots[i].params;
+                let trim = if p[0].is_finite() { p[0].clamp(-20.0, 20.0) } else { 0.0 };
+                let gain_v = if p[NAM_GAIN_PARAM_IDX].is_finite() {
+                    p[NAM_GAIN_PARAM_IDX].clamp(0.0, 10.0)
+                } else {
+                    5.0
+                };
+                let gain_db = (gain_v - 5.0) * 3.6;
+                let in_cal = if p[NAM_IN_CAL_PARAM_IDX].is_finite() {
+                    p[NAM_IN_CAL_PARAM_IDX].clamp(-20.0, 24.0)
+                } else {
+                    12.0
+                };
+                let tot_in = (trim + gain_db + (in_cal - 12.0)).clamp(-20.0, 20.0);
+                let l = if p[1].is_finite() { p[1].clamp(-40.0, 40.0) } else { 0.0 };
+                return (tot_in, l);
             }
         }
         (0.0, 0.0)
@@ -1790,7 +1893,7 @@ impl FwNode {
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let preset_copy = self.active_preset;
@@ -1898,12 +2001,19 @@ impl FwNode {
                         .or_else(|| self.find_slot_by_category(3));
                     if let Some(s) = target {
                         let eid = self.dsp.slots[s].effect_id;
-                        let v = effect_param_descs(eid, s)
-                            .first()
+                        let cat = effect_category_from_id(eid, s);
+                        let descs = effect_param_descs(eid, s);
+                        let desc = if cat == 3 {
+                            descs.iter().find(|d| d.param_idx as usize == NAM_GAIN_PARAM_IDX)
+                        } else {
+                            descs.first()
+                        };
+                        let p_idx = desc.map(|d| d.param_idx as usize).unwrap_or(0);
+                        let v = desc
                             .map(|d| norm_to_param(d, shaped_norm))
                             .unwrap_or(pct_f);
-                        self.dsp.slots[s].params[0] = v;
-                        let off = 0x84 + s * 0x44 + 8;
+                        self.dsp.slots[s].params[p_idx] = v;
+                        let off = 0x84 + s * 0x44 + 8 + p_idx * 4;
                         self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
                     }
                     return;
@@ -1919,6 +2029,34 @@ impl FwNode {
                     return;
                 }
                 6 => return, // Off
+                7 => {
+                    // Whammy Pedal target: prefers any MOD slot loaded with `Red Bend` (`model == 7`)
+                    let target = self
+                        .dsp
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, sl)| {
+                            !crate::is_effect_empty(sl.effect_id)
+                                && effect_category_from_id(sl.effect_id, i) == 8
+                                && effect_model_from_id(sl.effect_id, i) == 7
+                        })
+                        .map(|(i, _)| i)
+                        .or_else(|| self.find_slot_by_category(8));
+                    if let Some(s) = target {
+                        auto_engage_check(s, self);
+                        let p_idx = if effect_model_from_id(self.dsp.slots[s].effect_id, s) == 7 {
+                            1
+                        } else {
+                            2
+                        };
+                        let v = pct_f;
+                        self.dsp.slots[s].params[p_idx] = v;
+                        let off = 0x84 + s * 0x44 + 8 + p_idx * 4;
+                        self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    return;
+                }
                 _ => {}      // 0 = Preset assignment
             }
         }
@@ -2058,13 +2196,14 @@ impl FwNode {
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
                 self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
                 self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-                    .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+                    .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
                 self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
                     .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
                 let preset_copy = self.active_preset;
                 self.bank_presets_mut()[slot as usize] = preset_copy;
                 self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
                 self.bank_midi_cfgs_mut()[slot as usize] = self.midi_cfg;
+                self.mark_preset_saved();
                 self.dirty_save_slot = Some(slot);
                 emit_ack(tag, true, &mut emit_sysex);
             }
@@ -2072,6 +2211,7 @@ impl FwNode {
                 let slot = normalize_preset_slot(u16::from_le_bytes([body[4], body[5]]));
                 if slot == self.active_slot {
                     self.active_preset[0x2c..0x3c].copy_from_slice(&body[6..22]);
+                    self.mark_preset_saved();
                 }
                 self.bank_presets_mut()[slot as usize][0x2c..0x3c]
                     .copy_from_slice(&body[6..22]);
@@ -2269,6 +2409,11 @@ impl FwNode {
                 self.emit_packet(3, CMD_CUSTOM_INFO, &reply, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_TELEMETRY => {
+                // Optional host edit-screen GR meter control: `[op=1, slot_or_0xFF]`
+                if body.len() >= 2 && body[0] == 1 {
+                    let s = body[1] as usize;
+                    self.set_host_gr_slot((s < BLOCK_COUNT).then_some(s));
+                }
                 // Only run a synthetic block in offline/unit-test environments when SAI isn't pumping.
                 if self.dsp.blocks_processed == 0 {
                     let _ = self.dsp.run_self_test(1);
@@ -2276,6 +2421,39 @@ impl FwNode {
                 let mut reply = [0u8; CustomTelemetry::WIRE_LEN];
                 self.telemetry().encode(&mut reply);
                 self.emit_packet(3, CMD_CUSTOM_TELEMETRY, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_PRESET_NAMES => {
+                // Batched preset name scan: request `[start_slot_1based, count (1..=16)]`
+                // Reply: `[start_slot, actual_count, total_slots, active_slot, names[actual_count * 16]]`
+                let start_slot = body
+                    .first()
+                    .copied()
+                    .unwrap_or(PRESET_SLOT_MIN as u8)
+                    .clamp(PRESET_SLOT_MIN as u8, PRESET_SLOT_MAX as u8);
+                let req_count = body.get(1).copied().unwrap_or(16).clamp(1, 16);
+                let avail = (PRESET_SLOT_MAX as usize + 1).saturating_sub(start_slot as usize);
+                let count = (req_count as usize).min(avail).min(16);
+                let mut reply = [0u8; 4 + 16 * 16];
+                reply[0] = start_slot;
+                reply[1] = count as u8;
+                reply[2] = PRESET_SLOT_COUNT as u8;
+                reply[3] = normalize_preset_slot(self.active_slot) as u8;
+                let bank = self.bank_presets_ref();
+                for i in 0..count {
+                    let slot_idx = (start_slot as usize) + i;
+                    let off = 4 + i * 16;
+                    if slot_idx < BANK_CACHE_SLOTS {
+                        let p = &bank[slot_idx];
+                        reply[off..off + 16].copy_from_slice(&p[0x2c..0x3c]);
+                    }
+                }
+                self.emit_packet(
+                    3,
+                    CMD_CUSTOM_PRESET_NAMES,
+                    &reply[..4 + count * 16],
+                    tag,
+                    &mut emit_sysex,
+                );
             }
             CMD_CUSTOM_DSP_TEST => {
                 if !body.is_empty() && body[0] == 1 {
@@ -2731,6 +2909,7 @@ impl FwNode {
             self.dsp.nam.prewarm_a2_lite();
         }
         self.dsp.ensure_ir_partitions_ready();
+        self.mark_preset_saved();
     }
 
     fn emit_packet<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, emit_sysex: &mut F)

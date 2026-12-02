@@ -9,6 +9,17 @@ object BlockCatalog {
         "CAB", "EQ", "MOD", "DLY", "RVB", "VOL"
     )
 
+    /** Returns true when a CAB block's procedural speaker/mic/room control is inapplicable because a User IR is loaded on that block instance. */
+    fun isCabParamDisabledForIr(slot: Int, paramIdx: Int, irSlotVal: Float): Boolean =
+        slot == 6 && irSlotVal.isFinite() && irSlotVal >= 0.5f && paramIdx in 6..12
+
+    /** Returns true when the block is a Dynamics processor (PRE Comp model 0 or NR Gate). */
+    fun isDynamicsEffect(slot: Int, effectId: Long): Boolean {
+        if (effectId == 0xFFFFFFFFL) return false
+        val model = (effectId and 0xFFFFL).toInt()
+        return (slot == 0 && model == 0) || slot == 5
+    }
+
     val STOMP_TARGET_LABELS = listOf(
         "None", "Block Bypass", "Amp Mix A/B", "Block Mode",
         "Tap Tempo", "Tuner", "Patch/Stomp", "Preset +", "Preset -", "Drum On/Off"
@@ -50,8 +61,14 @@ object BlockCatalog {
             ).getOrElse(model) { "Amp #$model" }
             5 -> "Noise Gate"
             6 -> if (model == 0) "Whitebox Cab / IR" else "User IR #$model"
-            7 -> if (model == 4) "Dual Amp Mix A/B" else "Studio EQ #$model"
-            8 -> listOf("Stereo Chorus", "Phaser", "Flanger", "Rotary", "Tremolo", "Vibrato").getOrElse(model) { "Mod #$model" }
+            7 -> listOf(
+                "3-Band EQ", "Tilt EQ", "Mid Boost EQ", "4-Band Parametric",
+                "Dual Amp Mix A/B", "Sculpt 7G (Guitar 7-Band)", "LowSculpt 7B (Bass 7-Band)"
+            ).getOrElse(model) { "Studio EQ #$model" }
+            8 -> listOf(
+                "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
+                "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Whammy"
+            ).getOrElse(model) { "Mod #$model" }
             9 -> listOf("Digital Delay", "Analog BBD", "Tape Echo", "Ping-Pong", "Reverse Delay").getOrElse(model) { "Delay #$model" }
             10 -> listOf("Room", "Hall", "Plate", "Spring", "Shimmer").getOrElse(model) { "Reverb #$model" }
             11 -> "Master Vol"
@@ -59,18 +76,39 @@ object BlockCatalog {
         }
     }
 
-    fun paramLabel(slot: Int, paramIdx: Int): String = when (slot.coerceIn(0, 11)) {
+    val WHAMMY_MODES = listOf(
+        "+2 Oct", "+1 Oct", "+5th", "+4th", "-2nd", "-4th", "-5th", "-1 Oct",
+        "-2 Oct", "Dive Bomb", "Harm m3/M3", "Harm +4/+5", "Harm -5/-4", "Harm -1/+1",
+        "Detune Shallow", "Detune Deep"
+    )
+
+    val EXP_TARGETS = listOf(
+        "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Whammy"
+    )
+
+    fun paramLabel(slot: Int, paramIdx: Int, effectId: Long = 0L): String = when (slot.coerceIn(0, 11)) {
         0 -> listOf("Threshold", "Ratio", "Attack", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         2 -> listOf("Gain", "Tone", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        3 -> listOf("Drive", "Bass", "Mid", "Treble", "Level", "Noise Gate", "Model/Slot").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        3 -> mapOf(
+            0 to "In Trim", 1 to "Output", 2 to "Bass", 3 to "Middle", 4 to "Treble",
+            5 to "EQ", 6 to "NAM Slot", 7 to "Norm", 8 to "Gain", 9 to "In Cal", 10 to "Out Cal"
+        )[paramIdx] ?: "Param ${paramIdx + 1}"
         4 -> listOf("Gain", "Bass", "Mid", "Treble", "Presence", "Master", "Load/Chan").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         6 -> listOf(
             "Level", "Low Cut", "High Cut", "IR Slot", "Phase", "Delay",
             "Cab Model", "Mic Model", "Mic Axis", "Mic Dist",
             "Room Mix", "Room Size", "Room Type"
         ).getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        7 -> listOf("Level", "Low", "Low-Mid", "High-Mid", "High").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        8 -> listOf("Rate", "Depth", "Mix", "Feedback").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        7 -> when ((effectId and 0xFFFF).toInt()) {
+            5 -> listOf("100Hz", "200Hz", "400Hz", "800Hz", "1.6k", "3.2k", "6.4k", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+            6 -> listOf("50Hz", "120Hz", "400Hz", "500Hz", "800Hz", "4.5k", "10k", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+            else -> listOf("Level", "Low", "Low-Mid", "High-Mid", "High").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        }
+        8 -> if ((effectId and 0xFFFF).toInt() == 7) {
+            listOf("Mix", "Pedal", "Mode", "Feel", "Heel/Toe").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        } else {
+            listOf("Rate", "Depth", "Mix", "Feedback").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        }
         9 -> listOf("Time (ms)", "Feedback", "Mix", "Tone", "Subdiv").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         10 -> listOf("Decay", "Mix", "Pre-Delay", "Damp", "Tone").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         else -> listOf("Level", "Tone", "Mix", "Param 4").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }

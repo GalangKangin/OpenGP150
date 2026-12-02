@@ -15,6 +15,7 @@ object StudioColors {
     val Green = Color(0xFF43D158)
     val Amber = Color(0xFFE8C547)
     val Red = Color(0xFFE53935)
+    val Teal = Color(0xFF26A69A)
     val Magenta = Color(0xFFEC407A)
     val Text = Color(0xFFF2F4F8)
     val Muted = Color(0xFF8A909C)

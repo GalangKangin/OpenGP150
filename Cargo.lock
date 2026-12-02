@@ -1039,6 +1039,7 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "parking_lot",
  "percent-encoding",
+ "pollster",
  "profiling",
  "raw-window-handle",
  "static_assertions",
@@ -1046,6 +1047,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "wgpu",
  "winapi",
  "windows-sys 0.59.0",
  "winit",
@@ -2522,7 +2524,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opengp150"
-version = "0.3.0-alpha"
+version = "0.3.0-alpha-hotfix.1"
 dependencies = [
  "btleplug",
  "eframe",
@@ -2539,18 +2541,18 @@ dependencies = [
 
 [[package]]
 name = "opengp150-core"
-version = "0.3.0-alpha"
+version = "0.3.0-alpha-hotfix.1"
 
 [[package]]
 name = "opengp150-fw"
-version = "0.3.0-alpha"
+version = "0.3.0-alpha-hotfix.1"
 dependencies = [
  "opengp150-core",
 ]
 
 [[package]]
 name = "opengp150-recover"
-version = "0.3.0-alpha"
+version = "0.3.0-alpha-hotfix.1"
 dependencies = [
  "opengp150-core",
 ]
@@ -3954,6 +3956,7 @@ dependencies = [
  "document-features",
  "js-sys",
  "log",
+ "naga",
  "parking_lot",
  "profiling",
  "raw-window-handle",
@@ -4002,6 +4005,7 @@ dependencies = [
  "arrayvec",
  "ash",
  "bitflags 2.13.2",
+ "block",
  "bytemuck",
  "cfg_aliases",
  "core-graphics-types",

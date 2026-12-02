@@ -3,7 +3,7 @@
 Before compiling, modifying, or flashing custom firmware onto a physical **Valeton GP-150**, read and uphold every invariant below. Always run the preflight check first:
 
 ```bash
-./target/release/opengp150 --verify-fw ../OpenGP150-FW-0.2.0-alpha.bin
+./target/release/opengp150 --verify-fw ../OpenGP150-FW-0.3.0-alpha-hotfix.1.bin
 ```
 
 Only proceed to `--flash-fw` when the verdict prints `SAFE FOR PHYSICAL GP-150 HARDWARE`.

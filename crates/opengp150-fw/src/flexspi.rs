@@ -617,20 +617,26 @@ unsafe fn program_span(flash_offset: u32, data: &[u8]) -> bool {
     true
 }
 
-/// Persists `active_slot`, global settings (`56 B`), and optional `OWBX` Whitebox spec (`80 B`) at `0x00F0_0000`.
+/// Persists `active_slot`, global settings (`<= 156 B`, split around `OWBX` at `64..144`), and optional `OWBX` Whitebox spec (`80 B`) at `0x00F0_0000`.
 pub unsafe fn save_globals_with_whitebox_to_flash(
     active_slot: u16,
     global_bytes: &[u8],
     whitebox_bytes: Option<&[u8]>,
 ) -> bool {
-    if global_bytes.len() > 56 {
+    let len = global_bytes.len();
+    if len > 156 {
         return false;
     }
     let mut buf = [0u8; 256];
     buf[0..4].copy_from_slice(&SAVE_MAGIC_GLOBAL);
     buf[4..6].copy_from_slice(&active_slot.to_le_bytes());
-    buf[6..8].copy_from_slice(&(global_bytes.len() as u16).to_le_bytes());
-    buf[8..8 + global_bytes.len()].copy_from_slice(global_bytes);
+    buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+    let first = len.min(56);
+    buf[8..8 + first].copy_from_slice(&global_bytes[..first]);
+    if len > 56 {
+        let rest = len - 56;
+        buf[144..144 + rest].copy_from_slice(&global_bytes[56..]);
+    }
     if let Some(wb) = whitebox_bytes
         && wb.len() == opengp150_core::whitebox::OWBX_WIRE_LEN
     {
@@ -651,7 +657,7 @@ pub unsafe fn save_globals_with_whitebox_to_flash(
     false
 }
 
-/// Loads persisted `(active_slot, global_len)`, global settings, and optional `OWBX` Whitebox bytes from `0x00F0_0000`.
+/// Loads persisted `(active_slot, global_len)`, global settings (`21..=156 B`), and optional `OWBX` Whitebox bytes from `0x00F0_0000`.
 pub unsafe fn load_globals_with_whitebox_from_flash(
     global_bytes: &mut [u8],
     whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
@@ -668,11 +674,16 @@ pub unsafe fn load_globals_with_whitebox_from_flash(
         return None;
     }
     let len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-    if !(21..=56).contains(&len) || len > global_bytes.len() {
+    if !(21..=156).contains(&len) || len > global_bytes.len() {
         return None;
     }
     global_bytes.fill(0);
-    global_bytes[..len].copy_from_slice(&buf[8..8 + len]);
+    let first = len.min(56);
+    global_bytes[..first].copy_from_slice(&buf[8..8 + first]);
+    if len > 56 {
+        let rest = len - 56;
+        global_bytes[56..len].copy_from_slice(&buf[144..144 + rest]);
+    }
     if let Some(wb_dst) = whitebox_out
         && buf[64..68] == opengp150_core::whitebox::OWBX_MAGIC
     {

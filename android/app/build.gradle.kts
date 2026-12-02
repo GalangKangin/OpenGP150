@@ -13,8 +13,8 @@ android {
         applicationId = "org.opengp150.suite"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.3.0-alpha" // x-release-please-version
+        versionCode = 2
+        versionName = "0.3.0-alpha-hotfix.1" // x-release-please-version
     }
 
     val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")

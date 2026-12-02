@@ -15,6 +15,18 @@ class ProtocolTest {
             extJackMode = 2, // TRS MIDI
             midiInSource = 0, // TRS IN
             footswitchMode = 1, // Stomp
+            eqEnabled = true,
+            eqPost = false,
+            eqLowCutHz = 80,
+            eqHighCutHz = 12000,
+            eqBandTypes = 1,
+            eqBands = listOf(
+                GlobalEqBand(120, 45, 10),
+                GlobalEqBand(450, -30, 16),
+                GlobalEqBand(1800, 60, 22),
+                GlobalEqBand(6000, -25, 9),
+            ),
+            expTarget = 7, // Whammy
             midiTxFeedback = false,
             midiClockSync = false,
             globalCcVol = 7,
@@ -22,18 +34,25 @@ class ProtocolTest {
             globalCcStompMode = 85,
         )
         val wire = g.encode()
-        assertEquals(40, wire.size)
+        assertEquals(64, wire.size)
         assertEquals(g, GlobalSettings.decode(wire))
+        assertEquals(0, GlobalSettings().cpuMode)
 
         // Legacy 34-byte flash payload where byte[9] == 0 meant USB should migrate to All (3)
         val legacy = wire.copyOfRange(0, 34)
         legacy[9] = 0
+        legacy[12] = 4
+        legacy[13] = (-3).toByte()
+        legacy[14] = 2
         val dec = GlobalSettings.decode(legacy)
         assertNotNull(dec)
         assertEquals(3, dec!!.midiInSource)
         assertTrue(dec.midiTxFeedback)
         assertTrue(dec.midiClockSync)
         assertEquals(0xFF, dec.globalCcVol)
+        assertEquals(40, dec.eqBands[0].gainDb10)
+        assertEquals(-30, dec.eqBands[2].gainDb10)
+        assertEquals(20, dec.eqBands[3].gainDb10)
     }
 
     @Test

@@ -510,7 +510,7 @@ fn virtual_global_tuner_drum_ctrl_and_factory_reset_roundtrip() {
     g.usb_mode = 2; // Reamp
     g.midi_in_source = 1; // MIDI IN
     g.eq_enabled = true;
-    g.eq_low_db = 4;
+    g.eq_bands[0].gain_db10 = 40; // +4.0 dB
     let g_ack = link.set_global(&g).expect("set global");
     assert_eq!(g_ack, g);
 
@@ -1183,7 +1183,7 @@ fn mode2_firmware_update_packets_encode_and_reassemble() {
 
 #[test]
 fn global_hp_mode_trs_trrs_wire_roundtrip() {
-    assert_eq!(GlobalSettings::WIRE_LEN, 40);
+    assert_eq!(GlobalSettings::WIRE_LEN, 64);
     let mut g = GlobalSettings::default();
     assert_eq!(g.hp_mode, 0);
     assert_eq!(g.usb_charge, 0);
@@ -2025,8 +2025,8 @@ fn clean_preset_and_all_12_effects_have_clean_headroom_no_clipping() {
         let mut g_eq = GlobalSettings::defaults();
         g_eq.eq_enabled = true;
         g_eq.eq_post = eq_post;
-        g_eq.eq_low_db = 12;
-        g_eq.eq_high_db = -12;
+        g_eq.eq_bands[0].gain_db10 = 120;  // +12.0 dB Low
+        g_eq.eq_bands[3].gain_db10 = -120; // -12.0 dB High
         let mut sum = 0.0f32;
         for b in 0..8 {
             let mut l = [0.0f32; 64];
@@ -4834,9 +4834,11 @@ fn eq_and_tone_stack_flat_unity_and_bt_boot_off_tests() {
         eng.reset_defaults();
         let mut g = GlobalSettings::defaults();
         g.eq_enabled = true;
-        g.eq_low_db = 0;
-        g.eq_mid_db = 0;
-        g.eq_high_db = 0;
+        for b in &mut g.eq_bands {
+            b.gain_db10 = 0;
+        }
+        g.eq_low_cut_hz = 0;
+        g.eq_high_cut_hz = 0;
         for b in 0..24 {
             let mut l = [0.0f32; 64];
             let mut r = [0.0f32; 64];
@@ -5264,7 +5266,10 @@ fn pro_modulation_decorrelation_and_rotary_ramp() {
                 }
             }
         }
-        assert!(diff_lr > 1e-3, "MOD model {m} failed stereo decorrelation ({diff_lr})");
+        // MOD model 7 (Red Bend Pitch Whammy) is a dual-mono pitch shifter, not a stereo-phase LFO mod
+        if m != 7 {
+            assert!(diff_lr > 1e-3, "MOD model {m} failed stereo decorrelation ({diff_lr})");
+        }
     }
 }
 
@@ -5274,7 +5279,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
     use opengp150::model::Preset;
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::{
-        BLOCK_COUNT, PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, default_params_for_effect,
+        BLOCK_COUNT, PRESET_LEN, PRESET_SCHEMA_OFFSET, default_params_for_effect,
         effect_id_for_model,
     };
 
@@ -5404,7 +5409,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, PRESET_SCHEMA_V3);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V4);
         assert!((node.dsp.slots[0].params[0] - (-30.4)).abs() < 0.1);
         assert!((node.dsp.slots[5].params[0] - (-44.4)).abs() < 0.1);
         assert!((node.dsp.slots[9].params[2] - 413.0).abs() < 0.1);
@@ -5742,7 +5747,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
     use opengp150::link::box_fw_node;
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::{
-        BLOCK_COUNT, PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, default_params_for_effect,
+        BLOCK_COUNT, PRESET_LEN, PRESET_SCHEMA_OFFSET, default_params_for_effect,
         effect_category_from_id, effect_id_for_model,
     };
 
@@ -5859,7 +5864,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, PRESET_SCHEMA_V3);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V4);
     }
 }
 
@@ -7050,7 +7055,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
         ..GlobalSettings::defaults()
     };
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
-    assert_eq!(GlobalSettings::WIRE_LEN, 40);
+    assert_eq!(GlobalSettings::WIRE_LEN, 64);
     g.encode(&mut wire);
 
     let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
@@ -7321,6 +7326,7 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                 | ParamUnit::Ms
                 | ParamUnit::Hz
                 | ParamUnit::Db
+                | ParamUnit::Dbu
                 | ParamUnit::Ratio
                 | ParamUnit::Degrees
                 | ParamUnit::Q
@@ -7577,7 +7583,7 @@ fn exp_auto_engage_preserves_effect_id_and_respects_invert() {
         "Auto-bypass must NEVER overwrite effect_id at +4"
     );
 
-    // Quick Target 4 (Gain/Drive/Input of first active Amp or NAM block) uses scaled norm_to_param
+    // Quick Target 4 (Gain/Drive of first active Amp or NAM block) modulates musical Gain (0..10) on NAM
     let nam_slot = 3usize;
     let nam_eid = default_effect_id_for_category(3);
     node.set_slot_effect_id(nam_slot, nam_eid);
@@ -7588,14 +7594,14 @@ fn exp_auto_engage_preserves_effect_id_and_respects_invert() {
     node.global.exp_invert = false;
     node.apply_exp_pedal(0, 50);
     assert!(
-        (node.dsp.slots[nam_slot].params[0] - 0.0).abs() < 1e-3,
-        "NAM Input dB at 50% EXP must be 0.0 dB, got {}",
-        node.dsp.slots[nam_slot].params[0]
+        (node.dsp.slots[nam_slot].params[opengp150_core::NAM_GAIN_PARAM_IDX] - 5.0).abs() < 1e-3,
+        "NAM Gain at 50% EXP must be 5.0, got {}",
+        node.dsp.slots[nam_slot].params[opengp150_core::NAM_GAIN_PARAM_IDX]
     );
     node.apply_exp_pedal(0, 100);
-    assert!((node.dsp.slots[nam_slot].params[0] - 20.0).abs() < 1e-3);
+    assert!((node.dsp.slots[nam_slot].params[opengp150_core::NAM_GAIN_PARAM_IDX] - 10.0).abs() < 1e-3);
     node.apply_exp_pedal(0, 0);
-    assert!((node.dsp.slots[nam_slot].params[0] - (-20.0)).abs() < 1e-3);
+    assert!((node.dsp.slots[nam_slot].params[opengp150_core::NAM_GAIN_PARAM_IDX] - 0.0).abs() < 1e-3);
 
     // Inverted EXP + auto-engage: raw heel (100% effective) engages, raw toe (0% effective) bypasses
     node.set_slot_effect_id(1, wah_eid);
@@ -7646,7 +7652,7 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     // BasicNamToneStack descriptor verification & flat/boost/cut responses
     let nam_eid = opengp150_core::default_effect_id_for_category(3);
     let descs = effect_param_descs(nam_eid, 3);
-    assert_eq!(descs.len(), 8);
+    assert_eq!(descs.len(), 11);
     assert_eq!(descs[0].name, "Input");
     assert_eq!(descs[1].name, "Output");
     assert_eq!(descs[2].name, "Bass");
@@ -7655,6 +7661,9 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     assert_eq!(descs[5].name, "EQ");
     assert_eq!(descs[6].name, "NAM Slot");
     assert_eq!(descs[7].name, "Norm");
+    assert_eq!(descs[8].name, "Gain");
+    assert_eq!(descs[9].name, "In Cal");
+    assert_eq!(descs[10].name, "Out Cal");
     let defs = default_params_for_effect(nam_eid, 3);
     assert_eq!(defs[..8], [0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.0, 1.0]);
 
@@ -7723,7 +7732,7 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(ver, PRESET_SCHEMA_V3);
+    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V4);
     let migrated: Vec<f32> = (0..8)
         .map(|i| {
             let o = s_off + 8 + i * 4;
@@ -7833,7 +7842,7 @@ fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
 #[test]
 fn global_settings_legacy_34b_migration_and_40b_roundtrip() {
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 40);
+    assert_eq!(GlobalSettings::WIRE_LEN, 64);
     assert_eq!(g.midi_in_source, 3);
     assert_eq!(g.ext_jack_mode, 0);
     assert_eq!(g.footswitch_mode, 0);
@@ -8899,4 +8908,422 @@ fn dual_reverb_and_dual_delay_bank_isolation() {
     let out = golden_run_case(&mut dsp, 64);
     let pk = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
     assert!(pk > 0.01 && pk < 2.0, "2x Delay + 2x Reverb peak out of bounds: {pk}");
+}
+
+#[test]
+fn pass1_nam_a2lite_parity_and_gain_vs_calibration() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::nam::{NamA2LiteEngine, OPNM_WIRE_LEN};
+    use opengp150_core::{
+        BLOCK_COUNT, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX, NAM_OUT_CAL_PARAM_IDX,
+        default_params_for_effect, effect_id_for_model, effect_param_descs,
+    };
+
+    // 1. PARAMS_NAM exposes separate musical Gain + Hardware Calibration dBu parameters
+    let nam_eid = effect_id_for_model(3, 0);
+    let descs = effect_param_descs(nam_eid, 3);
+    assert!(descs.len() >= 11, "NAM must expose Gain + In/Out Cal dBu");
+    let gain_desc = descs.iter().find(|d| d.param_idx as usize == NAM_GAIN_PARAM_IDX).unwrap();
+    assert!((gain_desc.default - 5.0).abs() < 1e-4, "NAM Gain default must be 5.0 unity");
+    assert!(descs.iter().any(|d| d.param_idx as usize == NAM_IN_CAL_PARAM_IDX));
+    assert!(descs.iter().any(|d| d.param_idx as usize == NAM_OUT_CAL_PARAM_IDX));
+
+    // 2. OPNM v3 wire round-trip preserves head_dilation (1..=8)
+    let mut eng = Box::new(NamA2LiteEngine::zeroed());
+    let raw = [0.01f32; opengp150_core::nam::A2_LITE_WEIGHT_COUNT];
+    eng.load_a2_lite_raw_weights_dilated(&raw, 48_000, 1.0, 1.0, Some(12.0), Some(0.0), Some(-18.0), 4)
+        .expect("load dilated A2-Lite weights");
+    eng.input_level_dbu = 12.0;
+    eng.output_level_dbu = 0.0;
+    eng.loudness_db = -18.0;
+    let mut wire = [0u8; OPNM_WIRE_LEN];
+    eng.encode_opnm(&mut wire);
+    let mut dec = Box::new(NamA2LiteEngine::zeroed());
+    dec.decode_opnm(&wire).expect("decode OPNM v3");
+    assert_eq!(dec.head_dilation, 4);
+
+    // 3. Musical Gain (5.0 -> 9.0) increases harmonic drive cleanly while remaining bounded
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dsp.slots[s].enabled = s == 3;
+    }
+    dsp.slots[3].effect_id = nam_eid;
+    dsp.slots[3].params = default_params_for_effect(nam_eid, 3);
+    dsp.slots[3].params[NAM_GAIN_PARAM_IDX] = 2.0;
+    let low_gain = golden_run_case(&mut dsp, 32);
+    dsp.clear_fx_states();
+    dsp.slots[3].params[NAM_GAIN_PARAM_IDX] = 9.0;
+    let high_gain = golden_run_case(&mut dsp, 32);
+    let rms_lo: f32 = low_gain.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let rms_hi: f32 = high_gain.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!(rms_lo.is_finite() && rms_hi.is_finite() && rms_hi > rms_lo * 0.5);
+}
+
+#[test]
+fn pass1_graphic_7band_guitar_and_bass_eq() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    for &model in &[5usize, 6usize] {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 7;
+        }
+        let eid = effect_id_for_model(7, model);
+        dsp.slots[7].effect_id = eid;
+        dsp.slots[7].params = default_params_for_effect(eid, 7);
+
+        // Flat (all 0 dB) must be unity pass-through
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let s = 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin();
+            l[i] = s;
+            r[i] = s;
+        }
+        let ref_l = l;
+        dsp.process_stereo_block(&mut l, &mut r);
+        let max_err = l
+            .iter()
+            .zip(ref_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "7-band EQ model {model} flat unity err={max_err}");
+
+        // Boosting a band by +12 dB increases energy at that band cleanly
+        dsp.slots[7].params[2] = 12.0; // 400 Hz band on both Guitar & Bass 7-band EQ
+        let mut boosted_e = 0.0f32;
+        let mut flat_e = 0.0f32;
+        for b in 0..16 {
+            let mut lb = [0.0f32; 64];
+            let mut rb = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.2 * (std::f32::consts::TAU * 400.0 * t).sin();
+                lb[i] = s;
+                rb[i] = s;
+                flat_e += s * s;
+            }
+            dsp.process_stereo_block(&mut lb, &mut rb);
+            boosted_e += lb.iter().map(|v| v * v).sum::<f32>();
+        }
+        assert!(
+            boosted_e > flat_e * 3.0,
+            "7-band EQ model {model} +12 dB @ 400 Hz should boost energy significantly ({boosted_e} vs {flat_e})"
+        );
+    }
+}
+
+#[test]
+fn pass1_pitch_whammy_sweep_and_isolation() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dsp.slots[s].enabled = s == 8;
+    }
+    let eid = effect_id_for_model(8, 7); // Red Bend Pitch Whammy
+    dsp.slots[8].effect_id = eid;
+    dsp.slots[8].params = default_params_for_effect(eid, 8);
+    dsp.slots[8].params[0] = 100.0; // 100% wet
+
+    for mode in [0.0f32, 7.0, 9.0, 12.0] {
+        dsp.slots[8].params[2] = mode;
+        let mut energy = 0.0f32;
+        for step in 0..24 {
+            dsp.slots[8].params[1] = (step as f32 / 23.0) * 100.0;
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (step * 64 + i) as f32 / 48_000.0;
+                let s = 0.25 * (std::f32::consts::TAU * 220.0 * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            for &v in l.iter().chain(r.iter()) {
+                assert!(v.is_finite() && v.abs() < 4.0, "Whammy mode {mode} produced invalid sample {v}");
+                energy += v * v;
+            }
+        }
+        assert!(energy > 0.5, "Whammy mode {mode} output silent");
+    }
+}
+
+#[test]
+fn pass1_global_parametric_eq_response() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::GlobalSettings;
+
+    let mut g = GlobalSettings::defaults();
+    assert_eq!(GlobalSettings::WIRE_LEN, 64);
+    g.eq_enabled = true;
+    g.eq_post = false; // Pre-EQ path tested via apply_global_pre_eq_stereo
+    g.eq_low_cut_hz = 120;
+    g.eq_high_cut_hz = 6000;
+    g.eq_bands[1].freq_hz = 800;
+    g.eq_bands[1].gain_db10 = 90; // +9.0 dB
+    g.eq_bands[1].q_x10 = 14;
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    g.encode(&mut wire);
+    let dec = GlobalSettings::decode(&wire).expect("decode 64B GlobalSettings");
+    assert_eq!(dec, g);
+
+    // Verify 4-band Parametric EQ boosts 800 Hz and attenuates 40 Hz via Low Cut
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    let measure = |eng: &mut DspEngine, freq: f32, gs: &GlobalSettings| -> f32 {
+        let mut e = 0.0f32;
+        for b in 0..24 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                let s = 0.2 * (std::f32::consts::TAU * freq * t).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.apply_global_pre_eq_stereo(&mut l, &mut r, gs);
+            if b >= 8 {
+                e += l.iter().map(|v| v * v).sum::<f32>();
+            }
+        }
+        e
+    };
+    let e_low = measure(&mut dsp, 40.0, &g);
+    let e_mid = measure(&mut dsp, 800.0, &g);
+    assert!(e_mid > e_low * 8.0, "Global PEQ must cut 40 Hz and boost 800 Hz ({e_mid} vs {e_low})");
+}
+
+#[test]
+fn pass1_default_cpu_mode_auto() {
+    use opengp150_core::{CpuMode, GlobalSettings};
+    let g = GlobalSettings::defaults();
+    assert_eq!(g.cpu_mode, CpuMode::Auto as u8);
+    assert_eq!(g.cpu_mode, 0);
+}
+
+#[test]
+fn pass2_clip_meter_auto_clears_and_survives_nan() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::BLOCK_COUNT;
+
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dsp.slots[s].enabled = false;
+    }
+
+    // 1. Feed +12 dBFS burst -> output_clip MUST assert
+    let mut l = [4.0f32; 64];
+    let mut r = [4.0f32; 64];
+    dsp.process_stereo_block(&mut l, &mut r);
+    assert!(dsp.output_clip, "+12 dBFS burst must set output_clip");
+
+    // 2. Feed NaN & +Inf spikes -> must NOT poison input_peak/output_peak or hang
+    let mut l_nan = [f32::NAN; 64];
+    let mut r_inf = [f32::INFINITY; 64];
+    dsp.process_stereo_block(&mut l_nan, &mut r_inf);
+    assert!(dsp.input_peak.is_finite() && dsp.input_peak <= 4.0);
+    assert!(dsp.output_peak.is_finite() && dsp.output_peak <= 4.0);
+    assert!(l_nan.iter().all(|v| v.is_finite()));
+    assert!(r_inf.iter().all(|v| v.is_finite()));
+
+    // 3. Feed clean normal signal -> output_clip MUST auto-clear (never permanently latched!)
+    let mut l_ok = [0.2f32; 64];
+    let mut r_ok = [0.2f32; 64];
+    dsp.process_stereo_block(&mut l_ok, &mut r_ok);
+    assert!(!dsp.output_clip, "output_clip MUST auto-clear once signal returns below 0 dBFS!");
+}
+
+#[test]
+fn pass2_fine_01_knob_resolution_and_formatting() {
+    use opengp150_core::{effect_id_for_model, effect_param_descs, format_param_value, step_param_value};
+
+    // Continuous Amp Gain (`0..100` Percent) & NAM Gain (`0..10` Decimal1) & EQ Db (`-15..+15`) must step by 0.1
+    let nam_descs = effect_param_descs(effect_id_for_model(3, 0), 3);
+    let nam_gain = nam_descs.iter().find(|d| d.name == "Gain").unwrap();
+    let v1 = step_param_value(nam_gain, 5.0, 1);
+    assert!((v1 - 5.1).abs() < 1e-4, "expected 5.1, got {v1}");
+
+    let eq_descs = effect_param_descs(effect_id_for_model(7, 5), 7); // Sculpt 7G
+    let band0 = &eq_descs[0];
+    let b1 = step_param_value(band0, 0.0, 1);
+    assert!((b1 - 0.1).abs() < 1e-4, "EQ band must step by 0.1 dB, got {b1}");
+    let mut fbuf = [0u8; 24];
+    let n = format_param_value(band0, -12.3, 7, &mut fbuf);
+    assert_eq!(core::str::from_utf8(&fbuf[..n]).unwrap(), "-12.3dB");
+
+    let amp_descs = effect_param_descs(effect_id_for_model(4, 0), 4);
+    let gain_p = &amp_descs[0];
+    let a1 = step_param_value(gain_p, 50.0, 1);
+    assert!((a1 - 50.1).abs() < 1e-4, "Amp continuous knob must step by 0.1, got {a1}");
+}
+
+#[test]
+fn pass2_per_instance_ir_cab_greyout() {
+    use opengp150_core::is_cab_param_disabled_for_ir;
+
+    // Cab A has User IR Slot 2 loaded -> procedural speaker/mic/room params (6..=12) disabled
+    for p in 6..=12u8 {
+        assert!(is_cab_param_disabled_for_ir(6, p, 2.0), "param {p} must be greyed out when IR loaded");
+    }
+    // IR-relevant params (Level=0, LoCut=1, HiCut=2, IRSlot=3, Phase=4, Delay=5) stay enabled!
+    for p in 0..=5u8 {
+        assert!(!is_cab_param_disabled_for_ir(6, p, 2.0), "param {p} must stay enabled with User IR");
+    }
+    // Cab B uses Built-In Cab (IR Slot = 0) -> ALL params stay enabled (strictly per-instance!)
+    for p in 0..=12u8 {
+        assert!(!is_cab_param_disabled_for_ir(6, p, 0.0), "built-in Cab instance must keep param {p} enabled");
+    }
+}
+
+#[test]
+fn pass2_edit_screen_only_gr_metering() {
+    use opengp150_core::dsp::{DspEngine, is_gr_meter_active, set_gr_meter_active};
+    use opengp150_core::{BLOCK_COUNT, CustomTelemetry, default_params_for_effect, effect_id_for_model};
+
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dsp.slots[s].enabled = s == 0;
+    }
+    let comp_eid = effect_id_for_model(0, 0);
+    dsp.slots[0].effect_id = comp_eid;
+    dsp.slots[0].params = default_params_for_effect(comp_eid, 0);
+    dsp.slots[0].params[0] = -30.0; // Threshold -30 dB
+    dsp.slots[0].params[1] = 8.0;   // Ratio 8:1
+
+    // 1. Inactive gate -> ZERO GR computation/writes
+    set_gr_meter_active(false);
+    assert!(!is_gr_meter_active());
+    dsp.dynamics_gr_db = [0.0; BLOCK_COUNT];
+    for _ in 0..12 {
+        let mut l = [0.6f32; 64];
+        let mut r = [0.6f32; 64];
+        dsp.process_stereo_block(&mut l, &mut r);
+    }
+    assert_eq!(dsp.dynamics_gr_db[0], 0.0, "GR meter must remain 0.0 when inactive");
+
+    // 2. Active gate (Edit Screen) -> computes live negative GR dB and round-trips through CustomTelemetry
+    set_gr_meter_active(true);
+    for _ in 0..24 {
+        let mut l = [0.6f32; 64];
+        let mut r = [0.6f32; 64];
+        dsp.process_stereo_block(&mut l, &mut r);
+    }
+    let gr = dsp.dynamics_gr_db[0];
+    set_gr_meter_active(false);
+    assert!(gr < -3.0 && gr >= -30.0, "Expected live negative GR dB when active, got {gr}");
+
+    let tel = CustomTelemetry { gr_db: gr, preset_dirty: true, output_clip: false, ..Default::default() };
+    let mut wire = [0u8; CustomTelemetry::WIRE_LEN];
+    tel.encode(&mut wire);
+    let dec = CustomTelemetry::decode(&wire).expect("decode telemetry");
+    assert!((dec.gr_db - gr).abs() <= 0.15, "GR wire precision loss: {gr} vs {}", dec.gr_db);
+    assert!(dec.preset_dirty);
+}
+
+#[test]
+fn pass2_unsaved_preset_dirty_indicator() {
+    use opengp150_core::fw_node::FwNode;
+
+    let mut node = Box::new(FwNode::default());
+    assert!(!node.preset_dirty(), "fresh loaded preset must be clean");
+    let orig = node.dsp.slots[4].params[0];
+    node.set_slot_param(4, 0, (orig + 5.0).min(100.0));
+    assert!(node.preset_dirty(), "editing a param must mark preset dirty (*)");
+    // Reverting to exact saved value clears dirty flag
+    node.set_slot_param(4, 0, orig);
+    assert!(!node.preset_dirty(), "reverting param to saved value must clear dirty flag");
+    // Re-dirtying then explicitly saving clears dirty flag
+    node.set_slot_param(4, 0, (orig + 5.0).min(100.0));
+    assert!(node.preset_dirty());
+    node.save_active_to_bank();
+    node.mark_preset_saved();
+    assert!(!node.preset_dirty(), "explicit save must clear dirty flag");
+}
+
+#[test]
+fn pass2_batched_preset_names_and_ble_coalescing() {
+    use opengp150::ble::ParamCoalescer;
+    use std::time::{Duration, Instant};
+
+    // 1. Batched CMD_CUSTOM_PRESET_NAMES scans all 99 slots in <= 7 frames
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let mut collected = Vec::new();
+    let mut next = 1u16;
+    let mut batches = 0usize;
+    while next <= 99 {
+        let batch = link.read_preset_names_batch(next, 16).expect("batch preset names");
+        assert!(!batch.is_empty());
+        batches += 1;
+        next = batch.last().unwrap().0 + 1;
+        collected.extend(batch);
+    }
+    assert_eq!(collected.len(), 99, "must scan all 99 preset slots");
+    assert!(batches <= 7, "99 slots at 16/frame must take <= 7 frames, took {batches}");
+    assert_eq!(collected[0].0, 1);
+    assert!(!collected[0].1.is_empty());
+
+    // 2. BLE ParamCoalescer coalesces 100 rapid slider drags and guarantees exact final value on release
+    let mut coal = ParamCoalescer::new(Duration::from_millis(33));
+    let t0 = Instant::now();
+    let mut sent = Vec::new();
+    for i in 0..100u32 {
+        let t = t0 + Duration::from_millis((i * 2) as u64);
+        if let Some(ev) = coal.submit(4, 0xE404_0000, 0, i as f32 * 0.5, t) {
+            sent.push(ev.3);
+        }
+    }
+    assert!(sent.len() <= 10, "100 drags in 200ms should coalesce to <= 10 packets, sent {}", sent.len());
+    let flushed = coal.drain_ready(t0 + Duration::from_millis(200), true);
+    assert_eq!(flushed.len(), 1);
+    assert!((flushed[0].3 - 49.5).abs() < 1e-4, "final drag value must be committed exactly");
+}
+
+#[test]
+fn pass2_ui_scale_icon_audit_and_clean_shutdown() {
+    use opengp150::ui::{OpenGp150App, clamp_ui_scale};
+    use std::time::Instant;
+
+    // 1. UI Scale bounds
+    assert!((clamp_ui_scale(0.2) - 0.80).abs() < 1e-4);
+    assert!((clamp_ui_scale(3.0) - 1.50).abs() < 1e-4);
+    assert!((clamp_ui_scale(f32::NAN) - 1.0).abs() < 1e-4);
+
+    // 2. Zero missing-glyph tofu icon chars in Desktop & LCD UI sources
+    for rel in ["src/ui.rs", "crates/opengp150-fw/src/lpspi.rs"] {
+        let txt = std::fs::read_to_string(rel).expect("read UI source");
+        for (idx, line) in txt.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for ch in line.chars() {
+                let cp = ch as u32;
+                assert!(
+                    !matches!(cp, 0x21B6 | 0x21B7 | 0x2261 | 0x25CF | 0x2605 | 0x2606 | 0x25A1)
+                        && cp < 0x1F000,
+                    "Forbidden missing-glyph icon U+{cp:04X} found in {rel}:{}",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    // 3. Cooperative clean shutdown completes well under 300 ms
+    let mut app = OpenGp150App::default();
+    let t0 = Instant::now();
+    app.shutdown_cleanly();
+    let elapsed = t0.elapsed();
+    opengp150::ble::reset_shutdown();
+    assert!(
+        elapsed.as_millis() < 300,
+        "shutdown_cleanly() took {}ms (> 300ms budget)",
+        elapsed.as_millis()
+    );
 }

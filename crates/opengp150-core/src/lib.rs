@@ -33,6 +33,7 @@ pub const PRESET_SCHEMA_OFFSET: usize = 0x3C;
 pub const PRESET_BPM_OFFSET: usize = 0x3E;
 pub const PRESET_SCHEMA_V2: u16 = 0x0002;
 pub const PRESET_SCHEMA_V3: u16 = 0x0003;
+pub const PRESET_SCHEMA_V4: u16 = 0x0004;
 
 /// Clamps any preset slot index strictly into `1..=99` (`P000` is permanently removed).
 #[inline]
@@ -74,6 +75,7 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+pub const CMD_CUSTOM_PRESET_NAMES: u32 = 0x330E7;
 pub const CMD_CUSTOM_MIDI_STOMP: u32 = 0x330E8;
 pub const CMD_CUSTOM_MIDI_CC_MAP: u32 = 0x330E9;
 pub const CMD_CUSTOM_SLOT_NAMES: u32 = 0x330EA;
@@ -232,6 +234,12 @@ pub struct CustomTelemetry {
     pub output_peak: f32,
     pub battery_pct: u8,
     pub battery_charging: bool,
+    /// Active dynamics Gain Reduction in dB (`-30.0..=0.0`, `0.0` when GR meter inactive).
+    pub gr_db: f32,
+    /// True when the active preset has unsaved edits compared to the stored bank slot.
+    pub preset_dirty: bool,
+    /// True when the output recently hit clip (auto-cleared, never permanently latched).
+    pub output_clip: bool,
 }
 
 impl CustomTelemetry {
@@ -248,14 +256,19 @@ impl CustomTelemetry {
         out[24] = u8::from(self.global_bypass)
             | (u8::from(self.sample_rate_44k) << 1)
             | (u8::from(self.whitebox_active) << 2)
-            | (u8::from(self.battery_charging) << 3);
+            | (u8::from(self.battery_charging) << 3)
+            | (u8::from(self.preset_dirty) << 4)
+            | (u8::from(self.output_clip) << 5);
         out[25] = u8::from(self.nam_active);
         out[26] = (self.ir_taps / 16).min(255) as u8;
         out[27] = (self.dsp_load_pct.clamp(0.0, 100.0) * 2.0) as u8;
-        out[28..32].copy_from_slice(&self.input_peak.to_le_bytes());
-        out[32..36].copy_from_slice(&self.output_peak.to_le_bytes());
+        let in_pk = if self.input_peak.is_finite() { self.input_peak.clamp(0.0, 4.0) } else { 0.0 };
+        let out_pk = if self.output_peak.is_finite() { self.output_peak.clamp(0.0, 4.0) } else { 0.0 };
+        out[28..32].copy_from_slice(&in_pk.to_le_bytes());
+        out[32..36].copy_from_slice(&out_pk.to_le_bytes());
         out[36] = self.battery_pct;
-        out[37] = 0;
+        let gr_mag = if self.gr_db.is_finite() { (-self.gr_db).clamp(0.0, 30.0) } else { 0.0 };
+        out[37] = ((gr_mag * 8.0) + 0.5).min(240.0) as u8;
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -271,6 +284,14 @@ impl CustomTelemetry {
         let flags = bytes[24];
         let battery_pct = bytes.get(36).copied().unwrap_or(255);
         let battery_charging = bytes.len() >= 37 && (flags & 0x08) != 0;
+        let preset_dirty = (flags & 0x10) != 0;
+        let output_clip = (flags & 0x20) != 0;
+        let gr_raw = bytes.get(37).copied().unwrap_or(0).min(240);
+        let gr_db = -(gr_raw as f32) * 0.125;
+        let raw_in = f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        let raw_out = f32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+        let input_peak = if raw_in.is_finite() { raw_in.clamp(0.0, 4.0) } else { 0.0 };
+        let output_peak = if raw_out.is_finite() { raw_out.clamp(0.0, 4.0) } else { 0.0 };
         Some(Self {
             sai_blocks: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             spi_tx_frames: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
@@ -285,10 +306,13 @@ impl CustomTelemetry {
             nam_active: bytes[25] != 0,
             ir_taps: (bytes[26] as u16) * 16,
             dsp_load_pct,
-            input_peak: f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
-            output_peak: f32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
+            input_peak,
+            output_peak,
             battery_pct,
             battery_charging,
+            gr_db,
+            preset_dirty,
+            output_clip,
         })
     }
 }
@@ -712,6 +736,39 @@ pub fn crc16_modbus(data: &[u8]) -> u16 {
     crc
 }
 
+/// CPU frequency scaling profile stored in `GlobalSettings::cpu_mode`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuMode {
+    Auto = 0,
+    Eco = 1,
+    Stock = 2,
+    Boost = 3,
+    Turbo = 4,
+}
+
+/// One band of the 4-band global parametric equalizer (`freq_hz`, `gain_db10`, `q_x10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalEqBand {
+    /// Center/corner frequency in Hz (`20..=20000`).
+    pub freq_hz: u16,
+    /// Gain in tenths of a dB (`-120..=+120`, corresponding to `-12.0..=+12.0 dB`).
+    pub gain_db10: i16,
+    /// Quality factor * 10 (`3..=100`, corresponding to `Q 0.3..=10.0`).
+    pub q_x10: u8,
+}
+
+impl GlobalEqBand {
+    pub const fn default_bands() -> [Self; 4] {
+        [
+            Self { freq_hz: 100, gain_db10: 0, q_x10: 10 },
+            Self { freq_hz: 400, gain_db10: 0, q_x10: 14 },
+            Self { freq_hz: 1600, gain_db10: 0, q_x10: 14 },
+            Self { freq_hz: 5000, gain_db10: 0, q_x10: 10 },
+        ]
+    }
+}
+
 /// Device-wide GP-150 I/O, EQ, USB, MIDI & Expression settings (`CMD_CUSTOM_GLOBAL` 0x330F3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalSettings {
@@ -727,19 +784,20 @@ pub struct GlobalSettings {
     pub midi_in_source: u8, // 0=TRS, 1=USB, 2=BLE, 3=All (USB+BLE+TRS)
     pub eq_enabled: bool,
     pub eq_post: bool,
-    pub eq_low_db: i8,
-    pub eq_mid_db: i8,
-    pub eq_high_db: i8,
+    pub eq_low_cut_hz: u16,  // 0=Off, else 20..=500 Hz
+    pub eq_high_cut_hz: u16, // 0=Off, else 2000..=20000 Hz
+    pub eq_band_types: u8,   // bit0: Band 1 (0=LowShelf, 1=Peak); bit1: Band 4 (0=HighShelf, 1=Peak)
+    pub eq_bands: [GlobalEqBand; 4],
     pub hp_mode: u8,    // 0=TRS, 1=TRRS
     pub usb_charge: u8, // 0=Charge, 1=No Power, 2=Reverse
     pub exp_cal_min: u16,
     pub exp_cal_max: u16,
-    pub exp_target: u8, // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off
-    pub cpu_mode: u8,   // 0=Auto-Boost (528-720), 1=Eco (528), 2=Stock (600), 3=Boost (720), 4=Turbo (Auto 528-792)
+    pub exp_target: u8, // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Whammy
+    pub cpu_mode: u8,   // 0=Auto (528-720), 1=Eco (528), 2=Stock (600), 3=Boost (720), 4=Turbo (Auto 528-792)
     pub lcd_brightness: u8, // 10..=100 (%)
     pub exp_source: u8,     // 0=Built-In, 1=Ext EXP, 2=Both
     pub ext_jack_mode: u8,  // 0=Dual FS, 1=Ext EXP, 2=TRS MIDI
-    pub exp2_target: u8,    // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off
+    pub exp2_target: u8,    // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Whammy
     pub exp2_cal_min: u16,
     pub exp2_cal_max: u16,
     pub exp_curve: u8,           // 0=Linear, 1=Log, 2=Exp, 3=S-Curve
@@ -787,7 +845,7 @@ pub fn apply_exp_curve(norm: f32, curve: u8, invert: bool) -> f32 {
 }
 
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 40;
+    pub const WIRE_LEN: usize = 64;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -803,15 +861,16 @@ impl GlobalSettings {
             midi_in_source: 0,
             eq_enabled: false,
             eq_post: false,
-            eq_low_db: 0,
-            eq_mid_db: 0,
-            eq_high_db: 0,
+            eq_low_cut_hz: 0,
+            eq_high_cut_hz: 0,
+            eq_band_types: 0,
+            eq_bands: GlobalEqBand::default_bands(),
             hp_mode: 0,
             usb_charge: 0,
             exp_cal_min: 0,
             exp_cal_max: 0,
             exp_target: 0,
-            cpu_mode: 0,
+            cpu_mode: CpuMode::Auto as u8,
             lcd_brightness: 0,
             exp_source: 0,
             ext_jack_mode: 0,
@@ -844,15 +903,16 @@ impl GlobalSettings {
             midi_in_source: 3, // All (USB + BLE + TRS)
             eq_enabled: false,
             eq_post: true,
-            eq_low_db: 0,
-            eq_mid_db: 0,
-            eq_high_db: 0,
+            eq_low_cut_hz: 0,
+            eq_high_cut_hz: 0,
+            eq_band_types: 0,
+            eq_bands: GlobalEqBand::default_bands(),
             hp_mode: 0,
             usb_charge: 0,
             exp_cal_min: 32,
             exp_cal_max: 4060,
             exp_target: 0,
-            cpu_mode: 0,
+            cpu_mode: CpuMode::Auto as u8,
             lcd_brightness: 75,
             exp_source: 0,
             ext_jack_mode: 0,
@@ -885,19 +945,19 @@ impl GlobalSettings {
         out[9] = self.midi_in_source.min(3);
         out[10] = u8::from(self.eq_enabled);
         out[11] = u8::from(self.eq_post);
-        out[12] = self.eq_low_db as u8;
-        out[13] = self.eq_mid_db as u8;
-        out[14] = self.eq_high_db as u8;
+        out[12] = 0;
+        out[13] = 0;
+        out[14] = 0;
         out[15] = self.hp_mode.min(1);
         out[16..18].copy_from_slice(&self.exp_cal_min.to_le_bytes());
         out[18..20].copy_from_slice(&self.exp_cal_max.to_le_bytes());
         out[20] = self.usb_charge.min(2);
-        out[21] = self.exp_target.min(6);
+        out[21] = self.exp_target.min(7);
         out[22] = self.cpu_mode.min(4);
         out[23] = self.lcd_brightness.clamp(10, 100);
         out[24] = self.exp_source.min(2);
         out[25] = self.ext_jack_mode.min(2);
-        out[26] = self.exp2_target.min(6);
+        out[26] = self.exp2_target.min(7);
         out[27..29].copy_from_slice(&self.exp2_cal_min.min(4095).to_le_bytes());
         out[29..31].copy_from_slice(&self.exp2_cal_max.min(4095).to_le_bytes());
         out[31] = self.exp_curve.min(3);
@@ -909,6 +969,20 @@ impl GlobalSettings {
         out[37] = if self.global_cc_vol == 0xFF { 0xFF } else { self.global_cc_vol & 0x7F };
         out[38] = if self.global_cc_gain == 0xFF { 0xFF } else { self.global_cc_gain & 0x7F };
         out[39] = if self.global_cc_stomp_mode == 0xFF { 0xFF } else { self.global_cc_stomp_mode & 0x7F };
+        let lcut = if self.eq_low_cut_hz == 0 { 0 } else { self.eq_low_cut_hz.clamp(20, 500) };
+        let hcut = if self.eq_high_cut_hz == 0 { 0 } else { self.eq_high_cut_hz.clamp(2000, 20000) };
+        out[40..42].copy_from_slice(&lcut.to_le_bytes());
+        out[42..44].copy_from_slice(&hcut.to_le_bytes());
+        out[44] = self.eq_band_types & 0x03;
+        for (i, band) in self.eq_bands.iter().enumerate() {
+            let base = 45 + i * 4;
+            let f = band.freq_hz.clamp(20, 20000);
+            let g = band.gain_db10.clamp(-120, 120) as i8 as u8;
+            let q = band.q_x10.clamp(3, 100);
+            out[base..base + 2].copy_from_slice(&f.to_le_bytes());
+            out[base + 2] = g;
+            out[base + 3] = q;
+        }
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -942,6 +1016,32 @@ impl GlobalSettings {
                 Some(v) => v & 0x7F,
             }
         };
+        let (eq_low_cut_hz, eq_high_cut_hz, eq_band_types, eq_bands) = if bytes.len() >= 61 {
+            let lcut_raw = u16::from_le_bytes([bytes[40], bytes[41]]);
+            let hcut_raw = u16::from_le_bytes([bytes[42], bytes[43]]);
+            let lcut = if lcut_raw == 0 { 0 } else { lcut_raw.clamp(20, 500) };
+            let hcut = if hcut_raw == 0 { 0 } else { hcut_raw.clamp(2000, 20000) };
+            let btypes = bytes[44] & 0x03;
+            let mut bands = GlobalEqBand::default_bands();
+            for (i, band) in bands.iter_mut().enumerate() {
+                let base = 45 + i * 4;
+                let f = u16::from_le_bytes([bytes[base], bytes[base + 1]]).clamp(20, 20000);
+                let g = ((bytes[base + 2] as i8) as i16).clamp(-120, 120);
+                let q = bytes[base + 3].clamp(3, 100);
+                *band = GlobalEqBand { freq_hz: f, gain_db10: g, q_x10: q };
+            }
+            (lcut, hcut, btypes, bands)
+        } else {
+            // Migrate legacy <61-byte firmware v0.x 3-band EQ into 4-band parametric EQ
+            let low = (bytes[12] as i8).clamp(-12, 12) as i16 * 10;
+            let mid = (bytes[13] as i8).clamp(-12, 12) as i16 * 10;
+            let high = (bytes[14] as i8).clamp(-12, 12) as i16 * 10;
+            let mut bands = GlobalEqBand::default_bands();
+            bands[0] = GlobalEqBand { freq_hz: 250, gain_db10: low, q_x10: 10 };
+            bands[2] = GlobalEqBand { freq_hz: 1100, gain_db10: mid, q_x10: 14 };
+            bands[3] = GlobalEqBand { freq_hz: 2200, gain_db10: high, q_x10: 10 };
+            (0, 0, 0, bands)
+        };
         Some(Self {
             input_level_db: (bytes[0] as i8).clamp(-20, 20),
             output_vol: bytes[1].min(100),
@@ -959,19 +1059,20 @@ impl GlobalSettings {
             },
             eq_enabled: bytes[10] != 0,
             eq_post: bytes[11] != 0,
-            eq_low_db: (bytes[12] as i8).clamp(-12, 12),
-            eq_mid_db: (bytes[13] as i8).clamp(-12, 12),
-            eq_high_db: (bytes[14] as i8).clamp(-12, 12),
+            eq_low_cut_hz,
+            eq_high_cut_hz,
+            eq_band_types,
+            eq_bands,
             hp_mode: u8::from(bytes[15] != 0),
             usb_charge: bytes[20].min(2),
             exp_cal_min: u16::from_le_bytes([bytes[16], bytes[17]]),
             exp_cal_max: u16::from_le_bytes([bytes[18], bytes[19]]),
-            exp_target: bytes.get(21).copied().unwrap_or(0).min(6),
-            cpu_mode: bytes.get(22).copied().unwrap_or(0).min(4),
+            exp_target: bytes.get(21).copied().unwrap_or(0).min(7),
+            cpu_mode: bytes.get(22).copied().unwrap_or(CpuMode::Auto as u8).min(4),
             lcd_brightness,
             exp_source: bytes.get(24).copied().unwrap_or(0).min(2),
             ext_jack_mode: bytes.get(25).copied().unwrap_or(0).min(2),
-            exp2_target: bytes.get(26).copied().unwrap_or(0).min(6),
+            exp2_target: bytes.get(26).copied().unwrap_or(0).min(7),
             exp2_cal_min,
             exp2_cal_max,
             exp_curve: bytes.get(31).copied().unwrap_or(0).min(3),
@@ -1317,6 +1418,12 @@ pub const MODEL_PARAM_IDX: usize = 14;
 pub const CAB_IR_SLOT_PARAM_IDX: usize = 3;
 /// NAM block parameter index selecting the NAM model slot (`0` = built-in, `1..=NAM_BANK` = user).
 pub const NAM_SLOT_PARAM_IDX: usize = 6;
+/// NAM block parameter index selecting dedicated musical Gain (`0.0..=10.0`, default `5.0` = unity).
+pub const NAM_GAIN_PARAM_IDX: usize = 8;
+/// NAM block parameter index selecting hardware input calibration headroom in dBu (`-20..=+24`, default `+12 dBu`).
+pub const NAM_IN_CAL_PARAM_IDX: usize = 9;
+/// NAM block parameter index selecting hardware output calibration reference in dBu (`-20..=+24`, default `0 dBu`).
+pub const NAM_OUT_CAL_PARAM_IDX: usize = 10;
 pub const CAB_IR_BANK: usize = 10;
 pub const CAB_IR_BANK_TAPS: usize = 1024;
 pub const NAM_BANK: usize = 10;
@@ -1410,8 +1517,8 @@ pub const MODELS: [&[(&str, &str)]; BLOCK_COUNT] = [
     ],
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
     &[("CAB", "Whitebox Cab / IR")],
-    &[("3BAND", "3-Band EQ"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ"), ("PARAEQ", "4-Band Parametric EQ"), ("AMPMIX", "Amp Mix (Dual Amp + Cab/IR)")],
-    &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker")],
+    &[("3BAND", "3-Band EQ"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ"), ("PARAEQ", "4-Band Parametric EQ"), ("AMPMIX", "Amp Mix (Dual Amp + Cab/IR)"), ("GTR7EQ", "Sculpt 7G (Guitar 7-Band EQ)"), ("BSS7EQ", "LowSculpt 7B (Bass 7-Band EQ)")],
+    &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("WHAMMY", "Red Bend Pitch Whammy")],
     &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo")],
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
     &[("VOLUME", "Volume")],
@@ -1455,6 +1562,7 @@ pub enum ParamUnit {
     Ms,
     Hz,
     Db,
+    Dbu,
     Ratio,
     Degrees,
     Q,
@@ -1508,6 +1616,9 @@ pub enum ParamUnit {
     TremMode,
     FlangeMode,
     PhaserVoice,
+    WhammyMode,
+    WhammyFeel,
+    WhammyDir,
     BbdModMode,
     DualRatio,
     TapeHead,
@@ -1708,7 +1819,7 @@ const PARAMS_DST_DAWN: [BlockParamDesc; 6] = [
     pdesc(4, "Hi Cut", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 12.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_NAM: [BlockParamDesc; 8] = [
+const PARAMS_NAM: [BlockParamDesc; 11] = [
     pdesc(0, "Input", -20.0, 20.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(1, "Output", -40.0, 40.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 10.0, 0.5, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
@@ -1717,6 +1828,9 @@ const PARAMS_NAM: [BlockParamDesc; 8] = [
     pdesc(5, "EQ", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(6, "NAM Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
     pdesc(7, "Norm", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Gain", 0.0, 10.0, 0.2, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
+    pdesc(9, "In Cal", -20.0, 24.0, 0.5, 12.0, ParamUnit::Dbu, ParamTaper::Linear),
+    pdesc(10, "Out Cal", -20.0, 24.0, 0.5, 0.0, ParamUnit::Dbu, ParamTaper::Linear),
 ];
 const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -1852,14 +1966,14 @@ const PARAMS_EQ_CLASSIC: [BlockParamDesc; 5] = [
     pdesc(1, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Treble", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::EqVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 6.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_EQ_MIDBST: [BlockParamDesc; 5] = [
     pdesc(0, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Middle", 0.0, 100.0, 2.0, 0.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Treble", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::EqVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 6.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_EQ_PARA: [BlockParamDesc; 14] = [
     pdesc(0, "Lo Cut", 20.0, 500.0, 5.0, 20.0, ParamUnit::Hz, ParamTaper::Log),
@@ -1875,7 +1989,7 @@ const PARAMS_EQ_PARA: [BlockParamDesc; 14] = [
     pdesc(10, "Hi Freq", 2000.0, 16000.0, 100.0, 6000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(11, "Hi Cut", 1000.0, 20000.0, 250.0, 20000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(12, "Level", -12.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 6.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_MIX: [BlockParamDesc; 15] = [
     pdesc(0, "Amp B", 0.0, 17.0, 1.0, 2.0, ParamUnit::AmpMixModel, ParamTaper::Linear),
@@ -1892,7 +2006,29 @@ const PARAMS_AMP_MIX: [BlockParamDesc; 15] = [
     pdesc(11, "Align B", 0.0, 5.0, 0.1, 0.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(12, "B LoCut", 20.0, 500.0, 5.0, 80.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(13, "B HiCut", 2000.0, 16000.0, 200.0, 8500.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 6.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_EQ_GTR7: [BlockParamDesc; 9] = [
+    pdesc(0, "100Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(1, "200Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(2, "400Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(3, "800Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(4, "1.6k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(5, "3.2k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(6, "6.4k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(7, "Level", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 6.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_EQ_BASS7: [BlockParamDesc; 9] = [
+    pdesc(0, "50Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(1, "120Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(2, "400Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(3, "500Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(4, "800Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(5, "4.5k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(6, "10k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(7, "Level", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 6.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1902,7 +2038,7 @@ const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 9000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 120.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 6.0, 1.0, 0.0, ParamUnit::ChorusMode, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_DETUNE: [BlockParamDesc; 8] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1912,7 +2048,7 @@ const PARAMS_MOD_DETUNE: [BlockParamDesc; 8] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 180.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::DetuneMode, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_OPTTRM: [BlockParamDesc; 8] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1922,7 +2058,7 @@ const PARAMS_MOD_OPTTRM: [BlockParamDesc; 8] = [
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Wave", 0.0, 2.0, 1.0, 0.0, ParamUnit::TremWave, ParamTaper::Linear),
     pdesc(8, "Circuit", 0.0, 1.0, 1.0, 0.0, ParamUnit::TremMode, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_HRMTRM: [BlockParamDesc; 7] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1931,7 +2067,7 @@ const PARAMS_MOD_HRMTRM: [BlockParamDesc; 7] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Wave", 0.0, 2.0, 1.0, 0.0, ParamUnit::TremWave, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_FLANGE: [BlockParamDesc; 9] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1942,7 +2078,7 @@ const PARAMS_MOD_FLANGE: [BlockParamDesc; 9] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 8000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 2.0, 1.0, 1.0, ParamUnit::FlangeMode, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_PHASER: [BlockParamDesc; 9] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1953,7 +2089,7 @@ const PARAMS_MOD_PHASER: [BlockParamDesc; 9] = [
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Stages", 0.0, 2.0, 1.0, 0.0, ParamUnit::PhaserStage, ParamTaper::Linear),
     pdesc(8, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::PhaserVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_ROTARY: [BlockParamDesc; 7] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -1962,7 +2098,15 @@ const PARAMS_MOD_ROTARY: [BlockParamDesc; 7] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 7500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 120.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Speed", 0.0, 2.0, 1.0, 0.0, ParamUnit::RotarySpeed, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 6.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_MOD_WHAMMY: [BlockParamDesc; 6] = [
+    pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Pedal", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Mode", 0.0, 15.0, 1.0, 0.0, ParamUnit::WhammyMode, ParamTaper::Linear),
+    pdesc(3, "Feel", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyFeel, ParamTaper::Linear),
+    pdesc(4, "Heel/Toe", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyDir, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 7.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_DIGI: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2153,6 +2297,8 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (7, 2) => &PARAMS_EQ_MIDBST,
         (7, 3) => &PARAMS_EQ_PARA,
         (7, 4) => &PARAMS_AMP_MIX,
+        (7, 5) => &PARAMS_EQ_GTR7,
+        (7, 6) => &PARAMS_EQ_BASS7,
         (7, _) => &PARAMS_EQ_CLASSIC,
         (8, 1) => &PARAMS_MOD_DETUNE,
         (8, 2) => &PARAMS_MOD_OPTTRM,
@@ -2160,6 +2306,7 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (8, 4) => &PARAMS_MOD_PHASER,
         (8, 5) => &PARAMS_MOD_HRMTRM,
         (8, 6) => &PARAMS_MOD_ROTARY,
+        (8, 7) => &PARAMS_MOD_WHAMMY,
         (8, _) => &PARAMS_MOD_CHORUS,
         (9, 1) => &PARAMS_DLY_BBD,
         (9, 2) => &PARAMS_DLY_DUAL,
@@ -2335,7 +2482,54 @@ fn round_f32(x: f32) -> f32 {
     ((xc + if xc >= 0.0 { 0.5 } else { -0.5 }) as i32) as f32
 }
 
-/// Steps a parameter cleanly on hardware encoders, respecting discrete enums and perceptual log tapers.
+/// Returns true when a CAB block parameter (`param_idx`) is inapplicable because a User IR
+/// (`ir_slot >= 1`) is loaded on THAT specific Cab block instance.
+///
+/// Keeps IR-relevant controls enabled: `IR Slot (3)`, `Level (0)`, `Lo Cut (1)`, `Hi Cut (2)`,
+/// `Phase (4)`, `Delay (5)`. Disables procedural speaker/mic/room controls: `Cab Model (6)`,
+/// `Mic Model (7)`, `Mic Axis (8)`, `Mic Dist (9)`, `Room Mix (10)`, `Room Size (11)`, `Room Type (12)`.
+#[inline]
+pub fn is_cab_param_disabled_for_ir(cat: usize, param_idx: u8, ir_slot_val: f32) -> bool {
+    cat == 6
+        && ir_slot_val.is_finite()
+        && ir_slot_val >= 0.5
+        && matches!(param_idx, 6 | 7 | 8 | 9 | 10 | 11 | 12)
+}
+
+/// Returns true for Dynamics block categories that support live Gain Reduction metering (PRE/Comp = 0, NR/Gate = 5).
+#[inline]
+pub fn is_dynamics_category(cat: usize) -> bool {
+    cat == 0 || cat == 5
+}
+
+/// Returns true when the specific block effect is a Dynamics processor (Compressor `cat==0 && model==0` or Noise Gate `cat==5`).
+#[inline]
+pub fn is_dynamics_effect(effect_id: u32, slot: usize) -> bool {
+    if is_effect_empty(effect_id) {
+        return false;
+    }
+    let cat = effect_category_from_id(effect_id, slot);
+    let model = effect_model_from_id(effect_id, slot);
+    (cat == 0 && model == 0) || cat == 5
+}
+
+/// Returns the fine hardware/UI detent step (`0.1` for continuous linear controls).
+#[inline]
+pub fn fine_param_step(desc: &BlockParamDesc) -> f32 {
+    match desc.unit {
+        ParamUnit::Plain
+        | ParamUnit::Percent
+        | ParamUnit::Db
+        | ParamUnit::Dbu
+        | ParamUnit::Decimal1
+        | ParamUnit::Q
+        | ParamUnit::Ratio => 0.1,
+        ParamUnit::Ms if desc.taper == ParamTaper::Linear => 0.1,
+        _ => desc.step.max(0.1),
+    }
+}
+
+/// Steps a parameter cleanly on hardware encoders, respecting discrete enums, fine `0.1` continuous steps, and perceptual log tapers.
 pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
     if delta == 0 {
         return cur.clamp(desc.min, desc.max);
@@ -2393,6 +2587,9 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
         | ParamUnit::TremMode
         | ParamUnit::FlangeMode
         | ParamUnit::PhaserVoice
+        | ParamUnit::WhammyMode
+        | ParamUnit::WhammyFeel
+        | ParamUnit::WhammyDir
         | ParamUnit::BbdModMode
         | ParamUnit::DualRatio
         | ParamUnit::TapeHead
@@ -2419,6 +2616,14 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
             else if c < 6000.0 { 200.0 }
             else { 500.0 }
         }
+        ParamUnit::Plain
+        | ParamUnit::Percent
+        | ParamUnit::Db
+        | ParamUnit::Dbu
+        | ParamUnit::Decimal1
+        | ParamUnit::Q
+        | ParamUnit::Ratio => 0.1,
+        ParamUnit::Ms => 0.1,
         _ => desc.step.max(0.05),
     };
     let next = (c + d * step).clamp(desc.min, desc.max);
@@ -2825,6 +3030,9 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
                     push_fixed2(out, &mut pos, sec);
                 }
                 push_bytes(out, &mut pos, b"s");
+            } else if v < 100.0 && desc.taper == ParamTaper::Linear {
+                push_fixed1(out, &mut pos, v, false);
+                push_bytes(out, &mut pos, b"ms");
             } else if v < 10.0 {
                 push_fixed1(out, &mut pos, v, false);
                 push_bytes(out, &mut pos, b"ms");
@@ -2846,18 +3054,39 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             }
         }
         ParamUnit::Db => {
-            if desc.step >= 1.0 || v.abs() >= 10.0 {
-                let iv = (v + if v >= 0.0 { 0.5 } else { -0.5 }) as i32;
-                if iv < 0 {
-                    push_bytes(out, &mut pos, b"-");
-                } else if desc.min < 0.0 && iv > 0 && desc.max > 0.0 {
-                    push_bytes(out, &mut pos, b"+");
-                }
-                push_u32(out, &mut pos, iv.unsigned_abs());
-            } else {
-                push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
-            }
+            push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
             push_bytes(out, &mut pos, b"dB");
+        }
+        ParamUnit::Dbu => {
+            push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
+            push_bytes(out, &mut pos, b"dBu");
+        }
+        ParamUnit::WhammyMode => {
+            let s = match (v + 0.5) as usize {
+                1 => b"+1Oct" as &[u8],
+                2 => b"+5th",
+                3 => b"+4th",
+                4 => b"-2nd",
+                5 => b"-4th",
+                6 => b"-5th",
+                7 => b"-1Oct",
+                8 => b"-2Oct",
+                9 => b"DvBmb",
+                10 => b"Hm3M3",
+                11 => b"Hm4+5",
+                12 => b"Hm-54",
+                13 => b"Hm-11",
+                14 => b"DtShl",
+                15 => b"DtDep",
+                _ => b"+2Oct",
+            };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::WhammyFeel => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"SMOOT" } else { b"CLSSC" });
+        }
+        ParamUnit::WhammyDir => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"INVRT" } else { b"NORML" });
         }
         ParamUnit::Ratio => {
             push_fixed1(out, &mut pos, v, false);
@@ -2875,18 +3104,14 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             }
         }
         ParamUnit::Percent => {
-            let iv = (v + if v >= 0.0 { 0.5 } else { -0.5 }) as i32;
-            if iv < 0 {
-                push_bytes(out, &mut pos, b"-");
-            }
-            push_u32(out, &mut pos, iv.unsigned_abs());
+            push_fixed1(out, &mut pos, v, false);
             push_bytes(out, &mut pos, b"%");
         }
         ParamUnit::Decimal1 => {
             push_fixed1(out, &mut pos, v, false);
         }
         ParamUnit::Plain => {
-            push_u32(out, &mut pos, (v.max(0.0) + 0.5) as u32);
+            push_fixed1(out, &mut pos, v.max(0.0), false);
         }
     }
     pos
@@ -2899,7 +3124,7 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         return false;
     }
     let ver = u16::from_le_bytes([preset[PRESET_SCHEMA_OFFSET], preset[PRESET_SCHEMA_OFFSET + 1]]);
-    if ver >= PRESET_SCHEMA_V3 {
+    if ver >= PRESET_SCHEMA_V4 {
         return false;
     }
     let read_f32 = |buf: &[u8; PRESET_LEN], slot: usize, p: usize| -> f32 {
@@ -3001,8 +3226,13 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
             write_f32(preset, s, NAM_SLOT_PARAM_IDX, old_slot);
             write_f32(preset, s, 7, 1.0);
         }
+        if ver < PRESET_SCHEMA_V4 && cat == 3 {
+            write_f32(preset, s, NAM_GAIN_PARAM_IDX, 5.0);
+            write_f32(preset, s, NAM_IN_CAL_PARAM_IDX, 12.0);
+            write_f32(preset, s, NAM_OUT_CAL_PARAM_IDX, 0.0);
+        }
     }
     preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-        .copy_from_slice(&PRESET_SCHEMA_V3.to_le_bytes());
+        .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
     true
 }

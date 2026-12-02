@@ -6,10 +6,20 @@ Overview
 This package contains the GPLv3 open-source desktop suite and CLI tools for the
 Valeton GP-150 multi-effects processor:
 
-- gp150-suite.exe  -- Desktop GUI controller (opens without a console window)
-- opengp150.exe    -- Command-line tool for PowerShell / Command Prompt
-- LICENSE          -- GNU General Public License v3.0
+- gp150-suite.exe       -- Desktop GUI controller (DirectX 12 + OpenGL fallback, DPI-aware)
+- opengp150.exe         -- Command-line tool for PowerShell / Command Prompt
+- Run-With-Debug-Log.bat -- Launches Suite with diagnostic logging printed to console
+- LICENSE               -- GNU General Public License v3.0
 - Citrus_Roar120_Whitebox.amp -- Example schematic Whitebox amp netlist
+
+Troubleshooting & Logs
+----------------------
+If gp150-suite.exe fails to open or crashes on a specific GPU/driver:
+1. Check %LOCALAPPDATA%\OpenGP150\suite.log (or double-click Run-With-Debug-Log.bat).
+2. The Windows build defaults to DirectX 12 (wgpu) and automatically falls back
+   to OpenGL (glow) if needed. You can force a backend with:
+     set OPENGP150_RENDERER=wgpu   (or glow)
+3. All dependencies are statically linked — only standard Windows inbox DLLs are used.
 
 Plug-and-Play Drivers (No Zadig / No WinUSB / No libusb-1.0.dll Required)
 -------------------------------------------------------------------------

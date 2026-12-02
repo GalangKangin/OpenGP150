@@ -341,6 +341,35 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
+                                ParamUnit::WhammyMode => [
+                                    "+2 Oct (+24st)",
+                                    "+1 Oct (+12st)",
+                                    "+5th (+7st)",
+                                    "+4th (+5st)",
+                                    "-2nd (-2st)",
+                                    "-4th (-5st)",
+                                    "-5th (-7st)",
+                                    "-1 Oct (-12st)",
+                                    "-2 Oct (-24st)",
+                                    "Dive Bomb (-36st)",
+                                    "Harm +m3 / +M3",
+                                    "Harm +4th / +5th",
+                                    "Harm -5th / -4th",
+                                    "Harm -Oct / +Oct",
+                                    "Detune Shallow",
+                                    "Detune Deep",
+                                ]
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect(),
+                                ParamUnit::WhammyFeel => ["Classic", "Smooth"]
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect(),
+                                ParamUnit::WhammyDir => ["Normal", "Invert"]
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect(),
                                 _ => Vec::new(),
                             };
                             ParamDef {
@@ -489,7 +518,7 @@ impl Preset {
         out[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         out[12..14].copy_from_slice(&self.device_id.to_le_bytes());
         out[opengp150_core::PRESET_SCHEMA_OFFSET..opengp150_core::PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V3.to_le_bytes());
+            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V4.to_le_bytes());
 
         let mut name_buf = [0u8; 16];
         let bytes = self.name.as_bytes();
@@ -1958,7 +1987,7 @@ fn eval_ref_wavenet_inner(net: &RefWaveNet, input: &[f32]) -> Vec<f32> {
 }
 
 fn eval_ref_wavenet(net: &RefWaveNet, input: &[f32]) -> Vec<f32> {
-    let prewarm = net.receptive_field().max(512).min(4096);
+    let prewarm = net.receptive_field().max(512).min(16384);
     let mut padded = Vec::with_capacity(prewarm + input.len());
     padded.resize(prewarm, 0.0f32);
     padded.extend_from_slice(input);
@@ -2070,6 +2099,8 @@ fn is_exact_a2_lite_net(net: &RefWaveNet, weights: &[f32]) -> bool {
         || arr.bottleneck != A2_LITE_CHANNELS
         || arr.layers.len() != A2_LITE_LAYERS
         || arr.head_rechannel.kernel_size != A2_LITE_HEAD_K
+        || !(1..=opengp150_core::nam::A2_LITE_MAX_HEAD_DILATION)
+            .contains(&arr.head_rechannel.dilation)
         || !arr.head_rechannel.do_bias
         || arr.head_rechannel.groups != 1
         || arr.rechannel.groups != 1
@@ -2985,8 +3016,9 @@ pub fn prepare_nam_a2_lite(bytes: &[u8]) -> Result<(Vec<u8>, NamA2Summary), Stri
             Ok(ref_net) => {
                 if is_exact_a2_lite_net(&ref_net, &weights) {
                     let (in_g, out_g) = compute_a2_gains(meta_in_dbu, meta_out_dbu, meta_loudness);
+                    let hd = ref_net.arrays[0].head_rechannel.dilation.clamp(1, 8) as u8;
                     let mut exact = NamA2LiteEngine::zeroed();
-                    exact.load_a2_lite_raw_weights(
+                    exact.load_a2_lite_raw_weights_dilated(
                         &weights,
                         sample_rate,
                         in_g,
@@ -2994,6 +3026,7 @@ pub fn prepare_nam_a2_lite(bytes: &[u8]) -> Result<(Vec<u8>, NamA2Summary), Stri
                         meta_in_dbu,
                         meta_out_dbu,
                         meta_loudness,
+                        hd,
                     )?;
                     (exact, "Exact-A2Lite".to_string(), 0.0)
                 } else {

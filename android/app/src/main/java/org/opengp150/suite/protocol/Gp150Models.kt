@@ -4,6 +4,21 @@ package org.opengp150.suite.protocol
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+data class GlobalEqBand(
+    val freqHz: Int = 1000,
+    val gainDb10: Int = 0, // tenths of dB (-120..+120)
+    val qX10: Int = 14,    // Q * 10 (3..100)
+) {
+    companion object {
+        fun defaults(): List<GlobalEqBand> = listOf(
+            GlobalEqBand(100, 0, 10),
+            GlobalEqBand(400, 0, 14),
+            GlobalEqBand(1600, 0, 14),
+            GlobalEqBand(5000, 0, 10),
+        )
+    }
+}
+
 data class GlobalSettings(
     val inputLevelDb: Int = 0,
     val outputVol: Int = 80,
@@ -17,15 +32,16 @@ data class GlobalSettings(
     val midiInSource: Int = 3,    // 0=TRS, 1=USB, 2=BLE, 3=All
     val eqEnabled: Boolean = false,
     val eqPost: Boolean = true,
-    val eqLowDb: Int = 0,
-    val eqMidDb: Int = 0,
-    val eqHighDb: Int = 0,
+    val eqLowCutHz: Int = 0,      // 0=Off, else 20..500 Hz
+    val eqHighCutHz: Int = 0,     // 0=Off, else 2000..20000 Hz
+    val eqBandTypes: Int = 0,     // bit0: B1 (0=LowShelf,1=Peak); bit1: B4 (0=HighShelf,1=Peak)
+    val eqBands: List<GlobalEqBand> = GlobalEqBand.defaults(),
     val hpMode: Int = 0,          // 0=TRS, 1=TRRS
     val usbCharge: Int = 0,       // 0=Charge, 1=NoPower, 2=Reverse
     val expCalMin: Int = 32,
     val expCalMax: Int = 4060,
     val expTarget: Int = 0,
-    val cpuMode: Int = 0,
+    val cpuMode: Int = 0,         // 0=Auto
     val lcdBrightness: Int = 75,
     val expSource: Int = 0,
     val extJackMode: Int = 0,     // 0=DualFS, 1=ExtEXP, 2=TRSMidi
@@ -56,21 +72,21 @@ data class GlobalSettings(
         out[9] = midiInSource.coerceIn(0, 3).toByte()
         out[10] = if (eqEnabled) 1 else 0
         out[11] = if (eqPost) 1 else 0
-        out[12] = eqLowDb.coerceIn(-12, 12).toByte()
-        out[13] = eqMidDb.coerceIn(-12, 12).toByte()
-        out[14] = eqHighDb.coerceIn(-12, 12).toByte()
+        out[12] = 0
+        out[13] = 0
+        out[14] = 0
         out[15] = hpMode.coerceIn(0, 1).toByte()
         out[16] = (expCalMin and 0xFF).toByte()
         out[17] = ((expCalMin ushr 8) and 0xFF).toByte()
         out[18] = (expCalMax and 0xFF).toByte()
         out[19] = ((expCalMax ushr 8) and 0xFF).toByte()
         out[20] = usbCharge.coerceIn(0, 2).toByte()
-        out[21] = expTarget.coerceIn(0, 6).toByte()
+        out[21] = expTarget.coerceIn(0, 7).toByte()
         out[22] = cpuMode.coerceIn(0, 4).toByte()
         out[23] = lcdBrightness.coerceIn(10, 100).toByte()
         out[24] = expSource.coerceIn(0, 2).toByte()
         out[25] = extJackMode.coerceIn(0, 2).toByte()
-        out[26] = exp2Target.coerceIn(0, 6).toByte()
+        out[26] = exp2Target.coerceIn(0, 7).toByte()
         val e2Min = exp2CalMin.coerceIn(0, 4095)
         val e2Max = exp2CalMax.coerceIn(0, 4095)
         out[27] = (e2Min and 0xFF).toByte()
@@ -86,11 +102,30 @@ data class GlobalSettings(
         out[37] = (if (globalCcVol == 0xFF) 0xFF else globalCcVol and 0x7F).toByte()
         out[38] = (if (globalCcGain == 0xFF) 0xFF else globalCcGain and 0x7F).toByte()
         out[39] = (if (globalCcStompMode == 0xFF) 0xFF else globalCcStompMode and 0x7F).toByte()
+        val lcut = if (eqLowCutHz == 0) 0 else eqLowCutHz.coerceIn(20, 500)
+        val hcut = if (eqHighCutHz == 0) 0 else eqHighCutHz.coerceIn(2000, 20000)
+        out[40] = (lcut and 0xFF).toByte()
+        out[41] = ((lcut ushr 8) and 0xFF).toByte()
+        out[42] = (hcut and 0xFF).toByte()
+        out[43] = ((hcut ushr 8) and 0xFF).toByte()
+        out[44] = (eqBandTypes and 0x03).toByte()
+        val defBands = GlobalEqBand.defaults()
+        for (i in 0 until 4) {
+            val b = eqBands.getOrElse(i) { defBands[i] }
+            val base = 45 + i * 4
+            val f = b.freqHz.coerceIn(20, 20000)
+            val g = b.gainDb10.coerceIn(-120, 120)
+            val q = b.qX10.coerceIn(3, 100)
+            out[base] = (f and 0xFF).toByte()
+            out[base + 1] = ((f ushr 8) and 0xFF).toByte()
+            out[base + 2] = g.toByte()
+            out[base + 3] = q.toByte()
+        }
         return out
     }
 
     companion object {
-        const val WIRE_LEN = 40
+        const val WIRE_LEN = 64
 
         fun decode(bytes: ByteArray): GlobalSettings? {
             if (bytes.size < 21) return null
@@ -106,6 +141,37 @@ data class GlobalSettings(
                 if (v == 0xFF) 0xFF else v and 0x7F
             }
             val midiSrc = if (bytes.size < 35) 3 else (bytes[9].toInt() and 0xFF).coerceIn(0, 3)
+            val lcut: Int
+            val hcut: Int
+            val btypes: Int
+            val bands: List<GlobalEqBand>
+            if (bytes.size >= 61) {
+                val rL = leU16(bytes, 40)
+                val rH = leU16(bytes, 42)
+                lcut = if (rL == 0) 0 else rL.coerceIn(20, 500)
+                hcut = if (rH == 0) 0 else rH.coerceIn(2000, 20000)
+                btypes = bytes[44].toInt() and 0x03
+                bands = (0 until 4).map { i ->
+                    val base = 45 + i * 4
+                    GlobalEqBand(
+                        freqHz = leU16(bytes, base).coerceIn(20, 20000),
+                        gainDb10 = bytes[base + 2].toInt().coerceIn(-120, 120),
+                        qX10 = (bytes[base + 3].toInt() and 0xFF).coerceIn(3, 100),
+                    )
+                }
+            } else {
+                val low = bytes[12].toInt().coerceIn(-12, 12) * 10
+                val mid = bytes[13].toInt().coerceIn(-12, 12) * 10
+                val high = bytes[14].toInt().coerceIn(-12, 12) * 10
+                val def = GlobalEqBand.defaults().toMutableList()
+                def[0] = GlobalEqBand(250, low, 10)
+                def[2] = GlobalEqBand(1100, mid, 14)
+                def[3] = GlobalEqBand(2200, high, 10)
+                lcut = 0
+                hcut = 0
+                btypes = 0
+                bands = def
+            }
             return GlobalSettings(
                 inputLevelDb = bytes[0].toInt().coerceIn(-20, 20),
                 outputVol = (bytes[1].toInt() and 0xFF).coerceIn(0, 100),
@@ -119,19 +185,20 @@ data class GlobalSettings(
                 midiInSource = midiSrc,
                 eqEnabled = bytes[10].toInt() != 0,
                 eqPost = bytes[11].toInt() != 0,
-                eqLowDb = bytes[12].toInt().coerceIn(-12, 12),
-                eqMidDb = bytes[13].toInt().coerceIn(-12, 12),
-                eqHighDb = bytes[14].toInt().coerceIn(-12, 12),
+                eqLowCutHz = lcut,
+                eqHighCutHz = hcut,
+                eqBandTypes = btypes,
+                eqBands = bands,
                 hpMode = if (bytes[15].toInt() != 0) 1 else 0,
                 usbCharge = (bytes[20].toInt() and 0xFF).coerceIn(0, 2),
                 expCalMin = leU16(bytes, 16),
                 expCalMax = leU16(bytes, 18),
-                expTarget = if (bytes.size > 21) (bytes[21].toInt() and 0xFF).coerceIn(0, 6) else 0,
+                expTarget = if (bytes.size > 21) (bytes[21].toInt() and 0xFF).coerceIn(0, 7) else 0,
                 cpuMode = if (bytes.size > 22) (bytes[22].toInt() and 0xFF).coerceIn(0, 4) else 0,
                 lcdBrightness = brt,
                 expSource = if (bytes.size > 24) (bytes[24].toInt() and 0xFF).coerceIn(0, 2) else 0,
                 extJackMode = if (bytes.size > 25) (bytes[25].toInt() and 0xFF).coerceIn(0, 2) else 0,
-                exp2Target = if (bytes.size > 26) (bytes[26].toInt() and 0xFF).coerceIn(0, 6) else 0,
+                exp2Target = if (bytes.size > 26) (bytes[26].toInt() and 0xFF).coerceIn(0, 7) else 0,
                 exp2CalMin = e2Min,
                 exp2CalMax = e2Max,
                 expCurve = if (bytes.size > 31) (bytes[31].toInt() and 0xFF).coerceIn(0, 3) else 0,
@@ -475,6 +542,50 @@ data class PresetSnapshot(
                 ModuleSnapshot(s, en, eid, p)
             }
             return PresetSnapshot(slot, name, order, routes, mods)
+        }
+    }
+}
+
+data class TelemetrySnapshot(
+    val activeSlot: Int = 1,
+    val dspLoadPct: Float = 0f,
+    val inputPeak: Float = 0f,
+    val outputPeak: Float = 0f,
+    val grDb: Float = 0f,
+    val presetDirty: Boolean = false,
+    val outputClip: Boolean = false,
+) {
+    companion object {
+        private fun cleanPeak(v: Float): Float = if (v.isFinite()) v.coerceIn(0f, 4f) else 0f
+
+        fun decode(bytes: ByteArray): TelemetrySnapshot? {
+            if (bytes.size < 36) return null
+            val flags = bytes[24].toInt() and 0xFF
+            val grRaw = if (bytes.size >= 38) (bytes[37].toInt() and 0xFF).coerceAtMost(240) else 0
+            return TelemetrySnapshot(
+                activeSlot = leU16(bytes, 20).coerceIn(1, 99),
+                dspLoadPct = (bytes[27].toInt() and 0xFF) * 0.5f,
+                inputPeak = cleanPeak(leF32(bytes, 28)),
+                outputPeak = cleanPeak(leF32(bytes, 32)),
+                grDb = -grRaw * 0.125f,
+                presetDirty = (flags and 0x10) != 0,
+                outputClip = (flags and 0x20) != 0,
+            )
+        }
+
+        fun decodePresetNamesBatch(body: ByteArray): List<Pair<Int, String>> {
+            if (body.size < 4) return emptyList()
+            val start = (body[0].toInt() and 0xFF).coerceIn(1, 99)
+            val count = (body[1].toInt() and 0xFF).coerceIn(0, 16)
+            if (body.size < 4 + count * 16) return emptyList()
+            return List(count) { i ->
+                val off = 4 + i * 16
+                val slice = body.copyOfRange(off, off + 16)
+                val nul = slice.indexOf(0).let { if (it < 0) 16 else it }
+                val nm = String(slice, 0, nul, Charsets.UTF_8).trim()
+                val slotId = start + i
+                slotId to nm.ifEmpty { "Preset %03d".format(slotId) }
+            }
         }
     }
 }

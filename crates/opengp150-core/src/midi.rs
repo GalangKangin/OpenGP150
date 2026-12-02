@@ -667,6 +667,7 @@ pub const fn is_discrete_unit(unit: ParamUnit) -> bool {
             | ParamUnit::Ms
             | ParamUnit::Hz
             | ParamUnit::Db
+            | ParamUnit::Dbu
             | ParamUnit::Ratio
             | ParamUnit::Degrees
             | ParamUnit::Q

@@ -25,6 +25,10 @@
         {
           "type": "generic",
           "path": "android/app/build.gradle.kts"
+        },
+        {
+          "type": "generic",
+          "path": "README.md"
         }
       ]
     }

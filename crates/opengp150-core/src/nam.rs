@@ -24,8 +24,11 @@ const NAM_HIST_LEN: usize = NAM_RING_LEN + NAM_BLOCK_MAX;
 pub const A2_LITE_CHANNELS: usize = 3;
 pub const A2_LITE_LAYERS: usize = 23;
 pub const A2_LITE_HEAD_K: usize = 16;
+pub const A2_LITE_MAX_HEAD_DILATION: usize = 8;
 pub const A2_LITE_WEIGHT_COUNT: usize = 1871;
 pub const NAM_A2LITE_PREWARM_SAMPLES: usize = 6347;
+const A2_HBUF_FLOATS: usize =
+    A2_LITE_CHANNELS * ((A2_LITE_HEAD_K - 1) * A2_LITE_MAX_HEAD_DILATION + NAM_BLOCK_MAX);
 
 pub const A2_LITE_DILATIONS: [u16; A2_LITE_LAYERS] = [
     1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239,
@@ -178,6 +181,7 @@ pub struct NamA2LiteEngine {
     pub active_layers: u8,
     pub activation: u8,
     pub calib_flags: u8,
+    pub head_dilation: u8,
     pub sample_rate: u32,
     pub input_gain: f32,
     pub output_gain: f32,
@@ -195,7 +199,7 @@ pub struct NamA2LiteEngine {
     /// Packed tap-major A2-Lite weights (`1871` floats) mirroring `nam_a2lite_weights_t`.
     a2_weights: [f32; A2_LITE_WEIGHT_COUNT],
     a2_wp: [u16; A2_LITE_LAYERS],
-    a2_hbuf: [f32; A2_LITE_CHANNELS * (A2_LITE_HEAD_K - 1 + NAM_BLOCK_MAX)],
+    a2_hbuf: [f32; A2_HBUF_FLOATS],
 
     /// Shared causal ring buffer (`111.3 KiB`): holds all 23 mirror ring buffers for A2-Lite,
     /// or `[[f32; 4]; NAM_HIST_LEN * 2]; 6` (`36 KiB`) for legacy v1/v2 WaveNet.
@@ -230,6 +234,7 @@ impl NamA2LiteEngine {
             active_layers: 0,
             activation: 0,
             calib_flags: 0,
+            head_dilation: 1,
             sample_rate: 48_000,
             input_gain: 1.0,
             output_gain: 1.0,
@@ -244,7 +249,7 @@ impl NamA2LiteEngine {
             layers: [NamLayer::zeroed(); NAM_MAX_LAYERS],
             a2_weights: [0.0; A2_LITE_WEIGHT_COUNT],
             a2_wp: [0; A2_LITE_LAYERS],
-            a2_hbuf: [0.0; A2_LITE_CHANNELS * (A2_LITE_HEAD_K - 1 + NAM_BLOCK_MAX)],
+            a2_hbuf: [0.0; A2_HBUF_FLOATS],
             ring_buf: [0.0; A2_RB_FLOATS],
             pre_lp: 0.0,
             dc_block_x: 0.0,
@@ -279,6 +284,7 @@ impl NamA2LiteEngine {
         self.active_layers = 0;
         self.activation = 0;
         self.calib_flags = 0;
+        self.head_dilation = 1;
         self.sample_rate = 48_000;
         self.input_gain = 1.0;
         self.output_gain = 1.0;
@@ -316,6 +322,39 @@ impl NamA2LiteEngine {
         (in_gain, out_gain)
     }
 
+    /// Runtime calibration multipliers for arbitrary hardware `In Cal (dBu)`, `Out Cal (dBu)`,
+    /// and optional `-18 dBFS` loudness normalization (`±12 dB` clamped).
+    #[inline]
+    pub fn calibration_scales(&self, hw_in_dbu: f32, hw_out_dbu: f32, norm_on: bool) -> (f32, f32) {
+        let hw_in = if hw_in_dbu.is_finite() { hw_in_dbu.clamp(-20.0, 24.0) } else { 12.0 };
+        let hw_out = if hw_out_dbu.is_finite() { hw_out_dbu.clamp(-20.0, 24.0) } else { 0.0 };
+        let in_cal = if (self.calib_flags & 1) != 0 {
+            crate::dsp::exp10_db(hw_in - self.input_level_dbu).clamp(0.0625, 16.0)
+        } else {
+            (self.input_gain * crate::dsp::exp10_db(hw_in - 12.0)).clamp(0.0625, 16.0)
+        };
+        let out_cal = if norm_on {
+            if (self.calib_flags & 4) != 0 {
+                crate::dsp::exp10_db(-18.0 - self.loudness_db).clamp(0.25, 4.0)
+            } else if (self.calib_flags & 2) != 0 {
+                crate::dsp::exp10_db(self.output_level_dbu - hw_out).clamp(0.25, 4.0)
+            } else {
+                (self.output_gain * crate::dsp::exp10_db(-hw_out)).clamp(0.25, 4.0)
+            }
+        } else if (self.calib_flags & 2) != 0 {
+            crate::dsp::exp10_db(self.output_level_dbu - hw_out).clamp(0.0625, 16.0)
+        } else {
+            crate::dsp::exp10_db(-hw_out).clamp(0.0625, 16.0)
+        };
+        (in_cal, out_cal)
+    }
+
+    #[inline]
+    pub fn a2_prewarm_samples(&self) -> usize {
+        let hd = (self.head_dilation as usize).clamp(1, A2_LITE_MAX_HEAD_DILATION);
+        NAM_A2LITE_PREWARM_SAMPLES + (hd - 1) * (A2_LITE_HEAD_K - 1)
+    }
+
     /// Loads a calibrated clean-to-overdrive tube WaveNet default (`C=4, L=2`, calibrated to `-18 dBFS` nominal RMS).
     pub fn load_clean_tube_default(&mut self) {
         self.reset_params_in_place();
@@ -348,7 +387,7 @@ impl NamA2LiteEngine {
     #[allow(clippy::too_many_arguments)]
     fn load_a2_lite_raw_weights_with(
         &mut self,
-        mut weight_at: impl FnMut(usize) -> f32,
+        weight_at: impl FnMut(usize) -> f32,
         sample_rate: u32,
         input_gain: f32,
         output_gain: f32,
@@ -357,12 +396,39 @@ impl NamA2LiteEngine {
         loudness_db: Option<f32>,
         run_prewarm: bool,
     ) -> Result<(), &'static str> {
+        self.load_a2_lite_raw_weights_with_head_dilation(
+            weight_at,
+            sample_rate,
+            input_gain,
+            output_gain,
+            input_level_dbu,
+            output_level_dbu,
+            loudness_db,
+            1,
+            run_prewarm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_a2_lite_raw_weights_with_head_dilation(
+        &mut self,
+        mut weight_at: impl FnMut(usize) -> f32,
+        sample_rate: u32,
+        input_gain: f32,
+        output_gain: f32,
+        input_level_dbu: Option<f32>,
+        output_level_dbu: Option<f32>,
+        loudness_db: Option<f32>,
+        head_dilation: u8,
+        run_prewarm: bool,
+    ) -> Result<(), &'static str> {
         self.reset_params_in_place();
         self.loaded = true;
         self.is_a2_lite = true;
         self.active_channels = A2_LITE_CHANNELS as u8;
         self.active_layers = A2_LITE_LAYERS as u8;
         self.activation = NamActivation::LeakyRelu as u8;
+        self.head_dilation = head_dilation.clamp(1, A2_LITE_MAX_HEAD_DILATION as u8);
         self.sample_rate = if sample_rate >= 8_000 { sample_rate } else { 48_000 };
         let (cal_in, cal_out) = Self::calibrate_a2_gains(input_level_dbu, output_level_dbu, loudness_db);
         let in_is_default = (input_gain - 1.0).abs() < 1e-4;
@@ -432,9 +498,38 @@ impl NamA2LiteEngine {
         } else {
             self.clear_state();
             self.prewarmed = false;
-            self.prewarm_rem = NAM_A2LITE_PREWARM_SAMPLES as u16;
+            self.prewarm_rem = self.a2_prewarm_samples() as u16;
         }
         Ok(())
+    }
+
+    /// Loads A2-Lite weights with an explicit head convolution dilation (`1..=8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_a2_lite_raw_weights_dilated(
+        &mut self,
+        weights: &[f32],
+        sample_rate: u32,
+        input_gain: f32,
+        output_gain: f32,
+        input_level_dbu: Option<f32>,
+        output_level_dbu: Option<f32>,
+        loudness_db: Option<f32>,
+        head_dilation: u8,
+    ) -> Result<(), &'static str> {
+        if weights.len() != A2_LITE_WEIGHT_COUNT {
+            return Err("invalid A2-Lite weight count (expected 1871)");
+        }
+        self.load_a2_lite_raw_weights_with_head_dilation(
+            |i| weights[i],
+            sample_rate,
+            input_gain,
+            output_gain,
+            input_level_dbu,
+            output_level_dbu,
+            loudness_db,
+            head_dilation,
+            true,
+        )
     }
 
     /// Packs and loads official NAM A2-Lite weights (`1871` floats in NeuralAmpModelerCore order),
@@ -513,7 +608,7 @@ impl NamA2LiteEngine {
             return;
         }
         self.prewarm_rem = if self.is_a2_lite {
-            NAM_A2LITE_PREWARM_SAMPLES as u16
+            self.a2_prewarm_samples() as u16
         } else {
             512
         };
@@ -579,14 +674,15 @@ impl NamA2LiteEngine {
         }
     }
 
-    /// Runs `NAM_A2LITE_PREWARM_SAMPLES` of silence through the A2-Lite core and seeds the DC blocker
+    /// Runs `a2_prewarm_samples()` of silence through the A2-Lite core and seeds the DC blocker
     /// at the steady-state silence output so initial real frames have zero click/pop.
     pub fn prewarm_a2_lite(&mut self) {
         if !self.is_a2_lite {
             return;
         }
         self.begin_async_prewarm(0.0, 0.0);
-        while !self.step_async_prewarm(NAM_A2LITE_PREWARM_SAMPLES) {}
+        let total = self.a2_prewarm_samples();
+        while !self.step_async_prewarm(total) {}
         self.dc_reseed_pending = true;
     }
 
@@ -637,6 +733,7 @@ impl NamA2LiteEngine {
             out[7] = A2_LITE_LAYERS as u8;
             out[8] = NamActivation::LeakyRelu as u8;
             out[9] = 1; // A2Lite23
+            out[10] = self.head_dilation.clamp(1, A2_LITE_MAX_HEAD_DILATION as u8);
             out[12..16].copy_from_slice(&self.sample_rate.max(8_000).to_le_bytes());
             out[16..20].copy_from_slice(&self.input_gain.to_le_bytes());
             out[20..24].copy_from_slice(&self.output_gain.to_le_bytes());
@@ -734,8 +831,13 @@ impl NamA2LiteEngine {
         let out_dbu = f32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
         let loud = f32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
         let cflags = bytes[48];
+        let head_dilation = if bytes[10] == 0 {
+            1
+        } else {
+            bytes[10].clamp(1, A2_LITE_MAX_HEAD_DILATION as u8)
+        };
 
-        self.load_a2_lite_raw_weights_with(
+        self.load_a2_lite_raw_weights_with_head_dilation(
             |i| {
                 let off = OPNM_V3_HDR_LEN + i * 4;
                 let v = f32::from_le_bytes([
@@ -752,6 +854,7 @@ impl NamA2LiteEngine {
             ((cflags & 1) != 0).then_some(in_dbu),
             ((cflags & 2) != 0).then_some(out_dbu),
             ((cflags & 4) != 0).then_some(loud),
+            head_dilation,
             run_prewarm,
         )
     }
@@ -873,6 +976,36 @@ impl NamA2LiteEngine {
         }
     }
 
+    /// Runs WaveNet + 5 Hz DC blocker using an explicit pre-computed input scale factor.
+    pub fn process_block_with_scale(&mut self, samples: &mut [f32], in_scale: f32) {
+        if !self.loaded || samples.is_empty() {
+            return;
+        }
+        let scale = if in_scale.is_finite() { in_scale } else { 1.0 };
+        if self.dc_reseed_pending {
+            self.dc_block_x = self.idle_dc_raw;
+            self.dc_block_y = 0.0;
+            self.dc_offset_estimate = self.dc_block_x;
+            self.dc_reseed_pending = false;
+        }
+        if self.is_a2_lite {
+            for chunk in samples.chunks_mut(NAM_BLOCK_MAX) {
+                self.process_chunk_a2_lite_raw(chunk, scale, 1.0, true);
+            }
+            return;
+        }
+        let layers_n = (self.active_layers as usize).clamp(1, NAM_MAX_LAYERS);
+        let chans_n = (self.active_channels as usize).clamp(1, NAM_MAX_CHANNELS);
+        let act_fn = NamActivation::from_u8(self.activation);
+        for chunk in samples.chunks_mut(NAM_BLOCK_MAX) {
+            if chans_n <= 4 {
+                self.process_chunk_ch4(chunk, layers_n, chans_n, act_fn, scale, 1.0);
+            } else {
+                self.process_chunk_ch8(chunk, layers_n, chans_n, act_fn, scale, 1.0);
+            }
+        }
+    }
+
     /// Runs WaveNet + 5 Hz DC blocker at unity Output scaling so external Tonestack + Output/Norm run downstream.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_block_desktop(&mut self, samples: &mut [f32], input_db: f32) {
@@ -880,30 +1013,7 @@ impl NamA2LiteEngine {
             return;
         }
         let (in_scale, _) = self.compute_knob_scales(input_db, 0.0);
-        if self.dc_reseed_pending {
-            self.dc_block_x = self.idle_dc_raw;
-            self.dc_block_y = 0.0;
-            self.dc_offset_estimate = self.dc_block_x;
-            self.dc_reseed_pending = false;
-        }
-
-        if self.is_a2_lite {
-            for chunk in samples.chunks_mut(NAM_BLOCK_MAX) {
-                self.process_chunk_a2_lite_raw(chunk, in_scale, 1.0, true);
-            }
-            return;
-        }
-
-        let layers_n = (self.active_layers as usize).clamp(1, NAM_MAX_LAYERS);
-        let chans_n = (self.active_channels as usize).clamp(1, NAM_MAX_CHANNELS);
-        let act_fn = NamActivation::from_u8(self.activation);
-        for chunk in samples.chunks_mut(NAM_BLOCK_MAX) {
-            if chans_n <= 4 {
-                self.process_chunk_ch4(chunk, layers_n, chans_n, act_fn, in_scale, 1.0);
-            } else {
-                self.process_chunk_ch8(chunk, layers_n, chans_n, act_fn, in_scale, 1.0);
-            }
-        }
+        self.process_block_with_scale(samples, in_scale);
     }
 
     /// Processes a block of guitar audio in-place through the active NAM model (`A2-Lite` or legacy `v1/v2`)
@@ -965,8 +1075,10 @@ impl NamA2LiteEngine {
             }
         }
 
-        // Zero head accumulator region (`hbuf[45..45 + nf*3]`) while keeping 15 history columns at `[0..45]`.
-        self.a2_hbuf[45..45 + nf * 3].fill(0.0);
+        // Zero head accumulator region (`hbuf[hist_f..hist_f + nf*3]`) while keeping `(15 * hd)` history columns.
+        let hd = (self.head_dilation as usize).clamp(1, A2_LITE_MAX_HEAD_DILATION);
+        let hist_f = (A2_LITE_HEAD_K - 1) * hd * A2_LITE_CHANNELS;
+        self.a2_hbuf[hist_f..hist_f + nf * 3].fill(0.0);
 
         for l_idx in 0..A2_LITE_LAYERS {
             let wp = (self.a2_wp[l_idx] as usize) % A2_RB_COLS[l_idx];
@@ -1002,7 +1114,7 @@ impl NamA2LiteEngine {
                     cols,
                     dil,
                     &cond[..nf],
-                    &mut self.a2_hbuf[45..45 + nf * 3],
+                    &mut self.a2_hbuf[hist_f..hist_f + nf * 3],
                     out_rb_cols,
                     nf,
                 );
@@ -1014,7 +1126,7 @@ impl NamA2LiteEngine {
                     cols,
                     dil,
                     &cond[..nf],
-                    &mut self.a2_hbuf[45..45 + nf * 3],
+                    &mut self.a2_hbuf[hist_f..hist_f + nf * 3],
                     out_rb_cols,
                     nf,
                 );
@@ -1023,15 +1135,25 @@ impl NamA2LiteEngine {
             self.a2_wp[l_idx] = (if new_wp >= cols { new_wp - cols } else { new_wp }) as u16;
         }
 
-        // Multi-tap Conv1d head (`k=16`) over `hbuf[0..15 + nf]` + slide 15 history columns + head_scale.
+        // Multi-tap Conv1d head (`k=16`, dilation `hd`) + slide `15 * hd` history columns + head_scale.
         let mut hout = [0.0f32; NAM_BLOCK_MAX];
-        a2lite_head_k16(
-            &self.a2_weights[A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48],
-            self.a2_weights[A2_HEAD_B_OFF],
-            &self.a2_hbuf,
-            &mut hout[..nf],
-        );
-        self.a2_hbuf.copy_within(nf * 3..nf * 3 + 45, 0);
+        if hd == 1 {
+            a2lite_head_k16(
+                &self.a2_weights[A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48],
+                self.a2_weights[A2_HEAD_B_OFF],
+                &self.a2_hbuf,
+                &mut hout[..nf],
+            );
+        } else {
+            a2lite_head_k16_dilated(
+                &self.a2_weights[A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48],
+                self.a2_weights[A2_HEAD_B_OFF],
+                &self.a2_hbuf,
+                hd,
+                &mut hout[..nf],
+            );
+        }
+        self.a2_hbuf.copy_within(nf * 3..nf * 3 + hist_f, 0);
 
         let hs = self.a2_weights[A2_HEAD_SCALE_OFF] * out_scale;
         if !apply_dc_and_clamp {
@@ -1484,6 +1606,21 @@ fn a2lite_head_k16(hw: &[f32], hbias: f32, hbuf: &[f32], out: &mut [f32]) {
         }
         out[f] = a0;
         f += 1;
+    }
+}
+
+/// General dilated 16-tap 3-to-1 causal Conv1d head for A2-Lite models with `head_dilation > 1`.
+#[inline(never)]
+fn a2lite_head_k16_dilated(hw: &[f32], hbias: f32, hbuf: &[f32], hd: usize, out: &mut [f32]) {
+    let nf = out.len();
+    for f in 0..nf {
+        let mut a0 = hbias;
+        for k in 0..16 {
+            let base = (f + k * hd) * 3;
+            let wk = &hw[k * 3..k * 3 + 3];
+            a0 += wk[0] * hbuf[base] + wk[1] * hbuf[base + 1] + wk[2] * hbuf[base + 2];
+        }
+        out[f] = a0;
     }
 }
 
