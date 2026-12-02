@@ -279,7 +279,7 @@ fun RigScreen(vm: MainViewModel) {
                                     modifier = Modifier
                                         .fillMaxWidth(grFrac)
                                         .height(10.dp)
-                                        .background(if (grMag >= 18f) StudioColors.Crimson else StudioColors.Amber),
+                                        .background(if (grMag >= 18f) StudioColors.Red else StudioColors.Amber),
                                 )
                             }
                             Spacer(Modifier.width(8.dp))
