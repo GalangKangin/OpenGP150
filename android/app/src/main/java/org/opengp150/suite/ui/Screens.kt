@@ -11,12 +11,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -25,11 +27,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -567,7 +572,10 @@ fun VaultScreen(vm: MainViewModel) {
 }
 
 @Composable
-fun SettingsTunerScreen(vm: MainViewModel) {
+fun SettingsTunerScreen(
+    vm: MainViewModel,
+    onConnectBle: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val g = vm.global
     val tuner = vm.tuner
@@ -579,19 +587,59 @@ fun SettingsTunerScreen(vm: MainViewModel) {
             border = BorderStroke(1.dp, StudioColors.Border),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(Modifier.padding(12.dp)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("CONNECTION: ${vm.connectionLabel}", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = { vm.tryConnectUsb(context) }) { Text("USB-C OTG") }
-                        OutlinedButton(onClick = { vm.switchToDemo() }) { Text("Demo") }
+                    Text("CONNECTION", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+                    Text(
+                        vm.connectionKind.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = when (vm.connectionKind) {
+                            org.opengp150.suite.transport.TransportKind.BLE_MIDI -> StudioColors.Accent
+                            org.opengp150.suite.transport.TransportKind.USB_OTG -> StudioColors.Green
+                            org.opengp150.suite.transport.TransportKind.DEMO -> StudioColors.Amber
+                        },
+                    )
+                }
+                Text(vm.connectionLabel, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { (onConnectBle ?: { vm.openBleScanner(context) }).invoke() },
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Accent),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1.2f),
+                    ) {
+                        Icon(
+                            Icons.Default.Bluetooth,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Connect BLE", maxLines = 1, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.tryConnectUsb(context) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("USB-C OTG", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.switchToDemo() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(0.75f),
+                    ) {
+                        Text("Demo", maxLines = 1)
                     }
                 }
-                Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
             }
         }
 

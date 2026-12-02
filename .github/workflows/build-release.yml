@@ -171,6 +171,7 @@ jobs:
           cp target/release/opengp150 "${APP}/Contents/MacOS/gp150"
           cp LICENSE "${APP}/Contents/Resources/LICENSE"
           cp examples/Citrus_Roar120_Whitebox.amp "${APP}/Contents/Resources/Citrus_Roar120_Whitebox.amp"
+          cp assets/AppIcon.icns "${APP}/Contents/Resources/AppIcon.icns"
 
           cat > "${APP}/Contents/Info.plist" << PLISTEOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -181,8 +182,10 @@ jobs:
               <string>en</string>
               <key>CFBundleExecutable</key>
               <string>gp150-suite</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
               <key>CFBundleIdentifier</key>
-              <string>com.valeton.gp150.customsuite</string>
+              <string>org.opengp150.suite</string>
               <key>CFBundleInfoDictionaryVersion</key>
               <string>6.0</string>
               <key>CFBundleName</key>

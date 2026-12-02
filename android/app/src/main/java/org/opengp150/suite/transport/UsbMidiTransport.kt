@@ -205,7 +205,7 @@ class UsbMidiTransport private constructor(
         fun findDevice(context: Context): UsbDevice? {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
             return mgr.deviceList.values.firstOrNull {
-                it.vendorId == ProtocolConst.VID_VALETON && it.productId == ProtocolConst.PID_GP150
+                it.vendorId == ProtocolConst.VID_GP150 && it.productId == ProtocolConst.PID_GP150
             }
         }
 

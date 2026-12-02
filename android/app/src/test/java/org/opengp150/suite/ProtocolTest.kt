@@ -123,4 +123,52 @@ class ProtocolTest {
         assertEquals(5, diag.stompActiveMask)
         assertEquals(128, diag.clockBpm)
     }
+
+    @Test
+    fun bleMidiCodecPackAndStreamReassemblyRoundtrip() {
+        val frames = SysExFramer.buildCommandFrames(
+            sub = 3,
+            cmd = ProtocolConst.CMD_PRESET_READ,
+            payload = ByteArray(140) { (it and 0x7F).toByte() },
+            tag = 9,
+            frameSize = 0x78,
+        )
+        assertTrue(frames.isNotEmpty())
+        val parser = SysExParser()
+        val bleParser = BleMidiStreamParser()
+        var decoded: RxEvent.Packet? = null
+        for (mtuCap in listOf(20, 120)) {
+            bleParser.reset()
+            decoded = null
+            for (sysex in frames) {
+                val blePkts = BleMidiCodec.pack(sysex, maxPktLen = mtuCap)
+                assertTrue(blePkts.all { it.size <= mtuCap })
+                for (pkt in blePkts) {
+                    bleParser.feed(pkt) { reassembled ->
+                        val ev = parser.receive(reassembled)
+                        if (ev is RxEvent.Packet) decoded = ev
+                    }
+                }
+            }
+            assertNotNull(decoded)
+            assertEquals(ProtocolConst.CMD_PRESET_READ, decoded!!.cmd)
+        }
+
+        // Also verify continuation packet whose byte[0] is 0xF7 directly
+        bleParser.reset()
+        var gotEox = false
+        val body = ByteArray(25) { (it + 1).toByte() }
+        val rawSysex = byteArrayOf(0xF0.toByte()) + body + byteArrayOf(0xF7.toByte())
+        bleParser.feed(byteArrayOf(0x80.toByte(), 0x80.toByte(), 0xF0.toByte()) + body.copyOfRange(0, 17)) {
+            gotEox = true
+        }
+        assertTrue(!gotEox)
+        bleParser.feed(body.copyOfRange(17, 25)) { gotEox = true }
+        assertTrue(!gotEox)
+        bleParser.feed(byteArrayOf(0xF7.toByte())) { reassembled ->
+            assertArrayEquals(rawSysex, reassembled)
+            gotEox = true
+        }
+        assertTrue(gotEox)
+    }
 }

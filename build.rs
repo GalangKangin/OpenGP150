@@ -11,7 +11,7 @@ fn main() {
             res.set("ProductName", "OpenGP150 Suite");
             res.set(
                 "FileDescription",
-                "OpenGP150 Controller & Firmware Suite for Valeton GP-150",
+                "OpenGP150 Controller & Firmware Suite for GP-150",
             );
             res.set("LegalCopyright", "GPL-3.0-only");
             if std::path::Path::new("assets/AppIcon.ico").exists() {

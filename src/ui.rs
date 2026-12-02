@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// OpenGP150 — Studio Grid controller UI for Valeton GP-150 (eframe/egui).
+// OpenGP150 — Studio Grid controller UI for GP-150 (eframe/egui).
 
 use std::collections::HashSet;
 use std::f32::consts::PI;
@@ -787,6 +787,9 @@ impl OpenGp150App {
         if self.ble_connect_rx.is_some() {
             return;
         }
+        if self.link.is_some() {
+            self.disconnect_hardware();
+        }
         let filter = self.selected_ble.clone();
         let (tx, rx) = mpsc::channel();
         self.ble_connect_rx = Some(rx);
@@ -1328,8 +1331,8 @@ impl eframe::App for OpenGp150App {
         self.poll_ble_tasks(ctx);
         self.poll_live_hardware_sync(ctx);
 
+        let no_text = !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open());
         let (zoom_delta, do_undo, do_redo, do_save, toggle_space) = ctx.input(|i| {
-            let no_text = !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open());
             let zoom = if !i.modifiers.command {
                 0.0_f32
             } else if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
@@ -1558,7 +1561,7 @@ impl eframe::App for OpenGp150App {
 impl OpenGp150App {
     fn render_top_bar(&mut self, ui: &mut Ui, pal: Palette) {
         ui.horizontal_wrapped(|ui| {
-            // 1. Left: Sidebar toggle + Preset Badge + Editable Name + Save + Undo/Redo
+            // 1. Left: Sidebar toggle + OpenGP150 Suite Badge + Preset Badge + Editable Name + Save + Undo/Redo
             let sb_btn = egui::Button::new(RichText::new("≡").strong().size(15.0))
                 .fill(if self.show_sidebar { pal.card_alt } else { pal.card })
                 .corner_radius(CornerRadius::same(5));
@@ -1569,6 +1572,29 @@ impl OpenGp150App {
             {
                 self.show_sidebar = !self.show_sidebar;
             }
+
+            Frame::new()
+                .fill(pal.card_alt)
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(8, 4))
+                .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.55)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            RichText::new("OPENGP150")
+                                .strong()
+                                .size(11.5)
+                                .color(pal.accent),
+                        );
+                        ui.label(
+                            RichText::new("SUITE")
+                                .strong()
+                                .size(10.5)
+                                .color(pal.warn),
+                        );
+                    });
+                });
 
             let cur_slot = normalize_preset_slot(self.preset.slot);
             Frame::new()
@@ -1810,6 +1836,67 @@ impl OpenGp150App {
                         self.apply_bt_diag(&bt);
                     }
                 }
+            }
+
+            let busy_ble = self.ble_connect_rx.is_some()
+                || self.ble_scan_rx.is_some()
+                || self.fw_flash_rx.is_some();
+            match &self.link {
+                None => {
+                    let ble_lbl = if self.ble_connect_rx.is_some() || self.ble_scan_rx.is_some() {
+                        "BLE..."
+                    } else {
+                        "Connect BLE"
+                    };
+                    let ble_btn = egui::Button::new(RichText::new(ble_lbl).small().strong().color(pal.accent))
+                        .fill(pal.card_alt)
+                        .stroke(Stroke::new(1.0_f32, pal.accent));
+                    if ui
+                        .add_enabled(!busy_ble, ble_btn)
+                        .on_hover_text("Scan and connect wirelessly via Bluetooth LE MIDI (GP-150 BLE)")
+                        .clicked()
+                    {
+                        self.connect_ble_hardware();
+                    }
+                    let usb_btn = egui::Button::new(RichText::new("USB").small().strong())
+                        .fill(pal.card_alt);
+                    if ui
+                        .add_enabled(!busy_ble, usb_btn)
+                        .on_hover_text("Connect via USB-MIDI cable")
+                        .clicked()
+                    {
+                        self.connect_hardware();
+                    }
+                }
+                Some(TargetLink::Hardware(l)) if !l.is_ble() => {
+                    let ble_lbl = if self.ble_connect_rx.is_some() || self.ble_scan_rx.is_some() {
+                        "BLE..."
+                    } else {
+                        "BLE"
+                    };
+                    let ble_btn = egui::Button::new(RichText::new(ble_lbl).small().strong().color(pal.accent))
+                        .fill(pal.card_alt)
+                        .stroke(Stroke::new(1.0_f32, pal.accent));
+                    if ui
+                        .add_enabled(!busy_ble, ble_btn)
+                        .on_hover_text("Switch connection to Bluetooth LE MIDI (GP-150 BLE)")
+                        .clicked()
+                    {
+                        self.connect_ble_hardware();
+                    }
+                }
+                Some(TargetLink::Hardware(l)) if l.is_ble() => {
+                    let disc_btn = egui::Button::new(RichText::new("Disconnect").small())
+                        .fill(pal.card_alt);
+                    if ui
+                        .add_enabled(!busy_ble, disc_btn)
+                        .on_hover_text("Disconnect BLE MIDI session")
+                        .clicked()
+                    {
+                        self.disconnect_hardware();
+                    }
+                }
+                _ => {}
             }
 
             let (conn_txt, conn_col) = match &self.link {
@@ -4356,7 +4443,7 @@ impl OpenGp150App {
         let Some(info) = self.custom_info.clone() else {
             ui.colored_label(
                 pal.warn,
-                "Target did not respond to OpenGP150-FW extension 0x330F0 (likely stock Valeton firmware).",
+                "Target did not respond to OpenGP150-FW extension 0x330F0 (likely factory stock firmware).",
             );
             if ui.button("Retry OpenGP150-FW Handshake").clicked() {
                 self.poll_custom_telemetry();
@@ -5099,7 +5186,7 @@ impl OpenGp150App {
                     egui::Button::new("Reboot -> Stock Bootloader (DFU)"),
                 )
                 .on_hover_text(
-                    "Detaches USB and reboots GP-150 into the Stock Valeton Bootloader (ready for Custom Suite or Valeton Suite).",
+                    "Detaches USB and reboots GP-150 into the Factory Bootloader (ready for OpenGP150 Suite).",
                 )
                 .clicked()
                 && let Some(link) = self.link.as_mut()
@@ -5162,7 +5249,7 @@ impl OpenGp150App {
         });
         ui.colored_label(
             pal.muted,
-            "Restore stock firmware: click 'Load Original Firmware (V1.1.1)' + 'Flash .bin -> Target', OR enter DFU via Global Menu item 21 / opening original Valeton Suite.",
+            "Restore factory firmware: click 'Load Original Firmware (V1.1.1)' + 'Flash .bin -> Target', OR enter DFU via Global Menu item 21.",
         );
 
         if !self.fw_stage_msg.is_empty() || self.fw_status.is_some() {
@@ -7524,16 +7611,25 @@ fn find_stock_firmware_path() -> Option<PathBuf> {
     None
 }
 
+fn load_app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/window_icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
 /// Launches the desktop OpenGP150 Suite GUI window.
 pub fn launch_suite_gui() -> Result<(), String> {
     let title = format!(
-        "OpenGP150 Suite v{} — Valeton GP-150 Controller (GPL-3.0)",
+        "OpenGP150 Suite v{} — Custom GP-150 Controller (GPL-3.0)",
         opengp150_core::FW_VERSION_STR
     );
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([640.0, 460.0])
+            .with_icon(load_app_icon())
             .with_title(title),
         ..Default::default()
     };

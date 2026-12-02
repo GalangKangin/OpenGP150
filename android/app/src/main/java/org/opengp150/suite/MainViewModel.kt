@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package org.opengp150.suite
 
+import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.opengp150.suite.protocol.GlobalSettings
@@ -20,8 +22,10 @@ import org.opengp150.suite.protocol.PresetMidiConfig
 import org.opengp150.suite.protocol.PresetSnapshot
 import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.TunerState
+import org.opengp150.suite.transport.BleMidiScanner
 import org.opengp150.suite.transport.BleMidiTransport
 import org.opengp150.suite.transport.DemoTransport
+import org.opengp150.suite.transport.DiscoveredBleDevice
 import org.opengp150.suite.transport.Gp150Transport
 import org.opengp150.suite.transport.TransportKind
 import org.opengp150.suite.transport.UsbMidiTransport
@@ -34,8 +38,19 @@ class MainViewModel : ViewModel() {
         private set
     var connectionLabel by mutableStateOf(transport.label)
         private set
-    var statusText by mutableStateOf("Ready — Demo Mode (Plug GP-150 via USB-C OTG or BLE)")
+    var statusText by mutableStateOf("Ready — Demo Mode (Connect GP-150 via BLE or USB-C OTG)")
         private set
+
+    var isBleScanning by mutableStateOf(false)
+        private set
+    var isBleConnecting by mutableStateOf(false)
+        private set
+    var showBleDialog by mutableStateOf(false)
+    var bleError by mutableStateOf<String?>(null)
+        private set
+    var discoveredBleDevices by mutableStateOf<List<DiscoveredBleDevice>>(emptyList())
+        private set
+    private var bleJob: Job? = null
 
     var preset by mutableStateOf(PresetSnapshot(1, "OpenGP150 Clean", IntArray(12) { it }, IntArray(12), emptyList()))
         private set
@@ -94,7 +109,7 @@ class MainViewModel : ViewModel() {
 
     fun tryConnectUsb(context: Context): Boolean {
         val dev = UsbMidiTransport.findDevice(context) ?: run {
-            statusText = "No Valeton GP-150 detected on USB-C OTG"
+            statusText = "No GP-150 detected on USB-C OTG"
             return false
         }
         val usb = UsbMidiTransport.open(context, dev) ?: run {
@@ -113,15 +128,74 @@ class MainViewModel : ViewModel() {
         return true
     }
 
-    fun connectBle(ble: BleMidiTransport) {
-        transport.close()
-        transport = ble
-        connectionKind = TransportKind.BLE_MIDI
-        connectionLabel = ble.label
-        statusText = "Connecting BLE MIDI: ${ble.label}"
-        viewModelScope.launch {
-            delay(600)
-            transport.openSession()
+    fun openBleScanner(context: Context) {
+        showBleDialog = true
+        if (!isBleScanning && !isBleConnecting) {
+            startBleScan(context)
+        }
+    }
+
+    fun startBleScan(context: Context) {
+        if (isBleScanning || isBleConnecting) return
+        bleJob?.cancel()
+        bleError = null
+        isBleScanning = true
+        statusText = "Scanning Bluetooth LE MIDI devices..."
+        bleJob = viewModelScope.launch {
+            val res = BleMidiScanner.scan(context.applicationContext, durationMs = 3500L) { partial ->
+                viewModelScope.launch {
+                    discoveredBleDevices = partial
+                }
+            }
+            isBleScanning = false
+            res.onSuccess { devs ->
+                discoveredBleDevices = devs
+                statusText = if (devs.isEmpty()) {
+                    "No BLE MIDI devices found (enable Bluetooth on GP-150 Setup)"
+                } else {
+                    "Found ${devs.size} BLE MIDI device(s) — tap to connect"
+                }
+            }.onFailure { err ->
+                bleError = err.message ?: "Bluetooth scan failed"
+                statusText = bleError ?: "Bluetooth scan failed"
+            }
+        }
+    }
+
+    fun connectBleDevice(context: Context, device: BluetoothDevice, displayName: String) {
+        if (isBleConnecting) return
+        bleJob?.cancel()
+        isBleScanning = false
+        isBleConnecting = true
+        bleError = null
+        statusText = "Connecting BLE MIDI: $displayName..."
+        bleJob = viewModelScope.launch {
+            val ble = BleMidiTransport.connect(context.applicationContext, device, displayName)
+            val ready = ble.awaitReady(timeoutMs = 8000L)
+            if (!ready) {
+                ble.close()
+                isBleConnecting = false
+                val msg = "BLE MIDI service handshake timed out for $displayName"
+                bleError = msg
+                statusText = msg
+                return@launch
+            }
+            val sessionOk = ble.openSession()
+            if (!sessionOk) {
+                ble.close()
+                isBleConnecting = false
+                val msg = "No SysEx response from $displayName (check GP-150 Bluetooth ON)"
+                bleError = msg
+                statusText = msg
+                return@launch
+            }
+            transport.close()
+            transport = ble
+            connectionKind = TransportKind.BLE_MIDI
+            connectionLabel = ble.label
+            statusText = "Connected wirelessly: ${ble.label}"
+            isBleConnecting = false
+            showBleDialog = false
             refreshAll()
         }
     }

@@ -414,7 +414,7 @@ impl FirmwarePackage {
 
         if is_non_gp150_name {
             blocking_reasons.push(format!(
-                "HTFW device_name '{}' does not match 'GP-150' expected by Valeton bootloader / 5868USB.",
+                "HTFW device_name '{}' does not match 'GP-150' expected by factory bootloader / 5868USB.",
                 self.device_name
             ));
         }

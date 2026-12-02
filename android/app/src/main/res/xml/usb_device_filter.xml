@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Valeton GP-150 USB Audio + MIDI (VID 0x84EF = 34031, PID 0x0186 = 390) -->
+    <!-- GP-150 USB Audio + MIDI (VID 0x84EF = 34031, PID 0x0186 = 390) -->
     <usb-device vendor-id="34031" product-id="390" />
 </resources>

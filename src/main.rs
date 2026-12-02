@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// OpenGP150 — Open-source Valeton GP-150 USB-MIDI controller, librarian & HTFW inspector.
+// OpenGP150 — Open-source GP-150 USB/BLE-MIDI controller, librarian & HTFW inspector.
 
 use std::path::PathBuf;
 use std::process;
@@ -32,7 +32,7 @@ use opengp150_core::whitebox::parse_builtin_amp_name;
 fn print_help() {
     println!(
         "OpenGP150 v{} (GPL-3.0-only)\n\
-         Open-source controller, preset/IR/NAM librarian, custom firmware builder & HTFW inspector for Valeton GP-150.\n\n\
+         Open-source controller, preset/IR/NAM librarian, custom firmware builder & HTFW inspector for GP-150.\n\n\
          USAGE:\n  \
            opengp150                          Launch custom hardware UI\n  \
            opengp150 --ports                  List paired USB-MIDI ports\n  \
@@ -599,7 +599,7 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                 );
             }
         }
-        Err(_) => println!("Firmware: Stock GP-150 (Valeton HT-MIDI Mode 2)"),
+        Err(_) => println!("Firmware: Stock GP-150 (Factory HT-MIDI Mode 2)"),
     }
 
     let slot = slot.map(|s| {
