@@ -2,6 +2,25 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.3.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.2.0-alpha...v0.3.0-alpha) (2026-12-02)
+
+
+### Features
+
+* **dsp,cab:** add whitebox matched cab, studio mics, and stereo room mic simulation ([999ca28](https://github.com/GalangKangin/OpenGP150/commit/999ca28cc56fa00e6d335779f72249b6a98faf2e))
+
+
+### Bug Fixes
+
+* **ci:** pass --repo to gh release upload without git checkout ([ea581a6](https://github.com/GalangKangin/OpenGP150/commit/ea581a6a546bc44c08fa301cb1f759780b9a0624))
+* **suite,android:** fix launch deadlock, custom OpenGP150 icons/branding, and add BLE connect UI ([402064e](https://github.com/GalangKangin/OpenGP150/commit/402064e5858440c3fa89218d4f73087e79b1b033))
+* **ui:** always embed HD AppIcon.png so eframe never shows default E icon ([0aba97d](https://github.com/GalangKangin/OpenGP150/commit/0aba97d660c259c171cc85b48ca714a1cb4348fd))
+
+
+### Performance Improvements
+
+* **dsp,fw:** zero-drift Cortex-M7F optimization pass & pre-launch verification ([e859230](https://github.com/GalangKangin/OpenGP150/commit/e859230e27616c82da95c74c4c78c88a6c7d0522))
+
 ## [0.2.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.1.0-alpha...v0.2.0-alpha) (2026-12-01)
 
 
