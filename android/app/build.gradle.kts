@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.2.1-alpha" // x-release-please-version
+        versionName = "0.2.2-alpha" // x-release-please-version
     }
 
     val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")

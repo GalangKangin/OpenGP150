@@ -1,6 +1,6 @@
 [package]
 name = "opengp150-fw"
-version = "0.2.1-alpha"
+version = "0.2.2-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Clean-room bare-metal ARM Cortex-M7F custom firmware for Valeton GP-150 hardware (i.MX RT10xx)"

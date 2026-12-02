@@ -1,6 +1,6 @@
 [package]
 name = "opengp150-recover"
-version = "0.2.1-alpha"
+version = "0.2.2-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Clean-room OCRAM SDP FCB recovery payload for bricked Valeton GP-150 (i.MX RT106x)"

@@ -2,6 +2,13 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.2.2-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.2.1-alpha...v0.2.2-alpha) (2026-12-02)
+
+
+### Bug Fixes
+
+* **suite,android:** fix launch deadlock, custom OpenGP150 icons/branding, and add BLE connect UI ([402064e](https://github.com/GalangKangin/OpenGP150/commit/402064e5858440c3fa89218d4f73087e79b1b033))
+
 ## [0.2.1-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.2.0-alpha...v0.2.1-alpha) (2026-12-01)
 
 
