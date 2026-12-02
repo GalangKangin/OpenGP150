@@ -2,6 +2,13 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.2.1-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.2.0-alpha...v0.2.1-alpha) (2026-12-01)
+
+
+### Bug Fixes
+
+* **ci:** pass --repo to gh release upload without git checkout ([ea581a6](https://github.com/GalangKangin/OpenGP150/commit/ea581a6a546bc44c08fa301cb1f759780b9a0624))
+
 ## [0.2.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.1.0-alpha...v0.2.0-alpha) (2026-12-01)
 
 
