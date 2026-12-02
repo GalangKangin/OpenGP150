@@ -49,7 +49,7 @@ object BlockCatalog {
                 "Dual Tread Ch3"
             ).getOrElse(model) { "Amp #$model" }
             5 -> "Noise Gate"
-            6 -> if (model == 0) "2x12 Cabinet IR" else "User IR #$model"
+            6 -> if (model == 0) "Whitebox Cab / IR" else "User IR #$model"
             7 -> if (model == 4) "Dual Amp Mix A/B" else "Studio EQ #$model"
             8 -> listOf("Stereo Chorus", "Phaser", "Flanger", "Rotary", "Tremolo", "Vibrato").getOrElse(model) { "Mod #$model" }
             9 -> listOf("Digital Delay", "Analog BBD", "Tape Echo", "Ping-Pong", "Reverse Delay").getOrElse(model) { "Delay #$model" }
@@ -64,7 +64,11 @@ object BlockCatalog {
         2 -> listOf("Gain", "Tone", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         3 -> listOf("Drive", "Bass", "Mid", "Treble", "Level", "Noise Gate", "Model/Slot").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         4 -> listOf("Gain", "Bass", "Mid", "Treble", "Presence", "Master", "Load/Chan").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        6 -> listOf("Level", "Low Cut", "High Cut", "Air", "IR Slot").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        6 -> listOf(
+            "Level", "Low Cut", "High Cut", "IR Slot", "Phase", "Delay",
+            "Cab Model", "Mic Model", "Mic Axis", "Mic Dist",
+            "Room Mix", "Room Size", "Room Type"
+        ).getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         7 -> listOf("Level", "Low", "Low-Mid", "High-Mid", "High").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         8 -> listOf("Rate", "Depth", "Mix", "Feedback").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
         9 -> listOf("Time (ms)", "Feedback", "Mix", "Tone", "Subdiv").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }

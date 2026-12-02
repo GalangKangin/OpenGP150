@@ -143,7 +143,7 @@ pub fn fast_sqrt_wb(x: f32) -> f32 {
 
 /// Fast `no_std` `(sin(w), cos(w))` accurate to `< 1e-4` for `w in [0, pi]`.
 #[inline]
-fn fast_sin_cos_rad(w: f32) -> (f32, f32) {
+pub(crate) fn fast_sin_cos_rad(w: f32) -> (f32, f32) {
     let pi = core::f32::consts::PI;
     let half_pi = core::f32::consts::FRAC_PI_2;
     let w = w.clamp(0.0, pi);
@@ -352,6 +352,56 @@ impl WbBiquad {
         self.b2 = a * ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha) * inv_a0;
         self.a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w) * inv_a0;
         self.a2 = ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha) * inv_a0;
+    }
+
+    pub fn set_low_shelf(&mut self, fc: f32, fs: f32, slope: f32, gain_db: f32) {
+        if gain_db.abs() < 0.05 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let a = approx_db_to_lin(gain_db * 0.5); // 10^(dB/40)
+        let w0 = (TAU * fc / fs.max(8000.0)).clamp(0.002, 2.95);
+        let (sin_w, cos_w) = fast_sin_cos_rad(w0);
+        let alpha =
+            (sin_w * 0.5) * fast_sqrt_wb((a + 1.0 / a) * (1.0 / slope.max(0.3) - 1.0) + 2.0);
+        let two_sqrt_a_alpha = 2.0 * fast_sqrt_wb(a) * alpha;
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0.max(1e-6);
+        self.b0 = a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha) * inv_a0;
+        self.b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w) * inv_a0;
+        self.b2 = a * ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha) * inv_a0;
+        self.a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w) * inv_a0;
+        self.a2 = ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha) * inv_a0;
+    }
+
+    pub fn set_low_pass(&mut self, fc: f32, fs: f32, q: f32) {
+        let w0 = (TAU * fc / fs.max(8000.0)).clamp(0.005, 3.05);
+        let (sin_w, cos_w) = fast_sin_cos_rad(w0);
+        let alpha = sin_w / (2.0 * q.max(0.25));
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let omc = 1.0 - cos_w;
+        self.b0 = (0.5 * omc) * inv_a0;
+        self.b1 = omc * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    pub fn set_high_pass(&mut self, fc: f32, fs: f32, q: f32) {
+        let w0 = (TAU * fc / fs.max(8000.0)).clamp(0.002, 2.95);
+        let (sin_w, cos_w) = fast_sin_cos_rad(w0);
+        let alpha = sin_w / (2.0 * q.max(0.25));
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let opc = 1.0 + cos_w;
+        self.b0 = (0.5 * opc) * inv_a0;
+        self.b1 = -opc * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
     }
 
     #[inline(always)]
@@ -1309,7 +1359,7 @@ impl PowerAmpStage {
 }
 
 #[inline(always)]
-fn flush_subnormal(x: f32) -> f32 {
+pub(crate) fn flush_subnormal(x: f32) -> f32 {
     #[cfg(target_os = "none")]
     {
         // Cortex-M7F runs with hardware FPSCR.FZ=1 and DN=1 enabled in Reset/firmware_main.
@@ -2969,7 +3019,7 @@ fn one_pole_alpha(fc: f32, fs: f32) -> f32 {
     (w / (1.0 + w)).clamp(0.001, 0.95)
 }
 
-fn approx_db_to_lin(db: f32) -> f32 {
+pub(crate) fn approx_db_to_lin(db: f32) -> f32 {
     // Accurate piecewise exponential mapping for 10^(db/20) without libm powf in no_std.
     let mut g = 1.0f32;
     let mut rem = db.clamp(-24.0, 48.0);

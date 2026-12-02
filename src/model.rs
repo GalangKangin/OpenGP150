@@ -167,6 +167,15 @@ fn build_effects_db() -> EffectsDb {
                                 .into_iter()
                                 .map(str::to_string)
                                 .collect(),
+                                ParamUnit::CabModel => (0..opengp150_core::WhiteboxCabId::COUNT)
+                                    .map(|i| opengp150_core::WhiteboxCabId::from_u8(i as u8).label().to_string())
+                                    .collect(),
+                                ParamUnit::CabMic => (0..opengp150_core::CabMicModel::COUNT)
+                                    .map(|i| opengp150_core::CabMicModel::from_u8(i as u8).label().to_string())
+                                    .collect(),
+                                ParamUnit::CabRoomType => (0..opengp150_core::CabRoomType::COUNT)
+                                    .map(|i| opengp150_core::CabRoomType::from_u8(i as u8).label().to_string())
+                                    .collect(),
                                 ParamUnit::AmpMixModel => MODELS[4]
                                     .iter()
                                     .map(|(_, name)| (*name).to_string())

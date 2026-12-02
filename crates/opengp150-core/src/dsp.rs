@@ -2,9 +2,14 @@
 // OpenGP150-Core — Clean-room no_std 12-block guitar multi-effects DSP engine.
 
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_2, PI, TAU};
+use crate::cab_sim::{
+    CAB_ROOM_BUF_LEN, CabMicModel, CabRoomType, WhiteboxCabEngine, WhiteboxCabId,
+};
 use crate::nam::NamA2LiteEngine;
 use crate::simd_arm::{fft_cmac_64_bins, fir_dot4_f32, fir_dot8_f32, fir_dot_f32};
-use crate::whitebox::{WhiteboxEngine, WhiteboxSpec, adaa1_asym, adaa1_softclip};
+use crate::whitebox::{
+    BuiltinAmpId, ReactiveCabLoad, WhiteboxEngine, WhiteboxSpec, adaa1_asym, adaa1_softclip,
+};
 use crate::{
     BLOCK_COUNT, CustomDspTestReport, DrumState, GlobalSettings, SAMPLE_RATE,
     default_effect_id_for_category, effect_category_from_id, effect_model_from_id,
@@ -450,6 +455,11 @@ pub struct FxLineMemory {
     pub amp_mix_align_buf: [f32; 256],
     pub cab_delay_l: [f32; CAB_DELAY_LEN],
     pub cab_delay_r: [f32; CAB_DELAY_LEN],
+    pub cab_room_er_l: [f32; CAB_ROOM_BUF_LEN],
+    pub _pad_cr0: [f32; RING_CACHE_STAGGER],
+    pub cab_room_er_r: [f32; CAB_ROOM_BUF_LEN],
+    pub _pad_cr1: [f32; RING_CACHE_STAGGER],
+    pub cab_room_fdn: [[f32; CAB_ROOM_BUF_LEN]; 4],
 }
 
 impl FxLineMemory {
@@ -482,12 +492,25 @@ impl FxLineMemory {
             amp_mix_align_buf: [0.0; 256],
             cab_delay_l: [0.0; CAB_DELAY_LEN],
             cab_delay_r: [0.0; CAB_DELAY_LEN],
+            cab_room_er_l: [0.0; CAB_ROOM_BUF_LEN],
+            _pad_cr0: [0.0; RING_CACHE_STAGGER],
+            cab_room_er_r: [0.0; CAB_ROOM_BUF_LEN],
+            _pad_cr1: [0.0; RING_CACHE_STAGGER],
+            cab_room_fdn: [[0.0; CAB_ROOM_BUF_LEN]; 4],
         }
     }
 
     pub fn clear_cab_delay(&mut self) {
         self.cab_delay_l.fill(0.0);
         self.cab_delay_r.fill(0.0);
+    }
+
+    pub fn clear_cab_room(&mut self) {
+        self.cab_room_er_l.fill(0.0);
+        self.cab_room_er_r.fill(0.0);
+        for b in &mut self.cab_room_fdn {
+            b.fill(0.0);
+        }
     }
 
     pub fn clear_ir_fdl(&mut self) {
@@ -666,6 +689,8 @@ pub struct DspEngine {
 
     pub nam: NamA2LiteEngine,
     pub whitebox: WhiteboxEngine,
+    pub cab_sim: WhiteboxCabEngine,
+    pub cab_has_user_ir: bool,
     pub ir_taps: u16,
     pub ir_dyn_taps: u16,
     ir_dyn_hi_streak: u8,
@@ -846,6 +871,8 @@ impl DspEngine {
             die_temp_c: 0,
             nam: NamA2LiteEngine::zeroed(),
             whitebox: WhiteboxEngine::zeroed(),
+            cab_sim: WhiteboxCabEngine::zeroed(),
+            cab_has_user_ir: false,
             ir_taps: 0,
             ir_dyn_taps: 0,
             ir_dyn_hi_streak: 0,
@@ -1234,6 +1261,8 @@ impl DspEngine {
         self.cab_lo_r = 0.0;
         self.cab_hi_l = 0.0;
         self.cab_hi_r = 0.0;
+        self.cab_has_user_ir = false;
+        self.cab_sim.clear_state();
         self.rebuild_ir_partitions();
     }
 
@@ -1244,6 +1273,7 @@ impl DspEngine {
         if sample_count == 0 {
             return;
         }
+        self.cab_has_user_ir = true;
         self.ir_coeffs_rev.fill(0.0);
         for i in 0..sample_count {
             let off = i * 4;
@@ -1356,6 +1386,7 @@ impl DspEngine {
             self.load_default_ir();
             return;
         }
+        self.cab_has_user_ir = true;
         let fade = |i: usize| -> f32 {
             if n > 32 && i >= n - 32 { (n - i) as f32 / 32.0 } else { 1.0 }
         };
@@ -1416,6 +1447,7 @@ impl DspEngine {
         self.cab_hi_l = 0.0;
         self.cab_hi_r = 0.0;
         self.cab_delay_idx = 0;
+        self.cab_sim.clear_state();
         self.dst_aux_l = [DstAuxCh::zeroed(); BLOCK_COUNT];
         self.dst_aux_r = [DstAuxCh::zeroed(); BLOCK_COUNT];
         self.ir_prev_in_l.fill(0.0);
@@ -1427,6 +1459,7 @@ impl DspEngine {
         if let Some(lines) = self.fx_lines.try_get_mut() {
             lines.clear_ir_fdl();
             lines.clear_cab_delay();
+            lines.clear_cab_room();
         }
         self.g_eq_low_l = 0.0;
         self.g_eq_low_r = 0.0;
@@ -1549,6 +1582,7 @@ impl DspEngine {
                 self.gate_hold_samples = 0;
             }
             6 => {
+                self.cab_sim.clear_state();
                 self.ir_hist_l.fill(0.0);
                 self.ir_hist_r.fill(0.0);
                 self.cab_lo_l = 0.0;
@@ -1563,6 +1597,7 @@ impl DspEngine {
                 self.ir_dyn_prev_parts = 0;
                 if let Some(lines) = self.fx_lines.try_get_mut() {
                     lines.clear_ir_fdl();
+                    lines.clear_cab_room();
                 }
             }
             7 => {
@@ -2653,8 +2688,34 @@ impl DspEngine {
         self.amp_mix_blend_smooth = bl;
     }
 
-    /// Zero-latency minimum-phase FIR cabinet IR loader (`512`, `1024`, or `2048` taps, 100% wet)
-    /// followed by calibrated Lo Cut (`p[1]` Hz), Hi Cut (`p[2]` Hz), Phase (`p[4]`), and Delay (`p[5]` 0..20 ms).
+    fn active_amp_cab_load(&self) -> Option<(BuiltinAmpId, ReactiveCabLoad)> {
+        for (i, s) in self.slots.iter().enumerate() {
+            if !s.enabled || crate::is_effect_empty(s.effect_id) {
+                continue;
+            }
+            if effect_category_from_id(s.effect_id, i) == 4 {
+                let model = effect_model_from_id(s.effect_id, i);
+                let amp = BuiltinAmpId::from_usize(model);
+                let cab_load_idx = match model {
+                    0..=2 | 4 => 9usize,
+                    3 => 8usize,
+                    _ => 10usize,
+                };
+                let raw = s.params[cab_load_idx];
+                let load = if raw.is_finite() {
+                    ReactiveCabLoad::from_u8((raw.clamp(0.0, 5.0) + 0.5) as u8)
+                } else {
+                    ReactiveCabLoad::Matched
+                };
+                return Some((amp, load));
+            }
+        }
+        None
+    }
+
+    /// Physical Whitebox Cab + Studio Mic + Stereo Room-Mic simulation (built-in `IR Slot = 0`)
+    /// or zero-latency minimum-phase FIR User IR loader (`IR Slot = 1..10`), followed by Lo/Hi Cut,
+    /// Stereo Studio Room Mic depth (`p[10..12]`), Phase (`p[4]`), and Delay (`p[5]` 0..20 ms).
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     fn run_cab_fir(&mut self, left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8) {
         let phase_sign = if p[4].is_finite() && p[4] >= 0.5 { -1.0f32 } else { 1.0f32 };
@@ -2678,58 +2739,87 @@ impl DspEngine {
         let do_l = route != 2 && !self.no_cab_left;
         let do_r = route != 1 && !self.no_cab_right;
 
-        let mut did_upols = false;
-        if n == IR_PART_LEN {
-            did_upols = true;
-            if !self.ir_fft_ready {
-                self.rebuild_ir_partitions();
-            }
-            let eff_taps = if self.ir_dyn_taps >= 256 {
-                (self.ir_dyn_taps as usize).min(active_taps)
-            } else {
-                active_taps
-            };
-            let num_parts = (eff_taps / IR_PART_LEN).clamp(4, IR_MAX_PARTS);
-            let prev_parts = self.ir_dyn_prev_parts as usize;
-            let xfade_from = if prev_parts != 0 && prev_parts != num_parts {
-                Some(prev_parts.clamp(4, IR_MAX_PARTS))
-            } else {
-                None
-            };
-            self.ir_dyn_prev_parts = num_parts as u8;
+        let ir_slot = if p[crate::CAB_IR_SLOT_PARAM_IDX].is_finite() {
+            (p[crate::CAB_IR_SLOT_PARAM_IDX].clamp(0.0, crate::CAB_IR_BANK as f32) + 0.5) as usize
+        } else {
+            0
+        };
+        let use_whitebox = !self.cab_has_user_ir && ir_slot == 0;
 
-            if do_l
-                && do_r
-                && left[..n] == right[..n]
-                && self.ir_fdl_r_synced
-                && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
-                && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
-            {
-                let lines = self.fx_lines.get_mut();
-                let written_head = upols_convolve_channel(
-                    &mut self.ir_prev_in_l,
-                    &mut lines.ir_fdl_l,
-                    &lines.ir_part_fft,
-                    &mut self.ir_fdl_head_l,
-                    num_parts,
-                    xfade_from,
-                    &mut left[..n],
-                    level,
-                );
-                lines.ir_fdl_r[written_head] = lines.ir_fdl_l[written_head];
-                self.ir_prev_in_r = self.ir_prev_in_l;
-                self.ir_fdl_head_r = self.ir_fdl_head_l;
+        if use_whitebox {
+            let cab_raw = if p[6].is_finite() && p[6] <= 7.5 {
+                (p[6].max(0.0) + 0.5) as u8
+            } else {
+                0
+            };
+            let mic_raw = if p[7].is_finite() && p[7] <= 5.5 {
+                (p[7].max(0.0) + 0.5) as u8
+            } else {
+                0
+            };
+            let axis = if p[8].is_finite() { p[8].clamp(0.0, 100.0) * 0.01 } else { 0.25 };
+            let dist = if p[9].is_finite() { p[9].clamp(0.0, 100.0) * 0.01 } else { 0.20 };
+            let active_amp = self.active_amp_cab_load();
+            let resolved_cab = WhiteboxCabId::from_u8(cab_raw).resolve(active_amp);
+            let mic = CabMicModel::from_u8(mic_raw);
+
+            let deduped = self.cab_sim.process_speaker_and_mic(
+                resolved_cab,
+                mic,
+                axis,
+                dist,
+                level,
+                sr,
+                &mut left[..n],
+                &mut right[..n],
+                do_l,
+                do_r,
+            );
+            if deduped && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6 && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6 {
                 apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
                 self.cab_lo_r = self.cab_lo_l;
                 self.cab_hi_r = self.cab_hi_l;
                 right[..n].copy_from_slice(&left[..n]);
                 self.cab_last_deduped = true;
             } else {
-                self.ir_fdl_r_synced = false;
                 self.cab_last_deduped = false;
                 if do_l {
+                    apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                }
+                if do_r {
+                    apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                }
+            }
+        } else {
+            let mut did_upols = false;
+            if n == IR_PART_LEN {
+                did_upols = true;
+                if !self.ir_fft_ready {
+                    self.rebuild_ir_partitions();
+                }
+                let eff_taps = if self.ir_dyn_taps >= 256 {
+                    (self.ir_dyn_taps as usize).min(active_taps)
+                } else {
+                    active_taps
+                };
+                let num_parts = (eff_taps / IR_PART_LEN).clamp(4, IR_MAX_PARTS);
+                let prev_parts = self.ir_dyn_prev_parts as usize;
+                let xfade_from = if prev_parts != 0 && prev_parts != num_parts {
+                    Some(prev_parts.clamp(4, IR_MAX_PARTS))
+                } else {
+                    None
+                };
+                self.ir_dyn_prev_parts = num_parts as u8;
+
+                if do_l
+                    && do_r
+                    && left[..n] == right[..n]
+                    && self.ir_fdl_r_synced
+                    && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
+                    && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
+                {
                     let lines = self.fx_lines.get_mut();
-                    let _ = upols_convolve_channel(
+                    let written_head = upols_convolve_channel(
                         &mut self.ir_prev_in_l,
                         &mut lines.ir_fdl_l,
                         &lines.ir_part_fft,
@@ -2739,51 +2829,58 @@ impl DspEngine {
                         &mut left[..n],
                         level,
                     );
+                    lines.ir_fdl_r[written_head] = lines.ir_fdl_l[written_head];
+                    self.ir_prev_in_r = self.ir_prev_in_l;
+                    self.ir_fdl_head_r = self.ir_fdl_head_l;
                     apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
-                }
-                if do_r {
-                    let lines = self.fx_lines.get_mut();
-                    let _ = upols_convolve_channel(
-                        &mut self.ir_prev_in_r,
-                        &mut lines.ir_fdl_r,
-                        &lines.ir_part_fft,
-                        &mut self.ir_fdl_head_r,
-                        num_parts,
-                        xfade_from,
-                        &mut right[..n],
-                        level,
-                    );
-                    apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                    self.cab_lo_r = self.cab_lo_l;
+                    self.cab_hi_r = self.cab_hi_l;
+                    right[..n].copy_from_slice(&left[..n]);
+                    self.cab_last_deduped = true;
+                } else {
+                    self.ir_fdl_r_synced = false;
+                    self.cab_last_deduped = false;
+                    if do_l {
+                        let lines = self.fx_lines.get_mut();
+                        let _ = upols_convolve_channel(
+                            &mut self.ir_prev_in_l,
+                            &mut lines.ir_fdl_l,
+                            &lines.ir_part_fft,
+                            &mut self.ir_fdl_head_l,
+                            num_parts,
+                            xfade_from,
+                            &mut left[..n],
+                            level,
+                        );
+                        apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                    }
+                    if do_r {
+                        let lines = self.fx_lines.get_mut();
+                        let _ = upols_convolve_channel(
+                            &mut self.ir_prev_in_r,
+                            &mut lines.ir_fdl_r,
+                            &lines.ir_part_fft,
+                            &mut self.ir_fdl_head_r,
+                            num_parts,
+                            xfade_from,
+                            &mut right[..n],
+                            level,
+                        );
+                        apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                    }
                 }
             }
-        }
 
-        if !did_upols {
-            let taps = active_taps & !3;
-            let start = MAX_IR_TAPS - taps;
-            if do_l
-                && do_r
-                && left[..n] == right[..n]
-                && self.ir_hist_l[start..MAX_IR_TAPS] == self.ir_hist_r[start..MAX_IR_TAPS]
-                && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
-                && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
-            {
-                convolve_fir_channel(
-                    &mut self.ir_hist_l,
-                    &self.ir_coeffs_rev,
-                    active_taps,
-                    &mut left[..n],
-                    level,
-                );
-                apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
-                self.ir_hist_r[start..MAX_IR_TAPS].copy_from_slice(&self.ir_hist_l[start..MAX_IR_TAPS]);
-                self.cab_lo_r = self.cab_lo_l;
-                self.cab_hi_r = self.cab_hi_l;
-                right[..n].copy_from_slice(&left[..n]);
-                self.cab_last_deduped = true;
-            } else {
-                self.cab_last_deduped = false;
-                if do_l {
+            if !did_upols {
+                let taps = active_taps & !3;
+                let start = MAX_IR_TAPS - taps;
+                if do_l
+                    && do_r
+                    && left[..n] == right[..n]
+                    && self.ir_hist_l[start..MAX_IR_TAPS] == self.ir_hist_r[start..MAX_IR_TAPS]
+                    && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
+                    && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
+                {
                     convolve_fir_channel(
                         &mut self.ir_hist_l,
                         &self.ir_coeffs_rev,
@@ -2792,19 +2889,60 @@ impl DspEngine {
                         level,
                     );
                     apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
-                }
-                if do_r {
-                    convolve_fir_channel(
-                        &mut self.ir_hist_r,
-                        &self.ir_coeffs_rev,
-                        active_taps,
-                        &mut right[..n],
-                        level,
-                    );
-                    apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                    self.ir_hist_r[start..MAX_IR_TAPS].copy_from_slice(&self.ir_hist_l[start..MAX_IR_TAPS]);
+                    self.cab_lo_r = self.cab_lo_l;
+                    self.cab_hi_r = self.cab_hi_l;
+                    right[..n].copy_from_slice(&left[..n]);
+                    self.cab_last_deduped = true;
+                } else {
+                    self.cab_last_deduped = false;
+                    if do_l {
+                        convolve_fir_channel(
+                            &mut self.ir_hist_l,
+                            &self.ir_coeffs_rev,
+                            active_taps,
+                            &mut left[..n],
+                            level,
+                        );
+                        apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
+                    }
+                    if do_r {
+                        convolve_fir_channel(
+                            &mut self.ir_hist_r,
+                            &self.ir_coeffs_rev,
+                            active_taps,
+                            &mut right[..n],
+                            level,
+                        );
+                        apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
+                    }
                 }
             }
         }
+
+        // Studio Room Mic ambience layer (applies to both Whitebox Cab and User IRs)
+        let room_mix = if p[10].is_finite() { p[10].clamp(0.0, 100.0) * 0.01 } else { 0.0 };
+        let room_size = if p[11].is_finite() { p[11].clamp(0.0, 100.0) * 0.01 } else { 0.42 };
+        let room_type_idx = if p[12].is_finite() && p[12] <= 2.5 {
+            (p[12].max(0.0) + 0.5) as u8
+        } else {
+            1
+        };
+        let room_type = CabRoomType::from_u8(room_type_idx);
+        let lines = self.fx_lines.get_mut();
+        self.cab_sim.process_room_mic(
+            &mut left[..n],
+            &mut right[..n],
+            &mut lines.cab_room_er_l,
+            &mut lines.cab_room_er_r,
+            &mut lines.cab_room_fdn,
+            room_mix,
+            room_size,
+            room_type,
+            sr,
+            do_l,
+            do_r,
+        );
 
         if delay_ms > 0.05 {
             let d_samp = (delay_ms * 0.001 * sr).clamp(0.0, (CAB_DELAY_LEN - 8) as f32);

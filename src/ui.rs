@@ -737,7 +737,7 @@ impl OpenGp150App {
 
     fn cab_display_name(&self, slot_param: usize) -> String {
         if slot_param == 0 {
-            return "Built-in 2x12".to_string();
+            return "Whitebox Cab Sim".to_string();
         }
         let idx = slot_param - 1;
         if let Some((occ, nm)) = self.cab_slot_names.get(idx) {
@@ -746,6 +746,53 @@ impl OpenGp150App {
             }
         }
         format!("User IR {slot_param}")
+    }
+
+    fn cab_block_display_name(&self, mod_state: &ModuleState) -> String {
+        let cs = (mod_state.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
+            .clamp(0.0, CAB_IR_BANK as f32)
+            + 0.5) as usize;
+        if cs > 0 {
+            return self.cab_display_name(cs);
+        }
+        let cab_raw = if mod_state.params[6].is_finite() && mod_state.params[6] <= 7.5 {
+            (mod_state.params[6].max(0.0) + 0.5) as u8
+        } else {
+            0
+        };
+        let mic_raw = if mod_state.params[7].is_finite() && mod_state.params[7] <= 5.5 {
+            (mod_state.params[7].max(0.0) + 0.5) as u8
+        } else {
+            0
+        };
+        let cab = opengp150_core::WhiteboxCabId::from_u8(cab_raw);
+        let mic = opengp150_core::CabMicModel::from_u8(mic_raw);
+        let active_amp = self.preset.modules.iter().enumerate().find_map(|(i, m)| {
+            if !m.enabled || opengp150_core::is_effect_empty(m.effect_id) {
+                return None;
+            }
+            if effect_category_from_id(m.effect_id, i) == 4 {
+                let model = effect_model_from_id(m.effect_id, i);
+                let amp = opengp150_core::whitebox::BuiltinAmpId::from_usize(model);
+                let cl_idx = match model {
+                    0..=2 | 4 => 9,
+                    3 => 8,
+                    _ => 10,
+                };
+                let load = opengp150_core::whitebox::ReactiveCabLoad::from_u8(
+                    (m.params[cl_idx].clamp(0.0, 5.0) + 0.5) as u8,
+                );
+                Some((amp, load))
+            } else {
+                None
+            }
+        });
+        let resolved = cab.resolve(active_amp);
+        if cab == opengp150_core::WhiteboxCabId::Matched {
+            format!("Match: {} · {}", resolved.label(), mic.label())
+        } else {
+            format!("{} · {}", resolved.label(), mic.label())
+        }
     }
 
     fn refresh_slot_names(&mut self) {
@@ -2488,10 +2535,7 @@ impl OpenGp150App {
                                     + 0.5) as usize;
                                 self.nam_display_name(ns)
                             } else if cat == 6 {
-                                let cs = (mod_state.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
-                                    .clamp(0.0, CAB_IR_BANK as f32)
-                                    + 0.5) as usize;
-                                self.cab_display_name(cs)
+                                self.cab_block_display_name(mod_state)
                             } else {
                                 self.db
                                     .locate(Some(cat), mod_state.effect_id)
@@ -2915,10 +2959,7 @@ impl OpenGp150App {
                         } else {
                             // Searchable Model Dropdown
                             let current_name = if cat == 6 {
-                                let cs = (mod_state.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
-                                    .clamp(0.0, CAB_IR_BANK as f32)
-                                    + 0.5) as usize;
-                                self.cab_display_name(cs)
+                                self.cab_block_display_name(&mod_state)
                             } else {
                                 current_fx
                                     .as_ref()

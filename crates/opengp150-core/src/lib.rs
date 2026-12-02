@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod bt_proto;
+pub mod cab_sim;
 pub mod dataxfer;
 pub mod dsp;
 pub mod fcb;
@@ -17,6 +18,8 @@ pub mod pmu;
 pub mod simd_arm;
 pub mod uac2;
 pub mod whitebox;
+
+pub use cab_sim::{CabMicModel, CabRoomType, WhiteboxCabId};
 
 pub const DEVICE_ID_GP150: u16 = 0x1500;
 pub const PRESET_LEN: usize = 0x468; // 1128 bytes
@@ -1371,7 +1374,7 @@ pub const MODELS: [&[(&str, &str)]; BLOCK_COUNT] = [
         ("TRDCH3", "Dual Tread Ch3 (Crimson)"),
     ],
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
-    &[("IR", "Cab IR Loader")],
+    &[("CAB", "Whitebox Cab / IR")],
     &[("3BAND", "3-Band EQ"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ"), ("PARAEQ", "4-Band Parametric EQ"), ("AMPMIX", "Amp Mix (Dual Amp + Cab/IR)")],
     &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker")],
     &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo")],
@@ -1437,6 +1440,9 @@ pub enum ParamUnit {
     AmpPowerTube,
     AmpPowerVariac,
     AmpCabLoad,
+    CabModel,
+    CabMic,
+    CabRoomType,
     AmpMixModel,
     AmpMixCabSlot,
     PhaseInv,
@@ -1791,8 +1797,15 @@ const PARAMS_NR: [BlockParamDesc; 6] = [
     pdesc(4, "Range", -80.0, -6.0, 2.0, -60.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 1.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_CAB: [BlockParamDesc; 6] = [
+const PARAMS_CAB: [BlockParamDesc; 13] = [
     pdesc(3, "IR Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
+    pdesc(6, "Cab Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::CabModel, ParamTaper::Linear),
+    pdesc(7, "Mic Model", 0.0, 5.0, 1.0, 0.0, ParamUnit::CabMic, ParamTaper::Linear),
+    pdesc(8, "Mic Axis", 0.0, 100.0, 2.0, 25.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(9, "Mic Dist", 0.0, 100.0, 2.0, 20.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(10, "Room Mix", 0.0, 100.0, 2.0, 18.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(11, "Room Size", 0.0, 100.0, 2.0, 42.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(12, "Room Type", 0.0, 2.0, 1.0, 1.0, ParamUnit::CabRoomType, ParamTaper::Linear),
     pdesc(0, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Lo Cut", 20.0, 2000.0, 10.0, 80.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Hi Cut", 2000.0, 20000.0, 250.0, 12000.0, ParamUnit::Hz, ParamTaper::Log),
@@ -2312,6 +2325,9 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
         | ParamUnit::AmpPowerTube
         | ParamUnit::AmpPowerVariac
         | ParamUnit::AmpCabLoad
+        | ParamUnit::CabModel
+        | ParamUnit::CabMic
+        | ParamUnit::CabRoomType
         | ParamUnit::AmpMixModel
         | ParamUnit::AmpMixCabSlot
         | ParamUnit::PhaseInv
@@ -2542,6 +2558,18 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
                 5 => b"FLAT",
                 _ => b"MATCH",
             };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::CabModel => {
+            let s = WhiteboxCabId::from_u8((v + 0.5) as u8).short_label();
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::CabMic => {
+            let s = CabMicModel::from_u8((v + 0.5) as u8).short_label();
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::CabRoomType => {
+            let s = CabRoomType::from_u8((v + 0.5) as u8).short_label();
             push_bytes(out, &mut pos, s);
         }
         ParamUnit::AmpMixModel => {

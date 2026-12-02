@@ -234,8 +234,23 @@ fun RigScreen(vm: MainViewModel) {
                     }
                     Spacer(Modifier.height(8.dp))
                     if (mod.effectId != 0xFFFFFFFFL) {
-                        for (pIdx in 0 until 6) {
-                            val valNow = mod.params.getOrElse(pIdx) { 0f }.coerceIn(0f, 100f)
+                        val paramOrder = when (mod.slot) {
+                            6 -> listOf(3, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 4, 5)
+                            else -> (0 until 6).toList()
+                        }
+                        for (pIdx in paramOrder) {
+                            val valNow = mod.params.getOrElse(pIdx) { 0f }.coerceIn(0f, 20000f)
+                            val maxRange = when {
+                                mod.slot == 6 && pIdx == 1 -> 2000f
+                                mod.slot == 6 && pIdx == 2 -> 20000f
+                                mod.slot == 6 && pIdx == 3 -> 10f
+                                mod.slot == 6 && pIdx == 4 -> 1f
+                                mod.slot == 6 && pIdx == 5 -> 20f
+                                mod.slot == 6 && pIdx == 6 -> 7f
+                                mod.slot == 6 && pIdx == 7 -> 5f
+                                mod.slot == 6 && pIdx == 12 -> 2f
+                                else -> 100f
+                            }
                             val bound = vm.ccMaps.firstOrNull { it.enabled && it.blockSlot == mod.slot && it.paramIdx == pIdx }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -247,12 +262,12 @@ fun RigScreen(vm: MainViewModel) {
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Slider(
-                                    value = if (valNow <= 1.5f) valNow * 100f else valNow,
+                                    value = if (maxRange == 100f && valNow <= 1.5f) valNow * 100f else valNow.coerceIn(0f, maxRange),
                                     onValueChange = { nv ->
-                                        val norm = if (valNow <= 1.5f) nv / 100f else nv
+                                        val norm = if (maxRange == 100f && valNow <= 1.5f) nv / 100f else nv
                                         vm.updateBlockParam(mod.slot, pIdx, norm)
                                     },
-                                    valueRange = 0f..100f,
+                                    valueRange = 0f..maxRange,
                                     modifier = Modifier.weight(1f),
                                 )
                                 Spacer(Modifier.width(6.dp))

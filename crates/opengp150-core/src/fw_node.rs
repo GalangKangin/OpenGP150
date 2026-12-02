@@ -437,6 +437,19 @@ impl FwNode {
                 cab_idx = (self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX]
                     .clamp(0.0, CAB_IR_BANK as f32)
                     + 0.5) as usize;
+                // Migrate legacy CAB presets where p[6..=12] were left uninitialized (0.0 or 50.0)
+                let tail = &mut self.dsp.slots[i].params[6..=12];
+                let legacy_zeros = tail.iter().all(|&v| v == 0.0);
+                let legacy_50s = (tail[0] - 50.0).abs() < 0.01 || !tail[0].is_finite() || tail[0] > 7.5;
+                if legacy_zeros || legacy_50s {
+                    tail[0] = 0.0; // Matched Cab
+                    tail[1] = 0.0; // Dyn 57
+                    tail[2] = 25.0; // Mic Axis
+                    tail[3] = 20.0; // Mic Dist
+                    tail[4] = 18.0; // Room Mix
+                    tail[5] = 42.0; // Room Size
+                    tail[6] = 1.0; // Live Room
+                }
             }
         }
         self.select_nam_model(nam_idx);

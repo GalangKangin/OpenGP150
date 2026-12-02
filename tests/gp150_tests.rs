@@ -8269,3 +8269,122 @@ fn midi_start_stop_controls_drum_machine_when_clock_sync_enabled() {
     assert!(!out_ignored.handled);
     assert!(!vf.node.drum.enabled);
 }
+
+#[test]
+fn whitebox_matched_cab_mics_axis_distance_and_room_mic_simulation() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::whitebox::{BuiltinAmpId, ReactiveCabLoad};
+    use opengp150_core::{CabMicModel, CabRoomType, WhiteboxCabId, default_params_for_effect, effect_id_for_model};
+
+    // 1. Matched Cab resolution for all 8 built-in amps + explicit Cab Load overrides
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::CaliDoubleClean, ReactiveCabLoad::Matched))),
+        WhiteboxCabId::CaliSilver2x12
+    );
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::BritChime30, ReactiveCabLoad::Matched))),
+        WhiteboxCabId::CobaltBell2x12
+    );
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::BritStack800, ReactiveCabLoad::Matched))),
+        WhiteboxCabId::GreenCone4x12
+    );
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::CitrusRoar120, ReactiveCabLoad::Matched))),
+        WhiteboxCabId::CitrusHeavy4x12
+    );
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::SoloLead100, ReactiveCabLoad::Matched))),
+        WhiteboxCabId::BritVCone4x12
+    );
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::DualTreadCh2, ReactiveCabLoad::Matched))),
+        WhiteboxCabId::Oversized4x12
+    );
+    assert_eq!(
+        WhiteboxCabId::Matched.resolve(Some((BuiltinAmpId::CaliDoubleClean, ReactiveCabLoad::Oversized_4x12))),
+        WhiteboxCabId::Oversized4x12
+    );
+
+    let run_cab_sine = |cab: WhiteboxCabId, mic: CabMicModel, axis: f32, dist: f32, room_mix: f32, freq_hz: f32| -> (f32, Vec<f32>, Vec<f32>) {
+        let mut dsp = DspEngine::new();
+        for s in 0..12 {
+            dsp.slots[s].enabled = false;
+        }
+        dsp.slots[6].enabled = true;
+        dsp.slots[6].effect_id = effect_id_for_model(6, 0);
+        let mut p = default_params_for_effect(dsp.slots[6].effect_id, 6);
+        p[0] = 65.0; // Level
+        p[1] = 20.0; // Lo Cut wide open
+        p[2] = 18_000.0; // Hi Cut wide open
+        p[6] = cab as u8 as f32;
+        p[7] = mic as u8 as f32;
+        p[8] = axis;
+        p[9] = dist;
+        p[10] = room_mix;
+        p[11] = 55.0;
+        p[12] = CabRoomType::LiveRoom as u8 as f32;
+        dsp.slots[6].params = p;
+
+        let mut ph = 0.0f32;
+        let dph = std::f32::consts::TAU * freq_hz / 48_000.0;
+        let mut sq = 0.0f64;
+        let mut cnt = 0usize;
+        let mut tail_l = Vec::new();
+        let mut tail_r = Vec::new();
+        for blk in 0..48usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if blk < 32 {
+                for i in 0..64 {
+                    let v = 0.25 * ph.sin();
+                    l[i] = v;
+                    r[i] = v;
+                    ph += dph;
+                }
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if blk >= 16 && blk < 32 {
+                for &y in &l {
+                    assert!(y.is_finite());
+                    sq += (y as f64) * (y as f64);
+                    cnt += 1;
+                }
+            }
+            if blk >= 32 {
+                tail_l.extend_from_slice(&l);
+                tail_r.extend_from_slice(&r);
+            }
+        }
+        ((sq / cnt.max(1) as f64).sqrt() as f32, tail_l, tail_r)
+    };
+
+    // 2. Cab acoustic character: 4x12 Oversized delivers substantially deeper 85 Hz punch than 1x12 Tweed Pine
+    let (os_85, _, _) = run_cab_sine(WhiteboxCabId::Oversized4x12, CabMicModel::Dyn57, 20.0, 20.0, 0.0, 85.0);
+    let (tp_85, _, _) = run_cab_sine(WhiteboxCabId::TweedPine1x12, CabMicModel::Dyn57, 20.0, 20.0, 0.0, 85.0);
+    assert!(os_85 > tp_85 * 1.35, "4x12 Oversized 85 Hz punch ({os_85}) should beat 1x12 Tweed Pine ({tp_85})");
+
+    // 3. Mic character & Mic Axis: Dyn 57 / Cond 87 retain brighter 3.8 kHz presence than Ribbon 121;
+    // moving Mic Axis 0% -> 100% rolls off 4 kHz upper fizz cleanly.
+    let (d57_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Dyn57, 0.0, 15.0, 0.0, 3800.0);
+    let (r121_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Ribbon121, 0.0, 15.0, 0.0, 3800.0);
+    assert!(d57_hi > r121_hi * 1.45, "Dyn 57 ({d57_hi}) should be brighter at 3.8 kHz than Ribbon 121 ({r121_hi})");
+
+    let (ax0_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Cond87, 0.0, 15.0, 0.0, 4200.0);
+    let (ax100_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Cond87, 100.0, 15.0, 0.0, 4200.0);
+    assert!(ax100_hi < ax0_hi * 0.72, "Off-axis 100% ({ax100_hi}) must attenuate 4.2 kHz beaming vs 0% ({ax0_hi})");
+
+    // 4. Mic Distance proximity effect: Ribbon 121 up close (0%) has significantly more 110 Hz body than 100% far
+    let (prox_near, _, _) = run_cab_sine(WhiteboxCabId::GreenCone4x12, CabMicModel::Ribbon121, 25.0, 0.0, 0.0, 110.0);
+    let (prox_far, _, _) = run_cab_sine(WhiteboxCabId::GreenCone4x12, CabMicModel::Ribbon121, 25.0, 100.0, 0.0, 110.0);
+    assert!(prox_near > prox_far * 1.40, "Close mic proximity 110 Hz ({prox_near}) should boost vs far ({prox_far})");
+
+    // 5. Studio Room Mic depth: creates audible stereo decorrelated decay tail when Room Mix > 0 and silent tail at 0%
+    let (_, dry_tail_l, _) = run_cab_sine(WhiteboxCabId::CaliSilver2x12, CabMicModel::Cond87, 20.0, 20.0, 0.0, 330.0);
+    let (_, room_tail_l, room_tail_r) = run_cab_sine(WhiteboxCabId::CaliSilver2x12, CabMicModel::Cond87, 20.0, 20.0, 55.0, 330.0);
+    let dry_tail_rms = (dry_tail_l[256..].iter().map(|v| v * v).sum::<f32>() / (dry_tail_l.len() - 256) as f32).sqrt();
+    let room_tail_rms = (room_tail_l[256..].iter().map(|v| v * v).sum::<f32>() / (room_tail_l.len() - 256) as f32).sqrt();
+    assert!(room_tail_rms > dry_tail_rms + 1e-3, "Room mic tail should decay naturally ({room_tail_rms} vs dry {dry_tail_rms})");
+    let stereo_diff: f32 = room_tail_l.iter().zip(room_tail_r.iter()).map(|(a, b)| (a - b).abs()).sum();
+    assert!(stereo_diff > 0.05, "Room mic L/R must be truly stereo-decorrelated (diff={stereo_diff})");
+}
