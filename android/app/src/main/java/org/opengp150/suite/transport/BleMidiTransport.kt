@@ -9,18 +9,25 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
+import android.util.Log
+import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -40,6 +47,9 @@ import org.opengp150.suite.protocol.SysExFramer
 import org.opengp150.suite.protocol.SysExParser
 import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
+
+private const val TAG = "OpenGP150BLE"
+private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
 data class DiscoveredBleDevice(
     val device: BluetoothDevice,
@@ -85,7 +95,6 @@ object BleMidiScanner {
         fun snapshotSorted(): List<DiscoveredBleDevice> =
             found.values.sortedWith(compareByDescending<DiscoveredBleDevice> { it.isGp150 }.thenByDescending { it.rssi })
 
-        // Include paired/bonded BLE devices matching GP-150 or MIDI
         runCatching {
             adapter.bondedDevices?.forEach { dev ->
                 val rawName = dev.name.orEmpty()
@@ -159,75 +168,172 @@ class BleMidiTransport private constructor(
     @Volatile
     override var isConnected: Boolean = false
         private set
+    @Volatile
+    override var onHardwarePresetChanged: ((Int) -> Unit)? = null
 
+    private val bleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var gatt: BluetoothGatt? = null
-    private var midiChar: BluetoothGattCharacteristic? = null
+    private var txChar: BluetoothGattCharacteristic? = null
+    private var rxChar: BluetoothGattCharacteristic? = null
+    private var preferredWriteType: Int = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+    @Volatile
     private var maxBlePacketLen: Int = 20
+
     private val readyDeferred = CompletableDeferred<Boolean>()
-    private val rxQueue = LinkedBlockingQueue<ByteArray>()
+    private val rxEventQueue = LinkedBlockingQueue<RxEvent>()
+    private val rxParseLock = Any()
     private val ioMutex = Mutex()
     private val parser = SysExParser()
     private val bleParser = BleMidiStreamParser()
     private var nextTag = 1
-    private var lastTxNs: Long = 0L
+
+    /**
+     * Strict 1-in-flight FIFO GATT operation queue (Android BluetoothGatt rejects or silently
+     * drops concurrent `requestMtu`/`discoverServices`/`writeDescriptor`/`writeCharacteristic` calls).
+     */
+    private val gattQueueLock = Any()
+    private val gattQueue = ArrayDeque<QueuedGattOp>()
+    private var activeGattOp: QueuedGattOp? = null
+
+    private data class QueuedGattOp(
+        val name: String,
+        val initiate: () -> Boolean,
+        val result: CompletableDeferred<Int> = CompletableDeferred(),
+    )
+
+    private fun enqueueGattOp(name: String, initiate: () -> Boolean): CompletableDeferred<Int> {
+        val op = QueuedGattOp(name, initiate)
+        var startNow: QueuedGattOp? = null
+        synchronized(gattQueueLock) {
+            gattQueue.addLast(op)
+            if (activeGattOp == null) {
+                activeGattOp = gattQueue.removeFirst()
+                startNow = activeGattOp
+            }
+        }
+        startNow?.let { dispatchGattOp(it) }
+        return op.result
+    }
+
+    private fun dispatchGattOp(op: QueuedGattOp) {
+        val ok = runCatching { op.initiate() }.getOrElse { err ->
+            Log.w(TAG, "GATT op '${op.name}' threw: ${err.message}")
+            false
+        }
+        if (!ok) {
+            completeActiveGattOp(BluetoothGatt.GATT_FAILURE)
+        }
+    }
+
+    private fun completeActiveGattOp(status: Int, expectedName: String? = null) {
+        var current: QueuedGattOp? = null
+        var nextOp: QueuedGattOp? = null
+        synchronized(gattQueueLock) {
+            val active = activeGattOp ?: return
+            if (expectedName != null && active.name != expectedName) {
+                Log.d(TAG, "Ignoring late GATT callback '$expectedName' while '${active.name}' active")
+                return
+            }
+            current = active
+            activeGattOp = if (gattQueue.isNotEmpty()) gattQueue.removeFirst() else null
+            nextOp = activeGattOp
+        }
+        current?.result?.complete(status)
+        nextOp?.let { dispatchGattOp(it) }
+    }
+
+    private suspend fun runGattOp(name: String, timeoutMs: Long = 1500L, initiate: () -> Boolean): Int {
+        val deferred = enqueueGattOp(name, initiate)
+        val res = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (res == null) {
+            Log.w(TAG, "GATT op '$name' timed out after ${timeoutMs}ms; advancing queue")
+            completeActiveGattOp(ERROR_TIMEOUT, name)
+            return ERROR_TIMEOUT
+        }
+        return res
+    }
+
+    private fun clearGattQueue() {
+        val drained = mutableListOf<QueuedGattOp>()
+        synchronized(gattQueueLock) {
+            activeGattOp?.let { drained.add(it) }
+            activeGattOp = null
+            while (gattQueue.isNotEmpty()) drained.add(gattQueue.removeFirst())
+        }
+        for (op in drained) {
+            op.result.complete(BluetoothGatt.GATT_CONNECTION_CONGESTED)
+        }
+    }
+
+    private fun handleRxBytes(bytes: ByteArray) {
+        synchronized(rxParseLock) {
+            bleParser.feed(
+                packet = bytes,
+                onSysEx = { syx ->
+                    if (syx.size <= 2) return@feed
+                    val ev = runCatching { parser.receive(syx) }.onFailure { err ->
+                        Log.w(TAG, "SysEx parse error (${syx.size}B): ${err.message}")
+                    }.getOrNull()
+                    if (ev != null) {
+                        when (ev) {
+                            is RxEvent.Packet -> {
+                                Log.d(TAG, "RX PKT sub=${ev.sub} cmd=0x${ev.cmd.toString(16)} body=${ev.body.size}B tag=${parser.lastPacketTag}")
+                                val ack = SysExFramer.buildAckSysEx(parser.lastPacketTag)
+                                bleScope.launch { sendRawMidiSerialized(ack, isAck = true) }
+                            }
+                            is RxEvent.Ack -> {
+                                Log.d(TAG, "RX ACK tag=${ev.tag} ok=${ev.ok}")
+                            }
+                            is RxEvent.Control -> {
+                                Log.d(TAG, "RX CTRL kind=${ev.kind}")
+                            }
+                        }
+                        rxEventQueue.offer(ev)
+                    }
+                },
+                onShortMidi = { shortMsg ->
+                    if (shortMsg.isNotEmpty()) {
+                        val st = shortMsg[0].toInt() and 0xF0
+                        if (st == 0xC0 && shortMsg.size >= 2) {
+                            val newSlot = ((shortMsg[1].toInt() and 0x7F) + 1).coerceIn(1, 99)
+                            Log.d(TAG, "RX Short MIDI PC -> P%03d".format(newSlot))
+                            onHardwarePresetChanged?.invoke(newSlot)
+                        } else if (st == 0xB0 && shortMsg.size >= 3) {
+                            Log.d(TAG, "RX Short MIDI CC#${shortMsg[1].toInt() and 0x7F}=${shortMsg[2].toInt() and 0x7F}")
+                        }
+                    }
+                },
+            )
+        }
+    }
 
     private fun attachGatt(context: Context, device: BluetoothDevice) {
         val cb = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                Log.d(TAG, "onConnectionStateChange status=$status newState=$newState")
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                    runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
-                    val requested = runCatching { g.requestMtu(517) }.getOrDefault(false)
-                    if (!requested) {
-                        g.discoverServices()
-                    }
+                    bleScope.launch { performHandshake(g) }
                 } else {
                     isConnected = false
-                    readyDeferred.complete(false)
+                    clearGattQueue()
+                    if (!readyDeferred.isCompleted) {
+                        readyDeferred.complete(false)
+                    }
                 }
             }
 
             override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+                Log.d(TAG, "onMtuChanged mtu=$mtu status=$status")
                 if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
-                    // Use negotiated ATT MTU up to 244 bytes for fast low-latency BLE-MIDI bursts
-                    maxBlePacketLen = (mtu - 3).coerceIn(20, 244)
+                    // JieLi AC6956 BLE-MIDI bridge is rock-solid up to 120-byte ATT payloads
+                    maxBlePacketLen = (mtu - 3).coerceIn(20, 120)
                 }
-                g.discoverServices()
+                completeActiveGattOp(status, "mtu")
             }
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    isConnected = false
-                    readyDeferred.complete(false)
-                    return
-                }
-                val svc = g.getService(UUID.fromString(ProtocolConst.BLE_MIDI_SERVICE_UUID))
-                val ch = svc?.getCharacteristic(UUID.fromString(ProtocolConst.BLE_MIDI_CHAR_UUID))
-                if (ch == null) {
-                    isConnected = false
-                    readyDeferred.complete(false)
-                    return
-                }
-                midiChar = ch
-                g.setCharacteristicNotification(ch, true)
-                val cccd = ch.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-                if (cccd == null) {
-                    isConnected = true
-                    readyDeferred.complete(true)
-                    return
-                }
-                val started = if (Build.VERSION.SDK_INT >= 33) {
-                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothGatt.GATT_SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    g.writeDescriptor(cccd)
-                }
-                if (!started) {
-                    // Fallback: mark connected so handshake attempt can proceed if notification was already active
-                    isConnected = true
-                    readyDeferred.complete(true)
-                }
+                Log.d(TAG, "onServicesDiscovered status=$status services=${g.services?.size ?: 0}")
+                completeActiveGattOp(status, "discover")
             }
 
             override fun onDescriptorWrite(
@@ -235,14 +341,26 @@ class BleMidiTransport private constructor(
                 descriptor: BluetoothGattDescriptor,
                 status: Int,
             ) {
-                val ok = status == BluetoothGatt.GATT_SUCCESS
-                isConnected = ok
-                readyDeferred.complete(ok)
+                Log.d(TAG, "onDescriptorWrite uuid=${descriptor.uuid} status=$status")
+                completeActiveGattOp(status, "cccd")
+            }
+
+            override fun onCharacteristicWrite(
+                g: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int,
+            ) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "onCharacteristicWrite status=$status")
+                }
+                completeActiveGattOp(status, "write")
             }
 
             @Suppress("DEPRECATION")
             override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-                c.value?.let { rxQueue.offer(it) }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    c.value?.let { handleRxBytes(it) }
+                }
             }
 
             override fun onCharacteristicChanged(
@@ -250,19 +368,130 @@ class BleMidiTransport private constructor(
                 c: BluetoothGattCharacteristic,
                 value: ByteArray,
             ) {
-                rxQueue.offer(value)
+                handleRxBytes(value)
             }
         }
+        Log.d(TAG, "Connecting GATT to ${device.address} (${label})")
         gatt = device.connectGatt(context, false, cb, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private suspend fun performHandshake(g: BluetoothGatt) {
+        try {
+            val prioOk = runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }.getOrDefault(false)
+            Log.d(TAG, "requestConnectionPriority(HIGH) -> $prioOk")
+
+            val mtuStatus = runGattOp("mtu", 1500L) { g.requestMtu(517) }
+            Log.d(TAG, "MTU step done status=$mtuStatus effectiveChunk=$maxBlePacketLen")
+
+            val discStatus = runGattOp("discover", 3500L) { g.discoverServices() }
+            if (discStatus != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "discoverServices failed status=$discStatus")
+                isConnected = false
+                readyDeferred.complete(false)
+                return
+            }
+
+            val svc = g.getService(UUID.fromString(ProtocolConst.BLE_MIDI_SERVICE_UUID))
+            val ch = svc?.getCharacteristic(UUID.fromString(ProtocolConst.BLE_MIDI_CHAR_UUID))
+            if (ch == null) {
+                Log.e(TAG, "BLE MIDI service/char not found! services=${g.services?.map { it.uuid }}")
+                isConnected = false
+                readyDeferred.complete(false)
+                return
+            }
+
+            txChar = ch
+            rxChar = ch
+            val props = ch.properties
+            val supportsNoResp = (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+            val supportsWrite = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+            val supportsNotify = (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+            preferredWriteType = when {
+                supportsNoResp -> BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                supportsWrite -> BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                else -> BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            }
+            Log.d(TAG, "Char props=0x${props.toString(16)} writeNoResp=$supportsNoResp write=$supportsWrite notify=$supportsNotify chosenWriteType=$preferredWriteType")
+
+            val notifSet = g.setCharacteristicNotification(ch, true)
+            val cccd = ch.getDescriptor(CCCD_UUID)
+            Log.d(TAG, "setCharacteristicNotification=$notifSet cccd=${cccd != null}")
+
+            if (cccd != null) {
+                val cccdStatus = runGattOp("cccd", 2000L) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val rc = g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                        Log.d(TAG, "API33 writeDescriptor rc=$rc")
+                        rc == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        @Suppress("DEPRECATION")
+                        g.writeDescriptor(cccd)
+                    }
+                }
+                if (cccdStatus != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "CCCD write returned $cccdStatus (proceeding if notifications active)")
+                }
+            }
+
+            isConnected = true
+            Log.d(TAG, "BLE handshake READY (maxBlePacketLen=$maxBlePacketLen)")
+            readyDeferred.complete(true)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Handshake failed: ${t.message}", t)
+            isConnected = false
+            readyDeferred.complete(false)
+        }
     }
 
     suspend fun awaitReady(timeoutMs: Long = 8000L): Boolean {
         val ready = withTimeoutOrNull(timeoutMs) { readyDeferred.await() } == true
         if (ready) {
-            // Brief settle for JieLi AC6956 CCCD subscription before first write
-            delay(80)
+            delay(60)
         }
         return ready
+    }
+
+    private suspend fun sendRawMidiSerialized(rawMidi: ByteArray, isAck: Boolean = false): Boolean {
+        val ch = txChar ?: return false
+        val g = gatt ?: return false
+        val pkts = BleMidiCodec.pack(rawMidi, maxBlePacketLen)
+        for (blePkt in pkts) {
+            var status = writePacketOnce(g, ch, blePkt)
+            if (status == ERROR_WRITE_BUSY) {
+                delay(20)
+                status = writePacketOnce(g, ch, blePkt)
+            }
+            if (status != BluetoothGatt.GATT_SUCCESS && !isAck) {
+                Log.w(TAG, "Packet write failed status=$status len=${blePkt.size}")
+            }
+            delay(MIN_TX_GAP_MS)
+        }
+        return true
+    }
+
+    private suspend fun writePacketOnce(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        blePkt: ByteArray,
+    ): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return runGattOp("write", 1500L) {
+                val rc = g.writeCharacteristic(ch, blePkt, preferredWriteType)
+                if (rc == BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY) {
+                    Log.w(TAG, "API33 writeCharacteristic BUSY (201)")
+                }
+                rc == BluetoothStatusCodes.SUCCESS
+            }
+        }
+        return runGattOp("write", 1500L) {
+            @Suppress("DEPRECATION")
+            ch.value = blePkt
+            ch.writeType = preferredWriteType
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(ch)
+        }
     }
 
     private suspend fun exchange(
@@ -270,81 +499,114 @@ class BleMidiTransport private constructor(
         cmd: Int,
         payload: ByteArray,
         expectReply: Boolean = true,
+        waitAck: Boolean = false,
         timeoutMs: Long = 4500L,
-    ): RxEvent.Packet? = withContext(Dispatchers.IO) {
-        val ch = midiChar ?: return@withContext null
-        val g = gatt ?: return@withContext null
+    ): RxEvent? = withContext(Dispatchers.IO) {
+        if (txChar == null || gatt == null || !isConnected) {
+            Log.w(TAG, "TX skipped cmd=0x${cmd.toString(16)}: not connected")
+            return@withContext null
+        }
         ioMutex.withLock {
-            if (expectReply) {
-                rxQueue.clear()
-                bleParser.reset()
+            if (expectReply || waitAck) {
+                rxEventQueue.clear()
             }
             val tag = nextTag
             nextTag = (nextTag % 127) + 1
-            for (sysex in SysExFramer.buildCommandFrames(sub, cmd, payload, tag)) {
-                for (blePkt in BleMidiCodec.pack(sysex, maxBlePacketLen)) {
-                    val nowNs = System.nanoTime()
-                    if (lastTxNs != 0L) {
-                        val elapsedMs = (nowNs - lastTxNs) / 1_000_000L
-                        if (elapsedMs < MIN_TX_GAP_MS) {
-                            delay(MIN_TX_GAP_MS - elapsedMs)
-                        }
-                    }
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        g.writeCharacteristic(ch, blePkt, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        ch.value = blePkt
-                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                        @Suppress("DEPRECATION")
-                        g.writeCharacteristic(ch)
-                    }
-                    lastTxNs = System.nanoTime()
-                }
-            }
-            if (!expectReply) return@withLock null
+            val frames = SysExFramer.buildCommandFrames(sub, cmd, payload, tag)
+            val hexPreview = payload.take(12).joinToString(" ") { "%02X".format(it) }
+            Log.d(TAG, "TX sub=$sub cmd=0x${cmd.toString(16)} tag=$tag frames=${frames.size} payload=[$hexPreview]")
 
-            var result: RxEvent.Packet? = null
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline && result == null) {
-                val pkt = rxQueue.poll(120, TimeUnit.MILLISECONDS) ?: continue
-                bleParser.feed(pkt) { syx ->
-                    val ev = runCatching { parser.receive(syx) }.getOrNull()
-                    if (ev is RxEvent.Packet && result == null) {
-                        result = ev
-                    }
+            for ((idx, sysex) in frames.withIndex()) {
+                sendRawMidiSerialized(sysex)
+                if (frames.size > 1 && idx + 1 < frames.size) {
+                    delay(4)
                 }
             }
-            result
+            if (!expectReply && !waitAck) return@withLock null
+
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val ev = rxEventQueue.poll(80, TimeUnit.MILLISECONDS) ?: continue
+                if (expectReply && ev is RxEvent.Packet && ev.cmd == cmd) {
+                    return@withLock ev
+                }
+                if (!expectReply && waitAck && ev is RxEvent.Ack && (ev.tag == tag || ev.tag == 0)) {
+                    return@withLock ev
+                }
+                if (ev is RxEvent.Packet && ev.cmd != cmd) {
+                    Log.d(TAG, "Skipping out-of-band packet cmd=0x${ev.cmd.toString(16)} while waiting for 0x${cmd.toString(16)}")
+                }
+            }
+            Log.w(TAG, "Timeout waiting for cmd=0x${cmd.toString(16)} expectReply=$expectReply waitAck=$waitAck")
+            null
         }
     }
 
-    override suspend fun openSession(): Boolean =
-        exchange(0, ProtocolConst.CMD_SESSION_OPEN, byteArrayOf(0x01), timeoutMs = 6000L) != null
+    private suspend fun exchangePacket(
+        sub: Int,
+        cmd: Int,
+        payload: ByteArray,
+        timeoutMs: Long = 1500L,
+    ): RxEvent.Packet? = exchange(sub, cmd, payload, expectReply = true, waitAck = false, timeoutMs = timeoutMs) as? RxEvent.Packet
 
-    override suspend fun readPreset(slot: Int?) =
-        exchange(3, ProtocolConst.CMD_PRESET_READ, CmdBuilders.presetRead(slot), timeoutMs = 8000L)
-            ?.let { PresetSnapshot.decode(it.body) }
+    override suspend fun openSession(): Boolean =
+        exchangePacket(0, ProtocolConst.CMD_SESSION_OPEN, byteArrayOf(0x01), timeoutMs = 3000L) != null
+
+    override suspend fun readPreset(slot: Int?): PresetSnapshot? {
+        repeat(2) {
+            val pkt = exchangePacket(3, ProtocolConst.CMD_PRESET_READ, CmdBuilders.presetRead(slot), timeoutMs = 1200L)
+            if (pkt != null) return PresetSnapshot.decode(pkt.body)
+        }
+        return null
+    }
+
+    override suspend fun savePreset(slot: Int, name: String): Boolean {
+        val ack = exchange(
+            sub = 0,
+            cmd = ProtocolConst.CMD_PRESET_SAVE,
+            payload = CmdBuilders.presetSave(slot, name),
+            expectReply = false,
+            waitAck = true,
+            timeoutMs = 2500L,
+        ) as? RxEvent.Ack
+        return ack?.ok == true
+    }
+
+    override suspend fun renamePreset(slot: Int, name: String): Boolean {
+        val ack = exchange(
+            sub = 0,
+            cmd = ProtocolConst.CMD_PRESET_RENAME,
+            payload = CmdBuilders.presetRename(slot, name),
+            expectReply = false,
+            waitAck = true,
+            timeoutMs = 2500L,
+        ) as? RxEvent.Ack
+        return ack?.ok == true
+    }
 
     override suspend fun setBlockPower(slot: Int, enabled: Boolean) {
-        exchange(0, ProtocolConst.CMD_FX_POWER, CmdBuilders.fxPower(slot, enabled), expectReply = false)
+        exchange(0, ProtocolConst.CMD_FX_POWER, CmdBuilders.fxPower(slot, enabled), expectReply = false, waitAck = false)
+    }
+
+    override suspend fun setBlockEffect(slot: Int, effectId: Long) {
+        exchange(0, ProtocolConst.CMD_FX_SELECT, CmdBuilders.fxSelect(slot, effectId), expectReply = false, waitAck = false)
     }
 
     override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {
-        exchange(0, ProtocolConst.CMD_FX_PARAM, CmdBuilders.fxParam(slot, effectId, paramIdx, value), expectReply = false)
+        exchange(0, ProtocolConst.CMD_FX_PARAM, CmdBuilders.fxParam(slot, effectId, paramIdx, value), expectReply = false, waitAck = false)
     }
 
     override suspend fun getGlobal() =
-        exchange(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(0))?.let { GlobalSettings.decode(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(0))?.let { GlobalSettings.decode(it.body) }
 
     override suspend fun setGlobal(g: GlobalSettings) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(1) + g.encode())?.let { GlobalSettings.decode(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(1) + g.encode())?.let { GlobalSettings.decode(it.body) }
 
     override suspend fun getTuner() =
-        exchange(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(0))?.let { TunerState.decode(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(0))?.let { TunerState.decode(it.body) }
 
     override suspend fun setTuner(t: TunerState) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(1) + t.encode())?.let { TunerState.decode(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(1) + t.encode())?.let { TunerState.decode(it.body) }
 
     private fun decodeStomps(body: ByteArray): Pair<Int, List<StompAssign>>? =
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) null
@@ -359,45 +621,45 @@ class BleMidiTransport private constructor(
         }
 
     override suspend fun getStompConfig() =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(0))?.let { decodeStomps(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(0))?.let { decodeStomps(it.body) }
 
     override suspend fun setStompSlot(idx: Int, assign: StompAssign) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(1, idx.toByte()) + assign.encode())?.let { decodeStomps(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(1, idx.toByte()) + assign.encode())?.let { decodeStomps(it.body) }
 
     override suspend fun setFootswitchMode(mode: Int) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(3, mode.toByte()))?.let { decodeStomps(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(3, mode.toByte()))?.let { decodeStomps(it.body) }
 
     override suspend fun triggerStomp(idx: Int, pressed: Boolean) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(4, idx.toByte(), if (pressed) 1 else 0))?.let { decodeStomps(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(4, idx.toByte(), if (pressed) 1 else 0))?.let { decodeStomps(it.body) }
 
     override suspend fun getCcMaps() =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(0))?.let { decodeCc(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(0))?.let { decodeCc(it.body) }
 
     override suspend fun setCcMap(idx: Int, map: MidiCcParamMap) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(1, idx.toByte()) + map.encode())?.let { decodeCc(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(1, idx.toByte()) + map.encode())?.let { decodeCc(it.body) }
 
     override suspend fun armMidiLearnStomp(slot: Int) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 1, slot.toByte()))?.let { decodeCc(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 1, slot.toByte()))?.let { decodeCc(it.body) }
 
     override suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 2, mapIdx.toByte(), blockSlot.toByte(), paramIdx.toByte()))?.let { decodeCc(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 2, mapIdx.toByte(), blockSlot.toByte(), paramIdx.toByte()))?.let { decodeCc(it.body) }
 
     override suspend fun cancelMidiLearn() =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 0))?.let { decodeCc(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 0))?.let { decodeCc(it.body) }
 
     override suspend fun getMidiDiag() =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0))?.let { MidiDiagSnapshot.decode(it.body) }
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0))?.let { MidiDiagSnapshot.decode(it.body) }
 
     override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot? {
         val req = byteArrayOf(1, (grSlot?.takeIf { it in 0..11 } ?: 0xFF).toByte())
-        return exchange(3, ProtocolConst.CMD_CUSTOM_TELEMETRY, req, timeoutMs = 2500L)
+        return exchangePacket(3, ProtocolConst.CMD_CUSTOM_TELEMETRY, req, timeoutMs = 600L)
             ?.let { TelemetrySnapshot.decode(it.body) }
     }
 
     override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
         val s = startSlot.coerceIn(1, 99)
         val c = count.coerceIn(1, 16)
-        val pkt = exchange(
+        val pkt = exchangePacket(
             3,
             ProtocolConst.CMD_CUSTOM_PRESET_NAMES,
             byteArrayOf(s.toByte(), c.toByte()),
@@ -408,7 +670,7 @@ class BleMidiTransport private constructor(
 
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
         val cmd = if (isNam) ProtocolConst.CMD_SLOTS_NAM else ProtocolConst.CMD_SLOTS_CAB
-        val pkt = exchange(3, cmd, byteArrayOf((cmd and 0xFF).toByte(), 0x10, 0x02, 0x00), timeoutMs = 6000L)
+        val pkt = exchangePacket(3, cmd, byteArrayOf((cmd and 0xFF).toByte(), 0x10, 0x02, 0x00), timeoutMs = 6000L)
             ?: return List(10) { it to "(Empty)" }
         return List(10) { i ->
             val off = i * 20 + 2
@@ -423,7 +685,7 @@ class BleMidiTransport private constructor(
         val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
         val cleanName = name.toByteArray(Charsets.UTF_8).copyOf(16)
         val header = byteArrayOf(slot.coerceIn(0, 9).toByte(), 0, 0, 0) + cleanName
-        return exchange(
+        return exchangePacket(
             0,
             cmd,
             header + rawBytes.take(ProtocolConst.MAX_PAYLOAD_LEN - 24).toByteArray(),
@@ -432,15 +694,19 @@ class BleMidiTransport private constructor(
     }
 
     override fun close() {
+        isConnected = false
+        clearGattQueue()
         runCatching {
             gatt?.disconnect()
             gatt?.close()
         }
-        isConnected = false
+        bleScope.cancel()
     }
 
     companion object {
         private const val MIN_TX_GAP_MS = 6L
+        private const val ERROR_WRITE_BUSY = 201
+        private const val ERROR_TIMEOUT = -99
 
         fun connect(context: Context, device: BluetoothDevice, displayName: String? = null): BleMidiTransport {
             val clean = displayName?.takeIf { it.isNotBlank() } ?: device.name?.takeIf { it.isNotBlank() } ?: device.address

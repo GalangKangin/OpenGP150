@@ -797,7 +797,7 @@ pub enum UiPage {
     SavePrompt,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 21;
+pub const GLOBAL_MENU_ITEMS: usize = 22;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 13;
 
@@ -1151,6 +1151,7 @@ fn global_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_
         17 => a.footswitch_mode == b.footswitch_mode,
         18 => a.midi_tx_feedback == b.midi_tx_feedback,
         19 => a.midi_clock_sync == b.midi_clock_sync,
+        20 => a.auto_save_preset == b.auto_save_preset,
         _ => true,
     }
 }
@@ -2614,6 +2615,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         17 => (b"FS Mode   ", if g.footswitch_mode == 0 { *b"Patch   " } else { *b"Stomp   " }),
                         18 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
                         19 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
+                        20 => (b"Auto Save ", fmt_bool_8(g.auto_save_preset)),
                         _ => (b"DFU Mode  ", *b"REBOOT >"),
                     };
 

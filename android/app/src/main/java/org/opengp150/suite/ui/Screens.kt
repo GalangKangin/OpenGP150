@@ -31,18 +31,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,6 +79,7 @@ import org.opengp150.suite.protocol.GlobalEqBand
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiLearnState
+import org.opengp150.suite.protocol.ParamSpec
 import org.opengp150.suite.protocol.StompTarget
 
 @Composable
@@ -147,10 +154,49 @@ fun LearnBanner(vm: MainViewModel) {
 fun RigScreen(vm: MainViewModel) {
     val preset = vm.preset
     val mod = preset.modules.getOrNull(vm.selectedBlock)
+    var showSaveAsDialog by remember { mutableStateOf(false) }
+
+    if (showSaveAsDialog) {
+        SavePresetDialog(
+            initialSlot = preset.slot,
+            initialName = preset.name,
+            onDismiss = { showSaveAsDialog = false },
+            onSave = { targetSlot, newName ->
+                showSaveAsDialog = false
+                vm.saveCurrentPreset(targetSlot, newName)
+            },
+        )
+    }
+
     Column(
         modifier = Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()),
     ) {
         LearnBanner(vm)
+        vm.saveStatusMessage?.let { msg ->
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = if (msg.startsWith("Saved")) {
+                        StudioColors.Green.copy(alpha = 0.16f)
+                    } else {
+                        StudioColors.Red.copy(alpha = 0.16f)
+                    },
+                ),
+                border = BorderStroke(
+                    1.dp,
+                    if (msg.startsWith("Saved")) StudioColors.Green else StudioColors.Red,
+                ),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            ) {
+                Text(
+                    msg,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = if (msg.startsWith("Saved")) StudioColors.Green else StudioColors.Red,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -163,15 +209,64 @@ fun RigScreen(vm: MainViewModel) {
                 color = StudioColors.Amber,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { showSaveAsDialog = true },
             )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = { vm.switchPresetSlot((preset.slot - 1).coerceAtLeast(1)) }) {
+                OutlinedButton(
+                    onClick = {
+                        val prevSlot = if (preset.slot <= 1) 99 else preset.slot - 1
+                        vm.switchPresetSlot(prevSlot)
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
                     Text("Prev")
                 }
-                OutlinedButton(onClick = { vm.switchPresetSlot((preset.slot + 1).coerceAtMost(99)) }) {
+                OutlinedButton(
+                    onClick = {
+                        val nextSlot = if (preset.slot >= 99) 1 else preset.slot + 1
+                        vm.switchPresetSlot(nextSlot)
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
                     Text("Next")
                 }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = { vm.saveCurrentPreset(preset.slot, preset.name) },
+                enabled = !vm.isSaving,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (vm.presetDirty) StudioColors.Amber else StudioColors.CardDark,
+                    contentColor = if (vm.presetDirty) StudioColors.Canvas else StudioColors.Text,
+                ),
+                border = if (vm.presetDirty) null else BorderStroke(1.dp, StudioColors.Border),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Rounded.Save, contentDescription = "Save Preset", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    when {
+                        vm.isSaving -> "Saving..."
+                        vm.presetDirty -> "Save*"
+                        else -> "Save"
+                    },
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            OutlinedButton(
+                onClick = { showSaveAsDialog = true },
+                enabled = !vm.isSaving,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text("Save As / Rename")
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -185,9 +280,9 @@ fun RigScreen(vm: MainViewModel) {
                 for (col in 0 until 6) {
                     val slot = preset.order.getOrElse(row * 6 + col) { row * 6 + col }.coerceIn(0, 11)
                     val m = preset.modules.getOrNull(slot)
-                    val isEmpty = m == null || m.effectId == 0xFFFFFFFFL
+                    val isEmpty = m == null || BlockCatalog.isEmptyEffect(m.effectId)
                     val on = !isEmpty && m!!.enabled
-                    val colTint = BlockCatalog.slotColor(slot)
+                    val colTint = BlockCatalog.slotColor(slot, m?.effectId ?: 0L)
                     val sel = vm.selectedBlock == slot
                     Column(
                         modifier = Modifier
@@ -223,6 +318,12 @@ fun RigScreen(vm: MainViewModel) {
 
         Spacer(Modifier.height(8.dp))
         if (mod != null) {
+            val isEmpty = BlockCatalog.isEmptyEffect(mod.effectId)
+            val cat = if (isEmpty) mod.slot else BlockCatalog.categoryFromId(mod.slot, mod.effectId)
+            val modelIdx = BlockCatalog.modelFromId(mod.slot, mod.effectId)
+            val catModels = BlockCatalog.categoryModels(cat)
+            var modelMenuExpanded by remember(mod.slot, mod.effectId) { mutableStateOf(false) }
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
                 border = BorderStroke(1.dp, StudioColors.Border),
@@ -234,20 +335,59 @@ fun RigScreen(vm: MainViewModel) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
-                            Text(
-                                BlockCatalog.SLOT_NAMES[mod.slot],
-                                style = MaterialTheme.typography.labelSmall,
-                                color = BlockCatalog.slotColor(mod.slot),
-                            )
-                            Text(
-                                BlockCatalog.effectTitle(mod.slot, mod.effectId),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
+                        Box(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { modelMenuExpanded = true }
+                                    .padding(end = 8.dp, top = 2.dp, bottom = 2.dp),
+                            ) {
+                                Text(
+                                    "${BlockCatalog.SLOT_NAMES[mod.slot]} (${BlockCatalog.SLOT_NAMES[cat]})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BlockCatalog.slotColor(mod.slot, mod.effectId),
+                                )
+                                Text(
+                                    "${BlockCatalog.effectTitle(mod.slot, mod.effectId)} ▾",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = modelMenuExpanded,
+                                onDismissRequest = { modelMenuExpanded = false },
+                            ) {
+                                catModels.forEachIndexed { idx, title ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                title,
+                                                fontWeight = if (!isEmpty && idx == modelIdx) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (!isEmpty && idx == modelIdx) StudioColors.Amber else StudioColors.Text,
+                                            )
+                                        },
+                                        onClick = {
+                                            modelMenuExpanded = false
+                                            vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(cat, idx))
+                                        },
+                                    )
+                                }
+                                if (cat != 11) {
+                                    DropdownMenuItem(
+                                        text = { Text("Empty (Bypass Slot)", color = StudioColors.Muted) },
+                                        onClick = {
+                                            modelMenuExpanded = false
+                                            vm.setBlockEffect(mod.slot, BlockCatalog.EFFECT_ID_EMPTY)
+                                        },
+                                    )
+                                }
+                            }
                         }
                         Switch(
-                            checked = mod.enabled,
+                            checked = !isEmpty && mod.enabled,
+                            enabled = !isEmpty,
                             onCheckedChange = { vm.toggleBlockPower(mod.slot) },
                         )
                     }
@@ -291,9 +431,9 @@ fun RigScreen(vm: MainViewModel) {
                             )
                         }
                     }
-                    if (mod.effectId != 0xFFFFFFFFL) {
-                        val modelIdx = (mod.effectId and 0xFFFFL).toInt()
-                        if (mod.slot == 7 && (modelIdx == 5 || modelIdx == 6)) {
+                    if (!isEmpty) {
+                        val specs = BlockCatalog.paramSpecs(mod.slot, mod.effectId)
+                        if (cat == 7 && (modelIdx == 5 || modelIdx == 6)) {
                             var selBand by remember(mod.effectId) { mutableIntStateOf(0) }
                             val tags = if (modelIdx == 6) {
                                 listOf("50", "120", "400", "500", "800", "4.5k", "10k", "Lvl")
@@ -344,14 +484,10 @@ fun RigScreen(vm: MainViewModel) {
                                     }
                                 }
                             }
-                            val bandVal = mod.params.getOrElse(selBand) { 0f }.coerceIn(-15f, 15f)
-                            Text("${tags[selBand]}: ${"%.1f".format(bandVal)} dB", style = MaterialTheme.typography.labelMedium)
-                            Slider(
-                                value = bandVal,
-                                onValueChange = { nv -> vm.updateBlockParam(mod.slot, selBand, nv) },
-                                valueRange = -15f..15f,
-                            )
-                        } else if (mod.slot == 8 && modelIdx == 7) {
+                            specs.firstOrNull { it.idx == selBand }?.let { bandSpec ->
+                                BlockParamRow(vm = vm, slot = mod.slot, cat = cat, mod = mod, spec = bandSpec, disabled = false)
+                            }
+                        } else if (cat == 8 && modelIdx == 7) {
                             val curMode = mod.params.getOrElse(2) { 0f }.roundToInt().coerceIn(0, 15)
                             Text("Mode: ${BlockCatalog.WHAMMY_MODES[curMode]}", style = MaterialTheme.typography.labelMedium)
                             Row(
@@ -362,151 +498,228 @@ fun RigScreen(vm: MainViewModel) {
                                     FilterChip(
                                         selected = curMode == idx,
                                         onClick = {
-                                            vm.updateBlockParam(mod.slot, 2, idx.toFloat())
-                                            vm.updateBlockParam(mod.slot, 0, if (idx >= 10) 50f else 100f)
+                                            vm.updateBlockParam(mod.slot, 2, idx.toFloat(), commit = true, step = 1f)
+                                            vm.updateBlockParam(mod.slot, 0, if (idx >= 10) 50f else 100f, commit = true, step = 0.1f)
                                         },
                                         label = { Text(lbl) },
                                     )
                                 }
                             }
-                            val pedalNow = mod.params.getOrElse(1) { 100f }.coerceIn(0f, 100f)
-                            Text("Pedal: ${pedalNow.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                            Slider(
-                                value = pedalNow,
-                                onValueChange = { nv -> vm.updateBlockParam(mod.slot, 1, nv) },
-                                valueRange = 0f..100f,
-                            )
-                            val mixNow = mod.params.getOrElse(0) { 100f }.coerceIn(0f, 100f)
-                            Text("Mix: ${mixNow.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                            Slider(
-                                value = mixNow,
-                                onValueChange = { nv -> vm.updateBlockParam(mod.slot, 0, nv) },
-                                valueRange = 0f..100f,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                val smoothFeel = mod.params.getOrElse(3) { 0f } >= 0.5f
-                                FilterChip(
-                                    selected = smoothFeel,
-                                    onClick = { vm.updateBlockParam(mod.slot, 3, if (smoothFeel) 0f else 1f) },
-                                    label = { Text(if (smoothFeel) "Feel: Smooth" else "Feel: Classic") },
-                                )
-                                val invertDir = mod.params.getOrElse(4) { 0f } >= 0.5f
-                                FilterChip(
-                                    selected = invertDir,
-                                    onClick = { vm.updateBlockParam(mod.slot, 4, if (invertDir) 0f else 1f) },
-                                    label = { Text(if (invertDir) "Heel/Toe: Invert" else "Heel/Toe: Normal") },
-                                )
-                            }
-                        } else if (mod.slot == 3) {
-                            val mainIndices = listOf(8, 1, 2, 3, 4, 5, 6)
-                            for (pIdx in mainIndices) {
-                                val (lo, hi) = when (pIdx) {
-                                    1 -> -40f to 40f
-                                    5 -> 0f to 1f
-                                    6 -> 0f to 10f
-                                    else -> 0f to 10f
-                                }
-                                val valNow = mod.params.getOrElse(pIdx) { if (pIdx == 8 || pIdx in 2..4) 5f else 0f }.coerceIn(lo, hi)
-                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(BlockCatalog.paramLabel(3, pIdx, mod.effectId), modifier = Modifier.width(84.dp), style = MaterialTheme.typography.bodySmall)
-                                    Slider(
-                                        value = valNow,
-                                        onValueChange = { nv -> vm.updateBlockParam(3, pIdx, nv) },
-                                        valueRange = lo..hi,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text("HARDWARE CALIBRATION", style = MaterialTheme.typography.labelSmall, color = StudioColors.Amber, fontWeight = FontWeight.Bold)
-                            for (pIdx in listOf(9, 10, 0, 7)) {
-                                val (lo, hi, defV) = when (pIdx) {
-                                    9 -> Triple(-20f, 24f, 12f)
-                                    10 -> Triple(-20f, 24f, 0f)
-                                    0 -> Triple(-20f, 20f, 0f)
-                                    else -> Triple(0f, 1f, 1f)
-                                }
-                                val valNow = mod.params.getOrElse(pIdx) { defV }.coerceIn(lo, hi)
-                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(BlockCatalog.paramLabel(3, pIdx, mod.effectId), modifier = Modifier.width(84.dp), style = MaterialTheme.typography.bodySmall)
-                                    Slider(
-                                        value = valNow,
-                                        onValueChange = { nv -> vm.updateBlockParam(3, pIdx, nv) },
-                                        valueRange = lo..hi,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
+                            for (spec in specs) {
+                                if (spec.idx == 2) continue
+                                BlockParamRow(vm = vm, slot = mod.slot, cat = cat, mod = mod, spec = spec, disabled = false)
                             }
                         } else {
-                            val paramOrder = when (mod.slot) {
-                                6 -> listOf(3, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 4, 5)
-                                else -> (0 until 6).toList()
-                            }
-                            val cabIrSlot = if (mod.slot == 6) mod.params.getOrElse(3) { 0f } else 0f
-                            for (pIdx in paramOrder) {
-                                val disabledForIr = BlockCatalog.isCabParamDisabledForIr(mod.slot, pIdx, cabIrSlot)
-                                val valNow = mod.params.getOrElse(pIdx) { 0f }.coerceIn(0f, 20000f)
-                                val maxRange = when {
-                                    mod.slot == 6 && pIdx == 1 -> 2000f
-                                    mod.slot == 6 && pIdx == 2 -> 20000f
-                                    mod.slot == 6 && pIdx == 3 -> 10f
-                                    mod.slot == 6 && pIdx == 4 -> 1f
-                                    mod.slot == 6 && pIdx == 5 -> 20f
-                                    mod.slot == 6 && pIdx == 6 -> 7f
-                                    mod.slot == 6 && pIdx == 7 -> 5f
-                                    mod.slot == 6 && pIdx == 12 -> 2f
-                                    else -> 100f
-                                }
-                                val bound = vm.ccMaps.firstOrNull { it.enabled && it.blockSlot == mod.slot && it.paramIdx == pIdx }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        BlockCatalog.paramLabel(mod.slot, pIdx, mod.effectId),
-                                        modifier = Modifier.width(84.dp),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (disabledForIr) StudioColors.Muted else StudioColors.Text,
-                                    )
-                                    if (disabledForIr) {
-                                        Text(
-                                            "N/A (User IR)",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = StudioColors.Muted,
-                                            modifier = Modifier.weight(1f).padding(vertical = 12.dp),
-                                        )
-                                    } else {
-                                        Slider(
-                                            value = if (maxRange == 100f && valNow <= 1.5f) valNow * 100f else valNow.coerceIn(0f, maxRange),
-                                            onValueChange = { nv ->
-                                                val norm = if (maxRange == 100f && valNow <= 1.5f) nv / 100f else nv
-                                                vm.updateBlockParam(mod.slot, pIdx, norm, commit = false)
-                                            },
-                                            onValueChangeFinished = {
-                                                val cur = mod.params.getOrElse(pIdx) { 0f }
-                                                vm.updateBlockParam(mod.slot, pIdx, cur, commit = true)
-                                            },
-                                            valueRange = 0f..maxRange,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                    OutlinedButton(
-                                        enabled = !disabledForIr,
-                                        onClick = { vm.armLearnParam(mod.slot, pIdx) },
-                                    ) {
-                                        Text(if (bound != null) "CC#${bound.ccNum}" else "Learn")
-                                    }
-                                }
+                            val cabIrSlot = if (cat == 6) mod.params.getOrElse(3) { 0f } else 0f
+                            for (spec in specs) {
+                                val disabled = BlockCatalog.isCabParamDisabledForIr(mod.slot, spec.idx, cabIrSlot, mod.effectId)
+                                BlockParamRow(vm = vm, slot = mod.slot, cat = cat, mod = mod, spec = spec, disabled = disabled)
                             }
                         }
                     } else {
-                        Text("Slot is empty in this preset.", color = StudioColors.Muted)
+                        Text(
+                            "Slot is empty in this preset — tap the header above to load an effect.",
+                            color = StudioColors.Muted,
+                        )
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun BlockParamRow(
+    vm: MainViewModel,
+    slot: Int,
+    cat: Int,
+    mod: org.opengp150.suite.protocol.ModuleSnapshot,
+    spec: ParamSpec,
+    disabled: Boolean,
+) {
+    val raw = mod.params.getOrElse(spec.idx) { spec.min }
+    val curVal = if (raw.isFinite()) raw.coerceIn(spec.min, spec.max) else spec.min
+    val bound = vm.ccMaps.firstOrNull { it.enabled && it.blockSlot == slot && it.paramIdx == spec.idx }
+
+    if (disabled) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(spec.label, modifier = Modifier.width(88.dp), style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
+            Text("N/A (User IR)", style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted, modifier = Modifier.weight(1f))
+        }
+        return
+    }
+
+    if (spec.isDiscrete) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(spec.label, modifier = Modifier.width(88.dp), style = MaterialTheme.typography.bodySmall)
+            if (spec.max == 1f && spec.min == 0f) {
+                val isOn = curVal >= 0.5f
+                FilterChip(
+                    selected = isOn,
+                    onClick = { vm.updateBlockParam(slot, spec.idx, if (isOn) 0f else 1f, commit = true, step = 1f) },
+                    label = { Text(if (isOn) "ON" else "OFF") },
+                )
+            } else {
+                val curInt = curVal.roundToInt().coerceIn(spec.min.roundToInt(), spec.max.roundToInt())
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val next = (curInt - 1).coerceAtLeast(spec.min.roundToInt()).toFloat()
+                            vm.updateBlockParam(slot, spec.idx, next, commit = true, step = 1f)
+                        },
+                        enabled = curInt > spec.min.roundToInt(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) { Text("-") }
+                    Text(
+                        BlockCatalog.formatValue(spec, curVal, cat),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val next = (curInt + 1).coerceAtMost(spec.max.roundToInt()).toFloat()
+                            vm.updateBlockParam(slot, spec.idx, next, commit = true, step = 1f)
+                        },
+                        enabled = curInt < spec.max.roundToInt(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) { Text("+") }
+                }
+            }
+            OutlinedButton(
+                onClick = { vm.armLearnParam(slot, spec.idx) },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(if (bound != null) "CC#${bound.ccNum}" else "Learn", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    } else {
+        val fineStep = when {
+            spec.step < 0.09f -> 0.05f
+            spec.step >= 5f -> spec.step
+            else -> 0.1f
+        }
+        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(spec.label, style = MaterialTheme.typography.bodySmall, color = StudioColors.Text)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        BlockCatalog.formatValue(spec, curVal, cat),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioColors.Amber,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    OutlinedButton(
+                        onClick = { vm.armLearnParam(slot, spec.idx) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(if (bound != null) "CC#${bound.ccNum}" else "Learn", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val next = (curVal - fineStep).coerceIn(spec.min, spec.max)
+                        vm.updateBlockParam(slot, spec.idx, next, commit = true, step = spec.step)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp),
+                ) { Text("-") }
+                Slider(
+                    value = curVal,
+                    onValueChange = { nv ->
+                        vm.isUserDragging = true
+                        vm.updateBlockParam(slot, spec.idx, nv, commit = false, step = spec.step)
+                    },
+                    onValueChangeFinished = {
+                        vm.isUserDragging = false
+                        val finalVal = mod.params.getOrElse(spec.idx) { curVal }.coerceIn(spec.min, spec.max)
+                        vm.updateBlockParam(slot, spec.idx, finalVal, commit = true, step = spec.step)
+                    },
+                    valueRange = spec.min..spec.max,
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val next = (curVal + fineStep).coerceIn(spec.min, spec.max)
+                        vm.updateBlockParam(slot, spec.idx, next, commit = true, step = spec.step)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp),
+                ) { Text("+") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavePresetDialog(
+    initialSlot: Int,
+    initialName: String,
+    onDismiss: () -> Unit,
+    onSave: (slot: Int, name: String) -> Unit,
+) {
+    var slotVal by remember { mutableIntStateOf(initialSlot.coerceIn(1, 99)) }
+    var nameText by remember { mutableStateOf(initialName.take(16)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Save Preset to Flash", color = StudioColors.Amber, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Preset Name (max 16 chars):", style = MaterialTheme.typography.labelMedium)
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it.take(16) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Name") },
+                )
+                Text("Target Slot (P001–P099):", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = { slotVal = if (slotVal <= 1) 99 else slotVal - 1 },
+                    ) { Text("-") }
+                    Text(
+                        "P%03d".format(slotVal),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = StudioColors.Amber,
+                    )
+                    OutlinedButton(
+                        onClick = { slotVal = if (slotVal >= 99) 1 else slotVal + 1 },
+                    ) { Text("+") }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(slotVal, nameText.ifBlank { "Preset %03d".format(slotVal) }) },
+                colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Amber, contentColor = StudioColors.Canvas),
+            ) { Text("Save to Flash") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable
@@ -951,6 +1164,10 @@ fun SettingsTunerScreen(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("MIDI Clock Delay Sync")
                     Switch(checked = g.midiClockSync, onCheckedChange = { vm.updateGlobal(g.copy(midiClockSync = it)) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Auto-Save Preset on Switch")
+                    Switch(checked = g.autoSavePreset, onCheckedChange = { vm.updateGlobal(g.copy(autoSavePreset = it)) })
                 }
 
                 Text("Master Output: ${g.outputVol}%")

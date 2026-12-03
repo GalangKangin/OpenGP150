@@ -964,7 +964,9 @@ mod bare_metal {
 
     /// Flushes any debounced edit on its original dirty slot *before* switching to a different slot.
     unsafe fn flush_pending_bank_save(node: &mut FwNode, pending: &mut Option<(u16, u32)>) {
-        if let Some((dirty_slot, _)) = pending.take() {
+        if let Some((dirty_slot, _)) = pending.take()
+            && node.global.auto_save_preset
+        {
             let _ = unsafe { persist_bank_slot(node, dirty_slot) };
         }
     }
@@ -1771,6 +1773,7 @@ mod bare_metal {
             17 => g.footswitch_mode = u8::from(g.footswitch_mode == 0),
             18 => g.midi_tx_feedback = !g.midi_tx_feedback,
             19 => g.midi_clock_sync = !g.midi_clock_sync,
+            20 => g.auto_save_preset = !g.auto_save_preset,
             _ => return false,
         }
         true
@@ -2749,7 +2752,7 @@ mod bare_metal {
                                             panel.param_cursor as usize,
                                             d_para,
                                         );
-                                        node.save_active_to_bank();
+                                        node.save_active_to_bank_if_auto();
                                         node.dsp.slots[sel].effect_id
                                     };
                                     let new_eid = if needs_muted {
@@ -2869,7 +2872,7 @@ mod bare_metal {
                                                 adjust_block_param(node, sel, k, dk);
                                             }
                                         }
-                                        node.save_active_to_bank();
+                                        node.save_active_to_bank_if_auto();
                                         node.dsp.slots[sel].effect_id
                                     };
                                     let new_eid = if needs_muted {
@@ -2921,7 +2924,7 @@ mod bare_metal {
                                             adjust_block_param(node, sel, scroll + k, dk);
                                         }
                                     }
-                                    node.save_active_to_bank();
+                                    node.save_active_to_bank_if_auto();
                                     node.dsp.slots[sel].effect_id
                                 };
                                 let new_eid = if needs_muted {
@@ -2974,7 +2977,7 @@ mod bare_metal {
                                         let next_r = (cur_r + d_k3 as i16).rem_euclid(3) as u8;
                                         node.set_slot_route(sel, next_r);
                                     }
-                                    node.save_active_to_bank();
+                                    node.save_active_to_bank_if_auto();
                                     node.dsp.slots[sel].effect_id
                                 });
                                 if d_k2 != 0 {
@@ -3167,12 +3170,12 @@ mod bare_metal {
                                 if slot_is_heavy_asset_cat(sel_eid, sel) {
                                     begin_preset_switch(node);
                                     node.toggle_slot_power(sel);
-                                    node.save_active_to_bank();
+                                    node.save_active_to_bank_if_auto();
                                     finish_switch_fade_in(node);
                                 } else {
                                     with_irq_off(|| {
                                         node.toggle_slot_power(sel);
-                                        node.save_active_to_bank();
+                                        node.save_active_to_bank_if_auto();
                                     });
                                 }
                                 pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
@@ -3261,7 +3264,7 @@ mod bare_metal {
                                     sync_panel_param_menu_eid(&mut panel, eid, false);
                                     global_save_due_ms = Some(now_ms.wrapping_add(500));
                                 } else {
-                                    with_irq_off(|| node.save_active_to_bank());
+                                    with_irq_off(|| node.save_active_to_bank_if_auto());
                                     pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
                                 }
                                 ui_dirty = true;
@@ -3287,7 +3290,7 @@ mod bare_metal {
                                     sync_panel_param_menu_eid(&mut panel, eid, false);
                                     global_save_due_ms = Some(now_ms.wrapping_add(500));
                                 } else {
-                                    with_irq_off(|| node.save_active_to_bank());
+                                    with_irq_off(|| node.save_active_to_bank_if_auto());
                                     pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
                                 }
                                 ui_dirty = true;
@@ -3447,12 +3450,12 @@ mod bare_metal {
                                                 if slot_is_heavy_asset_cat(eid, sel) {
                                                     begin_preset_switch(node);
                                                     node.toggle_slot_power(sel);
-                                                    node.save_active_to_bank();
+                                                    node.save_active_to_bank_if_auto();
                                                     finish_switch_fade_in(node);
                                                 } else {
                                                     with_irq_off(|| {
                                                         node.toggle_slot_power(sel);
-                                                        node.save_active_to_bank();
+                                                        node.save_active_to_bank_if_auto();
                                                     });
                                                 }
                                                 pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
@@ -3471,7 +3474,7 @@ mod bare_metal {
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
-                                                20 => {
+                                                21 => {
                                                     usb1::request_bootloader_reboot();
                                                 }
                                                 _ => {
@@ -3567,7 +3570,7 @@ mod bare_metal {
                                                     true
                                                 } else {
                                                     node.toggle_slot_power(sel);
-                                                    node.save_active_to_bank();
+                                                    node.save_active_to_bank_if_auto();
                                                     false
                                                 }
                                             });
@@ -3585,9 +3588,9 @@ mod bare_metal {
                                                 panel.page = lpspi::UiPage::ExpMenu;
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
-                                            } else if cur == 20 {
+                                            } else if cur == 21 {
                                                 usb1::request_bootloader_reboot();
-                                            } else if matches!(cur, 2 | 3 | 7 | 13 | 14 | 15 | 17 | 18 | 19) {
+                                            } else if matches!(cur, 2 | 3 | 7 | 13 | 14 | 15 | 17 | 18 | 19 | 20) {
                                                 let (_, should_persist) = apply_global_panel_step(
                                                     node, &mut panel, bt, cur, 1,
                                                 );
@@ -3902,7 +3905,9 @@ mod bare_metal {
                     if let Some((dirty_slot, due)) = pending_bank_save
                         && now_ms.wrapping_sub(due) < 0x8000_0000
                     {
-                        let _ = persist_bank_slot(node, dirty_slot);
+                        if node.global.auto_save_preset {
+                            let _ = persist_bank_slot(node, dirty_slot);
+                        }
                         pending_bank_save = None;
                     }
 

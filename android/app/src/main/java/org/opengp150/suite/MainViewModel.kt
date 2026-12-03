@@ -62,6 +62,11 @@ class MainViewModel : ViewModel() {
 
     var presetDirty by mutableStateOf(false)
         private set
+    var isUserDragging by mutableStateOf(false)
+    var isSaving by mutableStateOf(false)
+        private set
+    var saveStatusMessage by mutableStateOf<String?>(null)
+        private set
     var presetNames by mutableStateOf<Map<Int, String>>(emptyMap())
         private set
     var presetScanActive by mutableStateOf(false)
@@ -74,6 +79,12 @@ class MainViewModel : ViewModel() {
         private set
     private var meterClipUntilMs: Long = 0L
     private var presetScanJob: Job? = null
+    private var presetSwitchJob: Job? = null
+    private var saveBannerJob: Job? = null
+    private var lastObservedBlocksMask: Int = -1
+    private var localEditCooldownUntilMs: Long = 0L
+    private var lastPresetSwitchMs: Long = 0L
+    private var lastDragMs: Long = 0L
     private val paramLastTxMs = mutableMapOf<Pair<Int, Int>, Long>()
     private val paramPending = mutableMapOf<Pair<Int, Int>, Triple<Long, Float, Job?>>()
 
@@ -98,9 +109,6 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch {
             refreshAll()
             while (true) {
-                val pollDelay = if (connectionKind == TransportKind.BLE_MIDI) 180L else 120L
-                delay(pollDelay)
-                if (presetScanActive) continue
                 val selMod = preset.modules.getOrNull(selectedBlock)
                 val editGrSlot = if (
                     activeTab == 0 && selMod != null && BlockCatalog.isDynamicsEffect(selMod.slot, selMod.effectId)
@@ -109,6 +117,22 @@ class MainViewModel : ViewModel() {
                 } else {
                     null
                 }
+                val isFast = editGrSlot != null ||
+                    learnState is MidiLearnState.ArmedStomp ||
+                    learnState is MidiLearnState.ArmedParam
+                val pollDelay = when {
+                    connectionKind == TransportKind.BLE_MIDI && isFast -> 220L
+                    connectionKind == TransportKind.BLE_MIDI -> 550L
+                    isFast -> 120L
+                    else -> 250L
+                }
+                delay(pollDelay)
+                val nowLoop = System.currentTimeMillis()
+                val draggingNow = isUserDragging && (nowLoop - lastDragMs < 1500L)
+                if (!draggingNow && isUserDragging) {
+                    isUserDragging = false
+                }
+                if (presetScanActive || draggingNow || isSaving) continue
                 if (connectionKind != TransportKind.DEMO || editGrSlot != null) {
                     transport.getTelemetry(editGrSlot)?.let { t ->
                         val now = System.currentTimeMillis()
@@ -122,7 +146,27 @@ class MainViewModel : ViewModel() {
                         }
                         grDb = if (editGrSlot != null && t.grDb.isFinite()) t.grDb.coerceIn(-30f, 0f) else 0f
                         if (connectionKind != TransportKind.DEMO) {
-                            presetDirty = t.presetDirty
+                            if (t.activeSlot in 1..99 && t.activeSlot != preset.slot && now - lastPresetSwitchMs > 600L) {
+                                lastObservedBlocksMask = -1
+                                onExternalPresetSwitch(t.activeSlot)
+                            } else {
+                                if (!isUserDragging) {
+                                    presetDirty = t.presetDirty
+                                }
+                                if (lastObservedBlocksMask != -1 &&
+                                    t.activeBlocksMask != lastObservedBlocksMask &&
+                                    now > localEditCooldownUntilMs
+                                ) {
+                                    lastObservedBlocksMask = t.activeBlocksMask
+                                    transport.readPreset(null)?.let {
+                                        preset = it
+                                        presetDirty = t.presetDirty
+                                        presetNames = presetNames + (it.slot to it.name)
+                                    }
+                                } else {
+                                    lastObservedBlocksMask = t.activeBlocksMask
+                                }
+                            }
                         }
                     }
                 } else {
@@ -166,7 +210,9 @@ class MainViewModel : ViewModel() {
             return false
         }
         transport.close()
+        usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
         transport = usb
+        lastObservedBlocksMask = -1
         connectionKind = TransportKind.USB_OTG
         connectionLabel = usb.label
         statusText = "Connected: ${usb.label}"
@@ -239,7 +285,9 @@ class MainViewModel : ViewModel() {
                 return@launch
             }
             transport.close()
+            ble.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
             transport = ble
+            lastObservedBlocksMask = -1
             connectionKind = TransportKind.BLE_MIDI
             connectionLabel = ble.label
             statusText = "Connected wirelessly: ${ble.label}"
@@ -284,8 +332,14 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    private suspend fun refreshPresetAndMidi() {
-        transport.readPreset(null)?.let { preset = it }
+    private suspend fun refreshPresetAndMidi(fetchPreset: Boolean = true) {
+        if (fetchPreset) {
+            transport.readPreset(null)?.let {
+                preset = it
+                presetDirty = false
+                presetNames = presetNames + (it.slot to it.name)
+            }
+        }
         transport.getStompConfig()?.let { (fm, list) ->
             global = global.copy(footswitchMode = fm)
             stomps = list
@@ -298,12 +352,92 @@ class MainViewModel : ViewModel() {
     }
 
     fun switchPresetSlot(slot: Int) {
-        viewModelScope.launch {
-            transport.readPreset(slot.coerceIn(1, 99))?.let {
+        val target = slot.coerceIn(1, 99)
+        lastPresetSwitchMs = System.currentTimeMillis()
+        localEditCooldownUntilMs = lastPresetSwitchMs + 1200L
+        paramPending.values.forEach { it.third?.cancel() }
+        paramPending.clear()
+        val prevSlot = preset.slot
+        val prevName = preset.name
+        val shouldAutoSave = global.autoSavePreset && presetDirty && prevSlot != target
+        presetSwitchJob?.cancel()
+        presetSwitchJob = viewModelScope.launch {
+            if (shouldAutoSave) {
+                val ok = transport.savePreset(prevSlot, prevName)
+                if (ok) {
+                    presetNames = presetNames + (prevSlot to prevName)
+                }
+            }
+            transport.readPreset(target)?.let {
                 preset = it
                 presetDirty = false
+                presetNames = presetNames + (it.slot to it.name)
+                lastObservedBlocksMask = -1
             }
-            refreshPresetAndMidi()
+            if (activeTab == 1 || activeTab == 2) {
+                refreshPresetAndMidi(fetchPreset = false)
+            }
+        }
+    }
+
+    fun onExternalPresetSwitch(slot: Int) {
+        val draggingNow = isUserDragging && (System.currentTimeMillis() - lastDragMs < 1500L)
+        if (draggingNow || isSaving || slot !in 1..99) return
+        val now = System.currentTimeMillis()
+        if (!presetDirty && preset.slot == slot && now - lastPresetSwitchMs < 400L) return
+        lastPresetSwitchMs = now
+        paramPending.values.forEach { it.third?.cancel() }
+        paramPending.clear()
+        presetSwitchJob?.cancel()
+        presetSwitchJob = viewModelScope.launch {
+            transport.readPreset(slot)?.let {
+                preset = it
+                presetDirty = false
+                presetNames = presetNames + (it.slot to it.name)
+                lastObservedBlocksMask = -1
+                statusText = "Hardware synced: P%03d %s".format(it.slot, it.name)
+            }
+            if (activeTab == 1 || activeTab == 2) {
+                refreshPresetAndMidi(fetchPreset = false)
+            }
+        }
+    }
+
+    fun saveCurrentPreset(targetSlot: Int = preset.slot, newName: String = preset.name) {
+        if (isSaving) return
+        val slot = targetSlot.coerceIn(1, 99)
+        val cleanName = newName.trim().take(16).ifEmpty { "Preset %03d".format(slot) }
+        isSaving = true
+        localEditCooldownUntilMs = System.currentTimeMillis() + 800L
+        paramPending.values.forEach { it.third?.cancel() }
+        paramPending.clear()
+        viewModelScope.launch {
+            try {
+                val ok = transport.savePreset(slot, cleanName)
+                if (ok) {
+                    preset = preset.copy(slot = slot, name = cleanName)
+                    presetDirty = false
+                    presetNames = presetNames + (slot to cleanName)
+                    val msg = "Saved P%03d: %s".format(slot, cleanName)
+                    statusText = msg
+                    showSaveBanner(msg)
+                } else {
+                    val msg = "Save failed for P%03d".format(slot)
+                    statusText = msg
+                    showSaveBanner(msg)
+                }
+            } finally {
+                isSaving = false
+            }
+        }
+    }
+
+    private fun showSaveBanner(msg: String) {
+        saveStatusMessage = msg
+        saveBannerJob?.cancel()
+        saveBannerJob = viewModelScope.launch {
+            delay(3000L)
+            saveStatusMessage = null
         }
     }
 
@@ -313,16 +447,67 @@ class MainViewModel : ViewModel() {
         val updatedMods = preset.modules.map { if (it.slot == slot) it.copy(enabled = next) else it }
         preset = preset.copy(modules = updatedMods)
         presetDirty = true
+        lastObservedBlocksMask = -1
+        localEditCooldownUntilMs = System.currentTimeMillis() + 1800L
         viewModelScope.launch { transport.setBlockPower(slot, next) }
     }
 
-    /** Optimistically updates UI immediately and coalesces BLE/USB writes to ~30 Hz with guaranteed final commit. */
-    fun updateBlockParam(slot: Int, paramIdx: Int, value: Float, commit: Boolean = false) {
-        val mod = preset.modules.getOrNull(slot) ?: return
-        val clean = if (value.isFinite()) (Math.round(value * 10f) / 10f) else 0f
-        mod.params[paramIdx] = clean
-        preset = preset.copy(modules = preset.modules.toList())
+    fun setBlockEffect(slot: Int, effectId: Long) {
+        if (preset.modules.getOrNull(slot) == null) return
+        val enabled = !BlockCatalog.isEmptyEffect(effectId)
+        val updatedMods = preset.modules.map {
+            if (it.slot == slot) it.copy(effectId = effectId, enabled = enabled) else it
+        }
+        preset = preset.copy(modules = updatedMods)
         presetDirty = true
+        localEditCooldownUntilMs = System.currentTimeMillis() + 800L
+        paramPending.entries.removeAll { (k, v) ->
+            if (k.first == slot) {
+                v.third?.cancel()
+                true
+            } else {
+                false
+            }
+        }
+        viewModelScope.launch {
+            transport.setBlockEffect(slot, effectId)
+            delay(80L)
+            transport.readPreset(null)?.let {
+                preset = it
+                presetDirty = true
+                lastObservedBlocksMask = -1
+            }
+        }
+    }
+
+    /** Optimistically updates UI immediately and coalesces BLE/USB writes to ~30 Hz with guaranteed final commit. */
+    fun updateBlockParam(
+        slot: Int,
+        paramIdx: Int,
+        value: Float,
+        commit: Boolean = false,
+        step: Float = 0.1f,
+    ) {
+        val mod = preset.modules.getOrNull(slot) ?: return
+        val clean = if (!value.isFinite()) {
+            0f
+        } else if (step < 0.09f) {
+            Math.round(value * 100f) / 100f
+        } else {
+            Math.round(value * 10f) / 10f
+        }
+        val nextParams = mod.params.copyOf()
+        nextParams[paramIdx] = clean
+        val updatedMods = preset.modules.map { if (it.slot == slot) it.copy(params = nextParams) else it }
+        preset = preset.copy(modules = updatedMods)
+        presetDirty = true
+        if (commit) {
+            isUserDragging = false
+            lastDragMs = 0L
+        } else {
+            lastDragMs = System.currentTimeMillis()
+        }
+        localEditCooldownUntilMs = System.currentTimeMillis() + 600L
         val key = slot to paramIdx
         val now = System.currentTimeMillis()
         val last = paramLastTxMs[key] ?: 0L

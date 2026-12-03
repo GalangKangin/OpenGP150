@@ -54,6 +54,7 @@ data class GlobalSettings(
     val footswitchMode: Int = 0,  // 0=Patch, 1=Stomp
     val midiTxFeedback: Boolean = true,
     val midiClockSync: Boolean = true,
+    val autoSavePreset: Boolean = false,
     val globalCcVol: Int = 0xFF,
     val globalCcGain: Int = 0xFF,
     val globalCcStompMode: Int = 0xFF,
@@ -121,6 +122,7 @@ data class GlobalSettings(
             out[base + 2] = g.toByte()
             out[base + 3] = q.toByte()
         }
+        out[61] = if (autoSavePreset) 1 else 0
         return out
     }
 
@@ -207,6 +209,7 @@ data class GlobalSettings(
                 footswitchMode = if (bytes.size > 34) (bytes[34].toInt() and 0xFF).coerceIn(0, 1) else 0,
                 midiTxFeedback = bytes.size <= 35 || bytes[35].toInt() != 0,
                 midiClockSync = bytes.size <= 36 || bytes[36].toInt() != 0,
+                autoSavePreset = bytes.size > 61 && bytes[61].toInt() != 0,
                 globalCcVol = optCc(37),
                 globalCcGain = optCc(38),
                 globalCcStompMode = optCc(39),
@@ -548,6 +551,7 @@ data class PresetSnapshot(
 
 data class TelemetrySnapshot(
     val activeSlot: Int = 1,
+    val activeBlocksMask: Int = 0,
     val dspLoadPct: Float = 0f,
     val inputPeak: Float = 0f,
     val outputPeak: Float = 0f,
@@ -564,6 +568,7 @@ data class TelemetrySnapshot(
             val grRaw = if (bytes.size >= 38) (bytes[37].toInt() and 0xFF).coerceAtMost(240) else 0
             return TelemetrySnapshot(
                 activeSlot = leU16(bytes, 20).coerceIn(1, 99),
+                activeBlocksMask = leU16(bytes, 22),
                 dspLoadPct = (bytes[27].toInt() and 0xFF) * 0.5f,
                 inputPeak = cleanPeak(leF32(bytes, 28)),
                 outputPeak = cleanPeak(leF32(bytes, 32)),
@@ -592,14 +597,58 @@ data class TelemetrySnapshot(
 
 object CmdBuilders {
     fun presetRead(slot: Int?): ByteArray {
-        val lo = slot?.let { it and 0xFF } ?: 0xFF
-        val hi = slot?.let { (it ushr 8) and 0xFF } ?: 0xFF
-        val cur = if (slot == null) 1 else 0
+        val clamped = slot?.coerceIn(1, 99)
+        val lo = clamped?.let { it and 0xFF } ?: 0xFF
+        val hi = clamped?.let { (it ushr 8) and 0xFF } ?: 0xFF
+        val cur = if (clamped == null) 1 else 0
         return byteArrayOf(0x11, 0x30, 0x02, 0x00, lo.toByte(), hi.toByte(), cur.toByte())
+    }
+
+    /** Matches `src/protocol.rs::build_preset_save` (`0x00181020` LE, slot LE, ASCII name[8..24]). */
+    fun presetSave(slot: Int, name: String): ByteArray {
+        val out = ByteArray(24)
+        out[0] = 0x20; out[1] = 0x10; out[2] = 0x18; out[3] = 0x00
+        val s = slot.coerceIn(1, 99)
+        out[4] = (s and 0xFF).toByte()
+        out[5] = ((s ushr 8) and 0xFF).toByte()
+        val clean = sanitizeAsciiName(name, s)
+        System.arraycopy(clean, 0, out, 8, clean.size)
+        return out
+    }
+
+    /** Matches `src/protocol.rs::build_preset_rename` (`['!', '0', 0x18, 0x00]`, slot LE, name[6..22]). */
+    fun presetRename(slot: Int, name: String): ByteArray {
+        val out = ByteArray(24)
+        out[0] = '!'.code.toByte(); out[1] = '0'.code.toByte(); out[2] = 0x18; out[3] = 0x00
+        val s = slot.coerceIn(1, 99)
+        out[4] = (s and 0xFF).toByte()
+        out[5] = ((s ushr 8) and 0xFF).toByte()
+        val clean = sanitizeAsciiName(name, s)
+        System.arraycopy(clean, 0, out, 6, clean.size)
+        return out
+    }
+
+    private fun sanitizeAsciiName(name: String, slot: Int): ByteArray {
+        val filtered = name.trim()
+            .filter { it.code in 0x20..0x7E }
+            .take(16)
+            .ifEmpty { "Preset %03d".format(slot) }
+        return filtered.toByteArray(Charsets.US_ASCII)
     }
 
     fun fxPower(slot: Int, enabled: Boolean): ByteArray = byteArrayOf(
         0x31, 0x30, 0x08, 0x00, slot.toByte(), if (enabled) 1 else 0, 0, 0
+    )
+
+    /** Matches `src/protocol.rs::build_fx_select` (`0x000c3032` LE, effectId LE at 4..8, slot at 8). */
+    fun fxSelect(slot: Int, effectId: Long): ByteArray = byteArrayOf(
+        0x32, 0x30, 0x0C, 0x00,
+        (effectId and 0xFF).toByte(),
+        ((effectId ushr 8) and 0xFF).toByte(),
+        ((effectId ushr 16) and 0xFF).toByte(),
+        ((effectId ushr 24) and 0xFF).toByte(),
+        slot.coerceIn(0, 11).toByte(),
+        0, 0, 0,
     )
 
     fun fxParam(slot: Int, effectId: Long, paramIdx: Int, value: Float): ByteArray {

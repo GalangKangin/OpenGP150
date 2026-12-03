@@ -3,6 +3,7 @@ package org.opengp150.suite.protocol
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,14 +30,17 @@ class ProtocolTest {
             expTarget = 7, // Whammy
             midiTxFeedback = false,
             midiClockSync = false,
+            autoSavePreset = true,
             globalCcVol = 7,
             globalCcGain = 14,
             globalCcStompMode = 85,
         )
         val wire = g.encode()
         assertEquals(64, wire.size)
+        assertEquals(1, wire[61].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
         assertEquals(0, GlobalSettings().cpuMode)
+        assertFalse(GlobalSettings().autoSavePreset)
 
         // Legacy 34-byte flash payload where byte[9] == 0 meant USB should migrate to All (3)
         val legacy = wire.copyOfRange(0, 34)
@@ -189,5 +193,96 @@ class ProtocolTest {
             gotEox = true
         }
         assertTrue(gotEox)
+    }
+
+    @Test
+    fun cmdBuildersPresetSaveRenameAndBlockControlsMatchWireFormat() {
+        assertArrayEquals(
+            byteArrayOf(0x11, 0x30, 0x02, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0x01),
+            CmdBuilders.presetRead(null),
+        )
+        assertArrayEquals(
+            byteArrayOf(0x11, 0x30, 0x02, 0x00, 0x05, 0x00, 0x00),
+            CmdBuilders.presetRead(5),
+        )
+
+        val savePayload = CmdBuilders.presetSave(3, "Crunch Lead")
+        assertEquals(24, savePayload.size)
+        assertArrayEquals(byteArrayOf(0x20, 0x10, 0x18, 0x00, 0x03, 0x00), savePayload.copyOfRange(0, 6))
+        assertEquals("Crunch Lead", String(savePayload.copyOfRange(8, 19), Charsets.US_ASCII))
+        assertEquals(0, savePayload[19].toInt())
+
+        val renamePayload = CmdBuilders.presetRename(4, "Hi Gain")
+        assertEquals(24, renamePayload.size)
+        assertArrayEquals(byteArrayOf('!'.code.toByte(), '0'.code.toByte(), 0x18, 0x00, 0x04, 0x00), renamePayload.copyOfRange(0, 6))
+        assertEquals("Hi Gain", String(renamePayload.copyOfRange(6, 13), Charsets.US_ASCII))
+
+        // fxSelect: 0x32, 0x30, 0x0C, 0x00 + LE effectId(4..8) + slot(8)
+        val sel = CmdBuilders.fxSelect(4, 0xE4040003L)
+        assertEquals(12, sel.size)
+        assertArrayEquals(byteArrayOf(0x03, 0x00, 0x04, 0xE4.toByte()), sel.copyOfRange(4, 8))
+        assertEquals(4, sel[8].toInt() and 0xFF)
+
+        // fxParam: 0x33, 0x30, 0x10, 0x00 + BE effectId(4..8) + LE float(8..12) + slot(12) + paramIdx(13)
+        val prm = CmdBuilders.fxParam(4, 0xE4040003L, 2, 0.1f)
+        assertEquals(16, prm.size)
+        assertArrayEquals(byteArrayOf(0xE4.toByte(), 0x04, 0x00, 0x03), prm.copyOfRange(4, 8))
+        val floatBits = (prm[8].toInt() and 0xFF) or
+            ((prm[9].toInt() and 0xFF) shl 8) or
+            ((prm[10].toInt() and 0xFF) shl 16) or
+            ((prm[11].toInt() and 0xFF) shl 24)
+        assertEquals(0.1f, Float.fromBits(floatBits), 1e-6f)
+        assertEquals(4, prm[12].toInt() and 0xFF)
+        assertEquals(2, prm[13].toInt() and 0xFF)
+    }
+
+    @Test
+    fun blockCatalogOneBasedIdsEmptySentinelAndParamSpecs() {
+        assertTrue(BlockCatalog.isEmptyEffect(BlockCatalog.EFFECT_ID_EMPTY))
+        assertTrue(BlockCatalog.isEmptyEffect(0xFFFFFFFFL))
+        assertFalse(BlockCatalog.isEmptyEffect(0xE4040003L))
+
+        assertEquals(7, BlockCatalog.modelFromId(8, 0xE4080008L)) // Red Bend Pitch Whammy
+        assertEquals(5, BlockCatalog.modelFromId(7, 0xE4070006L)) // Sculpt 7G 7-Band EQ
+        assertEquals(2, BlockCatalog.modelFromId(4, 0xE4040003L)) // Brit Stack 800
+        assertEquals(0xE4040003L, BlockCatalog.effectIdForModel(4, 2))
+
+        val namSpecs = BlockCatalog.paramSpecs(3, 0xE4030001L)
+        assertTrue(namSpecs.any { it.idx == 1 && it.min == -40f && it.max == 40f })
+        assertTrue(BlockCatalog.paramSpecs(5, 0xE4050001L).any { it.idx == 0 && it.min == -80f && it.max == -10f })
+    }
+
+    @Test
+    fun bleMidiStreamParserHandlesShortProgramChangeAndTelemetryDecode() {
+        val bleParser = BleMidiStreamParser()
+        val shortMsgs = mutableListOf<ByteArray>()
+        val sysexMsgs = mutableListOf<ByteArray>()
+
+        // RFC 7612 short Program Change: header 0x80, timestamp 0x80, status 0xC0, program 0x04 (slot 5)
+        bleParser.feed(
+            packet = byteArrayOf(0x80.toByte(), 0x80.toByte(), 0xC0.toByte(), 0x04),
+            onShortMidi = { shortMsgs += it },
+            onSysEx = { sysexMsgs += it },
+        )
+        assertEquals(0, sysexMsgs.size)
+        assertEquals(1, shortMsgs.size)
+        assertArrayEquals(byteArrayOf(0xC0.toByte(), 0x04), shortMsgs[0])
+
+        val telemRaw = ByteArray(38)
+        telemRaw[20] = 7 // activeSlot LE u16
+        telemRaw[22] = 0x55
+        telemRaw[23] = 0x0A // activeBlocksMask LE u16 = 0x0A55
+        telemRaw[24] = 0x30 // flags: presetDirty (0x10) | outputClip (0x20)
+        telemRaw[27] = 84   // dspLoadPct = 84 * 0.5 = 42.0%
+        telemRaw[37] = 52   // grDb = -52 * 0.125 = -6.5 dB
+
+        val snap = TelemetrySnapshot.decode(telemRaw)
+        assertNotNull(snap)
+        assertEquals(7, snap!!.activeSlot)
+        assertEquals(42f, snap.dspLoadPct, 1e-4f)
+        assertEquals(-6.5f, snap.grDb, 1e-4f)
+        assertTrue(snap.presetDirty)
+        assertTrue(snap.outputClip)
+        assertEquals(0x0A55, snap.activeBlocksMask)
     }
 }

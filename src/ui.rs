@@ -6248,6 +6248,9 @@ impl OpenGp150App {
                                 changed |= ui
                                     .checkbox(&mut self.global.midi_clock_sync, "Clock BPM")
                                     .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.global.auto_save_preset, "Auto-Save Preset")
+                                    .changed();
                             });
                             ui.label("EXP/FS Jack:");
                             ui.horizontal(|ui| {

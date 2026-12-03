@@ -2,23 +2,25 @@
 package org.opengp150.suite.protocol
 
 import androidx.compose.ui.graphics.Color
+import kotlin.math.roundToInt
+
+data class ParamSpec(
+    val idx: Int,
+    val label: String,
+    val min: Float,
+    val max: Float,
+    val step: Float = 0.1f,
+    val unit: String = "",
+    val isDiscrete: Boolean = false,
+)
 
 object BlockCatalog {
+    const val EFFECT_ID_EMPTY: Long = 0xE4FF0000L
+
     val SLOT_NAMES = listOf(
         "PRE", "WAH", "DST", "NAM", "AMP", "NR",
         "CAB", "EQ", "MOD", "DLY", "RVB", "VOL"
     )
-
-    /** Returns true when a CAB block's procedural speaker/mic/room control is inapplicable because a User IR is loaded on that block instance. */
-    fun isCabParamDisabledForIr(slot: Int, paramIdx: Int, irSlotVal: Float): Boolean =
-        slot == 6 && irSlotVal.isFinite() && irSlotVal >= 0.5f && paramIdx in 6..12
-
-    /** Returns true when the block is a Dynamics processor (PRE Comp model 0 or NR Gate). */
-    fun isDynamicsEffect(slot: Int, effectId: Long): Boolean {
-        if (effectId == 0xFFFFFFFFL) return false
-        val model = (effectId and 0xFFFFL).toInt()
-        return (slot == 0 && model == 0) || slot == 5
-    }
 
     val STOMP_TARGET_LABELS = listOf(
         "None", "Block Bypass", "Amp Mix A/B", "Block Mode",
@@ -28,53 +30,6 @@ object BlockCatalog {
     val STOMP_COLOR_NAMES = listOf(
         "Auto Cat", "Red", "Green", "Amber", "Blue", "Magenta", "Cyan"
     )
-
-    fun slotColor(slot: Int): Color = when (slot.coerceIn(0, 11)) {
-        0, 1, 5 -> Color(0xFFE8C547) // Amber (Comp/Wah/Gate)
-        2 -> Color(0xFFF58220)       // Orange (Drive)
-        3, 4 -> Color(0xFFE53935)    // Crimson (NAM/Amp)
-        6 -> Color(0xFFD84339)       // Brick Red (Cab)
-        7 -> Color(0xFF26A69A)       // Teal (EQ)
-        8 -> Color(0xFF29B6F6)       // Cyan (Mod)
-        9 -> Color(0xFF43D158)       // Green (Delay)
-        10 -> Color(0xFFFF7043)      // Coral (Reverb)
-        else -> Color(0xFF9CA3AF)    // Silver (Vol)
-    }
-
-    fun effectTitle(slot: Int, effectId: Long): String {
-        if (effectId == 0xFFFFFFFFL) return "Empty"
-        val model = (effectId and 0xFFFF).toInt()
-        return when (slot.coerceIn(0, 11)) {
-            0 -> "Comp #$model"
-            1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah").getOrElse(model) { "Wah #$model" }
-            2 -> listOf(
-                "Green Skreamer 9", "Alley Rodent Dist", "Yellow Super OD-1", "Giant Pie Fuzz",
-                "Golden Mythos OD", "Round Fuzz 69", "Tangerine Dist-1", "Iron Zone Metal",
-                "Blue Box Preamp", "Obsessive Drive", "Green Skreamer 808", "Brit Blues Cracker",
-                "Dawn Glory OD"
-            ).getOrElse(model) { "Drive #$model" }
-            3 -> if (model == 0) "NAM A2-Lite" else "User NAM #$model"
-            4 -> listOf(
-                "Californian Double Clean", "Brit Chime 30 Top", "Brit Stack 800",
-                "Citrus Roar 120", "Solo Lead 100", "Dual Tread Ch1", "Dual Tread Ch2",
-                "Dual Tread Ch3"
-            ).getOrElse(model) { "Amp #$model" }
-            5 -> "Noise Gate"
-            6 -> if (model == 0) "Whitebox Cab / IR" else "User IR #$model"
-            7 -> listOf(
-                "3-Band EQ", "Tilt EQ", "Mid Boost EQ", "4-Band Parametric",
-                "Dual Amp Mix A/B", "Sculpt 7G (Guitar 7-Band)", "LowSculpt 7B (Bass 7-Band)"
-            ).getOrElse(model) { "Studio EQ #$model" }
-            8 -> listOf(
-                "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
-                "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Whammy"
-            ).getOrElse(model) { "Mod #$model" }
-            9 -> listOf("Digital Delay", "Analog BBD", "Tape Echo", "Ping-Pong", "Reverse Delay").getOrElse(model) { "Delay #$model" }
-            10 -> listOf("Room", "Hall", "Plate", "Spring", "Shimmer").getOrElse(model) { "Reverb #$model" }
-            11 -> "Master Vol"
-            else -> "Block #$model"
-        }
-    }
 
     val WHAMMY_MODES = listOf(
         "+2 Oct", "+1 Oct", "+5th", "+4th", "-2nd", "-4th", "-5th", "-1 Oct",
@@ -86,31 +41,329 @@ object BlockCatalog {
         "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Whammy"
     )
 
-    fun paramLabel(slot: Int, paramIdx: Int, effectId: Long = 0L): String = when (slot.coerceIn(0, 11)) {
-        0 -> listOf("Threshold", "Ratio", "Attack", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        2 -> listOf("Gain", "Tone", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        3 -> mapOf(
-            0 to "In Trim", 1 to "Output", 2 to "Bass", 3 to "Middle", 4 to "Treble",
-            5 to "EQ", 6 to "NAM Slot", 7 to "Norm", 8 to "Gain", 9 to "In Cal", 10 to "Out Cal"
-        )[paramIdx] ?: "Param ${paramIdx + 1}"
-        4 -> listOf("Gain", "Bass", "Mid", "Treble", "Presence", "Master", "Load/Chan").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        6 -> listOf(
-            "Level", "Low Cut", "High Cut", "IR Slot", "Phase", "Delay",
-            "Cab Model", "Mic Model", "Mic Axis", "Mic Dist",
-            "Room Mix", "Room Size", "Room Type"
-        ).getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        7 -> when ((effectId and 0xFFFF).toInt()) {
-            5 -> listOf("100Hz", "200Hz", "400Hz", "800Hz", "1.6k", "3.2k", "6.4k", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-            6 -> listOf("50Hz", "120Hz", "400Hz", "500Hz", "800Hz", "4.5k", "10k", "Level").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-            else -> listOf("Level", "Low", "Low-Mid", "High-Mid", "High").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+    fun isEmptyEffect(effectId: Long): Boolean =
+        effectId == EFFECT_ID_EMPTY || effectId == 0xFFFFFFFFL
+
+    fun categoryFromId(fallbackSlot: Int, effectId: Long): Int {
+        if ((effectId and 0xFF000000L) == 0xE4000000L) {
+            val cat = ((effectId ushr 16) and 0xFFL).toInt()
+            if (cat in 0..11) return cat
         }
-        8 -> if ((effectId and 0xFFFF).toInt() == 7) {
-            listOf("Mix", "Pedal", "Mode", "Feel", "Heel/Toe").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        } else {
-            listOf("Rate", "Depth", "Mix", "Feedback").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+        return fallbackSlot.coerceIn(0, 11)
+    }
+
+    fun modelFromId(fallbackSlot: Int, effectId: Long): Int {
+        val cat = categoryFromId(fallbackSlot, effectId)
+        if (cat == 11 || (effectId and 0xFF000000L) != 0xE4000000L) return 0
+        val v = (effectId and 0xFFFFL).toInt()
+        val m = if (v == 0) 0 else v - 1
+        return m.coerceAtLeast(0)
+    }
+
+    fun effectIdForModel(cat: Int, model: Int): Long {
+        val c = cat.coerceIn(0, 11)
+        if (c == 11) return 0xE40B0000L
+        return 0xE4000000L or (c.toLong() shl 16) or (model.coerceAtLeast(0).toLong() + 1L)
+    }
+
+    /** Returns true when a CAB block's procedural speaker/mic/room control is inapplicable because a User IR is loaded on that block instance. */
+    fun isCabParamDisabledForIr(slotOrCat: Int, paramIdx: Int, irSlotVal: Float, effectId: Long = 0L): Boolean {
+        val cat = if (effectId != 0L) categoryFromId(slotOrCat, effectId) else slotOrCat
+        return cat == 6 && irSlotVal.isFinite() && irSlotVal >= 0.5f && paramIdx in 6..12
+    }
+
+    /** Returns true when the block is a Dynamics processor (PRE Comp model 0 or NR Gate). */
+    fun isDynamicsEffect(slot: Int, effectId: Long): Boolean {
+        if (isEmptyEffect(effectId)) return false
+        val cat = categoryFromId(slot, effectId)
+        val model = modelFromId(slot, effectId)
+        return (cat == 0 && model == 0) || cat == 5
+    }
+
+    fun slotColor(slot: Int, effectId: Long = 0L): Color {
+        if (effectId != 0L && isEmptyEffect(effectId)) return Color(0xFF4B5563)
+        val cat = if (effectId != 0L) categoryFromId(slot, effectId) else slot.coerceIn(0, 11)
+        return when (cat) {
+            0, 1, 5 -> Color(0xFFE8C547) // Amber (Comp/Wah/Gate)
+            2 -> Color(0xFFF58220)       // Orange (Drive)
+            3, 4 -> Color(0xFFE53935)    // Crimson (NAM/Amp)
+            6 -> Color(0xFFD84339)       // Brick Red (Cab)
+            7 -> Color(0xFF26A69A)       // Teal (EQ)
+            8 -> Color(0xFF29B6F6)       // Cyan (Mod)
+            9 -> Color(0xFF43D158)       // Green (Delay)
+            10 -> Color(0xFFFF7043)      // Coral (Reverb)
+            else -> Color(0xFF9CA3AF)    // Silver (Vol)
         }
-        9 -> listOf("Time (ms)", "Feedback", "Mix", "Tone", "Subdiv").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        10 -> listOf("Decay", "Mix", "Pre-Delay", "Damp", "Tone").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
-        else -> listOf("Level", "Tone", "Mix", "Param 4").getOrElse(paramIdx) { "Param ${paramIdx + 1}" }
+    }
+
+    fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, 11)) {
+        0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up")
+        1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah")
+        2 -> listOf(
+            "Green Skreamer 9", "Alley Rodent Dist", "Yellow Super OD-1", "Giant Pie Fuzz",
+            "Golden Mythos OD", "Round Fuzz 69", "Tangerine Dist-1", "Iron Zone Metal",
+            "Blue Box Preamp", "Obsessive Drive", "Green Skreamer 808", "Brit Blues Cracker",
+            "Dawn Glory OD"
+        )
+        3 -> listOf("NAM A2-Lite Loader")
+        4 -> listOf(
+            "Californian Double Clean", "Brit Chime 30 Top", "Brit Stack 800",
+            "Citrus Roar 120", "Solo Lead 100", "Dual Tread Ch1", "Dual Tread Ch2",
+            "Dual Tread Ch3"
+        )
+        5 -> listOf("Noise Gate", "Studio Expander")
+        6 -> listOf("Whitebox Cab / IR")
+        7 -> listOf(
+            "3-Band EQ", "Tilt EQ", "Mid Boost EQ", "4-Band Parametric",
+            "Dual Amp Mix A/B", "Sculpt 7G (Guitar 7-Band)", "LowSculpt 7B (Bass 7-Band)"
+        )
+        8 -> listOf(
+            "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
+            "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Whammy"
+        )
+        9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo")
+        10 -> listOf("Tight Room", "Concert Hall", "Studio Plate", "Spring Tank", "Shimmer FDN")
+        else -> listOf("Master Volume")
+    }
+
+    fun effectTitle(slot: Int, effectId: Long): String {
+        if (isEmptyEffect(effectId)) return "Empty"
+        val cat = categoryFromId(slot, effectId)
+        val model = modelFromId(slot, effectId)
+        return categoryModels(cat).getOrElse(model) { "${SLOT_NAMES[cat]} #$model" }
+    }
+
+    fun paramLabel(slot: Int, paramIdx: Int, effectId: Long = 0L): String =
+        paramSpecs(slot, effectId).firstOrNull { it.idx == paramIdx }?.label
+            ?: "Param ${paramIdx + 1}"
+
+    /** Exact physical parameter ranges & units matching `opengp150-core/src/lib.rs` across all 12 categories. */
+    fun paramSpecs(slot: Int, effectId: Long): List<ParamSpec> {
+        if (isEmptyEffect(effectId)) return emptyList()
+        val cat = categoryFromId(slot, effectId)
+        val model = modelFromId(slot, effectId)
+        return when (cat) {
+            0 -> when (model) {
+                0 -> listOf(
+                    ParamSpec(0, "Thresh", -48f, 0f, 0.1f, "dB"),
+                    ParamSpec(1, "Ratio", 1.5f, 20f, 0.1f, ":1"),
+                    ParamSpec(2, "Attack", 0.5f, 100f, 0.5f, "ms"),
+                    ParamSpec(3, "Release", 10f, 1000f, 5f, "ms"),
+                    ParamSpec(4, "Makeup", 0f, 24f, 0.1f, "dB"),
+                    ParamSpec(5, "SC HPF", 20f, 250f, 1f, "Hz"),
+                    ParamSpec(6, "Mix", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(7, "Mode", 0f, 2f, 1f, "", true),
+                    ParamSpec(8, "AllBtn", 0f, 1f, 1f, "", true),
+                )
+                else -> listOf(
+                    ParamSpec(0, "Drive", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(1, "Level", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(2, "Voicing", 0f, 2f, 1f, "", true),
+                    ParamSpec(3, "Rail/Sw", 0f, 1f, 1f, "", true),
+                )
+            }
+            1 -> if (model == 2) listOf(
+                ParamSpec(0, "Sens", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Q", 0f, 100f, 0.1f, "%"),
+                ParamSpec(2, "Level", 0f, 100f, 0.1f, "%"),
+                ParamSpec(3, "Decay", 10f, 500f, 5f, "ms"),
+                ParamSpec(4, "Dir", 0f, 1f, 1f, "", true),
+                ParamSpec(5, "Filter", 0f, 1f, 1f, "", true),
+            ) else listOf(
+                ParamSpec(0, "Position", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Q", 0f, 100f, 0.1f, "%"),
+                ParamSpec(2, "Level", 0f, 100f, 0.1f, "%"),
+                ParamSpec(3, "Inductor", 0f, 2f, 1f, "", true),
+            )
+            2 -> buildList {
+                add(ParamSpec(0, "Drive", 0f, 100f, 0.1f, "%"))
+                add(ParamSpec(1, "Tone", 0f, 100f, 0.1f, "%"))
+                add(ParamSpec(2, "Level", 0f, 100f, 0.1f, "%"))
+                if (model == 7) {
+                    add(ParamSpec(3, "Low", 0f, 100f, 0.1f, "%"))
+                    add(ParamSpec(4, "Mid", 0f, 100f, 0.1f, "%"))
+                    add(ParamSpec(5, "Mid Freq", 200f, 5000f, 25f, "Hz"))
+                } else {
+                    add(ParamSpec(3, "Switch 1", 0f, if (model in listOf(1, 6, 9)) 2f else 1f, 1f, "", true))
+                    if (model != 6) add(ParamSpec(4, "Switch 2", 0f, if (model == 8) 2f else 1f, 1f, "", true))
+                }
+            }
+            3 -> listOf(
+                ParamSpec(8, "Gain", 0f, 10f, 0.1f, ""),
+                ParamSpec(1, "Output", -40f, 40f, 0.1f, "dB"),
+                ParamSpec(2, "Bass", 0f, 10f, 0.1f, ""),
+                ParamSpec(3, "Middle", 0f, 10f, 0.1f, ""),
+                ParamSpec(4, "Treble", 0f, 10f, 0.1f, ""),
+                ParamSpec(5, "EQ", 0f, 1f, 1f, "", true),
+                ParamSpec(6, "NAM Slot", 0f, 10f, 1f, "", true),
+                ParamSpec(9, "In Cal", -20f, 24f, 0.1f, "dBu"),
+                ParamSpec(10, "Out Cal", -20f, 24f, 0.1f, "dBu"),
+                ParamSpec(0, "In Trim", -20f, 20f, 0.1f, "dB"),
+                ParamSpec(7, "Norm", 0f, 1f, 1f, "", true),
+            )
+            4 -> buildList {
+                add(ParamSpec(0, "Gain", 0f, 100f, 0.1f, ""))
+                add(ParamSpec(1, "Master", 0f, 100f, 0.1f, ""))
+                add(ParamSpec(2, "Bass", 0f, 100f, 0.1f, ""))
+                add(ParamSpec(3, "Middle", 0f, 100f, 0.1f, ""))
+                add(ParamSpec(4, "Treble", 0f, 100f, 0.1f, ""))
+                add(ParamSpec(5, if (model == 1) "Tone Cut" else if (model == 3) "HF Drive" else "Presence", 0f, 100f, 0.1f, ""))
+                add(ParamSpec(6, if (model == 3) "FAC" else "Channel", 0f, if (model == 3) 5f else if (model in listOf(4, 6, 7)) 2f else 1f, 1f, "", true))
+                add(ParamSpec(7, if (model >= 5) "Rectifier" else "Bright", 0f, 1f, 1f, "", true))
+                if (model != 3) {
+                    add(ParamSpec(8, if (model == 4) "Depth" else if (model >= 5) "Tubes" else "Sw 2", 0f, if (model == 4) 100f else 1f, if (model == 4) 0.1f else 1f, if (model == 4) "%" else "", model != 4))
+                    add(ParamSpec(9, if (model >= 5) "Power" else "Cab Load", 0f, if (model >= 5) 1f else 5f, 1f, "", true))
+                    if (model >= 5) add(ParamSpec(10, "Cab Load", 0f, 5f, 1f, "", true))
+                } else {
+                    add(ParamSpec(8, "Cab Load", 0f, 5f, 1f, "", true))
+                }
+            }
+            5 -> listOf(
+                ParamSpec(0, "Thresh", -80f, -10f, 0.1f, "dB"),
+                ParamSpec(1, "Decay", 5f, 500f, 5f, "ms"),
+                ParamSpec(2, "Hysteresis", 0f, 18f, 0.1f, "dB"),
+                ParamSpec(3, "Attack", 0f, 1f, 1f, "", true),
+                ParamSpec(4, "Range", -80f, -6f, 0.1f, "dB"),
+            )
+            6 -> listOf(
+                ParamSpec(3, "IR Slot", 0f, 10f, 1f, "", true),
+                ParamSpec(6, "Cab Model", 0f, 7f, 1f, "", true),
+                ParamSpec(7, "Mic Model", 0f, 5f, 1f, "", true),
+                ParamSpec(8, "Mic Axis", 0f, 100f, 0.1f, "%"),
+                ParamSpec(9, "Mic Dist", 0f, 100f, 0.1f, "%"),
+                ParamSpec(10, "Room Mix", 0f, 100f, 0.1f, "%"),
+                ParamSpec(11, "Room Size", 0f, 100f, 0.1f, "%"),
+                ParamSpec(12, "Room Type", 0f, 2f, 1f, "", true),
+                ParamSpec(0, "Level", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Lo Cut", 20f, 2000f, 10f, "Hz"),
+                ParamSpec(2, "Hi Cut", 2000f, 20000f, 100f, "Hz"),
+                ParamSpec(4, "Phase", 0f, 1f, 1f, "", true),
+                ParamSpec(5, "Delay", 0f, 20f, 0.1f, "ms"),
+            )
+            7 -> when (model) {
+                3 -> listOf(
+                    ParamSpec(0, "Lo Cut", 20f, 500f, 5f, "Hz"),
+                    ParamSpec(1, "Lo Gain", -12f, 12f, 0.1f, "dB"),
+                    ParamSpec(2, "Lo Freq", 40f, 400f, 5f, "Hz"),
+                    ParamSpec(3, "M1 Gain", -12f, 12f, 0.1f, "dB"),
+                    ParamSpec(4, "M1 Freq", 150f, 2500f, 10f, "Hz"),
+                    ParamSpec(5, "Mid1 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(6, "M2 Gain", -12f, 12f, 0.1f, "dB"),
+                    ParamSpec(7, "M2 Freq", 600f, 8000f, 50f, "Hz"),
+                    ParamSpec(8, "Mid2 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(9, "Hi Gain", -12f, 12f, 0.1f, "dB"),
+                    ParamSpec(10, "Hi Freq", 2000f, 16000f, 100f, "Hz"),
+                    ParamSpec(11, "Hi Cut", 1000f, 20000f, 100f, "Hz"),
+                    ParamSpec(12, "Level", -12f, 12f, 0.1f, "dB"),
+                )
+                4 -> listOf(
+                    ParamSpec(0, "Amp B", 0f, 17f, 1f, "", true),
+                    ParamSpec(1, "B Gain", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(2, "B Bass", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(3, "B Mid", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(4, "B Treb", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(5, "B Level", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(6, "B Voice", 0f, 2f, 1f, "", true),
+                    ParamSpec(7, "Cab B", 0f, 11f, 1f, "", true),
+                    ParamSpec(8, "Blend", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(9, "Spread", 0f, 100f, 0.1f, "%"),
+                    ParamSpec(10, "Phase B", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Align B", 0f, 5f, 0.1f, "ms"),
+                    ParamSpec(12, "B LoCut", 20f, 500f, 5f, "Hz"),
+                    ParamSpec(13, "B HiCut", 2000f, 16000f, 100f, "Hz"),
+                )
+                5 -> listOf(
+                    ParamSpec(0, "100Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(1, "200Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(2, "400Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(3, "800Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(4, "1.6k", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(5, "3.2k", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(6, "6.4k", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(7, "Level", -15f, 15f, 0.1f, "dB"),
+                )
+                6 -> listOf(
+                    ParamSpec(0, "50Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(1, "120Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(2, "400Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(3, "500Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(4, "800Hz", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(5, "4.5k", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(6, "10k", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(7, "Level", -15f, 15f, 0.1f, "dB"),
+                )
+                else -> listOf(
+                    ParamSpec(0, "Bass", 0f, 100f, 0.1f, ""),
+                    ParamSpec(1, "Middle", 0f, 100f, 0.1f, ""),
+                    ParamSpec(2, "Treble", 0f, 100f, 0.1f, ""),
+                    ParamSpec(3, "Voicing", 0f, 1f, 1f, "", true),
+                )
+            }
+            8 -> if (model == 7) listOf(
+                ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Pedal", 0f, 100f, 0.1f, "%"),
+                ParamSpec(2, "Mode", 0f, 15f, 1f, "", true),
+                ParamSpec(3, "Feel", 0f, 1f, 1f, "", true),
+                ParamSpec(4, "Heel/Toe", 0f, 1f, 1f, "", true),
+            ) else buildList {
+                add(ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"))
+                add(ParamSpec(1, if (model == 6) "FastHz" else "Rate", 0.05f, 10f, 0.05f, "Hz"))
+                add(ParamSpec(2, if (model == 1) "Detune" else "Depth", 0f, 100f, 0.1f, "%"))
+                if (model in listOf(0, 1, 3)) add(ParamSpec(3, "PreDly", 0f, 30f, 0.1f, "ms"))
+                if (model in listOf(3, 4)) add(ParamSpec(4, "Regen", -95f, 95f, 0.1f, "%"))
+                add(ParamSpec(5, "Tone", 800f, 20000f, 100f, "Hz"))
+                add(ParamSpec(6, "Spread", 0f, 180f, 1f, "deg"))
+            }
+            9 -> listOf(
+                ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Feedback", 0f, 100f, 0.1f, "%"),
+                ParamSpec(2, "Time", 1f, 2000f, 5f, "ms"),
+                ParamSpec(3, "Sync", 0f, 5f, 1f, "", true),
+                ParamSpec(4, "Lo Cut", 20f, 1000f, 10f, "Hz"),
+                ParamSpec(5, "Hi Cut", 800f, 20000f, 100f, "Hz"),
+                ParamSpec(6, "Mod Rate", 0.1f, 6f, 0.1f, "Hz"),
+                ParamSpec(7, "Mod Depth", 0f, 100f, 0.1f, "%"),
+                ParamSpec(8, "Drive", 0f, 100f, 0.1f, "%"),
+                ParamSpec(9, "Spread", 0f, 100f, 0.1f, "%"),
+                ParamSpec(10, "Trails", 0f, 1f, 1f, "", true),
+            )
+            10 -> buildList {
+                add(ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"))
+                add(ParamSpec(1, "Decay", 100f, 20000f, 50f, "ms"))
+                add(ParamSpec(2, "PreDly", 0f, 250f, 0.5f, "ms"))
+                add(ParamSpec(3, "Damping", 500f, 16000f, 100f, "Hz"))
+                add(ParamSpec(4, "Diffusion", 0f, 100f, 0.1f, "%"))
+                add(ParamSpec(5, "Mod Rate", 0.1f, 5f, 0.1f, "Hz"))
+                add(ParamSpec(6, "Mod Depth", 0f, 100f, 0.1f, "%"))
+                add(ParamSpec(7, "Lo Cut", 20f, 600f, 5f, "Hz"))
+                add(ParamSpec(8, "Hi Cut", 1000f, 20000f, 100f, "Hz"))
+                add(ParamSpec(9, "Trails", 0f, 1f, 1f, "", true))
+                if (model == 3) add(ParamSpec(10, "Drip", 0f, 100f, 0.1f, "%"))
+                if (model == 4) add(ParamSpec(10, "Shimmer", 0f, 100f, 0.1f, "%"))
+            }
+            else -> listOf(
+                ParamSpec(0, "Volume", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Min Vol", 0f, 100f, 0.1f, "%"),
+                ParamSpec(2, "Taper", 0f, 1f, 1f, "", true),
+            )
+        }
+    }
+
+    fun formatValue(spec: ParamSpec, value: Float, cat: Int = 0): String {
+        val v = if (value.isFinite()) value.coerceIn(spec.min, spec.max) else spec.min
+        if (spec.isDiscrete) {
+            val i = v.roundToInt()
+            return when {
+                spec.max == 1f -> if (i >= 1) "ON" else "OFF"
+                cat == 6 && spec.idx == 3 -> if (i == 0) "Whitebox" else "User IR #$i"
+                cat == 3 && spec.idx == 6 -> if (i == 0) "Built-in" else "NAM #$i"
+                else -> "#$i"
+            }
+        }
+        return when {
+            spec.step >= 5f -> "${v.roundToInt()} ${spec.unit}".trim()
+            spec.step < 0.09f -> "${"%.2f".format(v)} ${spec.unit}".trim()
+            else -> "${"%.1f".format(v)} ${spec.unit}".trim()
+        }
     }
 }

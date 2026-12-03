@@ -11,7 +11,7 @@ use opengp150::protocol::{
 fn main() -> Result<(), String> {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "../OpenGP150-FW-0.3.0-alpha-hotfix.1.bin".to_string());
+        .unwrap_or_else(|| "../OpenGP150-FW-0.3.0-alpha-hotfix.2.bin".to_string());
     let bin = std::fs::read(&path)
         .map_err(|e| format!("read bin {path}: {e}"))?;
     let pkg = FirmwarePackage::parse(&bin)?;

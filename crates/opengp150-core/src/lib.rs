@@ -806,6 +806,7 @@ pub struct GlobalSettings {
     pub footswitch_mode: u8,     // 0=Patch Mode, 1=Stomp Mode
     pub midi_tx_feedback: bool,  // Send CC/PC feedback on stomp/preset changes
     pub midi_clock_sync: bool,   // Lock preset/delay BPM to incoming MIDI Clock (0xF8)
+    pub auto_save_preset: bool,  // Automatically save dirty preset edits on preset switch
     pub global_cc_vol: u8,       // 0..=127 or 0xFF=Off (Global Output Volume CC#)
     pub global_cc_gain: u8,      // 0..=127 or 0xFF=Off (Global Input Gain CC#)
     pub global_cc_stomp_mode: u8,// 0..=127 or 0xFF=Off (Toggle Patch/Stomp Mode CC#)
@@ -883,6 +884,7 @@ impl GlobalSettings {
             footswitch_mode: 0,
             midi_tx_feedback: false,
             midi_clock_sync: false,
+            auto_save_preset: false,
             global_cc_vol: 0xFF,
             global_cc_gain: 0xFF,
             global_cc_stomp_mode: 0xFF,
@@ -925,6 +927,7 @@ impl GlobalSettings {
             footswitch_mode: 0,
             midi_tx_feedback: true,
             midi_clock_sync: true,
+            auto_save_preset: false,
             global_cc_vol: 0xFF,
             global_cc_gain: 0xFF,
             global_cc_stomp_mode: 0xFF,
@@ -983,6 +986,7 @@ impl GlobalSettings {
             out[base + 2] = g;
             out[base + 3] = q;
         }
+        out[61] = u8::from(self.auto_save_preset);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1081,6 +1085,7 @@ impl GlobalSettings {
             footswitch_mode: bytes.get(34).copied().unwrap_or(0).min(1),
             midi_tx_feedback: bytes.get(35).copied().map(|v| v != 0).unwrap_or(true),
             midi_clock_sync: bytes.get(36).copied().map(|v| v != 0).unwrap_or(true),
+            auto_save_preset: bytes.get(61).copied().unwrap_or(0) != 0,
             global_cc_vol: cc_opt(37),
             global_cc_gain: cc_opt(38),
             global_cc_stomp_mode: cc_opt(39),

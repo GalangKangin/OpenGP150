@@ -64,22 +64,32 @@ object BleMidiCodec {
 }
 
 /**
- * Stateful BLE-MIDI RX parser that handles fragmented SysEx notifications across ATT packets,
+ * Stateful BLE-MIDI RX parser that handles fragmented SysEx notifications across ATT packets
+ * AND short channel MIDI messages (Program Change `0xC0..0xCF`, Control Change `0xB0..0xBF`),
  * including continuation packets whose byte[0] is `0xF7` (without repeating the `0x80` header)
- * or timestamp bytes `0x80..0xEF` preceding `0xF0` / `0xF7`.
+ * or timestamp bytes `0x80..0xEF` preceding MIDI status bytes.
  */
 class BleMidiStreamParser {
     private val syx = mutableListOf<Byte>()
     private var inSyx = false
     private var pendingTs = false
+    private var shortExpected = 0
+    private val shortBuf = ByteArray(3)
+    private var shortPos = 0
 
     fun reset() {
         syx.clear()
         inSyx = false
         pendingTs = false
+        shortExpected = 0
+        shortPos = 0
     }
 
-    fun feed(packet: ByteArray, onSysEx: (ByteArray) -> Unit) {
+    fun feed(
+        packet: ByteArray,
+        onShortMidi: (ByteArray) -> Unit = {},
+        onSysEx: (ByteArray) -> Unit,
+    ) {
         if (packet.isEmpty()) return
         var startIdx = 0
         val b0 = packet[0].toInt() and 0xFF
@@ -97,6 +107,8 @@ class BleMidiStreamParser {
                 syx.add(raw)
                 inSyx = true
                 pendingTs = false
+                shortExpected = 0
+                shortPos = 0
             } else if (u == 0xF7) {
                 if (inSyx) {
                     syx.add(raw)
@@ -106,19 +118,48 @@ class BleMidiStreamParser {
                     syx.clear()
                 }
             } else if ((u and 0x80) != 0) {
-                // Status/timestamp byte inside packet:
-                // in RFC 7612 SysEx packets, timestamp bytes appear before F0 or F7.
-                if (inSyx && u >= 0xF8) {
-                    // System Real-Time message interleaved in SysEx: ignore without aborting SysEx
+                if (u >= 0xF8) {
+                    // System Real-Time message (clock/active-sensing) can appear inside SysEx: ignore without aborting
                     continue
                 }
-                pendingTs = true
+                if (inSyx) {
+                    // Inside SysEx, high-bit byte is either a timestamp before F7 or a preemptive status byte
+                    pendingTs = true
+                    continue
+                }
+                // Outside SysEx: RFC 7612 alternates [timestamp (bit7=1)] -> [MIDI status (bit7=1)] -> data bytes
+                if (pendingTs) {
+                    pendingTs = false
+                    val hi = u and 0xF0
+                    shortExpected = when (hi) {
+                        0xC0, 0xD0 -> 2
+                        0x80, 0x90, 0xA0, 0xB0, 0xE0 -> 3
+                        else -> 0
+                    }
+                    if (shortExpected > 0) {
+                        shortBuf[0] = raw
+                        shortPos = 1
+                    } else {
+                        shortPos = 0
+                    }
+                } else {
+                    pendingTs = true
+                    shortExpected = 0
+                    shortPos = 0
+                }
             } else {
                 pendingTs = false
                 if (inSyx) {
                     syx.add(raw)
                     if (syx.size > 4096) {
                         reset()
+                    }
+                } else if (shortExpected > 0 && shortPos < shortExpected) {
+                    shortBuf[shortPos++] = raw
+                    if (shortPos >= shortExpected) {
+                        onShortMidi(shortBuf.copyOfRange(0, shortExpected))
+                        // Keep running-status readiness if multiple short messages follow
+                        shortPos = 1
                     }
                 }
             }

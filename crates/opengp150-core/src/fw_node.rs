@@ -1494,7 +1494,7 @@ impl FwNode {
         }
 
         if out.dirty_preset {
-            self.save_active_to_bank();
+            self.save_active_to_bank_if_auto();
         }
         if self.global.midi_tx_feedback && stomp.trigger_kind == 1 {
             let ch = if stomp.midi_ch > 0 {
@@ -1800,7 +1800,7 @@ impl FwNode {
         // 2) Device MIDI channel (`global.midi_channel`: 0 = Omni, 1..=16) governs PC, Bank, Global & legacy CCs.
         if !channel_matches(self.global.midi_channel, ch0) {
             if out.dirty_preset {
-                self.save_active_to_bank();
+                self.save_active_to_bank_if_auto();
             }
             return out;
         }
@@ -1858,7 +1858,7 @@ impl FwNode {
                             let s = (c - 48) as usize;
                             let next = !self.dsp.slots[s].enabled;
                             self.set_slot_power(s, next);
-                            self.save_active_to_bank();
+                            self.save_active_to_bank_if_auto();
                             out.handled = true;
                             out.dirty_preset = true;
                             out.need_ui_redraw = true;
@@ -1868,7 +1868,7 @@ impl FwNode {
                             self.trigger_ctrl_footswitch((c - 80) as usize);
                             let sw = self.active_slot != prev;
                             if !sw {
-                                self.save_active_to_bank();
+                                self.save_active_to_bank_if_auto();
                             }
                             out.handled = true;
                             out.switched_preset = sw;
@@ -1883,9 +1883,16 @@ impl FwNode {
         }
 
         if out.dirty_preset {
-            self.save_active_to_bank();
+            self.save_active_to_bank_if_auto();
         }
         out
+    }
+
+    #[inline]
+    pub fn save_active_to_bank_if_auto(&mut self) {
+        if self.global.auto_save_preset {
+            self.save_active_to_bank();
+        }
     }
 
     pub fn save_active_to_bank(&mut self) {
@@ -2232,7 +2239,7 @@ impl FwNode {
                         self.dsp.clear_slot_state(s);
                     }
                 }
-                self.save_active_to_bank();
+                self.save_active_to_bank_if_auto();
                 let _ = self
                     .spi_tx_ring
                     .send_packet(RMT_DSP, DSP_CMD_POWER, &[s as u8, u8::from(en)]);
@@ -2243,7 +2250,7 @@ impl FwNode {
                 let s = (body[8] as usize).min(BLOCK_COUNT - 1);
                 let fx_id = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
                 self.set_slot_effect_id(s, fx_id);
-                self.save_active_to_bank();
+                self.save_active_to_bank_if_auto();
                 let mut pkt = [0u8; 5];
                 pkt[0] = s as u8;
                 pkt[1..5].copy_from_slice(&fx_id.to_le_bytes());
@@ -2258,7 +2265,7 @@ impl FwNode {
                 let val = if raw_val.is_finite() { raw_val } else { 0.0 };
                 self.set_slot_param(s, p, val);
                 if !crate::is_effect_empty(self.dsp.slots[s].effect_id) {
-                    self.save_active_to_bank();
+                    self.save_active_to_bank_if_auto();
                     let applied = self.dsp.slots[s].params[p];
                     let mut pkt = [0u8; 6];
                     pkt[0] = s as u8;
@@ -2273,7 +2280,7 @@ impl FwNode {
                 let order = &body[4..16];
                 self.active_preset[0x78..0x84].copy_from_slice(order);
                 self.dsp.order.copy_from_slice(order);
-                self.save_active_to_bank();
+                self.save_active_to_bank_if_auto();
                 let _ = self.spi_tx_ring.send_packet(RMT_DSP, DSP_CMD_ORDER, order);
                 self.drain_spi_bridge();
                 emit_ack(tag, true, &mut emit_sysex);
@@ -2395,7 +2402,7 @@ impl FwNode {
                         self.dsp.slots[4].enabled = true;
                         self.active_preset[0x84 + 4 * 0x44] = 1;
                     }
-                    self.save_active_to_bank();
+                    self.save_active_to_bank_if_auto();
                     emit_ack(tag, true, &mut emit_sysex);
                 } else {
                     emit_ack(tag, false, &mut emit_sysex);
@@ -2590,7 +2597,7 @@ impl FwNode {
                     self.dsp.whitebox.load_spec(spec);
                     self.dsp.slots[4].enabled = spec.enabled;
                     self.active_preset[0x84 + 4 * 0x44] = u8::from(spec.enabled);
-                    self.save_active_to_bank();
+                    self.save_active_to_bank_if_auto();
                 }
                 let mut reply = [0u8; OWBX_WIRE_LEN];
                 self.dsp.whitebox.spec.encode(&mut reply);
@@ -2601,7 +2608,7 @@ impl FwNode {
                     for i in 0..BLOCK_COUNT {
                         self.set_slot_route(i, body[1 + i]);
                     }
-                    self.save_active_to_bank();
+                    self.save_active_to_bank_if_auto();
                 }
                 let routes = self.dsp.routes;
                 self.emit_packet(3, CMD_CUSTOM_SLOT_ROUTES, &routes, tag, &mut emit_sysex);
@@ -2895,6 +2902,9 @@ impl FwNode {
 
     fn load_bank_slot(&mut self, slot: u16) {
         let slot = normalize_preset_slot(slot);
+        if self.global.auto_save_preset && self.preset_dirty() && slot != self.active_slot {
+            self.save_active_to_bank();
+        }
         let idx = slot as usize;
         let loaded = self.bank_presets_mut()[idx];
         let loaded_midi_cfg = self.bank_midi_cfgs_mut()[idx];
@@ -3309,4 +3319,49 @@ where
     let mut syx = [0xF0, 0x7F, 0, 0, 0, 0, if ok { 0 } else { 1 }, tag & 0x7F, 0, 0xF7];
     syx[2] = crc8(&syx[3..9]) & 0x7F;
     emit_sysex(&syx);
+}
+
+#[cfg(test)]
+mod auto_save_tests {
+    use super::*;
+
+    #[test]
+    fn global_settings_auto_save_preset_roundtrip_and_default_off() {
+        let mut g = GlobalSettings::defaults();
+        assert!(!g.auto_save_preset);
+        let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+        g.encode(&mut wire);
+        assert_eq!(wire[61], 0);
+        assert_eq!(GlobalSettings::decode(&wire), Some(g));
+
+        g.auto_save_preset = true;
+        g.encode(&mut wire);
+        assert_eq!(wire[61], 1);
+        assert_eq!(GlobalSettings::decode(&wire), Some(g));
+    }
+
+    #[test]
+    fn switching_preset_discards_when_auto_save_off_and_preserves_when_on() {
+        let mut node = FwNode::new();
+        node.init_defaults();
+        node.load_bank_slot(1);
+        let orig_p0 = node.dsp.slots[4].params[0];
+
+        // Default auto_save_preset == false: edits stay dirty in RAM and are discarded on switch
+        assert!(!node.global.auto_save_preset);
+        node.set_slot_param(4, 0, 91.5);
+        node.save_active_to_bank_if_auto();
+        assert!(node.preset_dirty());
+        node.switch_preset(2);
+        node.switch_preset(1);
+        assert!((node.dsp.slots[4].params[0] - orig_p0).abs() < 1e-4);
+
+        // When auto_save_preset == true: edits persist across preset switches
+        node.global.auto_save_preset = true;
+        node.set_slot_param(4, 0, 88.0);
+        assert!(node.preset_dirty());
+        node.switch_preset(2);
+        node.switch_preset(1);
+        assert!((node.dsp.slots[4].params[0] - 88.0).abs() < 1e-4);
+    }
 }

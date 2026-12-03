@@ -37,6 +37,7 @@ class UsbMidiTransport private constructor(
 
     override val kind: TransportKind = TransportKind.USB_OTG
     override val isConnected: Boolean = true
+    override var onHardwarePresetChanged: ((Int) -> Unit)? = null
 
     private val ioMutex = Mutex()
     private val parser = SysExParser()
@@ -98,8 +99,22 @@ class UsbMidiTransport private constructor(
         return PresetSnapshot.decode(pkt.body)
     }
 
+    override suspend fun savePreset(slot: Int, name: String): Boolean {
+        val pkt = exchange(1, ProtocolConst.CMD_PRESET_SAVE, CmdBuilders.presetSave(slot, name), expectReply = true)
+        return pkt != null
+    }
+
+    override suspend fun renamePreset(slot: Int, name: String): Boolean {
+        val pkt = exchange(3, ProtocolConst.CMD_PRESET_RENAME, CmdBuilders.presetRename(slot, name), expectReply = true)
+        return pkt != null
+    }
+
     override suspend fun setBlockPower(slot: Int, enabled: Boolean) {
         exchange(0, ProtocolConst.CMD_FX_POWER, CmdBuilders.fxPower(slot, enabled), expectReply = false)
+    }
+
+    override suspend fun setBlockEffect(slot: Int, effectId: Long) {
+        exchange(0, ProtocolConst.CMD_FX_SELECT, CmdBuilders.fxSelect(slot, effectId), expectReply = false)
     }
 
     override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {

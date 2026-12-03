@@ -25,10 +25,14 @@ interface Gp150Transport {
     val kind: TransportKind
     val label: String
     val isConnected: Boolean
+    var onHardwarePresetChanged: ((Int) -> Unit)?
 
     suspend fun openSession(): Boolean
     suspend fun readPreset(slot: Int? = null): PresetSnapshot?
+    suspend fun savePreset(slot: Int, name: String): Boolean
+    suspend fun renamePreset(slot: Int, name: String): Boolean
     suspend fun setBlockPower(slot: Int, enabled: Boolean)
+    suspend fun setBlockEffect(slot: Int, effectId: Long)
     suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float)
     suspend fun getGlobal(): GlobalSettings?
     suspend fun setGlobal(g: GlobalSettings): GlobalSettings?
@@ -55,6 +59,7 @@ class DemoTransport : Gp150Transport {
     override val kind: TransportKind = TransportKind.DEMO
     override val label: String = "Offline GP-150 Simulator"
     override val isConnected: Boolean = true
+    override var onHardwarePresetChanged: ((Int) -> Unit)? = null
 
     private var global = GlobalSettings()
     private var tuner = TunerState(enabled = false, noteIdx = 4, octave = 2, cents = -3, freqHz = 82.41f)
@@ -62,21 +67,27 @@ class DemoTransport : Gp150Transport {
     private var learn: MidiLearnState = MidiLearnState.Idle
     private var stompMask = 0b0000_0000_0101
     private var activeSlot = 1
+    private val presetNamesMap = MutableList(100) { idx ->
+        if (idx == 1) "OpenGP150 Clean" else "Preset %03d".format(idx)
+    }
     private var modules = List(12) { s ->
         val eid = when (s) {
             2 -> 0xE402_0001L
-            3 -> 0xE403_0000L
-            4 -> 0xE404_0002L
-            6 -> 0xE406_0000L
-            9 -> 0xE409_0000L
-            10 -> 0xE40A_0001L
-            else -> 0xFFFFFFFFL
+            3 -> 0xE403_0001L
+            4 -> 0xE404_0003L
+            6 -> 0xE406_0001L
+            9 -> 0xE409_0001L
+            10 -> 0xE40A_0002L
+            else -> BlockCatalog.EFFECT_ID_EMPTY
         }
         ModuleSnapshot(
             slot = s,
             enabled = s in listOf(2, 4, 6, 10),
             effectId = eid,
-            params = FloatArray(15) { if (it == 0) 0.52f else 0.50f },
+            params = FloatArray(15) { p -> BlockCatalog.paramSpecs(s, eid).firstOrNull { it.idx == p }?.min?.let { mn ->
+                val mx = BlockCatalog.paramSpecs(s, eid).firstOrNull { it.idx == p }?.max ?: mn
+                if (mn < 0f && mx > 0f) 0f else (mn + mx) * 0.5f
+            } ?: 0f },
         )
     }.toMutableList()
 
@@ -89,16 +100,30 @@ class DemoTransport : Gp150Transport {
         slot?.let { activeSlot = it.coerceIn(1, 99) }
         return PresetSnapshot(
             slot = activeSlot,
-            name = if (activeSlot == 1) "OpenGP150 Clean" else "Live Preset $activeSlot",
+            name = presetNamesMap.getOrElse(activeSlot) { "Preset $activeSlot" },
             order = IntArray(12) { it },
             routes = IntArray(12) { 0 },
             modules = modules.map { it.copy(params = it.params.clone()) },
         )
     }
 
+    override suspend fun savePreset(slot: Int, name: String): Boolean {
+        val s = slot.coerceIn(1, 99)
+        activeSlot = s
+        presetNamesMap[s] = name.trim().take(16).ifEmpty { "Preset %03d".format(s) }
+        return true
+    }
+
+    override suspend fun renamePreset(slot: Int, name: String): Boolean = savePreset(slot, name)
+
     override suspend fun setBlockPower(slot: Int, enabled: Boolean) {
         val m = modules.getOrNull(slot) ?: return
         modules[slot] = m.copy(enabled = enabled)
+    }
+
+    override suspend fun setBlockEffect(slot: Int, effectId: Long) {
+        val m = modules.getOrNull(slot) ?: return
+        modules[slot] = m.copy(effectId = effectId, enabled = !BlockCatalog.isEmptyEffect(effectId))
     }
 
     override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {
@@ -195,7 +220,7 @@ class DemoTransport : Gp150Transport {
         val n = count.coerceIn(1, 16).coerceAtMost(100 - s)
         return List(n) { i ->
             val slot = s + i
-            slot to if (slot == 1) "OpenGP150 Clean" else "Live Preset $slot"
+            slot to presetNamesMap.getOrElse(slot) { "Preset %03d".format(slot) }
         }
     }
 
