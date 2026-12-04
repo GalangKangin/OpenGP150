@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/GalangKangin/OpenGP150?include_prereleases&style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Alpha `0.3.0-alpha-hotfix.3` (`v0.3.0-alpha-hotfix.3`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Alpha `0.3.0-alpha-hotfix.4-hotfix.3` (`v0.3.0-alpha-hotfix.3`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ 600 MHz).
 
