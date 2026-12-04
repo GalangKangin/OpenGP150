@@ -49,14 +49,16 @@ class UsbMidiTransport private constructor(
         payload: ByteArray,
         expectReply: Boolean = true,
         timeoutMs: Int = 1800,
+        onTxProgress: ((sent: Int, total: Int) -> Unit)? = null,
     ): RxEvent.Packet? = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             val tag = nextTag
             nextTag = (nextTag % 127) + 1
             val frames = SysExFramer.buildCommandFrames(sub, cmd, payload, tag)
-            for (f in frames) {
+            for ((idx, f) in frames.withIndex()) {
                 val pkts = UsbMidiPackets.packSysEx(f)
                 conn.bulkTransfer(epOut, pkts, pkts.size, 800)
+                onTxProgress?.invoke(idx + 1, frames.size)
             }
             if (!expectReply) return@withLock null
             val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
@@ -216,11 +218,32 @@ class UsbMidiTransport private constructor(
         }
     }
 
-    override suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean {
+    override suspend fun uploadLibraryAsset(
+        isNam: Boolean,
+        slot: Int,
+        name: String,
+        rawBytes: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Boolean {
         val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
+        val label = if (isNam) "NAM" else "IR"
         val cleanName = name.toByteArray(Charsets.UTF_8).copyOf(16)
         val header = byteArrayOf(slot.coerceIn(0, 9).toByte(), 0, 0, 0) + cleanName
-        val pkt = exchange(0, cmd, header + rawBytes.take(ProtocolConst.MAX_PAYLOAD_LEN - 24).toByteArray(), expectReply = true)
+        onProgress(0.03f, "Preparing $label '$name' for USB upload...")
+        val pkt = exchange(
+            0,
+            cmd,
+            header + rawBytes.take(ProtocolConst.MAX_PAYLOAD_LEN - 24).toByteArray(),
+            expectReply = true,
+            onTxProgress = { sent, total ->
+                if (sent >= total) {
+                    onProgress(0.9f, "Sent $total/$total USB frames — waiting for pedal ACK...")
+                } else {
+                    onProgress(0.05f + 0.85f * sent / total.coerceAtLeast(1), "Uploading $label via USB ($sent/$total frames)...")
+                }
+            },
+        )
+        if (pkt != null) onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
         return pkt != null
     }
 

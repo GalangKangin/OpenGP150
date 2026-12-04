@@ -206,13 +206,14 @@ fn pump_os_midi_events(wait: Duration) {
 
 /// Encodes and transmits SysEx frames starting at `start_seq`, pacing multi-frame
 /// bursts so neither USB-MIDI nor JieLi BLE-MIDI RX rings are overrun during uploads.
-fn send_sysex_frames(
+fn send_sysex_frames_with_progress(
     transport: &mut LinkTransport,
     raw_frames: &[Vec<u8>],
     start_seq: usize,
     cmd: u32,
     kind_tag: &str,
     trace_midi: bool,
+    mut on_frame: impl FnMut(usize, usize),
 ) -> Result<(), String> {
     let total = raw_frames.len();
     let ble = transport.is_ble();
@@ -226,6 +227,7 @@ fn send_sysex_frames(
             );
         }
         transport.send(&sysex)?;
+        on_frame(start_seq + offset + 1, total);
         if total > 1 && start_seq + offset + 1 < total {
             std::thread::sleep(if ble {
                 Duration::from_millis(4)
@@ -242,6 +244,17 @@ fn send_sysex_frames(
         });
     }
     Ok(())
+}
+
+fn send_sysex_frames(
+    transport: &mut LinkTransport,
+    raw_frames: &[Vec<u8>],
+    start_seq: usize,
+    cmd: u32,
+    kind_tag: &str,
+    trace_midi: bool,
+) -> Result<(), String> {
+    send_sysex_frames_with_progress(transport, raw_frames, start_seq, cmd, kind_tag, trace_midi, |_, _| {})
 }
 
 /// Physical USB-MIDI or Bluetooth LE MIDI hardware link to a GP-150 running original or OpenGP150 custom firmware.
@@ -462,6 +475,28 @@ impl Link {
         wait_ack: bool,
         timeout: Duration,
     ) -> Result<Option<Packet>, String> {
+        self.command_with_timeout_progress(
+            sub,
+            cmd,
+            payload,
+            expect_reply,
+            wait_ack,
+            timeout,
+            |_, _, _| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_with_timeout_progress(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+        wait_ack: bool,
+        timeout: Duration,
+        mut on_tx_progress: impl FnMut(usize, usize, bool),
+    ) -> Result<Option<Packet>, String> {
         while self.rx.try_recv().is_ok() {}
         let tag = self.next_tag;
         self.next_tag = (self.next_tag % 127) + 1;
@@ -470,18 +505,31 @@ impl Link {
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
 
         if !expect_reply && !wait_ack {
-            for f in &raw_frames {
+            let total = raw_frames.len();
+            for (idx, f) in raw_frames.iter().enumerate() {
                 let sysex = to_sysex(f)?;
                 self.transport.send_nonblocking(&sysex)?;
+                on_tx_progress(idx + 1, total, false);
             }
+            on_tx_progress(total, total, true);
             return Ok(None);
         }
 
-        send_sysex_frames(&mut self.transport, &raw_frames, 0, cmd, "PKT", trace_midi)?;
+        let ble = self.is_ble();
+        send_sysex_frames_with_progress(
+            &mut self.transport,
+            &raw_frames,
+            0,
+            cmd,
+            "PKT",
+            trace_midi,
+            |sent, total| on_tx_progress(sent, total, false),
+        )?;
+        on_tx_progress(raw_frames.len(), raw_frames.len(), false);
 
         let start = Instant::now();
         let deadline = start + timeout;
-        let retry_interval = if self.is_ble() {
+        let retry_interval = if ble {
             Duration::from_millis(1200)
         } else {
             Duration::from_millis(1200)
@@ -528,6 +576,7 @@ impl Link {
                                 pkt.body.len()
                             );
                         }
+                        on_tx_progress(raw_frames.len(), raw_frames.len(), true);
                         return Ok(Some(pkt));
                     }
                 }
@@ -541,6 +590,7 @@ impl Link {
                         }
                         got_ack = true;
                         if !expect_reply {
+                            on_tx_progress(raw_frames.len(), raw_frames.len(), true);
                             return Ok(None);
                         }
                     }
@@ -792,6 +842,7 @@ impl TargetLink {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn command_with_timeout(
         &mut self,
         sub: u8,
@@ -801,11 +852,44 @@ impl TargetLink {
         wait_ack: bool,
         timeout: Duration,
     ) -> Result<Option<Packet>, String> {
+        self.command_with_timeout_progress(
+            sub,
+            cmd,
+            payload,
+            expect_reply,
+            wait_ack,
+            timeout,
+            |_, _, _| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_with_timeout_progress(
+        &mut self,
+        sub: u8,
+        cmd: u32,
+        payload: &[u8],
+        expect_reply: bool,
+        wait_ack: bool,
+        timeout: Duration,
+        mut on_tx_progress: impl FnMut(usize, usize, bool),
+    ) -> Result<Option<Packet>, String> {
         match self {
-            Self::Hardware(l) => {
-                l.command_with_timeout(sub, cmd, payload, expect_reply, wait_ack, timeout)
+            Self::Hardware(l) => l.command_with_timeout_progress(
+                sub,
+                cmd,
+                payload,
+                expect_reply,
+                wait_ack,
+                timeout,
+                on_tx_progress,
+            ),
+            Self::Virtual(v) => {
+                on_tx_progress(1, 2, false);
+                let res = v.command(sub, cmd, payload, expect_reply)?;
+                on_tx_progress(2, 2, true);
+                Ok(res)
             }
-            Self::Virtual(v) => v.command(sub, cmd, payload, expect_reply),
         }
     }
 
@@ -883,13 +967,60 @@ impl TargetLink {
         name: &str,
         payload: &[u8],
     ) -> Result<(), String> {
+        self.upload_library_slot_with_progress(kind, slot, name, payload, |_, _| {})
+    }
+
+    pub fn upload_library_slot_with_progress(
+        &mut self,
+        kind: LibraryKind,
+        slot: u16,
+        name: &str,
+        payload: &[u8],
+        mut on_progress: impl FnMut(f32, &str),
+    ) -> Result<(), String> {
         let req = create_import_record(kind, slot, name, payload)?;
+        let via = if self.is_ble() {
+            "BLE"
+        } else if self.is_virtual() {
+            "Virtual"
+        } else {
+            "USB"
+        };
+        let label = kind.label();
+        on_progress(0.03, &format!("Preparing {label} '{name}' for {via} upload..."));
         let timeout = if self.is_ble() {
             Duration::from_millis(60_000)
         } else {
             Duration::from_millis(5000)
         };
-        self.command_with_timeout(1, kind.upload_cmd(), &req, false, true, timeout)?;
+        self.command_with_timeout_progress(
+            1,
+            kind.upload_cmd(),
+            &req,
+            false,
+            true,
+            timeout,
+            |sent, total, done| {
+                if done {
+                    on_progress(0.95, &format!("Committing {label} to slot #{}...", slot + 1));
+                } else {
+                    let frac = (sent as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                    let pct = 0.05 + 0.85 * frac;
+                    if sent >= total {
+                        on_progress(
+                            0.90,
+                            &format!("Sent {total}/{total} {via} frames — waiting for pedal ACK..."),
+                        );
+                    } else {
+                        on_progress(
+                            pct,
+                            &format!("Uploading {label} via {via} ({sent}/{total} frames)..."),
+                        );
+                    }
+                }
+            },
+        )?;
+        on_progress(1.0, &format!("Uploaded {label} '{name}' to slot #{}.", slot + 1));
         Ok(())
     }
 

@@ -501,6 +501,7 @@ class BleMidiTransport private constructor(
         expectReply: Boolean = true,
         waitAck: Boolean = false,
         timeoutMs: Long = 4500L,
+        onTxProgress: ((sent: Int, total: Int) -> Unit)? = null,
     ): RxEvent? = withContext(Dispatchers.IO) {
         if (txChar == null || gatt == null || !isConnected) {
             Log.w(TAG, "TX skipped cmd=0x${cmd.toString(16)}: not connected")
@@ -518,6 +519,7 @@ class BleMidiTransport private constructor(
 
             for ((idx, sysex) in frames.withIndex()) {
                 sendRawMidiSerialized(sysex)
+                onTxProgress?.invoke(idx + 1, frames.size)
                 if (frames.size > 1 && idx + 1 < frames.size) {
                     delay(4)
                 }
@@ -547,7 +549,11 @@ class BleMidiTransport private constructor(
         cmd: Int,
         payload: ByteArray,
         timeoutMs: Long = 1500L,
-    ): RxEvent.Packet? = exchange(sub, cmd, payload, expectReply = true, waitAck = false, timeoutMs = timeoutMs) as? RxEvent.Packet
+        onTxProgress: ((sent: Int, total: Int) -> Unit)? = null,
+    ): RxEvent.Packet? = exchange(
+        sub, cmd, payload,
+        expectReply = true, waitAck = false, timeoutMs = timeoutMs, onTxProgress = onTxProgress,
+    ) as? RxEvent.Packet
 
     override suspend fun openSession(): Boolean =
         exchangePacket(0, ProtocolConst.CMD_SESSION_OPEN, byteArrayOf(0x01), timeoutMs = 3000L) != null
@@ -681,16 +687,33 @@ class BleMidiTransport private constructor(
         }
     }
 
-    override suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean {
+    override suspend fun uploadLibraryAsset(
+        isNam: Boolean,
+        slot: Int,
+        name: String,
+        rawBytes: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Boolean {
         val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
+        val label = if (isNam) "NAM" else "IR"
         val cleanName = name.toByteArray(Charsets.UTF_8).copyOf(16)
         val header = byteArrayOf(slot.coerceIn(0, 9).toByte(), 0, 0, 0) + cleanName
-        return exchangePacket(
+        onProgress(0.03f, "Preparing $label '$name' for BLE upload...")
+        val ok = exchangePacket(
             0,
             cmd,
             header + rawBytes.take(ProtocolConst.MAX_PAYLOAD_LEN - 24).toByteArray(),
             timeoutMs = 8000L,
+            onTxProgress = { sent, total ->
+                if (sent >= total) {
+                    onProgress(0.9f, "Sent $total/$total BLE frames — waiting for pedal ACK...")
+                } else {
+                    onProgress(0.05f + 0.85f * sent / total.coerceAtLeast(1), "Uploading $label via BLE ($sent/$total frames)...")
+                }
+            },
         ) != null
+        if (ok) onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
+        return ok
     }
 
     override fun close() {

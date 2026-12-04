@@ -64,6 +64,9 @@ class MainViewModel : ViewModel() {
         private set
     var isUserDragging by mutableStateOf(false)
     var isSaving by mutableStateOf(false)
+    /** 0..1 while a NAM / IR upload is streaming; null when idle. */
+    var uploadProgress by mutableStateOf<Float?>(null)
+    var uploadStage by mutableStateOf("")
         private set
     var saveStatusMessage by mutableStateOf<String?>(null)
         private set
@@ -624,7 +627,18 @@ class MainViewModel : ViewModel() {
             } ?: (if (isNam) "Model.nam" else "Cab.wav")
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             if (bytes != null && bytes.isNotEmpty()) {
-                val ok = transport.uploadLibraryAsset(isNam, slot, name.substringBeforeLast('.'), bytes)
+                if (uploadProgress != null) return@launch
+                uploadProgress = 0f
+                uploadStage = "Starting upload..."
+                val ok = try {
+                    transport.uploadLibraryAsset(isNam, slot, name.substringBeforeLast('.'), bytes) { pct, msg ->
+                        uploadProgress = pct.coerceIn(0f, 1f)
+                        uploadStage = msg
+                    }
+                } finally {
+                    uploadProgress = null
+                    uploadStage = ""
+                }
                 statusText = if (ok) "Uploaded $name to slot #${slot + 1}" else "Upload failed for $name"
                 namSlots = transport.getLibrarySlots(true)
                 cabSlots = transport.getLibrarySlots(false)

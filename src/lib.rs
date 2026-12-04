@@ -5,6 +5,7 @@ pub mod ble;
 pub mod firmware;
 pub mod link;
 pub mod model;
+pub mod ota;
 pub mod protocol;
 pub mod sdp;
 pub mod ui;

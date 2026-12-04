@@ -44,6 +44,38 @@ enum FwFlashEvent {
     Done(Box<TargetLink>, Result<FwUpdateStatus, String>),
 }
 
+enum OtaEvent {
+    Checked(Result<crate::ota::OtaReleaseInfo, String>),
+    Progress(f32, String),
+    Downloaded(Result<(PathBuf, FirmwarePackage), String>),
+}
+
+enum LibUploadEvent {
+    Progress(f32, String),
+    Done(Box<TargetLink>, Result<(), String>),
+}
+
+/// What to do on the UI thread once a background library upload finishes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibUploadPost {
+    /// "IR loader" / "NAM loader" shortcut inside a block.
+    BlockImport,
+    /// Library panel "Upload to Slot".
+    Panel,
+    /// Whitebox "Save to Alt Slot".
+    Whitebox,
+}
+
+struct LibUploadJob {
+    rx: std::sync::mpsc::Receiver<LibUploadEvent>,
+    post: LibUploadPost,
+    kind: LibraryKind,
+    slot: u16,
+    name: String,
+    progress: f32,
+    msg: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeKind {
     DarkStudio,
@@ -313,6 +345,11 @@ pub struct OpenGp150App {
     fw_stage_msg: String,
     fw_status: Option<FwUpdateStatus>,
     fw_flash_rx: Option<std::sync::mpsc::Receiver<FwFlashEvent>>,
+    lib_upload: Option<LibUploadJob>,
+    ota_rx: Option<std::sync::mpsc::Receiver<OtaEvent>>,
+    ota_release: Option<crate::ota::OtaReleaseInfo>,
+    ota_progress: f32,
+    ota_msg: String,
     bt_enabled: bool,
     bt_audio_connected: bool,
     ble_connected: bool,
@@ -424,6 +461,11 @@ impl Default for OpenGp150App {
             fw_stage_msg: String::new(),
             fw_status: None,
             fw_flash_rx: None,
+            lib_upload: None,
+            ota_rx: None,
+            ota_release: None,
+            ota_progress: 0.0,
+            ota_msg: String::new(),
             bt_enabled: false,
             bt_audio_connected: false,
             ble_connected: false,
@@ -944,6 +986,7 @@ impl OpenGp150App {
         self.ble_scan_rx = None;
         self.ble_connect_rx = None;
         self.fw_flash_rx = None;
+        self.lib_upload = None;
         self.preset_name_scan_next = None;
         self.deferred_drag_updates.clear();
         self.link = None;
@@ -953,7 +996,7 @@ impl OpenGp150App {
         let Some(next_slot) = self.preset_name_scan_next else {
             return;
         };
-        if self.fw_flash_rx.is_some() || ctx.is_using_pointer() {
+        if self.fw_flash_rx.is_some() || self.lib_upload.is_some() || ctx.is_using_pointer() {
             return;
         }
         let Some(link) = self.link.as_mut() else {
@@ -987,6 +1030,7 @@ impl OpenGp150App {
 
     fn poll_live_hardware_sync(&mut self, ctx: &egui::Context) {
         if self.fw_flash_rx.is_some()
+            || self.lib_upload.is_some()
             || self.preset_name_scan_next.is_some()
             || self
                 .link
@@ -1234,26 +1278,9 @@ impl OpenGp150App {
         };
         self.lib_kind = kind;
         self.upload_slot = slot as u16;
-        if let Some(link) = self.link.as_mut() {
-            if let Err(e) = link.upload_library_slot(kind, slot as u16, &stem, &payload) {
-                self.status_msg = format!("Upload failed: {e}");
-                return;
-            }
-            if matches!(kind, LibraryKind::Nam | LibraryKind::CabIr) {
-                let kind_code = u8::from(kind == LibraryKind::CabIr);
-                let _ = link.write_slot_long_name(kind_code, slot as u8, &stem);
-            }
-            if let Ok(entries) = link.read_library_slots(kind) {
-                self.lib_slots = entries;
-            }
-            if let Ok(p) = link.read_preset(None) {
-                self.target_slot = normalize_preset_slot(p.slot);
-                self.name_draft = p.name.clone();
-                self.preset = p;
-                self.cache_current_preset_name();
-            }
-            self.refresh_slot_names();
-            self.poll_custom_telemetry();
+        if self.link.is_some() {
+            self.start_lib_upload(kind, slot as u16, stem, payload, LibUploadPost::BlockImport);
+            return;
         } else {
             self.preset.modules[slot_idx].enabled = true;
             self.preset.modules[slot_idx].params[slot_param] = (slot + 1) as f32;
@@ -1466,6 +1493,8 @@ impl eframe::App for OpenGp150App {
             }
         }
         self.poll_fw_flash(ctx);
+        self.poll_lib_upload(ctx);
+        self.poll_ota(ctx);
         self.poll_ble_tasks(ctx);
         self.poll_preset_name_scan(ctx);
         self.poll_live_hardware_sync(ctx);
@@ -4726,42 +4755,14 @@ impl OpenGp150App {
                 if ui.button("Upload to Slot").clicked()
                     && let Some(payload) = self.upload_payload.clone()
                 {
-                    if let Some(link) = self.link.as_mut() {
-                        match link.upload_library_slot(
+                    if self.link.is_some() {
+                        self.start_lib_upload(
                             self.lib_kind,
                             self.upload_slot,
-                            &self.upload_name,
-                            &payload,
-                        ) {
-                            Ok(()) => {
-                                if matches!(self.lib_kind, LibraryKind::Nam | LibraryKind::CabIr) {
-                                    let kind_code = u8::from(self.lib_kind == LibraryKind::CabIr);
-                                    let _ = link.write_slot_long_name(
-                                        kind_code,
-                                        self.upload_slot as u8,
-                                        &self.upload_name,
-                                    );
-                                }
-                                if let Ok(entries) = link.read_library_slots(self.lib_kind) {
-                                    self.lib_slots = entries;
-                                }
-                                if let Ok(p) = link.read_preset(None) {
-                                    self.target_slot = normalize_preset_slot(p.slot);
-                                    self.name_draft = p.name.clone();
-                                    self.preset = p;
-                                }
-                                self.refresh_slot_names();
-                                self.poll_custom_telemetry();
-                                self.status_msg = format!(
-                                    "Uploaded '{}' to {} slot {} (User {}).",
-                                    self.upload_name,
-                                    self.lib_kind.label(),
-                                    self.upload_slot,
-                                    self.upload_slot + 1
-                                );
-                            }
-                            Err(e) => self.status_msg = format!("Upload failed: {e}"),
-                        }
+                            self.upload_name.clone(),
+                            payload,
+                            LibUploadPost::Panel,
+                        );
                     } else {
                         if let Some(s) = self.lib_slots.get_mut(self.upload_slot as usize) {
                             s.occupied = true;
@@ -5330,22 +5331,15 @@ impl OpenGp150App {
                 self.whitebox.enabled = true;
                 let mut payload = [0u8; OWBX_WIRE_LEN];
                 self.whitebox.encode(&mut payload);
-                if let Some(link) = self.link.as_mut() {
-                    match link.upload_library_slot(
+                if self.link.is_some() {
+                    let name = self.whitebox_name.clone();
+                    self.start_lib_upload(
                         LibraryKind::Alt,
                         self.upload_slot,
-                        &self.whitebox_name,
-                        &payload,
-                    ) {
-                        Ok(()) => {
-                            self.poll_custom_telemetry();
-                            self.status_msg = format!(
-                                "Saved Whitebox '{}' to Alt slot {}.",
-                                self.whitebox_name, self.upload_slot
-                            );
-                        }
-                        Err(e) => self.status_msg = format!("Whitebox slot save failed: {e}"),
-                    }
+                        name,
+                        payload.to_vec(),
+                        LibUploadPost::Whitebox,
+                    );
                 } else {
                     self.status_msg = "Connect firmware or Virtual Engine to save Whitebox slot.".to_string();
                 }
@@ -5558,7 +5552,162 @@ impl OpenGp150App {
         }
     }
 
+    fn start_ota_check(&mut self) {
+        if self.ota_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ota_rx = Some(rx);
+        self.ota_progress = 0.0;
+        self.ota_msg = "Checking GitHub for the latest release...".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(OtaEvent::Checked(crate::ota::check_latest_github_release()));
+        });
+    }
+
+    fn start_ota_download(&mut self) {
+        if self.ota_rx.is_some() {
+            return;
+        }
+        let Some(release) = self.ota_release.clone() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ota_rx = Some(rx);
+        self.ota_progress = 0.0;
+        self.ota_msg = "Starting download...".to_string();
+        std::thread::spawn(move || {
+            let ptx = tx.clone();
+            let res = crate::ota::download_release_firmware_with_progress(&release, |p, m| {
+                let _ = ptx.send(OtaEvent::Progress(p, m.to_string()));
+            });
+            let _ = tx.send(OtaEvent::Downloaded(res));
+        });
+    }
+
+    fn poll_ota(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ota_rx.as_ref() else {
+            return;
+        };
+        let mut done = false;
+        let mut events = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        for ev in events {
+            match ev {
+                OtaEvent::Progress(p, m) => {
+                    self.ota_progress = p;
+                    self.ota_msg = m;
+                }
+                OtaEvent::Checked(res) => {
+                    done = true;
+                    match res {
+                        Ok(rel) => {
+                            self.ota_msg = format!("Latest release: {} ({})", rel.tag_name, rel.name);
+                            self.ota_progress = 1.0;
+                            self.ota_release = Some(rel);
+                        }
+                        Err(e) => {
+                            self.ota_release = None;
+                            self.ota_progress = 0.0;
+                            self.ota_msg = e;
+                        }
+                    }
+                }
+                OtaEvent::Downloaded(res) => {
+                    done = true;
+                    match res {
+                        Ok((path, pkg)) => {
+                            self.ota_progress = 1.0;
+                            self.ota_msg = format!("Downloaded and verified {}.", path.display());
+                            self.status_msg = format!(
+                                "OTA firmware {} {} verified — press 'Flash .bin -> Target' to install.",
+                                pkg.device_name, pkg.version
+                            );
+                            self.firmware = Some(pkg);
+                            self.firmware_path = Some(path);
+                        }
+                        Err(e) => {
+                            self.ota_progress = 0.0;
+                            self.ota_msg = format!("OTA failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        if done {
+            self.ota_rx = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn render_ota_card(&mut self, ui: &mut Ui, pal: Palette) {
+        Frame::new()
+            .fill(pal.card)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(RichText::new("OTA UPDATE (GitHub Releases)").strong().color(pal.accent));
+                ui.label(format!("Suite version: {}", env!("CARGO_PKG_VERSION")));
+                let busy = self.ota_rx.is_some() || self.fw_flash_rx.is_some();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Check for updates"))
+                        .clicked()
+                    {
+                        self.start_ota_check();
+                    }
+                    let can_dl = !busy
+                        && self
+                            .ota_release
+                            .as_ref()
+                            .is_some_and(|r| r.firmware_asset.is_some());
+                    if ui
+                        .add_enabled(can_dl, egui::Button::new("Download & verify firmware"))
+                        .on_hover_text("Downloads the .bin, checks SHA-256 and HTFW CRCs; flashing stays a separate click.")
+                        .clicked()
+                    {
+                        self.start_ota_download();
+                    }
+                    if let Some(r) = &self.ota_release
+                        && ui.button("Release notes").clicked()
+                    {
+                        ctx_open_url(ui, &r.html_url);
+                    }
+                });
+                if let Some(r) = &self.ota_release {
+                    let newer = r.version.as_str() != env!("CARGO_PKG_VERSION");
+                    ui.colored_label(
+                        if newer { pal.warn } else { pal.ok },
+                        format!(
+                            "{} — {}",
+                            r.tag_name,
+                            if newer { "differs from your suite version" } else { "suite is up to date" }
+                        ),
+                    );
+                    if r.firmware_asset.is_none() {
+                        ui.colored_label(pal.muted, "This release has no OpenGP150-FW-*.bin asset.");
+                    }
+                }
+                if !self.ota_msg.is_empty() {
+                    ui.add(egui::ProgressBar::new(self.ota_progress).text(&self.ota_msg));
+                }
+            });
+        ui.add_space(6.0);
+    }
+
     fn render_firmware_tab(&mut self, ui: &mut Ui, pal: Palette) {
+        self.render_ota_card(ui, pal);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open HTFW .bin...").clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -5819,6 +5968,144 @@ impl OpenGp150App {
             }
             Err(e) => self.status_msg = format!("Firmware parse failed: {e}"),
         }
+    }
+
+    /// Moves the link onto a worker thread so the UI keeps repainting a progress bar while a
+    /// NAM / IR / Alt slot streams over USB or BLE. The link is handed back in `poll_lib_upload`.
+    fn start_lib_upload(
+        &mut self,
+        kind: LibraryKind,
+        slot: u16,
+        name: String,
+        payload: Vec<u8>,
+        post: LibUploadPost,
+    ) {
+        if self.lib_upload.is_some() || self.fw_flash_rx.is_some() {
+            return;
+        }
+        let Some(mut link) = self.link.take() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lib_upload = Some(LibUploadJob {
+            rx,
+            post,
+            kind,
+            slot,
+            name: name.clone(),
+            progress: 0.0,
+            msg: format!("Starting {} upload...", kind.label()),
+        });
+        self.status_msg = format!("Uploading '{name}' in background...");
+        std::thread::spawn(move || {
+            let res = link.upload_library_slot_with_progress(kind, slot, &name, &payload, |pct, msg| {
+                let _ = tx.send(LibUploadEvent::Progress(pct, msg.to_string()));
+            });
+            let _ = tx.send(LibUploadEvent::Done(Box::new(link), res));
+        });
+    }
+
+    fn poll_lib_upload(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.lib_upload.as_mut() else {
+            return;
+        };
+        let mut finished: Option<(Box<TargetLink>, Result<(), String>)> = None;
+        loop {
+            match job.rx.try_recv() {
+                Ok(LibUploadEvent::Progress(pct, msg)) => {
+                    job.progress = pct;
+                    job.msg = msg;
+                }
+                Ok(LibUploadEvent::Done(link, res)) => finished = Some((link, res)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if finished.is_none() {
+                        // Worker died without returning the link; drop the job so the UI recovers.
+                        self.lib_upload = None;
+                        self.status_msg = "Upload aborted: worker thread terminated.".to_string();
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        let (progress, msg) = (job.progress, job.msg.clone());
+        // Overlay with a live progress bar; blocks interaction with the rest of the UI.
+        egui::Modal::new(egui::Id::new("lib_upload_modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Uploading to pedal");
+            ui.add_space(6.0);
+            ui.add(
+                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                    .show_percentage()
+                    .animate(finished.is_none()),
+            );
+            ui.label(&msg);
+            ui.small("Do not disconnect or power off the pedal.");
+        });
+        let Some((link, res)) = finished else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            return;
+        };
+        let Some(job) = self.lib_upload.take() else {
+            return;
+        };
+        self.link = Some(*link);
+        let LibUploadJob { post, kind, slot, name, .. } = job;
+        if let Err(e) = res {
+            self.status_msg = if post == LibUploadPost::Whitebox {
+                format!("Whitebox slot save failed: {e}")
+            } else {
+                format!("Upload failed: {e}")
+            };
+            return;
+        }
+        self.lib_kind = kind;
+        if let Some(link) = self.link.as_mut() {
+            if post != LibUploadPost::Whitebox
+                && matches!(kind, LibraryKind::Nam | LibraryKind::CabIr)
+            {
+                let kind_code = u8::from(kind == LibraryKind::CabIr);
+                let _ = link.write_slot_long_name(kind_code, slot as u8, &name);
+            }
+            if post != LibUploadPost::Whitebox
+                && let Ok(entries) = link.read_library_slots(kind)
+            {
+                self.lib_slots = entries;
+            }
+            if post != LibUploadPost::Whitebox
+                && let Ok(p) = link.read_preset(None)
+            {
+                self.target_slot = normalize_preset_slot(p.slot);
+                self.name_draft = p.name.clone();
+                self.preset = p;
+                if post == LibUploadPost::BlockImport {
+                    self.cache_current_preset_name();
+                }
+            }
+        }
+        if post != LibUploadPost::Whitebox {
+            self.refresh_slot_names();
+        }
+        self.poll_custom_telemetry();
+        if let Some(s) = self.lib_slots.get_mut(slot as usize) {
+            s.occupied = true;
+            s.name = name.clone();
+        }
+        self.status_msg = match post {
+            LibUploadPost::BlockImport => format!(
+                "Imported '{name}' -> {} slot {} and activated it.",
+                kind.label(),
+                slot + 1
+            ),
+            LibUploadPost::Panel => format!(
+                "Uploaded '{name}' to {} slot {} (User {}).",
+                kind.label(),
+                slot,
+                slot + 1
+            ),
+            LibUploadPost::Whitebox => format!("Saved Whitebox '{name}' to Alt slot {slot}."),
+        };
     }
 
     fn poll_fw_flash(&mut self, ctx: &egui::Context) {
@@ -8418,4 +8705,8 @@ pub fn launch_suite_gui() -> Result<(), String> {
         Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
     )
     .map_err(|e| e.to_string())
+}
+
+fn ctx_open_url(ui: &Ui, url: &str) {
+    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
 }

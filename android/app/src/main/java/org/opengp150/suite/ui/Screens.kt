@@ -975,6 +975,7 @@ fun VaultScreen(vm: MainViewModel) {
         modifier = Modifier.fillMaxSize().padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        item { OtaCard() }
         item {
             Text("NAM A2-LITE VAULT (10 SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Red)
         }
@@ -1064,6 +1065,18 @@ fun SettingsTunerScreen(
                 }
                 Text(vm.connectionLabel, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
                 Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
+                vm.uploadProgress?.let { p ->
+                    LinearProgressIndicator(
+                        progress = { p },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = StudioColors.Accent,
+                    )
+                    Text(
+                        "${(p * 100).toInt()}%  ${vm.uploadStage}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioColors.Muted,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -51,7 +51,14 @@ interface Gp150Transport {
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
-    suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean
+    /** [onProgress] receives 0..1 and a short stage message while frames stream to the pedal. */
+    suspend fun uploadLibraryAsset(
+        isNam: Boolean,
+        slot: Int,
+        name: String,
+        rawBytes: ByteArray,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): Boolean
     fun close()
 }
 
@@ -229,7 +236,14 @@ class DemoTransport : Gp150Transport {
         return list.mapIndexed { idx, nm -> idx to nm }
     }
 
-    override suspend fun uploadLibraryAsset(isNam: Boolean, slot: Int, name: String, rawBytes: ByteArray): Boolean {
+    override suspend fun uploadLibraryAsset(
+        isNam: Boolean,
+        slot: Int,
+        name: String,
+        rawBytes: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Boolean {
+        onProgress(1f, "Staged in demo mode")
         val bank = if (isNam) namBank else cabBank
         val idx = slot.coerceIn(0, 9)
         bank[idx] = name.ifBlank { BlockCatalog.SLOT_NAMES[if (isNam) 3 else 6] + " #$idx" }

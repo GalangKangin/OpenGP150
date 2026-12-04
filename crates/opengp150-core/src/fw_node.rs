@@ -1931,7 +1931,17 @@ impl FwNode {
             .map(|(i, _)| i)
     }
 
+    /// Applies an expression pedal position. Pedal movement is live performance, not an edit,
+    /// so it never turns a clean preset into an unsaved (`*`) one.
     pub fn apply_exp_pedal(&mut self, exp_idx: usize, norm_0_to_100: u8) {
+        let was_clean = self.saved_preset_valid && !self.preset_dirty();
+        self.apply_exp_pedal_inner(exp_idx, norm_0_to_100);
+        if was_clean {
+            self.mark_preset_saved();
+        }
+    }
+
+    fn apply_exp_pedal_inner(&mut self, exp_idx: usize, norm_0_to_100: u8) {
         let raw_pct = norm_0_to_100.min(100);
         let shaped_norm = crate::apply_exp_curve(
             (raw_pct as f32) * 0.01,
@@ -3341,6 +3351,26 @@ mod auto_save_tests {
         g.encode(&mut wire);
         assert_eq!(wire[61], 1);
         assert_eq!(GlobalSettings::decode(&wire), Some(g));
+    }
+
+    #[test]
+    fn exp_pedal_motion_does_not_mark_preset_dirty() {
+        let mut node = FwNode::new();
+        node.init_defaults();
+        node.load_bank_slot(1);
+        assert!(!node.preset_dirty());
+        let before = node.active_preset;
+        for pct in [0u8, 25, 50, 75, 100] {
+            node.apply_exp_pedal(0, pct);
+            node.apply_exp_pedal(2, pct);
+        }
+        assert!(!node.preset_dirty());
+        // A genuine edit still marks dirty, and pedal motion afterwards keeps it dirty.
+        node.set_slot_param(4, 0, 91.5);
+        assert!(node.preset_dirty());
+        node.apply_exp_pedal(0, 40);
+        assert!(node.preset_dirty());
+        let _ = before;
     }
 
     #[test]
