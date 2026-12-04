@@ -2,6 +2,18 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.3.0-alpha-hotfix.4](https://github.com/GalangKangin/OpenGP150/compare/v0.3.0-alpha-hotfix.3...v0.3.0-alpha-hotfix.4) (2026-12-04)
+
+
+### Features
+
+* upload/OTA progress UI on desktop+Android, fix EXP pedal marking preset unsaved ([338d279](https://github.com/GalangKangin/OpenGP150/commit/338d27935abf480d147b567ce51d5bd93c998a98))
+
+
+### Miscellaneous
+
+* release 0.3.0-alpha-hotfix.4 ([f1ec0e5](https://github.com/GalangKangin/OpenGP150/commit/f1ec0e5b41ed8ed99e80ee8778daf8ad1f7fbbb5))
+
 ## [0.3.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.2.0-alpha...v0.3.0-alpha) (2026-12-02)
 
 
