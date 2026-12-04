@@ -3635,12 +3635,12 @@ impl OpenGp150App {
                                 let main_params: Vec<&ParamDef> = fx
                                     .params
                                     .iter()
-                                    .filter(|p| !matches!(p.index, 0 | 7 | 9 | 10))
+                                    .filter(|p| !matches!(p.index, 7 | 9))
                                     .collect();
                                 let cal_params: Vec<&ParamDef> = fx
                                     .params
                                     .iter()
-                                    .filter(|p| matches!(p.index, 9 | 10 | 0 | 7))
+                                    .filter(|p| matches!(p.index, 9 | 7))
                                     .collect();
                                 for row in main_params.chunks(cols) {
                                     ui.horizontal(|ui| {

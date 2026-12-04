@@ -13,7 +13,7 @@ use crate::whitebox::{
 };
 use crate::{
     BLOCK_COUNT, CustomDspTestReport, DrumState, GlobalSettings, NAM_GAIN_PARAM_IDX,
-    NAM_IN_CAL_PARAM_IDX, NAM_OUT_CAL_PARAM_IDX, SAMPLE_RATE, default_effect_id_for_category,
+    NAM_IN_CAL_PARAM_IDX, SAMPLE_RATE, default_effect_id_for_category,
     effect_category_from_id, effect_model_from_id,
 };
 
@@ -897,8 +897,8 @@ pub struct DspEngine {
     eq_hi_l: [f32; BLOCK_COUNT],
     eq_hi_r: [f32; BLOCK_COUNT],
     eq_state: [SlotEqState; BLOCK_COUNT],
-    nam_gain_hp_l: f32,
-    nam_gain_hp_r: f32,
+    nam_pre_smooth: f32,
+    nam_post_smooth: f32,
     nam_ts_l: [BiquadState; 3],
     nam_ts_r: [BiquadState; 3],
     amp_mix_nam_ts: [BiquadState; 3],
@@ -1093,8 +1093,8 @@ impl DspEngine {
             eq_hi_l: [0.0; BLOCK_COUNT],
             eq_hi_r: [0.0; BLOCK_COUNT],
             eq_state: [SlotEqState::zeroed(); BLOCK_COUNT],
-            nam_gain_hp_l: 0.0,
-            nam_gain_hp_r: 0.0,
+            nam_pre_smooth: 0.0,
+            nam_post_smooth: 0.0,
             nam_ts_l: [BiquadState::zeroed(); 3],
             nam_ts_r: [BiquadState::zeroed(); 3],
             amp_mix_nam_ts: [BiquadState::zeroed(); 3],
@@ -1207,6 +1207,8 @@ impl DspEngine {
         }
         self.comp_gain_smooth = 1.0;
         self.gate_gain_smooth = 1.0;
+        self.nam_pre_smooth = 1.0;
+        self.nam_post_smooth = 1.0;
         self.delay_xfade = [1.0; FX_BANKS];
         self.rvb_pd_smooth = [-1.0; FX_BANKS];
         self.switch_fade_mode = 0;
@@ -1617,8 +1619,8 @@ impl DspEngine {
             eqs.l = [BiquadState::zeroed(); 7];
             eqs.r = [BiquadState::zeroed(); 7];
         }
-        self.nam_gain_hp_l = 0.0;
-        self.nam_gain_hp_r = 0.0;
+        self.nam_pre_smooth = 1.0;
+        self.nam_post_smooth = 1.0;
         self.nam_ts_l = [BiquadState::zeroed(); 3];
         self.nam_ts_r = [BiquadState::zeroed(); 3];
         self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
@@ -1770,8 +1772,12 @@ impl DspEngine {
             }
             3 => {
                 self.nam.clear_state();
-                self.nam_gain_hp_l = 0.0;
-                self.nam_gain_hp_r = 0.0;
+                self.nam_pre_smooth = 1.0;
+                self.nam_post_smooth = 1.0;
+                self.dc_in_l[3] = 0.0;
+                self.dc_out_l[3] = 0.0;
+                self.dc_in_r[3] = 0.0;
+                self.dc_out_r[3] = 0.0;
                 self.nam_ts_l = [BiquadState::zeroed(); 3];
                 self.nam_ts_r = [BiquadState::zeroed(); 3];
             }
@@ -2439,8 +2445,7 @@ impl DspEngine {
             return;
         }
         let n = left.len().min(right.len()).min(64);
-        let input_db = if p[0].is_finite() { p[0].clamp(-20.0, 20.0) } else { 0.0 };
-        let output_db = if p[1].is_finite() { p[1].clamp(-40.0, 40.0) } else { 0.0 };
+        let output_db = if p[1].is_finite() { p[1].clamp(-24.0, 12.0) } else { 0.0 };
         let eq_on = !p[5].is_finite() || p[5] >= 0.5;
         let norm_on = !p[7].is_finite() || p[7] >= 0.5;
         let gain_knob = if p[NAM_GAIN_PARAM_IDX].is_finite() {
@@ -2453,72 +2458,108 @@ impl DspEngine {
         } else {
             12.0
         };
-        let hw_out_dbu = if p[NAM_OUT_CAL_PARAM_IDX].is_finite() {
-            p[NAM_OUT_CAL_PARAM_IDX].clamp(-20.0, 24.0)
-        } else {
-            0.0
-        };
-        let (in_cal, out_cal) = self.nam.calibration_scales(hw_in_dbu, hw_out_dbu, norm_on);
-        let gain_db = (gain_knob - 5.0) * 3.6;
-        let unity_gain = gain_db.abs() < 1e-3;
-        let (gain_pre, gain_comp) = if unity_gain {
+        let (in_cal, out_cal) = self.nam.calibration_scales(hw_in_dbu, 0.0, norm_on);
+        let unity_gain = (gain_knob - 5.0).abs() < 1e-4;
+        let (target_pre, target_post) = if unity_gain {
             (1.0, 1.0)
+        } else if gain_knob > 5.0 {
+            let pre_db = (gain_knob - 5.0) * 1.8; // +0.0 .. +9.0 dB conservative drive boost
+            let post_db = -0.18 * pre_db; // mild trim (up to -1.62 dB) — prevents volume collapse
+            (exp10_db(pre_db), exp10_db(post_db))
         } else {
-            let comp_db = -gain_db * if gain_db > 0.0 { 0.78 } else { 0.88 };
-            (exp10_db(gain_db), exp10_db(comp_db))
+            let pre_db = (gain_knob - 5.0) * 2.4; // -12.0 .. 0.0 dB clean-up cut
+            let post_db = -0.35 * pre_db; // mild makeup (up to +4.2 dB)
+            (exp10_db(pre_db), exp10_db(post_db))
         };
-        let sub_tight_a = if gain_knob > 5.05 {
-            let sr = self.sample_rate.max(44_100) as f32;
-            one_pole_hz_coeff(30.0 + (gain_knob - 5.0) * 14.0, sr)
-        } else {
-            0.0
+        let out_base = exp10_db(output_db) * out_cal;
+        // `.ocram_bss` starts zero-filled at boot; snap zero/non-finite smoothers before unity check.
+        if !self.nam_pre_smooth.is_finite() || self.nam_pre_smooth <= 0.0 {
+            self.nam_pre_smooth = target_pre;
+        }
+        if !self.nam_post_smooth.is_finite() || self.nam_post_smooth <= 0.0 {
+            self.nam_post_smooth = target_post;
+        }
+        let bit_exact_unity = unity_gain
+            && (self.nam_pre_smooth - 1.0).abs() < 1e-6
+            && (self.nam_post_smooth - 1.0).abs() < 1e-6;
+
+        let mut process_mono = |buf: &mut [f32], ts_ch: usize| {
+            if bit_exact_unity {
+                self.nam_pre_smooth = 1.0;
+                self.nam_post_smooth = 1.0;
+                self.nam.process_block_with_scale(buf, in_cal);
+                if eq_on {
+                    self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
+                } else if ts_ch == 0 {
+                    self.nam_ts_l = [BiquadState::zeroed(); 3];
+                } else {
+                    self.nam_ts_r = [BiquadState::zeroed(); 3];
+                }
+                for s in buf.iter_mut() {
+                    let y = *s * out_base;
+                    *s = if y.is_finite() { y.clamp(-4.0, 4.0) } else { 0.0 };
+                }
+            } else {
+                const SMOOTH: f32 = 0.006;
+                const KNEE: f32 = 0.75;
+                const HEAD: f32 = 0.40; // Asymptotic ceiling = 0.75 + 0.40 = 1.15
+                let mut post_gains = [1.0f32; 64];
+                let mut cur_pre = self.nam_pre_smooth;
+                let mut cur_post = self.nam_post_smooth;
+                for (i, s) in buf.iter_mut().enumerate() {
+                    cur_pre += (target_pre - cur_pre) * SMOOTH;
+                    cur_post += (target_post - cur_post) * SMOOTH;
+                    post_gains[i] = cur_post;
+                    let mut x = *s * in_cal * cur_pre;
+                    if cur_pre > 1.0001 {
+                        let ax = x.abs();
+                        if ax > KNEE {
+                            let over = ax - KNEE;
+                            x = (KNEE + HEAD * over / (HEAD + over)).copysign(x);
+                        }
+                    }
+                    *s = if x.is_finite() { x } else { 0.0 };
+                }
+                self.nam_pre_smooth = flush_denorm(cur_pre);
+                self.nam_post_smooth = flush_denorm(cur_post);
+                self.nam.process_block_with_scale(buf, 1.0);
+                // Block any DC rectification produced by asymmetric WaveNet drive (~19 Hz first-order DC block)
+                const DC_R: f32 = 0.9975;
+                let (dc_x, dc_y) = if ts_ch == 0 {
+                    (&mut self.dc_in_l[3], &mut self.dc_out_l[3])
+                } else {
+                    (&mut self.dc_in_r[3], &mut self.dc_out_r[3])
+                };
+                for s in buf.iter_mut() {
+                    let x = if s.is_finite() { *s } else { 0.0 };
+                    let y = flush_denorm(x - *dc_x + DC_R * *dc_y);
+                    *dc_x = x;
+                    *dc_y = y;
+                    *s = y;
+                }
+                if eq_on {
+                    self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
+                } else if ts_ch == 0 {
+                    self.nam_ts_l = [BiquadState::zeroed(); 3];
+                } else {
+                    self.nam_ts_r = [BiquadState::zeroed(); 3];
+                }
+                for (i, s) in buf.iter_mut().enumerate() {
+                    let y = *s * out_base * post_gains[i];
+                    *s = if y.is_finite() { y.clamp(-4.0, 4.0) } else { 0.0 };
+                }
+            }
         };
-        let in_scale = in_cal * exp10_db(input_db) * gain_pre;
-        let out_gain = exp10_db(output_db) * out_cal * gain_comp;
 
         if route == 2 {
             let mut save_l = [0.0f32; 64];
             save_l[..n].copy_from_slice(&left[..n]);
             left[..n].copy_from_slice(&right[..n]);
-            if sub_tight_a > 0.0 {
-                let st = &mut self.nam_gain_hp_r;
-                for s in &mut left[..n] {
-                    *st = flush_denorm(*st + sub_tight_a * (*s - *st));
-                    *s -= *st;
-                }
-            } else {
-                self.nam_gain_hp_r = 0.0;
-            }
-            self.nam.process_block_with_scale(&mut left[..n], in_scale);
-            if eq_on {
-                self.apply_nam_tonestack_ch(&mut left[..n], 1, [p[2], p[3], p[4]]);
-            } else {
-                self.nam_ts_r = [BiquadState::zeroed(); 3];
-            }
-            for s in &mut left[..n] {
-                *s *= out_gain;
-            }
+            process_mono(&mut left[..n], 1);
             right[..n].copy_from_slice(&left[..n]);
             left[..n].copy_from_slice(&save_l[..n]);
         } else {
-            if sub_tight_a > 0.0 {
-                let st = &mut self.nam_gain_hp_l;
-                for s in &mut left[..n] {
-                    *st = flush_denorm(*st + sub_tight_a * (*s - *st));
-                    *s -= *st;
-                }
-            } else {
-                self.nam_gain_hp_l = 0.0;
-            }
-            self.nam.process_block_with_scale(&mut left[..n], in_scale);
-            if eq_on {
-                self.apply_nam_tonestack_ch(&mut left[..n], 0, [p[2], p[3], p[4]]);
-            } else {
-                self.nam_ts_l = [BiquadState::zeroed(); 3];
-            }
-            for s in &mut left[..n] {
-                *s *= out_gain;
-            }
+            process_mono(&mut left[..n], 0);
             if route == 0 {
                 right[..n].copy_from_slice(&left[..n]);
             }

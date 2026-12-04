@@ -34,6 +34,7 @@ pub const PRESET_BPM_OFFSET: usize = 0x3E;
 pub const PRESET_SCHEMA_V2: u16 = 0x0002;
 pub const PRESET_SCHEMA_V3: u16 = 0x0003;
 pub const PRESET_SCHEMA_V4: u16 = 0x0004;
+pub const PRESET_SCHEMA_V5: u16 = 0x0005;
 
 /// Clamps any preset slot index strictly into `1..=99` (`P000` is permanently removed).
 #[inline]
@@ -1427,8 +1428,6 @@ pub const NAM_SLOT_PARAM_IDX: usize = 6;
 pub const NAM_GAIN_PARAM_IDX: usize = 8;
 /// NAM block parameter index selecting hardware input calibration headroom in dBu (`-20..=+24`, default `+12 dBu`).
 pub const NAM_IN_CAL_PARAM_IDX: usize = 9;
-/// NAM block parameter index selecting hardware output calibration reference in dBu (`-20..=+24`, default `0 dBu`).
-pub const NAM_OUT_CAL_PARAM_IDX: usize = 10;
 pub const CAB_IR_BANK: usize = 10;
 pub const CAB_IR_BANK_TAPS: usize = 1024;
 pub const NAM_BANK: usize = 10;
@@ -1824,18 +1823,16 @@ const PARAMS_DST_DAWN: [BlockParamDesc; 6] = [
     pdesc(4, "Hi Cut", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 12.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_NAM: [BlockParamDesc; 11] = [
-    pdesc(0, "Input", -20.0, 20.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(1, "Output", -40.0, 40.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 10.0, 0.5, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 10.0, 0.5, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 10.0, 0.5, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
+const PARAMS_NAM: [BlockParamDesc; 9] = [
+    pdesc(8, "Gain", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
+    pdesc(1, "Output", -24.0, 12.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(5, "EQ", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(6, "NAM Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
     pdesc(7, "Norm", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(8, "Gain", 0.0, 10.0, 0.2, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
-    pdesc(9, "In Cal", -20.0, 24.0, 0.5, 12.0, ParamUnit::Dbu, ParamTaper::Linear),
-    pdesc(10, "Out Cal", -20.0, 24.0, 0.5, 0.0, ParamUnit::Dbu, ParamTaper::Linear),
+    pdesc(9, "In Cal", -20.0, 24.0, 0.1, 12.0, ParamUnit::Dbu, ParamTaper::Linear),
 ];
 const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3129,7 +3126,7 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         return false;
     }
     let ver = u16::from_le_bytes([preset[PRESET_SCHEMA_OFFSET], preset[PRESET_SCHEMA_OFFSET + 1]]);
-    if ver >= PRESET_SCHEMA_V4 {
+    if ver >= PRESET_SCHEMA_V5 {
         return false;
     }
     let read_f32 = |buf: &[u8; PRESET_LEN], slot: usize, p: usize| -> f32 {
@@ -3234,10 +3231,15 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         if ver < PRESET_SCHEMA_V4 && cat == 3 {
             write_f32(preset, s, NAM_GAIN_PARAM_IDX, 5.0);
             write_f32(preset, s, NAM_IN_CAL_PARAM_IDX, 12.0);
-            write_f32(preset, s, NAM_OUT_CAL_PARAM_IDX, 0.0);
+        }
+        if ver < PRESET_SCHEMA_V5 && cat == 3 {
+            let cur_out = read_f32(preset, s, 1).clamp(-24.0, 12.0);
+            write_f32(preset, s, 0, 0.0);
+            write_f32(preset, s, 1, cur_out);
+            write_f32(preset, s, 10, 0.0);
         }
     }
     preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-        .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
+        .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
     true
 }

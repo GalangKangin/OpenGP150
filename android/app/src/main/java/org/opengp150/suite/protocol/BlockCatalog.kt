@@ -190,16 +190,14 @@ object BlockCatalog {
             }
             3 -> listOf(
                 ParamSpec(8, "Gain", 0f, 10f, 0.1f, ""),
-                ParamSpec(1, "Output", -40f, 40f, 0.1f, "dB"),
+                ParamSpec(1, "Output", -24f, 12f, 0.1f, "dB"),
                 ParamSpec(2, "Bass", 0f, 10f, 0.1f, ""),
                 ParamSpec(3, "Middle", 0f, 10f, 0.1f, ""),
                 ParamSpec(4, "Treble", 0f, 10f, 0.1f, ""),
                 ParamSpec(5, "EQ", 0f, 1f, 1f, "", true),
                 ParamSpec(6, "NAM Slot", 0f, 10f, 1f, "", true),
-                ParamSpec(9, "In Cal", -20f, 24f, 0.1f, "dBu"),
-                ParamSpec(10, "Out Cal", -20f, 24f, 0.1f, "dBu"),
-                ParamSpec(0, "In Trim", -20f, 20f, 0.1f, "dB"),
                 ParamSpec(7, "Norm", 0f, 1f, 1f, "", true),
+                ParamSpec(9, "In Cal", -20f, 24f, 0.1f, "dBu"),
             )
             4 -> buildList {
                 add(ParamSpec(0, "Gain", 0f, 100f, 0.1f, ""))

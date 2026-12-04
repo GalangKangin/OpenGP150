@@ -518,7 +518,7 @@ impl Preset {
         out[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         out[12..14].copy_from_slice(&self.device_id.to_le_bytes());
         out[opengp150_core::PRESET_SCHEMA_OFFSET..opengp150_core::PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V4.to_le_bytes());
+            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V5.to_le_bytes());
 
         let mut name_buf = [0u8; 16];
         let bytes = self.name.as_bytes();

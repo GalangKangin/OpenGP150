@@ -248,7 +248,10 @@ class ProtocolTest {
         assertEquals(0xE4040003L, BlockCatalog.effectIdForModel(4, 2))
 
         val namSpecs = BlockCatalog.paramSpecs(3, 0xE4030001L)
-        assertTrue(namSpecs.any { it.idx == 1 && it.min == -40f && it.max == 40f })
+        assertEquals(9, namSpecs.size)
+        assertTrue(namSpecs.any { it.idx == 1 && it.min == -24f && it.max == 12f })
+        assertTrue(namSpecs.any { it.idx == 9 && it.min == -20f && it.max == 24f })
+        assertFalse(namSpecs.any { it.idx == 0 || it.idx == 10 })
         assertTrue(BlockCatalog.paramSpecs(5, 0xE4050001L).any { it.idx == 0 && it.min == -80f && it.max == -10f })
     }
 

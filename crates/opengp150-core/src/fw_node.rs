@@ -22,7 +22,7 @@ use crate::{
     CMD_SLOTS_ALT, CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT,
     CMD_UPLOAD_CAB, CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
     DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
-    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V4, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V5, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
     CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
@@ -340,7 +340,7 @@ impl FwNode {
         self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let n = name.len().min(16);
@@ -979,20 +979,23 @@ impl FwNode {
                 && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 3
             {
                 let p = &self.dsp.slots[i].params;
-                let trim = if p[0].is_finite() { p[0].clamp(-20.0, 20.0) } else { 0.0 };
                 let gain_v = if p[NAM_GAIN_PARAM_IDX].is_finite() {
                     p[NAM_GAIN_PARAM_IDX].clamp(0.0, 10.0)
                 } else {
                     5.0
                 };
-                let gain_db = (gain_v - 5.0) * 3.6;
+                let gain_db = if gain_v >= 5.0 {
+                    (gain_v - 5.0) * 1.8
+                } else {
+                    (gain_v - 5.0) * 2.4
+                };
                 let in_cal = if p[NAM_IN_CAL_PARAM_IDX].is_finite() {
                     p[NAM_IN_CAL_PARAM_IDX].clamp(-20.0, 24.0)
                 } else {
                     12.0
                 };
-                let tot_in = (trim + gain_db + (in_cal - 12.0)).clamp(-20.0, 20.0);
-                let l = if p[1].is_finite() { p[1].clamp(-40.0, 40.0) } else { 0.0 };
+                let tot_in = (gain_db + (in_cal - 12.0)).clamp(-20.0, 20.0);
+                let l = if p[1].is_finite() { p[1].clamp(-24.0, 12.0) } else { 0.0 };
                 return (tot_in, l);
             }
         }
@@ -1900,7 +1903,7 @@ impl FwNode {
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let preset_copy = self.active_preset;
@@ -2203,7 +2206,7 @@ impl FwNode {
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
                 self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
                 self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-                    .copy_from_slice(&PRESET_SCHEMA_V4.to_le_bytes());
+                    .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
                 self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
                     .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
                 let preset_copy = self.active_preset;

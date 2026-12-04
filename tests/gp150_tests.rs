@@ -1425,6 +1425,7 @@ fn preset_switching_reloads_nam_and_cab_ir_per_slot() {
     let p0_id_cab = link.read_preset(None).unwrap().modules[6].effect_id;
     link.set_fx_param(3, p0_id_nam, NAM_SLOT_PARAM_IDX as u8, 1.0).unwrap();
     link.set_fx_param(6, p0_id_cab, CAB_IR_SLOT_PARAM_IDX as u8, 1.0).unwrap();
+    link.save_preset(1, "Preset 1").unwrap();
     let rep_p0 = link.custom_dsp_test(Some(false), 8).unwrap();
 
     // Switch to Preset 2 (also isolate NAM + CAB) and upload/assign User NAM 2 + User IR 2
@@ -1435,6 +1436,7 @@ fn preset_switching_reloads_nam_and_cab_ir_per_slot() {
     }
     link.upload_library_slot(LibraryKind::CabIr, 1, "WarmIR", &ir2_payload).unwrap();
     link.upload_library_slot(LibraryKind::Nam, 1, "HotNam", &nam2_buf).unwrap();
+    link.save_preset(2, "Preset 2").unwrap();
     let p2 = link.read_preset(None).unwrap();
     assert_eq!(p2.modules[3].params[NAM_SLOT_PARAM_IDX], 2.0);
     assert_eq!(p2.modules[6].params[CAB_IR_SLOT_PARAM_IDX], 2.0);
@@ -5409,7 +5411,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V4);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V5);
         assert!((node.dsp.slots[0].params[0] - (-30.4)).abs() < 0.1);
         assert!((node.dsp.slots[5].params[0] - (-44.4)).abs() < 0.1);
         assert!((node.dsp.slots[9].params[2] - 413.0).abs() < 0.1);
@@ -5864,7 +5866,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V4);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V5);
     }
 }
 
@@ -7630,7 +7632,7 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::nam::{A2_LITE_WEIGHT_COUNT, NamA2LiteEngine};
     use opengp150_core::{
-        PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V2, PRESET_SCHEMA_V3,
+        PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V2,
         default_params_for_effect, effect_param_descs, migrate_legacy_preset_bytes,
     };
 
@@ -7652,8 +7654,8 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     // BasicNamToneStack descriptor verification & flat/boost/cut responses
     let nam_eid = opengp150_core::default_effect_id_for_category(3);
     let descs = effect_param_descs(nam_eid, 3);
-    assert_eq!(descs.len(), 11);
-    assert_eq!(descs[0].name, "Input");
+    assert_eq!(descs.len(), 9);
+    assert_eq!(descs[0].name, "Gain");
     assert_eq!(descs[1].name, "Output");
     assert_eq!(descs[2].name, "Bass");
     assert_eq!(descs[3].name, "Middle");
@@ -7661,11 +7663,9 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     assert_eq!(descs[5].name, "EQ");
     assert_eq!(descs[6].name, "NAM Slot");
     assert_eq!(descs[7].name, "Norm");
-    assert_eq!(descs[8].name, "Gain");
-    assert_eq!(descs[9].name, "In Cal");
-    assert_eq!(descs[10].name, "Out Cal");
+    assert_eq!(descs[8].name, "In Cal");
     let defs = default_params_for_effect(nam_eid, 3);
-    assert_eq!(defs[..8], [0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.0, 1.0]);
+    assert_eq!(defs[..10], [0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.0, 1.0, 5.0, 12.0]);
 
     // ToneStack at 5.0/5.0/5.0 (0 dB all bands) must leave a 400 Hz sine bit-exact
     let mut dsp = DspEngine::new();
@@ -7732,14 +7732,14 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V4);
-    let migrated: Vec<f32> = (0..8)
+    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V5);
+    let migrated: Vec<f32> = (0..11)
         .map(|i| {
             let o = s_off + 8 + i * 4;
             f32::from_le_bytes(preset[o..o + 4].try_into().unwrap())
         })
         .collect();
-    assert!((migrated[0] - 10.0).abs() < 1e-5); // 75 -> +10 dB Input
+    assert_eq!(migrated[0], 0.0); // Legacy Input cleared
     assert!((migrated[1] - (-20.0)).abs() < 1e-5); // 25 -> -20 dB Output
     assert!((migrated[2] - 6.0).abs() < 1e-5); // Bass 60 -> 6.0
     assert!((migrated[3] - 4.0).abs() < 1e-5); // Mid 40 -> 4.0
@@ -7747,6 +7747,9 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     assert_eq!(migrated[5], 1.0); // EQ ON
     assert_eq!(migrated[6], 2.0); // NAM Slot preserved
     assert_eq!(migrated[7], 1.0); // Norm ON
+    assert_eq!(migrated[8], 5.0); // Gain default unity
+    assert_eq!(migrated[9], 12.0); // In Cal default 12 dBu
+    assert_eq!(migrated[10], 0.0); // Legacy Out Cal cleared
 }
 
 #[test]
@@ -8915,18 +8918,19 @@ fn pass1_nam_a2lite_parity_and_gain_vs_calibration() {
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::nam::{NamA2LiteEngine, OPNM_WIRE_LEN};
     use opengp150_core::{
-        BLOCK_COUNT, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX, NAM_OUT_CAL_PARAM_IDX,
+        BLOCK_COUNT, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
         default_params_for_effect, effect_id_for_model, effect_param_descs,
     };
 
-    // 1. PARAMS_NAM exposes separate musical Gain + Hardware Calibration dBu parameters
+    // 1. PARAMS_NAM exposes exactly one In Cal dBu + one Output dB + Musical Gain (no duplicates)
     let nam_eid = effect_id_for_model(3, 0);
     let descs = effect_param_descs(nam_eid, 3);
-    assert!(descs.len() >= 11, "NAM must expose Gain + In/Out Cal dBu");
+    assert_eq!(descs.len(), 9, "NAM must expose 9 clean parameters without duplicates");
     let gain_desc = descs.iter().find(|d| d.param_idx as usize == NAM_GAIN_PARAM_IDX).unwrap();
     assert!((gain_desc.default - 5.0).abs() < 1e-4, "NAM Gain default must be 5.0 unity");
-    assert!(descs.iter().any(|d| d.param_idx as usize == NAM_IN_CAL_PARAM_IDX));
-    assert!(descs.iter().any(|d| d.param_idx as usize == NAM_OUT_CAL_PARAM_IDX));
+    assert_eq!(descs.iter().filter(|d| d.param_idx as usize == NAM_IN_CAL_PARAM_IDX).count(), 1);
+    assert_eq!(descs.iter().filter(|d| d.param_idx == 1).count(), 1);
+    assert!(!descs.iter().any(|d| d.param_idx == 0 || d.param_idx == 10));
 
     // 2. OPNM v3 wire round-trip preserves head_dilation (1..=8)
     let mut eng = Box::new(NamA2LiteEngine::zeroed());
@@ -8942,7 +8946,7 @@ fn pass1_nam_a2lite_parity_and_gain_vs_calibration() {
     dec.decode_opnm(&wire).expect("decode OPNM v3");
     assert_eq!(dec.head_dilation, 4);
 
-    // 3. Musical Gain (5.0 -> 9.0) increases harmonic drive cleanly while remaining bounded
+    // 3. Musical Gain (2.0 -> 9.0) increases harmonic drive cleanly while remaining bounded
     let mut dsp = Box::new(DspEngine::zeroed());
     dsp.reset_defaults();
     for s in 0..BLOCK_COUNT {
@@ -8957,7 +8961,131 @@ fn pass1_nam_a2lite_parity_and_gain_vs_calibration() {
     let high_gain = golden_run_case(&mut dsp, 32);
     let rms_lo: f32 = low_gain.iter().map(|v| v * v).sum::<f32>().sqrt();
     let rms_hi: f32 = high_gain.iter().map(|v| v * v).sum::<f32>().sqrt();
-    assert!(rms_lo.is_finite() && rms_hi.is_finite() && rms_hi > rms_lo * 0.5);
+    assert!(rms_lo.is_finite() && rms_hi.is_finite() && rms_hi >= rms_lo * 0.8);
+}
+
+#[test]
+fn pass1_nam_gain_unity_no_volume_drop_and_ood_guard() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::nam::NamA2LiteEngine;
+    use opengp150_core::{
+        BLOCK_COUNT, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
+        default_params_for_effect, effect_id_for_model, effect_param_descs,
+    };
+
+    let nam_eid = effect_id_for_model(3, 0);
+
+    // 4. No-Duplicate-Params check: exactly one input calibration & one output level
+    let descs = effect_param_descs(nam_eid, 3);
+    assert_eq!(descs.iter().filter(|d| d.name == "In Cal").count(), 1);
+    assert_eq!(descs.iter().filter(|d| d.name == "Output").count(), 1);
+    assert!(!descs.iter().any(|d| matches!(d.name, "Input" | "In Trim" | "Out Cal")));
+
+    // 1. Unity Test: Gain = 5.0 matches raw calibrated NamA2LiteEngine output to <= 1e-6
+    let mut raw_nam = Box::new(NamA2LiteEngine::zeroed());
+    raw_nam.load_clean_tube_default();
+    let mut dsp = Box::new(DspEngine::zeroed());
+    dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        dsp.slots[s].enabled = s == 3;
+    }
+    dsp.slots[3].effect_id = nam_eid;
+    dsp.slots[3].params = default_params_for_effect(nam_eid, 3);
+    dsp.slots[3].params[5] = 0.0; // Bypass post-EQ to isolate calibrated WaveNet parity
+    dsp.slots[3].params[7] = 0.0; // Norm Off (1.0 output scale)
+    dsp.slots[3].params[NAM_GAIN_PARAM_IDX] = 5.0;
+    dsp.slots[3].params[NAM_IN_CAL_PARAM_IDX] = 12.0;
+    let (in_cal, out_cal) = raw_nam.calibration_scales(12.0, 0.0, false);
+
+    let mut max_unity_err = 0.0f32;
+    for blk in 0..16usize {
+        let mut raw_l = [0.0f32; 64];
+        let mut dsp_l = [0.0f32; 64];
+        let mut dsp_r = [0.0f32; 64];
+        for i in 0..64 {
+            let t = (blk * 64 + i) as f32 / 48_000.0;
+            // -24 dBFS guitar fundamental + harmonics (~0.063 RMS)
+            let s = 0.063 * ((std::f32::consts::TAU * 110.0 * t).sin()
+                + 0.45 * (std::f32::consts::TAU * 220.0 * t).sin());
+            raw_l[i] = s;
+            dsp_l[i] = s;
+            dsp_r[i] = s;
+        }
+        raw_nam.process_block_with_scale(&mut raw_l, in_cal);
+        for v in &mut raw_l {
+            *v *= out_cal;
+        }
+        dsp.process_stereo_block(&mut dsp_l, &mut dsp_r);
+        for i in 0..64 {
+            max_unity_err = max_unity_err.max((dsp_l[i] - raw_l[i]).abs());
+        }
+    }
+    assert!(
+        max_unity_err <= 1e-6,
+        "NAM Gain=5.0 must match raw calibrated NamA2LiteEngine within 1e-6, got {max_unity_err}"
+    );
+
+    // 2. No-Volume-Drop Test (-24 dBFS guitar tone at Gain = 5.0, 7.5, 10.0)
+    let measure_rms = |gain_val: f32, amp: f32| -> (f32, f32, f32, bool) {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 3;
+        }
+        eng.slots[3].effect_id = nam_eid;
+        eng.slots[3].params = default_params_for_effect(nam_eid, 3);
+        eng.slots[3].params[NAM_GAIN_PARAM_IDX] = gain_val;
+        let mut sq = 0.0f64;
+        let mut sum = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut any_bad = false;
+        let mut count = 0usize;
+        for blk in 0..100usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (blk * 64 + i) as f32 / 48_000.0;
+                // Integer-period harmonic complex (150/300/450 Hz over 35 blocks = 2240 samples = 7 exact cycles)
+                let s = amp * ((std::f32::consts::TAU * 150.0 * t).sin()
+                    + 0.4 * (std::f32::consts::TAU * 300.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 450.0 * t).sin());
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if blk >= 65 {
+                for &v in &l {
+                    if !v.is_finite() {
+                        any_bad = true;
+                    } else {
+                        sq += (v as f64) * (v as f64);
+                        sum += v as f64;
+                        peak = peak.max(v.abs());
+                        count += 1;
+                    }
+                }
+            }
+        }
+        let rms = (sq / count.max(1) as f64).sqrt() as f32;
+        let dc = (sum / count.max(1) as f64).abs() as f32;
+        (rms, peak, dc, any_bad)
+    };
+
+    let (rms_50, _, _, bad_50) = measure_rms(5.0, 0.063);
+    let (rms_75, _, _, bad_75) = measure_rms(7.5, 0.063);
+    let (rms_100, _, _, bad_100) = measure_rms(10.0, 0.063);
+    assert!(!bad_50 && !bad_75 && !bad_100);
+    let min_allowed = rms_50 * 10.0f32.powf(-1.5 / 20.0);
+    assert!(
+        rms_100 >= min_allowed && rms_75 >= min_allowed,
+        "NAM Gain boost dropped volume too much: rms@5={rms_50}, rms@7.5={rms_75}, rms@10={rms_100}"
+    );
+
+    // 3. Zero-OOD-Artifact Test (-6 dBFS hot transients at Gain = 10.0)
+    let (rms_hot, peak_hot, dc_hot, bad_hot) = measure_rms(10.0, 0.5);
+    assert!(!bad_hot, "NaN/Inf detected on hot -6 dBFS signal at Gain=10.0");
+    assert!(rms_hot > 0.01 && peak_hot < 2.5, "OOD peak out of bounds: rms={rms_hot} peak={peak_hot}");
+    assert!(dc_hot < 1e-3, "DC offset too high under Gain=10.0 saturation: dc={dc_hot}");
 }
 
 #[test]

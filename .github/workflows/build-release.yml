@@ -264,6 +264,7 @@ jobs:
           Copy-Item "LICENSE" "$stage\LICENSE"
           Copy-Item "examples\Citrus_Roar120_Whitebox.amp" "$stage\Citrus_Roar120_Whitebox.amp"
           Copy-Item "docs\README_WINDOWS.txt" "$stage\README_WINDOWS.txt"
+          Copy-Item "docs\Run-With-Debug-Log.bat" "$stage\Run-With-Debug-Log.bat"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\OpenGP150-Suite-${ver}-windows-x64.zip" -Force
 
       - name: Upload Windows artifact
@@ -375,7 +376,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           name: OpenGP150 ${{ github.ref_name }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: false
+          make_latest: "true"
           generate_release_notes: true
           files: |
             release-dist/OpenGP150-FW-*.bin
