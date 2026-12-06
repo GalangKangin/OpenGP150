@@ -114,10 +114,10 @@ unsafe fn set_rxclksrc_div(mode: u32, serclkdiv: u32) {
     }
 }
 
-/// Initializes FlexSPI1 cleanly from ITCM at 30 MHz (`PLL3 480 MHz / 8 = 60 MHz`, `SERCLKDIV=1`,
-/// `RXCLKSRC=0`) with automatic 15 MHz JEDEC fallback, matching the timing proven on GP-150
-/// W25Q128JV flash. `Seq 5` and `Seq 7` remain strictly blank (`0`) so firmware never writes
-/// status registers or bulk-erases flash.
+/// Initializes FlexSPI1 cleanly from ITCM at 15 MHz (`PLL3 480 MHz / 8 = 60 MHz`, `SERCLKDIV=3`,
+/// `RXCLKSRC=0`) with automatic 7.5 MHz JEDEC fallback, matching the timing margin needed on
+/// GP-150 W25Q128JV flash without external DQS. `Seq 5` and `Seq 7` remain strictly blank (`0`)
+/// so firmware never writes status registers or bulk-erases flash.
 #[unsafe(link_section = ".text.itcm")]
 pub unsafe fn init() {
     unsafe {
@@ -136,7 +136,7 @@ pub unsafe fn init() {
         mmio_modify32(MCR0, |v| v | (1 << 0));
         let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
 
-        mmio_write32(MCR0, 0xFFFF_8102); // MDIS=1, RXCLKSRC=0 (internal loopback), SERCLKDIV=1 -> 30 MHz SCLK
+        mmio_write32(MCR0, 0xFFFF_8302); // MDIS=1, RXCLKSRC=0 (internal loopback), SERCLKDIV=3 -> 15 MHz SCLK
         mmio_write32(INTEN, 0);
         mmio_write32(INTR, 0xFFFF_FFFF);
 
@@ -151,7 +151,7 @@ pub unsafe fn init() {
         mmio_modify32(AHBCR, |v| v | (1 << 3) | (1 << 4) | (1 << 5)); // CACHABLE/BUFFERABLE/PREFETCH
         mmio_write32(DLLACR, 0x100);
         mmio_write32(DLLBCR, 0x100);
-        mmio_write32(MCR0, 0xFFFF_8100); // MDIS=0
+        mmio_write32(MCR0, 0xFFFF_8300); // MDIS=0
 
         // Unlock LUT, load 64-word LUT, and re-lock.
         mmio_write32(LUTKEY, LUT_LOCK_KEY);
@@ -168,17 +168,11 @@ pub unsafe fn init() {
         let _ = wait_bus_idle();
 
         // Verify JEDEC ID (`0x9F`) with internal loopback (`RXCLKSRC=0` only — NEVER `RXCLKSRC=1`,
-        // because pad `0x1E8` is GP-150 bit-bang I2C SDA `GPIO3_IO05`); step SCLK down 30 -> 15 -> 7.5 MHz if needed.
+        // because pad `0x1E8` is GP-150 bit-bang I2C SDA `GPIO3_IO05`); step SCLK down 15 -> 7.5 MHz if needed.
         let mut id = [0u8; 3];
-        let mut ok = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None)
+        let ok = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None)
             && id[0] != 0x00
             && id[0] != 0xFF;
-        if !ok {
-            set_rxclksrc_div(0, 3);
-            ok = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None)
-                && id[0] != 0x00
-                && id[0] != 0xFF;
-        }
         if !ok {
             set_rxclksrc_div(0, 7);
             let _ = exec_ip_cmd(LutSeq::ReadJedecId, 0, Some(&mut id), None);
@@ -186,8 +180,56 @@ pub unsafe fn init() {
     }
 }
 
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn read_fast_verified(addr: u32, dst: &mut [u8], stepped_down: &mut bool) -> bool {
+    unsafe {
+        let mut verify_buf = [0u8; 128];
+        let len = dst.len();
+        if len > verify_buf.len() {
+            return false;
+        }
+        let mut round = 0u8;
+        while round < 2 {
+            let mut attempt = 0u8;
+            while attempt < 4 {
+                if exec_ip_cmd(LutSeq::FastReadSingle, addr, Some(dst), None)
+                    && exec_ip_cmd(
+                        LutSeq::FastReadSingle,
+                        addr,
+                        Some(&mut verify_buf[..len]),
+                        None,
+                    )
+                {
+                    let mut eq = true;
+                    let mut i = 0usize;
+                    while i < len {
+                        if dst[i] != verify_buf[i] {
+                            eq = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if eq {
+                        return true;
+                    }
+                }
+                let _ = wait_bus_idle();
+                attempt += 1;
+            }
+            if *stepped_down {
+                break;
+            }
+            // Any read/compare mismatch drops FlexSPI1 to 7.5 MHz (`SERCLKDIV = 7`) and retries.
+            set_rxclksrc_div(0, 7);
+            *stepped_down = true;
+            round += 1;
+        }
+        false
+    }
+}
+
 /// Initializes FlexSPI1 from ITCM, reloads the Region `0x62` SDRAM application segment (`s2` -> `0x8000_0000`)
-/// directly from SPI NOR flash via 1-bit `0x0B` IP Fast Read (immune to stale bootloader AHB/L1 cache lines),
+/// directly from SPI NOR flash via 1-bit `0x0B` IP Fast Read (double-read verified against internal-loopback bit-flips),
 /// cleans L1 D-Cache to SDRAM, and invalidates L1 I-Cache before `firmware_main()` runs in SDRAM.
 /// Returns `FLASH_QE_STATE` code (`1` = QE set, `0` = QE clear, `2` = unknown).
 #[unsafe(link_section = ".text.itcm")]
@@ -207,8 +249,9 @@ pub unsafe fn reload_sdram_app_from_nor() -> u8 {
             let _ = wait_bus_idle();
         }
 
+        let mut stepped_down = false;
         let mut hdr = [0u8; 40];
-        if exec_ip_cmd(LutSeq::FastReadSingle, 0x0003_8000, Some(&mut hdr), None) {
+        if read_fast_verified(0x0003_8000, &mut hdr, &mut stepped_down) {
             let mut prefix_ff = true;
             let mut i = 0usize;
             while i < 8 {
@@ -234,22 +277,7 @@ pub unsafe fn reload_sdram_app_from_nor() -> u8 {
                 while off < s2_len {
                     let rem = (s2_len - off) as usize;
                     let chunk_len = if rem < 128 { rem } else { 128 };
-                    let mut read_ok = false;
-                    let mut attempt = 0u8;
-                    while attempt < 4 {
-                        if exec_ip_cmd(
-                            LutSeq::FastReadSingle,
-                            s2_off + off,
-                            Some(&mut buf[..chunk_len]),
-                            None,
-                        ) {
-                            read_ok = true;
-                            break;
-                        }
-                        let _ = wait_bus_idle();
-                        attempt += 1;
-                    }
-                    if !read_ok {
+                    if !read_fast_verified(s2_off + off, &mut buf[..chunk_len], &mut stepped_down) {
                         break;
                     }
                     let mut w = 0usize;
