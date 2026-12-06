@@ -11,9 +11,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
@@ -483,6 +485,26 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun namSlotDisplayName(slotParam: Int): String {
+        if (slotParam <= 0) return "Built-in A2 Drive"
+        val name = namSlots.firstOrNull { it.first == slotParam - 1 }?.second?.trim()
+        return if (!name.isNullOrEmpty() && !name.equals("(Empty)", ignoreCase = true)) {
+            name
+        } else {
+            "NAM Slot $slotParam (Empty)"
+        }
+    }
+
+    fun cabSlotDisplayName(slotParam: Int): String {
+        if (slotParam <= 0) return "Whitebox Cab"
+        val name = cabSlots.firstOrNull { it.first == slotParam - 1 }?.second?.trim()
+        return if (!name.isNullOrEmpty() && !name.equals("(Empty)", ignoreCase = true)) {
+            name
+        } else {
+            "IR Slot $slotParam (Empty)"
+        }
+    }
+
     /** Optimistically updates UI immediately and coalesces BLE/USB writes to ~30 Hz with guaranteed final commit. */
     fun updateBlockParam(
         slot: Int,
@@ -496,6 +518,8 @@ class MainViewModel : ViewModel() {
             0f
         } else if (step < 0.09f) {
             Math.round(value * 100f) / 100f
+        } else if (step >= 0.99f && step < 4.9f && !global.fineParamStep) {
+            Math.round(value).toFloat()
         } else {
             Math.round(value * 10f) / 10f
         }
@@ -620,28 +644,61 @@ class MainViewModel : ViewModel() {
     }
 
     fun importVaultFile(context: Context, uri: Uri, isNam: Boolean, slot: Int) {
+        if (uploadProgress != null) return
         viewModelScope.launch {
-            val name = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
-            } ?: (if (isNam) "Model.nam" else "Cab.wav")
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes != null && bytes.isNotEmpty()) {
-                if (uploadProgress != null) return@launch
-                uploadProgress = 0f
-                uploadStage = "Starting upload..."
-                val ok = try {
-                    transport.uploadLibraryAsset(isNam, slot, name.substringBeforeLast('.'), bytes) { pct, msg ->
-                        uploadProgress = pct.coerceIn(0f, 1f)
-                        uploadStage = msg
-                    }
-                } finally {
-                    uploadProgress = null
-                    uploadStage = ""
+            uploadProgress = 0.01f
+            uploadStage = "Reading file..."
+            try {
+                val (fileName, rawBytes) = withContext(Dispatchers.IO) {
+                    val nm = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+                    } ?: (if (isNam) "Model.nam" else "Cab.wav")
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    nm to bytes
                 }
-                statusText = if (ok) "Uploaded $name to slot #${slot + 1}" else "Upload failed for $name"
-                namSlots = transport.getLibrarySlots(true)
-                cabSlots = transport.getLibrarySlots(false)
+                if (rawBytes == null || rawBytes.isEmpty()) {
+                    statusText = "Could not read $fileName (empty or permission denied)."
+                    return@launch
+                }
+                val cleanName = String(
+                    org.opengp150.suite.protocol.AssetPrep.sanitizeDisplayName48(fileName),
+                    Charsets.UTF_8,
+                ).trimEnd('\u0000').ifEmpty { fileName.substringBeforeLast('.') }
+
+                uploadProgress = 0.03f
+                uploadStage = if (isNam) "Compiling NAM '$cleanName'..." else "Preparing 2048-tap IR '$cleanName'..."
+                val compiledRes = withContext(Dispatchers.Default) {
+                    if (isNam) {
+                        org.opengp150.suite.protocol.AssetPrep.prepareNamA2Lite(rawBytes)
+                    } else {
+                        org.opengp150.suite.protocol.AssetPrep.prepareIrWav(rawBytes, 48000)
+                    }
+                }
+                val preparedBytes = compiledRes.getOrElse { err ->
+                    statusText = "Import failed for $fileName: ${err.message ?: "unsupported format"}"
+                    return@launch
+                }
+                val ok = transport.uploadLibraryAsset(isNam, slot, cleanName, preparedBytes) { pct, msg ->
+                    uploadProgress = pct.coerceIn(0f, 1f)
+                    uploadStage = msg
+                }
+                statusText = if (ok) {
+                    "Uploaded '$cleanName' to ${if (isNam) "NAM" else "IR"} #${slot + 1}"
+                } else {
+                    "Upload failed for '$cleanName' (check connection & retry)"
+                }
+                if (ok) {
+                    namSlots = transport.getLibrarySlots(true)
+                    cabSlots = transport.getLibrarySlots(false)
+                    transport.readPreset(null)?.let {
+                        preset = it
+                        presetDirty = false
+                    }
+                }
+            } finally {
+                uploadProgress = null
+                uploadStage = ""
             }
         }
     }

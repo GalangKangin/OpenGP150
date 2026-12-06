@@ -347,8 +347,20 @@ fun RigScreen(vm: MainViewModel) {
                                     style = MaterialTheme.typography.labelSmall,
                                     color = BlockCatalog.slotColor(mod.slot, mod.effectId),
                                 )
+                                val blockTitle = when {
+                                    isEmpty -> "Empty"
+                                    cat == 3 -> {
+                                        val ns = (mod.params.getOrElse(6) { 0f }.coerceIn(0f, 10f) + 0.5f).toInt()
+                                        vm.namSlotDisplayName(ns)
+                                    }
+                                    cat == 6 -> {
+                                        val cs = (mod.params.getOrElse(3) { 0f }.coerceIn(0f, 10f) + 0.5f).toInt()
+                                        vm.cabSlotDisplayName(cs)
+                                    }
+                                    else -> BlockCatalog.effectTitle(mod.slot, mod.effectId)
+                                }
                                 Text(
-                                    "${BlockCatalog.effectTitle(mod.slot, mod.effectId)} ▾",
+                                    "$blockTitle ▾",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -511,9 +523,21 @@ fun RigScreen(vm: MainViewModel) {
                             }
                         } else {
                             val cabIrSlot = if (cat == 6) mod.params.getOrElse(3) { 0f } else 0f
+                            val namPwrVal = if (cat == 3) mod.params.getOrElse(10) { 0f } else 0f
                             for (spec in specs) {
-                                val disabled = BlockCatalog.isCabParamDisabledForIr(mod.slot, spec.idx, cabIrSlot, mod.effectId)
-                                BlockParamRow(vm = vm, slot = mod.slot, cat = cat, mod = mod, spec = spec, disabled = disabled)
+                                val disabledIr = BlockCatalog.isCabParamDisabledForIr(mod.slot, spec.idx, cabIrSlot, mod.effectId)
+                                val disabledPwr = BlockCatalog.isNamPowerParamDisabled(mod.slot, spec.idx, namPwrVal, mod.effectId)
+                                val disabled = disabledIr || disabledPwr
+                                val disabledReason = if (disabledPwr) "N/A (Power Off)" else "N/A (User IR)"
+                                BlockParamRow(
+                                    vm = vm,
+                                    slot = mod.slot,
+                                    cat = cat,
+                                    mod = mod,
+                                    spec = spec,
+                                    disabled = disabled,
+                                    disabledReason = disabledReason,
+                                )
                             }
                         }
                     } else {
@@ -536,6 +560,7 @@ private fun BlockParamRow(
     mod: org.opengp150.suite.protocol.ModuleSnapshot,
     spec: ParamSpec,
     disabled: Boolean,
+    disabledReason: String = "N/A (User IR)",
 ) {
     val raw = mod.params.getOrElse(spec.idx) { spec.min }
     val curVal = if (raw.isFinite()) raw.coerceIn(spec.min, spec.max) else spec.min
@@ -547,7 +572,7 @@ private fun BlockParamRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(spec.label, modifier = Modifier.width(88.dp), style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
-            Text("N/A (User IR)", style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted, modifier = Modifier.weight(1f))
+            Text(disabledReason, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted, modifier = Modifier.weight(1f))
         }
         return
     }
@@ -577,8 +602,13 @@ private fun BlockParamRow(
                         enabled = curInt > spec.min.roundToInt(),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) { Text("-") }
+                    val discLabel = when {
+                        cat == 3 && spec.idx == 6 -> vm.namSlotDisplayName(curInt)
+                        cat == 6 && spec.idx == 3 -> vm.cabSlotDisplayName(curInt)
+                        else -> BlockCatalog.formatValue(spec, curVal, cat)
+                    }
                     Text(
-                        BlockCatalog.formatValue(spec, curVal, cat),
+                        discLabel,
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Bold,
                     )
@@ -600,10 +630,19 @@ private fun BlockParamRow(
             }
         }
     } else {
-        val fineStep = when {
-            spec.step < 0.09f -> 0.05f
-            spec.step >= 5f -> spec.step
-            else -> 0.1f
+        val stepInc = if (vm.global.fineParamStep) {
+            when {
+                spec.step < 0.09f -> 0.05f
+                spec.step >= 5f -> spec.step
+                else -> 0.1f
+            }
+        } else {
+            when {
+                spec.step < 0.09f -> 0.05f
+                spec.step >= 5f -> spec.step
+                spec.max <= 10.5f && spec.min >= 0f -> 0.1f
+                else -> spec.step.coerceAtLeast(1f)
+            }
         }
         Column(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
             Row(
@@ -633,8 +672,8 @@ private fun BlockParamRow(
             ) {
                 OutlinedButton(
                     onClick = {
-                        val next = (curVal - fineStep).coerceIn(spec.min, spec.max)
-                        vm.updateBlockParam(slot, spec.idx, next, commit = true, step = spec.step)
+                        val next = (curVal - stepInc).coerceIn(spec.min, spec.max)
+                        vm.updateBlockParam(slot, spec.idx, next, commit = true, step = stepInc)
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp),
@@ -643,20 +682,20 @@ private fun BlockParamRow(
                     value = curVal,
                     onValueChange = { nv ->
                         vm.isUserDragging = true
-                        vm.updateBlockParam(slot, spec.idx, nv, commit = false, step = spec.step)
+                        vm.updateBlockParam(slot, spec.idx, nv, commit = false, step = stepInc)
                     },
                     onValueChangeFinished = {
                         vm.isUserDragging = false
                         val finalVal = mod.params.getOrElse(spec.idx) { curVal }.coerceIn(spec.min, spec.max)
-                        vm.updateBlockParam(slot, spec.idx, finalVal, commit = true, step = spec.step)
+                        vm.updateBlockParam(slot, spec.idx, finalVal, commit = true, step = stepInc)
                     },
                     valueRange = spec.min..spec.max,
                     modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                 )
                 OutlinedButton(
                     onClick = {
-                        val next = (curVal + fineStep).coerceIn(spec.min, spec.max)
-                        vm.updateBlockParam(slot, spec.idx, next, commit = true, step = spec.step)
+                        val next = (curVal + stepInc).coerceIn(spec.min, spec.max)
+                        vm.updateBlockParam(slot, spec.idx, next, commit = true, step = stepInc)
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(32.dp),
@@ -976,6 +1015,38 @@ fun VaultScreen(vm: MainViewModel) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item { OtaCard() }
+        if (vm.uploadProgress != null || vm.statusText.isNotBlank()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                    border = BorderStroke(
+                        1.dp,
+                        if (vm.uploadProgress != null) StudioColors.Accent else StudioColors.Border,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val p = vm.uploadProgress
+                        if (p != null) {
+                            Text(
+                                "UPLOADING ASSET (${(p * 100).toInt()}%)",
+                                fontWeight = FontWeight.Bold,
+                                color = StudioColors.Accent,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            LinearProgressIndicator(
+                                progress = { p },
+                                modifier = Modifier.fillMaxWidth().height(8.dp),
+                                color = StudioColors.Accent,
+                            )
+                            Text(vm.uploadStage, style = MaterialTheme.typography.bodySmall, color = StudioColors.Text)
+                        } else {
+                            Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = StudioColors.Text)
+                        }
+                    }
+                }
+            }
+        }
         item {
             Text("NAM A2-LITE VAULT (10 SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Red)
         }
@@ -990,11 +1061,14 @@ fun VaultScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("NAM #${slot + 1}: $name")
-                    OutlinedButton(onClick = {
-                        pendingIsNam = 1; pendingSlot = slot
-                        picker.launch(arrayOf("*/*"))
-                    }) { Text("Load .nam") }
+                    Text("NAM #${slot + 1}: $name", modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedButton(
+                        enabled = vm.uploadProgress == null,
+                        onClick = {
+                            pendingIsNam = 1; pendingSlot = slot
+                            picker.launch(arrayOf("*/*"))
+                        },
+                    ) { Text("Load .nam") }
                 }
             }
         }
@@ -1013,11 +1087,14 @@ fun VaultScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("CAB #${slot + 1}: $name")
-                    OutlinedButton(onClick = {
-                        pendingIsNam = 0; pendingSlot = slot
-                        picker.launch(arrayOf("audio/*", "*/*"))
-                    }) { Text("Load .wav") }
+                    Text("CAB #${slot + 1}: $name", modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedButton(
+                        enabled = vm.uploadProgress == null,
+                        onClick = {
+                            pendingIsNam = 0; pendingSlot = slot
+                            picker.launch(arrayOf("audio/*", "*/*"))
+                        },
+                    ) { Text("Load .wav") }
                 }
             }
         }
@@ -1181,6 +1258,10 @@ fun SettingsTunerScreen(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Auto-Save Preset on Switch")
                     Switch(checked = g.autoSavePreset, onCheckedChange = { vm.updateGlobal(g.copy(autoSavePreset = it)) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Extra-Fine Knob Step (0.1)")
+                    Switch(checked = g.fineParamStep, onCheckedChange = { vm.updateGlobal(g.copy(fineParamStep = it)) })
                 }
 
                 Text("Master Output: ${g.outputVol}%")

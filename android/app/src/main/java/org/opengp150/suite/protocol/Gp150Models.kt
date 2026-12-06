@@ -55,6 +55,7 @@ data class GlobalSettings(
     val midiTxFeedback: Boolean = true,
     val midiClockSync: Boolean = true,
     val autoSavePreset: Boolean = false,
+    val fineParamStep: Boolean = false,
     val globalCcVol: Int = 0xFF,
     val globalCcGain: Int = 0xFF,
     val globalCcStompMode: Int = 0xFF,
@@ -123,6 +124,7 @@ data class GlobalSettings(
             out[base + 3] = q.toByte()
         }
         out[61] = if (autoSavePreset) 1 else 0
+        out[62] = if (fineParamStep) 1 else 0
         return out
     }
 
@@ -210,6 +212,7 @@ data class GlobalSettings(
                 midiTxFeedback = bytes.size <= 35 || bytes[35].toInt() != 0,
                 midiClockSync = bytes.size <= 36 || bytes[36].toInt() != 0,
                 autoSavePreset = bytes.size > 61 && bytes[61].toInt() != 0,
+                fineParamStep = bytes.size > 62 && bytes[62].toInt() != 0,
                 globalCcVol = optCc(37),
                 globalCcGain = optCc(38),
                 globalCcStompMode = optCc(39),

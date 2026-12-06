@@ -35,6 +35,7 @@ pub const PRESET_SCHEMA_V2: u16 = 0x0002;
 pub const PRESET_SCHEMA_V3: u16 = 0x0003;
 pub const PRESET_SCHEMA_V4: u16 = 0x0004;
 pub const PRESET_SCHEMA_V5: u16 = 0x0005;
+pub const PRESET_SCHEMA_V6: u16 = 0x0006;
 
 /// Clamps any preset slot index strictly into `1..=99` (`P000` is permanently removed).
 #[inline]
@@ -808,6 +809,7 @@ pub struct GlobalSettings {
     pub midi_tx_feedback: bool,  // Send CC/PC feedback on stomp/preset changes
     pub midi_clock_sync: bool,   // Lock preset/delay BPM to incoming MIDI Clock (0xF8)
     pub auto_save_preset: bool,  // Automatically save dirty preset edits on preset switch
+    pub fine_param_step: bool,   // False = Normal (1.0) encoder/UI step, True = Extra-Fine (0.1) step
     pub global_cc_vol: u8,       // 0..=127 or 0xFF=Off (Global Output Volume CC#)
     pub global_cc_gain: u8,      // 0..=127 or 0xFF=Off (Global Input Gain CC#)
     pub global_cc_stomp_mode: u8,// 0..=127 or 0xFF=Off (Toggle Patch/Stomp Mode CC#)
@@ -886,6 +888,7 @@ impl GlobalSettings {
             midi_tx_feedback: false,
             midi_clock_sync: false,
             auto_save_preset: false,
+            fine_param_step: false,
             global_cc_vol: 0xFF,
             global_cc_gain: 0xFF,
             global_cc_stomp_mode: 0xFF,
@@ -929,6 +932,7 @@ impl GlobalSettings {
             midi_tx_feedback: true,
             midi_clock_sync: true,
             auto_save_preset: false,
+            fine_param_step: false,
             global_cc_vol: 0xFF,
             global_cc_gain: 0xFF,
             global_cc_stomp_mode: 0xFF,
@@ -988,6 +992,7 @@ impl GlobalSettings {
             out[base + 3] = q;
         }
         out[61] = u8::from(self.auto_save_preset);
+        out[62] = u8::from(self.fine_param_step);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1087,6 +1092,7 @@ impl GlobalSettings {
             midi_tx_feedback: bytes.get(35).copied().map(|v| v != 0).unwrap_or(true),
             midi_clock_sync: bytes.get(36).copied().map(|v| v != 0).unwrap_or(true),
             auto_save_preset: bytes.get(61).copied().unwrap_or(0) != 0,
+            fine_param_step: bytes.get(62).copied().unwrap_or(0) != 0,
             global_cc_vol: cc_opt(37),
             global_cc_gain: cc_opt(38),
             global_cc_stomp_mode: cc_opt(39),
@@ -1428,6 +1434,12 @@ pub const NAM_SLOT_PARAM_IDX: usize = 6;
 pub const NAM_GAIN_PARAM_IDX: usize = 8;
 /// NAM block parameter index selecting hardware input calibration headroom in dBu (`-20..=+24`, default `+12 dBu`).
 pub const NAM_IN_CAL_PARAM_IDX: usize = 9;
+/// NAM block parameter index selecting optional tube power amp + OT + reactive speaker voicing (`0=Off`, `1=6L6`, `2=EL34`, `3=EL84`, `4=KT88`).
+pub const NAM_PWR_AMP_PARAM_IDX: usize = 10;
+/// NAM block parameter index selecting NFB & reactive load Presence (`0.0..=10.0`, default `5.0`).
+pub const NAM_PRES_PARAM_IDX: usize = 11;
+/// NAM block parameter index selecting NFB Depth Resonance (`0.0..=10.0`, default `5.0`).
+pub const NAM_RES_PARAM_IDX: usize = 12;
 pub const CAB_IR_BANK: usize = 10;
 pub const CAB_IR_BANK_TAPS: usize = 1024;
 pub const NAM_BANK: usize = 10;
@@ -1586,6 +1598,7 @@ pub enum ParamUnit {
     AmpTreadRect,
     AmpPowerTube,
     AmpPowerVariac,
+    NamPowerAmp,
     AmpCabLoad,
     CabModel,
     CabMic,
@@ -1823,16 +1836,19 @@ const PARAMS_DST_DAWN: [BlockParamDesc; 6] = [
     pdesc(4, "Hi Cut", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 12.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_NAM: [BlockParamDesc; 9] = [
+const PARAMS_NAM: [BlockParamDesc; 12] = [
     pdesc(8, "Gain", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
-    pdesc(1, "Output", -24.0, 12.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(1, "Output", -24.0, 12.0, 1.0, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(3, "Middle", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(5, "EQ", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(6, "NAM Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
     pdesc(7, "Norm", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(9, "In Cal", -20.0, 24.0, 0.1, 12.0, ParamUnit::Dbu, ParamTaper::Linear),
+    pdesc(9, "In Cal", -20.0, 24.0, 1.0, 12.0, ParamUnit::Dbu, ParamTaper::Linear),
+    pdesc(10, "Power Amp", 0.0, 4.0, 1.0, 0.0, ParamUnit::NamPowerAmp, ParamTaper::Linear),
+    pdesc(11, "Presence", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
+    pdesc(12, "Resonance", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
 ];
 const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -1959,7 +1975,7 @@ const PARAMS_CAB: [BlockParamDesc; 13] = [
     pdesc(12, "Room Type", 0.0, 2.0, 1.0, 1.0, ParamUnit::CabRoomType, ParamTaper::Linear),
     pdesc(0, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Lo Cut", 20.0, 2000.0, 10.0, 80.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Hi Cut", 2000.0, 20000.0, 250.0, 12000.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(2, "Hi Cut", 2000.0, 20000.0, 250.0, 16000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(4, "Phase", 0.0, 1.0, 1.0, 0.0, ParamUnit::PhaseInv, ParamTaper::Linear),
     pdesc(5, "Delay", 0.0, 20.0, 0.5, 0.0, ParamUnit::Ms, ParamTaper::Linear),
 ];
@@ -2498,6 +2514,14 @@ pub fn is_cab_param_disabled_for_ir(cat: usize, param_idx: u8, ir_slot_val: f32)
         && matches!(param_idx, 6 | 7 | 8 | 9 | 10 | 11 | 12)
 }
 
+/// Returns true for NAM `Presence (11)` and `Resonance (12)` when `Power Amp (10)` is `Off` (`< 0.5`).
+#[inline]
+pub fn is_nam_power_param_disabled(cat: usize, param_idx: u8, power_amp_val: f32) -> bool {
+    cat == 3
+        && (!power_amp_val.is_finite() || power_amp_val < 0.5)
+        && matches!(param_idx, 11 | 12)
+}
+
 /// Returns true for Dynamics block categories that support live Gain Reduction metering (PRE/Comp = 0, NR/Gate = 5).
 #[inline]
 pub fn is_dynamics_category(cat: usize) -> bool {
@@ -2531,8 +2555,18 @@ pub fn fine_param_step(desc: &BlockParamDesc) -> f32 {
     }
 }
 
-/// Steps a parameter cleanly on hardware encoders, respecting discrete enums, fine `0.1` continuous steps, and perceptual log tapers.
+/// Steps a parameter cleanly on hardware encoders, respecting discrete enums, Extra-Fine `0.1` vs Normal `1.0` continuous steps, and perceptual log tapers.
 pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
+    step_param_value_with_mode(desc, cur, delta, true)
+}
+
+/// Steps a parameter cleanly on hardware encoders using either Extra-Fine (`0.1`) or Normal (`desc.step.max(1.0)`) continuous increments.
+pub fn step_param_value_with_mode(
+    desc: &BlockParamDesc,
+    cur: f32,
+    delta: i8,
+    extra_fine: bool,
+) -> f32 {
     if delta == 0 {
         return cur.clamp(desc.min, desc.max);
     }
@@ -2555,6 +2589,7 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
         | ParamUnit::AmpTreadRect
         | ParamUnit::AmpPowerTube
         | ParamUnit::AmpPowerVariac
+        | ParamUnit::NamPowerAmp
         | ParamUnit::AmpCabLoad
         | ParamUnit::CabModel
         | ParamUnit::CabMic
@@ -2622,10 +2657,16 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
         | ParamUnit::Percent
         | ParamUnit::Db
         | ParamUnit::Dbu
-        | ParamUnit::Decimal1
         | ParamUnit::Q
-        | ParamUnit::Ratio => 0.1,
-        ParamUnit::Ms => 0.1,
+        | ParamUnit::Ratio => {
+            if extra_fine { 0.1 } else { desc.step.max(1.0) }
+        }
+        ParamUnit::Decimal1 => {
+            if extra_fine { 0.1 } else { desc.step.max(0.1) }
+        }
+        ParamUnit::Ms => {
+            if extra_fine { 0.1 } else { desc.step.max(1.0) }
+        }
         _ => desc.step.max(0.05),
     };
     let next = (c + d * step).clamp(desc.min, desc.max);
@@ -2790,6 +2831,16 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         }
         ParamUnit::AmpPowerVariac => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"SPONGY" } else { b"BOLD" });
+        }
+        ParamUnit::NamPowerAmp => {
+            let s = match (v + 0.5) as usize {
+                1 => b"6L6" as &[u8],
+                2 => b"EL34",
+                3 => b"EL84",
+                4 => b"KT88",
+                _ => b"Off",
+            };
+            push_bytes(out, &mut pos, s);
         }
         ParamUnit::AmpCabLoad => {
             let s = match (v + 0.5) as usize {
@@ -3056,8 +3107,12 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             }
         }
         ParamUnit::Db => {
-            push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
-            push_bytes(out, &mut pos, b"dB");
+            if desc.min <= -23.95 && desc.min >= -24.05 && desc.max > 0.0 && v <= -23.95 {
+                push_bytes(out, &mut pos, b"Mute");
+            } else {
+                push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
+                push_bytes(out, &mut pos, b"dB");
+            }
         }
         ParamUnit::Dbu => {
             push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
@@ -3126,7 +3181,7 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         return false;
     }
     let ver = u16::from_le_bytes([preset[PRESET_SCHEMA_OFFSET], preset[PRESET_SCHEMA_OFFSET + 1]]);
-    if ver >= PRESET_SCHEMA_V5 {
+    if ver >= PRESET_SCHEMA_V6 {
         return false;
     }
     let read_f32 = |buf: &[u8; PRESET_LEN], slot: usize, p: usize| -> f32 {
@@ -3238,8 +3293,13 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
             write_f32(preset, s, 1, cur_out);
             write_f32(preset, s, 10, 0.0);
         }
+        if ver < PRESET_SCHEMA_V6 && cat == 3 {
+            write_f32(preset, s, NAM_PWR_AMP_PARAM_IDX, 0.0);
+            write_f32(preset, s, NAM_PRES_PARAM_IDX, 5.0);
+            write_f32(preset, s, NAM_RES_PARAM_IDX, 5.0);
+        }
     }
     preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-        .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
+        .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
     true
 }

@@ -470,7 +470,11 @@ impl BleMidiTransport {
         let midi_char = self.midi_char.clone();
         let last_tx = Arc::clone(&self.last_tx);
         rt.block_on(async move {
-            const MIN_GAP: Duration = Duration::from_millis(6);
+            let min_gap = if pkts.len() > 1 {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(6)
+            };
             let mut guard = last_tx.lock().await;
             for pkt in &pkts {
                 if is_shutting_down() {
@@ -478,8 +482,8 @@ impl BleMidiTransport {
                 }
                 if let Some(prev) = *guard {
                     let elapsed = prev.elapsed();
-                    if elapsed < MIN_GAP {
-                        tokio::time::sleep(MIN_GAP - elapsed).await;
+                    if elapsed < min_gap {
+                        tokio::time::sleep(min_gap - elapsed).await;
                     }
                 }
                 tokio::time::timeout(

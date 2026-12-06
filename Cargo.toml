@@ -8,7 +8,7 @@ members = [
 
 [package]
 name = "opengp150"
-version = "0.3.0-alpha-hotfix.3"
+version = "0.4.0-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Open-source controller, librarian, custom firmware suite & HTFW builder for the GP-150"

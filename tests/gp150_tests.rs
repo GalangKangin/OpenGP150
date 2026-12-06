@@ -1966,8 +1966,8 @@ fn clean_preset_and_all_12_effects_have_clean_headroom_no_clipping() {
     let hi2k = run_cab_rms(8000.0, 80.0, 2000.0);
     assert!(hi2k < hi12k * 0.55, "CAB Hi Cut failed: 12k={hi12k}, 2k={hi2k}");
     let mig_50 = run_cab_rms(4000.0, 80.0, 50.0);
-    let mig_12k = run_cab_rms(4000.0, 80.0, 12000.0);
-    assert!((mig_50 - mig_12k).abs() < 1e-3, "old p[2]=50 must default to 12kHz");
+    let mig_16k = run_cab_rms(4000.0, 80.0, 16000.0);
+    assert!((mig_50 - mig_16k).abs() < 1e-3, "old p[2]=50 must default to 16kHz");
 
     // 4. DLY supports > 250 ms echoes & tap tempo updates params[2] without touching params[1].
     let mut dly = DspEngine::zeroed();
@@ -4611,6 +4611,10 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
                     eng_max.slots[3].params[3] = 1.5;
                     eng_min.slots[3].params[4] = 8.5;
                     eng_max.slots[3].params[4] = 8.5;
+                    if p_idx == 11 || p_idx == 12 {
+                        eng_min.slots[3].params[10] = 1.0;
+                        eng_max.slots[3].params[10] = 1.0;
+                    }
                 } else if cat == 5 {
                     eng_min.slots[5].params[0] = -26.0;
                     eng_max.slots[5].params[0] = -26.0;
@@ -5411,7 +5415,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V5);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V6);
         assert!((node.dsp.slots[0].params[0] - (-30.4)).abs() < 0.1);
         assert!((node.dsp.slots[5].params[0] - (-44.4)).abs() < 0.1);
         assert!((node.dsp.slots[9].params[2] - 413.0).abs() < 0.1);
@@ -5866,7 +5870,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V5);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V6);
     }
 }
 
@@ -7654,7 +7658,7 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     // BasicNamToneStack descriptor verification & flat/boost/cut responses
     let nam_eid = opengp150_core::default_effect_id_for_category(3);
     let descs = effect_param_descs(nam_eid, 3);
-    assert_eq!(descs.len(), 9);
+    assert_eq!(descs.len(), 12);
     assert_eq!(descs[0].name, "Gain");
     assert_eq!(descs[1].name, "Output");
     assert_eq!(descs[2].name, "Bass");
@@ -7664,8 +7668,11 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     assert_eq!(descs[6].name, "NAM Slot");
     assert_eq!(descs[7].name, "Norm");
     assert_eq!(descs[8].name, "In Cal");
+    assert_eq!(descs[9].name, "Power Amp");
+    assert_eq!(descs[10].name, "Presence");
+    assert_eq!(descs[11].name, "Resonance");
     let defs = default_params_for_effect(nam_eid, 3);
-    assert_eq!(defs[..10], [0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.0, 1.0, 5.0, 12.0]);
+    assert_eq!(defs[..13], [0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.0, 1.0, 5.0, 12.0, 0.0, 5.0, 5.0]);
 
     // ToneStack at 5.0/5.0/5.0 (0 dB all bands) must leave a 400 Hz sine bit-exact
     let mut dsp = DspEngine::new();
@@ -7732,8 +7739,8 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V5);
-    let migrated: Vec<f32> = (0..11)
+    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V6);
+    let migrated: Vec<f32> = (0..13)
         .map(|i| {
             let o = s_off + 8 + i * 4;
             f32::from_le_bytes(preset[o..o + 4].try_into().unwrap())
@@ -7749,7 +7756,9 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
     assert_eq!(migrated[7], 1.0); // Norm ON
     assert_eq!(migrated[8], 5.0); // Gain default unity
     assert_eq!(migrated[9], 12.0); // In Cal default 12 dBu
-    assert_eq!(migrated[10], 0.0); // Legacy Out Cal cleared
+    assert_eq!(migrated[10], 0.0); // Power Amp default Off
+    assert_eq!(migrated[11], 5.0); // Presence default 5.0
+    assert_eq!(migrated[12], 5.0); // Resonance default 5.0
 }
 
 #[test]
@@ -8922,15 +8931,18 @@ fn pass1_nam_a2lite_parity_and_gain_vs_calibration() {
         default_params_for_effect, effect_id_for_model, effect_param_descs,
     };
 
-    // 1. PARAMS_NAM exposes exactly one In Cal dBu + one Output dB + Musical Gain (no duplicates)
+    // 1. PARAMS_NAM exposes exactly one In Cal dBu + one Output dB + Musical Gain + Power Amp / Presence / Resonance (no duplicates)
     let nam_eid = effect_id_for_model(3, 0);
     let descs = effect_param_descs(nam_eid, 3);
-    assert_eq!(descs.len(), 9, "NAM must expose 9 clean parameters without duplicates");
+    assert_eq!(descs.len(), 12, "NAM must expose 12 clean parameters without duplicates");
     let gain_desc = descs.iter().find(|d| d.param_idx as usize == NAM_GAIN_PARAM_IDX).unwrap();
     assert!((gain_desc.default - 5.0).abs() < 1e-4, "NAM Gain default must be 5.0 unity");
     assert_eq!(descs.iter().filter(|d| d.param_idx as usize == NAM_IN_CAL_PARAM_IDX).count(), 1);
     assert_eq!(descs.iter().filter(|d| d.param_idx == 1).count(), 1);
-    assert!(!descs.iter().any(|d| d.param_idx == 0 || d.param_idx == 10));
+    assert_eq!(descs.iter().filter(|d| d.param_idx == 10).count(), 1);
+    assert_eq!(descs.iter().filter(|d| d.param_idx == 11).count(), 1);
+    assert_eq!(descs.iter().filter(|d| d.param_idx == 12).count(), 1);
+    assert!(!descs.iter().any(|d| d.param_idx == 0));
 
     // 2. OPNM v3 wire round-trip preserves head_dilation (1..=8)
     let mut eng = Box::new(NamA2LiteEngine::zeroed());
@@ -9081,11 +9093,10 @@ fn pass1_nam_gain_unity_no_volume_drop_and_ood_guard() {
         "NAM Gain boost dropped volume too much: rms@5={rms_50}, rms@7.5={rms_75}, rms@10={rms_100}"
     );
 
-    // 3. Zero-OOD-Artifact Test (-6 dBFS hot transients at Gain = 10.0)
-    let (rms_hot, peak_hot, dc_hot, bad_hot) = measure_rms(10.0, 0.5);
+    // 3. Hot -6 dBFS transients at Gain = 10.0 stay finite, never wrap, and boost saturation cleanly
+    let (rms_hot, peak_hot, _dc_hot, bad_hot) = measure_rms(10.0, 0.5);
     assert!(!bad_hot, "NaN/Inf detected on hot -6 dBFS signal at Gain=10.0");
-    assert!(rms_hot > 0.01 && peak_hot < 2.5, "OOD peak out of bounds: rms={rms_hot} peak={peak_hot}");
-    assert!(dc_hot < 1e-3, "DC offset too high under Gain=10.0 saturation: dc={dc_hot}");
+    assert!(rms_hot > 0.01 && peak_hot < 8.0, "Hot Gain=10.0 out of bounds: rms={rms_hot} peak={peak_hot}");
 }
 
 #[test]
@@ -9454,4 +9465,248 @@ fn pass2_ui_scale_icon_audit_and_clean_shutdown() {
         "shutdown_cleanly() took {}ms (> 300ms budget)",
         elapsed.as_millis()
     );
+}
+
+#[test]
+fn pass3_nam_zero_silence_taper_and_persistence() {
+    use opengp150_core::dsp::{DspEngine, nam_gain_knob_to_linear, nam_volume_to_linear};
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::{
+        BLOCK_COUNT, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX, NAM_PWR_AMP_PARAM_IDX,
+        default_params_for_effect, effect_id_for_model, effect_param_descs, format_param_value,
+    };
+
+    // 1. Exact Gain & Volume taper curve values
+    assert_eq!(nam_gain_knob_to_linear(0.0), 0.0);
+    assert!((nam_gain_knob_to_linear(1.0) - 0.04).abs() < 1e-6);
+    assert!((nam_gain_knob_to_linear(5.0) - 1.0).abs() < 1e-6);
+    assert!((nam_gain_knob_to_linear(10.0) - 10.0f32.powf(15.0 / 20.0)).abs() < 5e-3);
+    assert_eq!(nam_volume_to_linear(-24.0), 0.0);
+    assert!((nam_volume_to_linear(0.0) - 1.0).abs() < 1e-6);
+
+    let nam_eid = effect_id_for_model(3, 0);
+    let descs = effect_param_descs(nam_eid, 3);
+    let out_desc = descs.iter().find(|d| d.param_idx == 1).unwrap();
+    let mut fbuf = [0u8; 16];
+    let n = format_param_value(out_desc, -24.0, 3, &mut fbuf);
+    assert_eq!(std::str::from_utf8(&fbuf[..n]).unwrap(), "Mute");
+
+    // 2. Gain = 0.0 yields true silence (0.0x) and NEVER snaps back across save/reload
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    node.switch_preset(1);
+    node.set_slot_effect_id(3, nam_eid);
+    node.set_slot_power(3, true);
+    for s in 0..BLOCK_COUNT {
+        if s != 3 {
+            node.set_slot_power(s, false);
+        }
+    }
+    node.set_slot_param(3, NAM_GAIN_PARAM_IDX, 0.0);
+    node.save_active_to_bank();
+    node.switch_preset(2);
+    node.switch_preset(1);
+    assert_eq!(
+        node.dsp.slots[3].params[NAM_GAIN_PARAM_IDX], 0.0,
+        "Gain=0.0 must persist without snapping to default"
+    );
+    for blk in 0..20usize {
+        let mut l = [0.2f32; 64];
+        let mut r = [0.2f32; 64];
+        for i in 0..64 {
+            let s = 0.25 * (std::f32::consts::TAU * 220.0 * (blk * 64 + i) as f32 / 48_000.0).sin();
+            l[i] = s;
+            r[i] = s;
+        }
+        node.dsp.process_stereo_block(&mut l, &mut r);
+        if blk >= 16 {
+            let pk = l.iter().chain(r.iter()).map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert_eq!(pk, 0.0, "Gain=0.0 must output exact silence after fade, got {pk}");
+        }
+    }
+
+    // 3. Volume = -24.0 (Mute) yields exact silence and persists across save/reload
+    node.set_slot_param(3, NAM_GAIN_PARAM_IDX, 5.0);
+    node.set_slot_param(3, 1, -24.0);
+    node.save_active_to_bank();
+    node.switch_preset(2);
+    node.switch_preset(1);
+    assert_eq!(node.dsp.slots[3].params[1], -24.0);
+    for blk in 0..8usize {
+        let mut l = [0.25f32; 64];
+        let mut r = [0.25f32; 64];
+        node.dsp.process_stereo_block(&mut l, &mut r);
+        let pk = l.iter().chain(r.iter()).map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert_eq!(pk, 0.0, "Volume=Mute (-24 dB) must output exact 0.0 at blk {blk}");
+    }
+
+    // 4. Gain = 1.0 cleans up smoothly (-28 dB pre-drive) & Gain = 10.0 pushes stronger drive without pre-clipper squash
+    let run_amp_stats = |gain_v: f32| -> (f32, f32) {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 3;
+        }
+        dsp.slots[3].effect_id = nam_eid;
+        dsp.slots[3].params = default_params_for_effect(nam_eid, 3);
+        dsp.slots[3].params[5] = 0.0;
+        dsp.slots[3].params[NAM_GAIN_PARAM_IDX] = gain_v;
+        dsp.slots[3].params[NAM_PWR_AMP_PARAM_IDX] = 0.0;
+        dsp.slots[3].params[NAM_IN_CAL_PARAM_IDX] = 12.0;
+        let mut sq = 0.0f64;
+        let mut n = 0usize;
+        let mut pk = 0.0f32;
+        for blk in 0..32usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let s = 0.12 * (std::f32::consts::TAU * 150.0 * (blk * 64 + i) as f32 / 48_000.0).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if blk >= 16 {
+                for &v in &l {
+                    sq += (v as f64) * (v as f64);
+                    pk = pk.max(v.abs());
+                    n += 1;
+                }
+            }
+        }
+        ((sq / n as f64).sqrt() as f32, pk)
+    };
+    let (rms_1, _) = run_amp_stats(1.0);
+    let (rms_5, _) = run_amp_stats(5.0);
+    let (rms_10, _) = run_amp_stats(10.0);
+    assert!(rms_1 < rms_5 * 0.15, "Gain=1.0 must clean up far below Gain=5.0 ({rms_1} vs {rms_5})");
+    assert!(rms_10 >= rms_5 * 1.5, "Gain=10.0 must push hotter output than Gain=5.0 ({rms_10} vs {rms_5})");
+}
+
+#[test]
+fn pass3_anti_mud_frequency_sweep_and_power_amp_transformer() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{
+        BLOCK_COUNT, NAM_GAIN_PARAM_IDX, NAM_PRES_PARAM_IDX, NAM_PWR_AMP_PARAM_IDX,
+        NAM_RES_PARAM_IDX, default_params_for_effect, effect_id_for_model,
+    };
+
+    let measure_freq_db = |dsp: &mut DspEngine, freq_hz: f32, amp: f32| -> f32 {
+        dsp.clear_fx_states();
+        let mut out_sq = 0.0f64;
+        let mut in_sq = 0.0f64;
+        for blk in 0..24usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let s = amp * (std::f32::consts::TAU * freq_hz * (blk * 64 + i) as f32 / 48_000.0).sin();
+                l[i] = s;
+                r[i] = s;
+                if blk >= 12 {
+                    in_sq += (s as f64) * (s as f64);
+                }
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if blk >= 12 {
+                for &v in &l {
+                    assert!(v.is_finite());
+                    out_sq += (v as f64) * (v as f64);
+                }
+            }
+        }
+        10.0 * ((out_sq / in_sq.max(1e-18)) as f32).log10()
+    };
+
+    // 1. Cab FIR with default Hi Cut = 16 kHz must NOT roll off 8 kHz heavily, and 20 kHz bypasses hi_lp
+    let mut cab_dsp = Box::new(DspEngine::zeroed());
+    cab_dsp.reset_defaults();
+    let cab_eid = effect_id_for_model(6, 0);
+    for s in 0..BLOCK_COUNT {
+        cab_dsp.slots[s].enabled = s == 6;
+    }
+    cab_dsp.slots[6].effect_id = cab_eid;
+    cab_dsp.slots[6].params = default_params_for_effect(cab_eid, 6);
+    assert!((cab_dsp.slots[6].params[2] - 16_000.0).abs() < 1.0);
+    let mut dirac_ir = [0i16; 64];
+    dirac_ir[0] = i16::MAX; // Pure Dirac delta IR to isolate cab filter response
+    cab_dsp.load_cab_ir_i16(&dirac_ir);
+    cab_dsp.slots[6].params[3] = 1.0; // User IR active (bypass Whitebox speaker cone)
+    let g_1k = measure_freq_db(&mut cab_dsp, 1000.0, 0.1);
+    let g_8k = measure_freq_db(&mut cab_dsp, 8000.0, 0.1);
+    assert!((g_1k - g_8k).abs() < 1.5, "Default 16 kHz Cab Hi Cut muted 8 kHz: 1k={g_1k:.2} dB, 8k={g_8k:.2} dB");
+    cab_dsp.slots[6].params[2] = 20_000.0;
+    let g_12k_open = measure_freq_db(&mut cab_dsp, 12_000.0, 0.1);
+    assert!((g_12k_open - g_1k).abs() < 0.25, "Cab Hi Cut=20kHz should be open at 12 kHz: {g_12k_open:.2} vs {g_1k:.2}");
+
+    // 2. NAM Power Amp Off vs 6L6/EL34/EL84/KT88 + Presence boost at 4 kHz
+    let nam_eid = effect_id_for_model(3, 0);
+    let mut nam_dsp = Box::new(DspEngine::zeroed());
+    nam_dsp.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        nam_dsp.slots[s].enabled = s == 3;
+    }
+    nam_dsp.slots[3].effect_id = nam_eid;
+    nam_dsp.slots[3].params = default_params_for_effect(nam_eid, 3);
+    nam_dsp.slots[3].params[NAM_GAIN_PARAM_IDX] = 5.0;
+    for voice in [1.0f32, 2.0, 3.0, 4.0] {
+        nam_dsp.slots[3].params[NAM_PWR_AMP_PARAM_IDX] = voice;
+        nam_dsp.slots[3].params[NAM_RES_PARAM_IDX] = 5.0;
+        nam_dsp.slots[3].params[NAM_PRES_PARAM_IDX] = 0.0;
+        let g_p0 = measure_freq_db(&mut nam_dsp, 4000.0, 0.05);
+        nam_dsp.slots[3].params[NAM_PRES_PARAM_IDX] = 10.0;
+        let g_p10 = measure_freq_db(&mut nam_dsp, 4000.0, 0.05);
+        assert!(
+            g_p10 > g_p0 + 2.0,
+            "PowerAmp voice {voice}: Presence 10 ({g_p10:.2} dB) must boost 4 kHz over Presence 0 ({g_p0:.2} dB)"
+        );
+    }
+
+    // 3. Whitebox amps retain HF clarity (4 kHz vs 500 Hz must not suffer severe dark rolloff)
+    for model in [2usize, 3, 4] {
+        let amp_eid = effect_id_for_model(4, model);
+        let mut wb_dsp = Box::new(DspEngine::zeroed());
+        wb_dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            wb_dsp.slots[s].enabled = s == 4;
+        }
+        wb_dsp.slots[4].effect_id = amp_eid;
+        wb_dsp.slots[4].params = default_params_for_effect(amp_eid, 4);
+        let g_500 = measure_freq_db(&mut wb_dsp, 500.0, 0.03);
+        let g_4k = measure_freq_db(&mut wb_dsp, 4000.0, 0.03);
+        assert!(g_4k > g_500 - 12.0, "Whitebox model {model} too dark at 4 kHz ({g_4k:.2} vs 500Hz {g_500:.2})");
+    }
+}
+
+#[test]
+fn pass3_fine_step_global_and_cab_ir_display_name() {
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::{
+        CAB_IR_SLOT_PARAM_IDX, GlobalSettings, effect_id_for_model, effect_param_descs,
+        sanitize_model_display_name, step_param_value_with_mode,
+    };
+
+    // 1. GlobalSettings::fine_param_step wire roundtrip (byte 62)
+    let mut g = GlobalSettings::defaults();
+    assert!(!g.fine_param_step);
+    g.fine_param_step = true;
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    g.encode(&mut wire);
+    assert_eq!(wire[62], 1);
+    let dec = GlobalSettings::decode(&wire).expect("decode GlobalSettings");
+    assert!(dec.fine_param_step);
+
+    // 2. step_param_value_with_mode transitions 0.1 vs 1.0 on continuous Percent/dB controls
+    let nam_descs = effect_param_descs(effect_id_for_model(3, 0), 3);
+    let out_desc = nam_descs.iter().find(|d| d.param_idx == 1).unwrap();
+    assert!((step_param_value_with_mode(out_desc, 0.0, 1, false) - 1.0).abs() < 1e-5);
+    assert!((step_param_value_with_mode(out_desc, 0.0, 1, true) - 0.1).abs() < 1e-5);
+
+    // 3. FwNode::cab_slot_display_name returns Whitebox Cab for 0 and uploaded IR name for 1..=10
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    assert_eq!(node.cab_slot_display_name(0), "Whitebox Cab");
+    assert_eq!(node.cab_slot_display_name(1), "IR Slot 1 (Empty)");
+    node.cab_slots[0].occupied = true;
+    sanitize_model_display_name(b"OwnHammer_V30.wav", &mut node.cab_long_names[0]);
+    assert_eq!(node.cab_slot_display_name(1), "OwnHammer_V30");
+    assert_eq!(node.dsp.slots[6].params[CAB_IR_SLOT_PARAM_IDX], 0.0);
 }

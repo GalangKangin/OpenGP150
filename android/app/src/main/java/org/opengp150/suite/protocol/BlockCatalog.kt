@@ -72,6 +72,12 @@ object BlockCatalog {
         return cat == 6 && irSlotVal.isFinite() && irSlotVal >= 0.5f && paramIdx in 6..12
     }
 
+    /** Returns true for NAM Presence (11) & Resonance (12) when Power Amp (10) is Off (< 0.5). */
+    fun isNamPowerParamDisabled(slotOrCat: Int, paramIdx: Int, powerAmpVal: Float, effectId: Long = 0L): Boolean {
+        val cat = if (effectId != 0L) categoryFromId(slotOrCat, effectId) else slotOrCat
+        return cat == 3 && (!powerAmpVal.isFinite() || powerAmpVal < 0.5f) && (paramIdx == 11 || paramIdx == 12)
+    }
+
     /** Returns true when the block is a Dynamics processor (PRE Comp model 0 or NR Gate). */
     fun isDynamicsEffect(slot: Int, effectId: Long): Boolean {
         if (isEmptyEffect(effectId)) return false
@@ -190,14 +196,17 @@ object BlockCatalog {
             }
             3 -> listOf(
                 ParamSpec(8, "Gain", 0f, 10f, 0.1f, ""),
-                ParamSpec(1, "Output", -24f, 12f, 0.1f, "dB"),
+                ParamSpec(1, "Output", -24f, 12f, 1f, "dB"),
                 ParamSpec(2, "Bass", 0f, 10f, 0.1f, ""),
                 ParamSpec(3, "Middle", 0f, 10f, 0.1f, ""),
                 ParamSpec(4, "Treble", 0f, 10f, 0.1f, ""),
                 ParamSpec(5, "EQ", 0f, 1f, 1f, "", true),
                 ParamSpec(6, "NAM Slot", 0f, 10f, 1f, "", true),
                 ParamSpec(7, "Norm", 0f, 1f, 1f, "", true),
-                ParamSpec(9, "In Cal", -20f, 24f, 0.1f, "dBu"),
+                ParamSpec(9, "In Cal", -20f, 24f, 1f, "dBu"),
+                ParamSpec(10, "Power Amp", 0f, 4f, 1f, "", true),
+                ParamSpec(11, "Presence", 0f, 10f, 0.1f, ""),
+                ParamSpec(12, "Resonance", 0f, 10f, 0.1f, ""),
             )
             4 -> buildList {
                 add(ParamSpec(0, "Gain", 0f, 100f, 0.1f, ""))
@@ -353,10 +362,20 @@ object BlockCatalog {
             val i = v.roundToInt()
             return when {
                 spec.max == 1f -> if (i >= 1) "ON" else "OFF"
-                cat == 6 && spec.idx == 3 -> if (i == 0) "Whitebox" else "User IR #$i"
-                cat == 3 && spec.idx == 6 -> if (i == 0) "Built-in" else "NAM #$i"
+                cat == 6 && spec.idx == 3 -> if (i == 0) "Whitebox Cab" else "User IR #$i"
+                cat == 3 && spec.idx == 6 -> if (i == 0) "Built-in A2 Drive" else "NAM #$i"
+                cat == 3 && spec.idx == 10 -> when (i) {
+                    1 -> "6L6"
+                    2 -> "EL34"
+                    3 -> "EL84"
+                    4 -> "KT88"
+                    else -> "Off"
+                }
                 else -> "#$i"
             }
+        }
+        if (spec.unit == "dB" && spec.min <= -23.95f && spec.min >= -24.05f && spec.max > 0f && v <= -23.95f) {
+            return "Mute"
         }
         return when {
             spec.step >= 5f -> "${v.roundToInt()} ${spec.unit}".trim()

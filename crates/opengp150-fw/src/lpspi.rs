@@ -797,7 +797,7 @@ pub enum UiPage {
     SavePrompt,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 22;
+pub const GLOBAL_MENU_ITEMS: usize = 23;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 13;
 
@@ -1152,6 +1152,7 @@ fn global_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_
         18 => a.midi_tx_feedback == b.midi_tx_feedback,
         19 => a.midi_clock_sync == b.midi_clock_sync,
         20 => a.auto_save_preset == b.auto_save_preset,
+        21 => a.fine_param_step == b.fine_param_step,
         _ => true,
     }
 }
@@ -2113,6 +2114,10 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 let prev_cab_ir_val = prev.block_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
                 let cab_ir_toggled = sel_cat == 6
                     && ((cab_ir_val >= 0.5) != (prev_cab_ir_val >= 0.5));
+                let nam_pwr_val = state.block_params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
+                let prev_nam_pwr_val = prev.block_params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
+                let nam_pwr_toggled = sel_cat == 3
+                    && ((nam_pwr_val >= 0.5) != (prev_nam_pwr_val >= 0.5));
                 if sel_empty || count == 0 {
                     if redraw_all || effect_changed {
                         lcd_draw_bytes(100, 124, b"EMPTY SLOT", MUTED, BG, 2);
@@ -2259,6 +2264,10 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             sel_cat,
                             d.param_idx,
                             cab_ir_val,
+                        ) || opengp150_core::is_nam_power_param_disabled(
+                            sel_cat,
+                            d.param_idx,
+                            nam_pwr_val,
                         );
                         let is_cur = idx == cursor && !is_disabled;
                         let was_cur = !redraw_all && !effect_changed && idx == prev_cursor;
@@ -2275,6 +2284,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         let row_bg_changed = redraw_all
                             || effect_changed
                             || cab_ir_toggled
+                            || nam_pwr_toggled
                             || eff_scroll != prev_eff_scroll
                             || prev_idx >= prev_count
                             || (is_cur != was_cur)
@@ -2616,6 +2626,10 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         18 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
                         19 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
                         20 => (b"Auto Save ", fmt_bool_8(g.auto_save_preset)),
+                        21 => (
+                            b"Knob Step ",
+                            if g.fine_param_step { *b"Fine 0.1" } else { *b"Norm 1.0" },
+                        ),
                         _ => (b"DFU Mode  ", *b"REBOOT >"),
                     };
 

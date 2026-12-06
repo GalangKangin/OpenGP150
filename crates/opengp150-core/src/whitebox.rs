@@ -465,16 +465,16 @@ impl ReactiveLoadState {
             return;
         }
         // Real tube power amp output Z interacts inversely with global NFB loop gain.
-        let lf_coupling = (1.0 - 0.48 * nfb_damping.clamp(0.0, 1.0)).clamp(0.48, 1.0);
-        let hf_coupling = (1.0 - 0.42 * nfb_damping.clamp(0.0, 1.0) + 0.28 * pres_norm.clamp(-0.5, 0.5))
-            .clamp(0.45, 1.15);
+        let lf_coupling = (1.0 - 0.42 * nfb_damping.clamp(0.0, 1.0)).clamp(0.52, 1.0);
+        let hf_coupling = (1.0 - 0.25 * nfb_damping.clamp(0.0, 1.0) + 0.42 * pres_norm.clamp(-0.5, 0.5))
+            .clamp(0.55, 1.35);
         let (f_res, g_res, q_res, f_dip, g_dip, q_dip, f_hf, g_hf) = match load {
-            ReactiveCabLoad::BritVCone_4x12 => (102.0, 6.8, 2.5, 360.0, -2.4, 1.10, 2200.0, 2.8),
-            ReactiveCabLoad::GreenCone_4x12 => (96.0, 6.2, 2.25, 330.0, -2.2, 1.05, 2500.0, 2.5),
-            ReactiveCabLoad::Oversized_4x12 => (88.0, 7.8, 2.75, 290.0, -2.6, 1.15, 2100.0, 3.0),
-            ReactiveCabLoad::OpenBack_2x12 => (92.0, 5.6, 1.85, 410.0, -1.8, 1.00, 2800.0, 2.2),
+            ReactiveCabLoad::BritVCone_4x12 => (102.0, 6.8, 2.5, 360.0, -2.0, 1.10, 2400.0, 3.0),
+            ReactiveCabLoad::GreenCone_4x12 => (96.0, 6.2, 2.25, 330.0, -1.8, 1.05, 2650.0, 3.8),
+            ReactiveCabLoad::Oversized_4x12 => (88.0, 7.8, 2.75, 290.0, -2.2, 1.15, 2250.0, 3.2),
+            ReactiveCabLoad::OpenBack_2x12 => (92.0, 5.6, 1.85, 410.0, -1.5, 1.00, 2900.0, 3.4),
             ReactiveCabLoad::Matched | ReactiveCabLoad::FlatResistive => {
-                (100.0, 6.0, 2.2, 350.0, -2.0, 1.0, 2300.0, 2.5)
+                (100.0, 6.0, 2.2, 350.0, -1.7, 1.0, 2500.0, 3.8)
             }
         };
         self.lf_res.set_peaking(f_res, fs, q_res, g_res * lf_coupling);
@@ -1631,6 +1631,205 @@ impl PowerAmpChState {
     }
 }
 
+/// Selectable tube power-amp & output-transformer voicings for the NAM A2-Lite block.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerTubeVoice {
+    Off = 0,
+    Tube6L6 = 1,
+    TubeEl34 = 2,
+    TubeEl84 = 3,
+    TubeKt88 = 4,
+}
+
+impl PowerTubeVoice {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Tube6L6,
+            2 => Self::TubeEl34,
+            3 => Self::TubeEl84,
+            4 => Self::TubeKt88,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Complete Tube Power Amp + Output Transformer + Reactive Speaker Impedance Load processor
+/// used as the optional post-NAM power stage (`6L6 | EL34 | EL84 | KT88`).
+#[derive(Debug, Clone, Copy)]
+pub struct PowerAmpTransformer {
+    pub pi_hpf: f32,
+    pub stage: PowerAmpChState,
+    cached_key: u32,
+    a_pi_hpf: f32,
+    a_nfb: f32,
+    a_depth: f32,
+    a_cut: f32,
+    a_ot_hpf: f32,
+    a_ot_lpf: f32,
+}
+
+impl PowerAmpTransformer {
+    pub const fn zeroed() -> Self {
+        Self {
+            pi_hpf: 0.0,
+            stage: PowerAmpChState::zeroed(),
+            cached_key: 0xFFFF_FFFF,
+            a_pi_hpf: 0.0,
+            a_nfb: 0.0,
+            a_depth: 0.0,
+            a_cut: 0.0,
+            a_ot_hpf: 0.0,
+            a_ot_lpf: 0.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pi_hpf = 0.0;
+        self.stage = PowerAmpChState::zeroed();
+        self.cached_key = 0xFFFF_FFFF;
+    }
+
+    /// Processes a single sample through PI coupling, push-pull ADAA1 power tubes with B+ sag,
+    /// NFB Presence/Resonance, Output Transformer saturation/ultrasonic roll-off, and reactive speaker load.
+    #[inline]
+    pub fn process_sample(
+        &mut self,
+        x_in: f32,
+        voice: PowerTubeVoice,
+        presence: f32,
+        resonance: f32,
+        drive_boost: f32,
+        fs: f32,
+    ) -> f32 {
+        if voice == PowerTubeVoice::Off {
+            return x_in;
+        }
+        let (load, nfb_damp, pi_fc, push_hard, bias_asym, sag_amt, sag_atk, sag_dec, ot_sat, ot_hpf_fc, ot_lpf_fc, cut_fc, nfb_fc, depth_fc, base_drive) = match voice {
+            PowerTubeVoice::Tube6L6 => (
+                ReactiveCabLoad::Oversized_4x12,
+                0.72f32,
+                34.0f32,
+                1.22f32,
+                0.05f32,
+                0.22f32,
+                0.015f32,
+                0.9965f32,
+                0.20f32,
+                40.0f32,
+                16_000.0f32,
+                16_500.0f32,
+                1_900.0f32,
+                95.0f32,
+                1.18f32,
+            ),
+            PowerTubeVoice::TubeEl34 => (
+                ReactiveCabLoad::BritVCone_4x12,
+                0.55,
+                42.0,
+                1.08,
+                0.09,
+                0.28,
+                0.018,
+                0.9962,
+                0.30,
+                45.0,
+                15_200.0,
+                15_500.0,
+                2_150.0,
+                105.0,
+                1.22,
+            ),
+            PowerTubeVoice::TubeEl84 => (
+                ReactiveCabLoad::OpenBack_2x12,
+                0.14,
+                48.0,
+                0.95,
+                0.13,
+                0.36,
+                0.022,
+                0.9958,
+                0.34,
+                50.0,
+                14_800.0,
+                14_800.0,
+                2_500.0,
+                112.0,
+                1.28,
+            ),
+            PowerTubeVoice::TubeKt88 => (
+                ReactiveCabLoad::GreenCone_4x12,
+                0.84,
+                28.0,
+                1.38,
+                0.03,
+                0.14,
+                0.012,
+                0.9972,
+                0.15,
+                34.0,
+                16_800.0,
+                17_500.0,
+                1_850.0,
+                88.0,
+                1.12,
+            ),
+            PowerTubeVoice::Off => return x_in,
+        };
+
+        let pres_clamped = if presence.is_finite() { presence.clamp(0.0, 10.0) } else { 5.0 };
+        let res_clamped = if resonance.is_finite() { resonance.clamp(0.0, 10.0) } else { 5.0 };
+        let pres_q = (pres_clamped * 10.0 + 0.5) as u32;
+        let fs_q = if fs < 46_000.0 { 0u32 } else { 1u32 };
+        let key = ((voice as u32) << 16) | (pres_q << 4) | fs_q;
+        if self.cached_key != key {
+            self.cached_key = key;
+            let sr = fs.max(44_100.0);
+            self.a_pi_hpf = one_pole_alpha_fast(pi_fc, sr);
+            self.a_nfb = one_pole_alpha_fast(nfb_fc, sr);
+            self.a_depth = one_pole_alpha_fast(depth_fc, sr);
+            self.a_cut = one_pole_alpha_fast(cut_fc, sr);
+            self.a_ot_hpf = one_pole_alpha_fast(ot_hpf_fc, sr);
+            self.a_ot_lpf = one_pole_alpha_fast(ot_lpf_fc, sr);
+            let pres_norm = (pres_clamped - 5.0) * 0.1; // -0.5 .. +0.5
+            self.stage.reactive.configure(load, nfb_damp, pres_norm, sr);
+        }
+
+        // Phase inverter coupling HPF keeps sub-bass intermodulation tight before push-pull tubes.
+        self.pi_hpf = flush_subnormal(self.pi_hpf + self.a_pi_hpf * (x_in - self.pi_hpf));
+        let pi_sig = x_in - self.pi_hpf;
+
+        let pres_delta = (pres_clamped - 5.0) * 0.2; // -1.0 .. +1.0
+        let pres_g = (pres_delta * 0.65).max(-0.42);
+        let depth_boost = ((res_clamped - 2.0) * 0.075).max(0.0);
+        let pwr_drive = base_drive * drive_boost.clamp(0.5, 2.5);
+        // Small-signal 1 kHz unity calibration (cancels pwr_drive and 1.58 whitebox trim).
+        let master_g = 1.0 / (pwr_drive * 1.58);
+
+        let (out, _raw_pwr) = self.stage.process_power_stage(
+            pi_sig,
+            pwr_drive,
+            push_hard,
+            bias_asym,
+            sag_amt,
+            sag_atk,
+            sag_dec,
+            1.0,
+            self.a_nfb,
+            pres_g,
+            self.a_depth,
+            depth_boost,
+            self.a_cut,
+            ot_sat,
+            self.a_ot_hpf,
+            self.a_ot_lpf,
+            master_g,
+        );
+        out
+    }
+}
+
 /// Per-channel state for a built-in schematic amp bank (isolated L vs R, and Bank 0 vs Bank 1).
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinAmpChState {
@@ -2210,8 +2409,8 @@ impl WhiteboxEngine {
         let p9 = if p[9].is_finite() { p[9] } else { 0.0 };
         let p10 = if p[10].is_finite() { p[10] } else { 0.0 };
         let a_ot_hpf = one_pole_alpha_fast(45.0, fs);
-        let a_ot_lpf_hi = one_pole_alpha_fast(13_200.0, fs);
-        let a_ot_lpf_mid = one_pole_alpha_fast(11_200.0, fs);
+        let a_ot_lpf_hi = one_pole_alpha_fast(16_000.0, fs);
+        let a_ot_lpf_mid = one_pole_alpha_fast(14_500.0, fs);
 
         let pres_norm = pres * 0.01 - 0.5;
         let b_norm = (bass * 0.01).powf_approx(1.2);
@@ -2314,7 +2513,7 @@ impl WhiteboxEngine {
                 // Chime Boost couples via 500pF cap into 500kA Vol (fc ~ 318..636 Hz depending on Vol taper).
                 let a_cc_tb = one_pole_alpha_fast(if normal_ch { 7.2 } else { 260.0 }, fs_os2);
                 let a_cc2 = one_pole_alpha_fast(7.2, fs_os2);
-                let a_mil = one_pole_alpha_fast(9200.0, fs_os2);
+                let a_mil = one_pole_alpha_fast(12_200.0, fs_os2);
                 let g1 = if normal_ch { 1.05 + gain_taper * 16.5 } else { 1.25 + gain_taper * 26.5 }; // Rp=220k V1
                 let g2 = 1.15 + gain_taper * 7.8;
                 let bright_wt = if bright_on { 0.48 * (1.0 - gain_norm * 0.65) } else { 0.0 };
@@ -2411,8 +2610,8 @@ impl WhiteboxEngine {
                 let a_fk2 = one_pole_alpha_fast(285.0, fs_os2);  // 820R || 0.68uF (V2A)
                 let a_cc = one_pole_alpha_fast(7.2, fs_os2);     // 22nF -> 1M (7.23 Hz, preserves palm-mute lows!)
                 let a_cc4 = one_pole_alpha_fast(7.2, fs_os2 * 2.0);
-                let a_mil = one_pole_alpha_fast(6800.0, fs_os2);
-                let a_mil_cc4 = one_pole_alpha_fast(5600.0, fs_os2 * 2.0);
+                let a_mil = one_pole_alpha_fast(7_600.0, fs_os2);
+                let a_mil_cc4 = one_pole_alpha_fast(6_200.0, fs_os2 * 2.0);
                 let a_peak = one_pole_alpha_fast(721.0, fs_os2); // 470k || 470pF
 
                 let boost_mul = if boost_on { 1.48 } else { 1.0 };
@@ -2437,7 +2636,7 @@ impl WhiteboxEngine {
 
                 let a_nfb = one_pole_alpha_fast(1900.0, fs);
                 let a_depth = one_pole_alpha_fast(80.0, fs);
-                let a_cut = one_pole_alpha_fast(10_500.0, fs);
+                let a_cut = one_pole_alpha_fast(11_400.0, fs);
                 let pwr_drive = (0.45 + 0.85 * master) * 1.32;
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.30);
                 let master_g = (0.28 + 0.72 * master) * 0.145;
@@ -2522,7 +2721,7 @@ impl WhiteboxEngine {
                 let a_fac = one_pole_alpha_fast(FAC_HZ[fac_idx.min(5)], fs_os2);
                 let a_fk = one_pole_alpha_fast(4.82, fs_os2); // 1.5k || 22uF
                 let a_cc = one_pole_alpha_fast(7.2, fs_os2);
-                let a_mil = one_pole_alpha_fast(5400.0, fs_os2);
+                let a_mil = one_pole_alpha_fast(10_200.0, fs_os2);
                 let g1 = 0.95 + gain_taper * 24.0;
                 let g_v1b = (1.15 + gain_taper * 8.2) * if boost_on { 1.45 } else { 1.0 };
                 let g_v2a = if boost_on { 4.2 } else { 1.70 + gain_taper * 2.5 };
@@ -2539,7 +2738,7 @@ impl WhiteboxEngine {
 
                 let a_nfb = one_pole_alpha_fast(1750.0, fs);
                 let a_depth = one_pole_alpha_fast(72.0, fs);
-                let a_cut = one_pole_alpha_fast(6800.0 + hf_drive_01 * 4500.0, fs);
+                let a_cut = one_pole_alpha_fast(11_500.0 + hf_drive_01 * 4500.0, fs);
                 let pwr_drive = (0.45 + 0.85 * master) * (1.22 + 0.25 * hf_drive_01);
                 let pres_g = pres_norm * 0.68;
                 let master_g = (0.28 + 0.72 * master) * 0.160;
@@ -2605,8 +2804,8 @@ impl WhiteboxEngine {
                 let a_fk = one_pole_alpha_fast(88.4, fs_os2); // 1.8k || 1uF
                 let a_cc = one_pole_alpha_fast(7.2, fs_os2);  // 22nF -> 1M
                 let a_cc4 = one_pole_alpha_fast(7.2, fs_os2 * 2.0);
-                let a_mil = one_pole_alpha_fast(if chan == 2 { 13_500.0 } else { 7200.0 }, fs_os2);
-                let a_snub4 = one_pole_alpha_fast(3800.0, fs_os2 * 2.0);
+                let a_mil = one_pole_alpha_fast(if chan == 2 { 14_500.0 } else { 11_800.0 }, fs_os2);
+                let a_snub4 = one_pole_alpha_fast(7_400.0, fs_os2 * 2.0);
                 let g_in = match chan {
                     2 => 1.4 + gain_taper * 6.5,   // Normal (Clean)
                     1 => 1.9 + gain_taper * 18.0,  // Crunch
@@ -2627,7 +2826,7 @@ impl WhiteboxEngine {
 
                 let a_nfb = one_pole_alpha_fast(1900.0, fs);
                 let a_depth = one_pole_alpha_fast(95.0, fs);
-                let a_cut = one_pole_alpha_fast(if chan == 2 { 13_000.0 } else { 9800.0 }, fs);
+                let a_cut = one_pole_alpha_fast(if chan == 2 { 15_500.0 } else { 14_000.0 }, fs);
                 let pi_drive = match chan {
                     2 => 0.88,
                     1 => 1.18,
@@ -2716,7 +2915,7 @@ impl WhiteboxEngine {
                 let a_in = one_pole_alpha_fast(12.0, fs_os2);
                 let a_fk = one_pole_alpha_fast(if pushed { 42.0 } else { 7.0 }, fs_os2); // 1.5k || 15uF
                 let a_cc = one_pole_alpha_fast(if pushed { 20.0 } else { 7.2 }, fs_os2);
-                let a_mil = one_pole_alpha_fast(if pushed { 8800.0 } else { 13_200.0 }, fs_os2);
+                let a_mil = one_pole_alpha_fast(if pushed { 12_400.0 } else { 14_500.0 }, fs_os2);
                 let g_v1a = if pushed { 3.2 + gain_taper * 18.0 } else { 1.9 + gain_taper * 9.5 };
                 let g_v1b = if pushed { 2.4 + gain_taper * 3.8 } else { 1.65 + gain_taper * 1.4 };
 
@@ -2729,7 +2928,7 @@ impl WhiteboxEngine {
                 let ts_makeup = if pushed { 1.02 } else { 1.04 };
 
                 let a_nfb = one_pole_alpha_fast(1950.0, fs);
-                let a_cut = one_pole_alpha_fast(if el34_tubes { 11_000.0 } else { 13_200.0 }, fs);
+                let a_cut = one_pole_alpha_fast(if el34_tubes { 14_200.0 } else { 15_500.0 }, fs);
                 let sag_amt = if tube_rect { 0.64 } else { 0.14 };
                 let sag_atk = if tube_rect { 0.032 } else { 0.016 };
                 let sag_dec = if tube_rect { 0.9994 } else { 0.9986 };
@@ -2804,8 +3003,8 @@ impl WhiteboxEngine {
                 let a_cc = one_pole_alpha_fast(7.2, fs_os2);
                 let a_cc4 = one_pole_alpha_fast(7.2, fs_os2 * 2.0);
                 let a_peak = one_pole_alpha_fast(721.0, fs_os2);
-                let a_mil = one_pole_alpha_fast(if is_ch3 { 8200.0 } else { 6600.0 }, fs_os2);
-                let a_snub4 = one_pole_alpha_fast(4000.0, fs_os2 * 2.0);
+                let a_mil = one_pole_alpha_fast(if is_ch3 { 9_200.0 } else { 7_800.0 }, fs_os2);
+                let a_snub4 = one_pole_alpha_fast(5_200.0, fs_os2 * 2.0);
 
                 let raw_scale = if mode == 0 { 0.44 } else { 1.0 };
                 let g_v1a = (1.15 + gain_norm * 3.0) * if is_ch3 { 1.12 } else { 1.0 };

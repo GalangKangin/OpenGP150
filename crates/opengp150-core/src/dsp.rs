@@ -9,13 +9,41 @@ use crate::cab_sim::{
 use crate::nam::NamA2LiteEngine;
 use crate::simd_arm::{fft_cmac_64_bins, fir_dot4_f32, fir_dot8_f32, fir_dot_f32};
 use crate::whitebox::{
-    BuiltinAmpId, ReactiveCabLoad, WhiteboxEngine, WhiteboxSpec, adaa1_asym, adaa1_softclip,
+    BuiltinAmpId, PowerAmpTransformer, PowerTubeVoice, ReactiveCabLoad, WhiteboxEngine,
+    WhiteboxSpec, adaa1_asym, adaa1_softclip,
 };
 use crate::{
     BLOCK_COUNT, CustomDspTestReport, DrumState, GlobalSettings, NAM_GAIN_PARAM_IDX,
-    NAM_IN_CAL_PARAM_IDX, SAMPLE_RATE, default_effect_id_for_category,
-    effect_category_from_id, effect_model_from_id,
+    NAM_IN_CAL_PARAM_IDX, NAM_PRES_PARAM_IDX, NAM_PWR_AMP_PARAM_IDX, NAM_RES_PARAM_IDX,
+    SAMPLE_RATE, default_effect_id_for_category, effect_category_from_id, effect_model_from_id,
 };
+
+/// Real-amp audio-taper NAM pre-gain (`0.0 => 0.0` silence, `1.0 => 0.04x / -28 dB`,
+/// `5.0 => 1.0x / 0 dB` unity, `10.0 => 5.6234x / +15 dB` linear input boost).
+#[inline]
+pub fn nam_gain_knob_to_linear(knob: f32) -> f32 {
+    let g = if knob.is_finite() { knob.clamp(0.0, 10.0) } else { 5.0 };
+    if g <= 0.001 {
+        0.0
+    } else if g <= 5.0 {
+        let t = g * 0.2;
+        t * t
+    } else {
+        exp10_db((g - 5.0) * 3.0)
+    }
+}
+
+/// NAM Output Volume conversion (`<= -23.95 dB => 0.0` true mute, else `10^(dB/20)`).
+#[inline]
+pub fn nam_volume_to_linear(db: f32) -> f32 {
+    if !db.is_finite() {
+        1.0
+    } else if db <= -23.95 {
+        0.0
+    } else {
+        exp10_db(db.clamp(-24.0, 12.0))
+    }
+}
 
 /// Runtime gate for Dynamics Gain Reduction (`GR`) metering.
 ///
@@ -899,6 +927,9 @@ pub struct DspEngine {
     eq_state: [SlotEqState; BLOCK_COUNT],
     nam_pre_smooth: f32,
     nam_post_smooth: f32,
+    nam_smooth_init: bool,
+    nam_power_l: PowerAmpTransformer,
+    nam_power_r: PowerAmpTransformer,
     nam_ts_l: [BiquadState; 3],
     nam_ts_r: [BiquadState; 3],
     amp_mix_nam_ts: [BiquadState; 3],
@@ -1095,6 +1126,9 @@ impl DspEngine {
             eq_state: [SlotEqState::zeroed(); BLOCK_COUNT],
             nam_pre_smooth: 0.0,
             nam_post_smooth: 0.0,
+            nam_smooth_init: false,
+            nam_power_l: PowerAmpTransformer::zeroed(),
+            nam_power_r: PowerAmpTransformer::zeroed(),
             nam_ts_l: [BiquadState::zeroed(); 3],
             nam_ts_r: [BiquadState::zeroed(); 3],
             amp_mix_nam_ts: [BiquadState::zeroed(); 3],
@@ -1209,6 +1243,9 @@ impl DspEngine {
         self.gate_gain_smooth = 1.0;
         self.nam_pre_smooth = 1.0;
         self.nam_post_smooth = 1.0;
+        self.nam_smooth_init = false;
+        self.nam_power_l.clear();
+        self.nam_power_r.clear();
         self.delay_xfade = [1.0; FX_BANKS];
         self.rvb_pd_smooth = [-1.0; FX_BANKS];
         self.switch_fade_mode = 0;
@@ -1621,6 +1658,9 @@ impl DspEngine {
         }
         self.nam_pre_smooth = 1.0;
         self.nam_post_smooth = 1.0;
+        self.nam_smooth_init = false;
+        self.nam_power_l.clear();
+        self.nam_power_r.clear();
         self.nam_ts_l = [BiquadState::zeroed(); 3];
         self.nam_ts_r = [BiquadState::zeroed(); 3];
         self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
@@ -1774,6 +1814,9 @@ impl DspEngine {
                 self.nam.clear_state();
                 self.nam_pre_smooth = 1.0;
                 self.nam_post_smooth = 1.0;
+                self.nam_smooth_init = false;
+                self.nam_power_l.clear();
+                self.nam_power_r.clear();
                 self.dc_in_l[3] = 0.0;
                 self.dc_out_l[3] = 0.0;
                 self.dc_in_r[3] = 0.0;
@@ -2458,26 +2501,31 @@ impl DspEngine {
         } else {
             12.0
         };
+        let pwr_voice = PowerTubeVoice::from_u8(if p[NAM_PWR_AMP_PARAM_IDX].is_finite() {
+            (p[NAM_PWR_AMP_PARAM_IDX].clamp(0.0, 4.0) + 0.5) as u8
+        } else {
+            0
+        });
+        let pres = if p[NAM_PRES_PARAM_IDX].is_finite() {
+            p[NAM_PRES_PARAM_IDX].clamp(0.0, 10.0)
+        } else {
+            5.0
+        };
+        let res = if p[NAM_RES_PARAM_IDX].is_finite() {
+            p[NAM_RES_PARAM_IDX].clamp(0.0, 10.0)
+        } else {
+            5.0
+        };
+        let sr = self.sample_rate.max(44_100) as f32;
         let (in_cal, out_cal) = self.nam.calibration_scales(hw_in_dbu, 0.0, norm_on);
         let unity_gain = (gain_knob - 5.0).abs() < 1e-4;
-        let (target_pre, target_post) = if unity_gain {
-            (1.0, 1.0)
-        } else if gain_knob > 5.0 {
-            let pre_db = (gain_knob - 5.0) * 1.8; // +0.0 .. +9.0 dB conservative drive boost
-            let post_db = -0.18 * pre_db; // mild trim (up to -1.62 dB) — prevents volume collapse
-            (exp10_db(pre_db), exp10_db(post_db))
-        } else {
-            let pre_db = (gain_knob - 5.0) * 2.4; // -12.0 .. 0.0 dB clean-up cut
-            let post_db = -0.35 * pre_db; // mild makeup (up to +4.2 dB)
-            (exp10_db(pre_db), exp10_db(post_db))
-        };
-        let out_base = exp10_db(output_db) * out_cal;
-        // `.ocram_bss` starts zero-filled at boot; snap zero/non-finite smoothers before unity check.
-        if !self.nam_pre_smooth.is_finite() || self.nam_pre_smooth <= 0.0 {
+        let target_pre = nam_gain_knob_to_linear(gain_knob);
+        let target_post = 1.0f32;
+        let out_base = nam_volume_to_linear(output_db) * out_cal;
+        if !self.nam_smooth_init || !self.nam_pre_smooth.is_finite() || !self.nam_post_smooth.is_finite() {
             self.nam_pre_smooth = target_pre;
-        }
-        if !self.nam_post_smooth.is_finite() || self.nam_post_smooth <= 0.0 {
             self.nam_post_smooth = target_post;
+            self.nam_smooth_init = true;
         }
         let bit_exact_unity = unity_gain
             && (self.nam_pre_smooth - 1.0).abs() < 1e-6
@@ -2488,66 +2536,51 @@ impl DspEngine {
                 self.nam_pre_smooth = 1.0;
                 self.nam_post_smooth = 1.0;
                 self.nam.process_block_with_scale(buf, in_cal);
-                if eq_on {
-                    self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
-                } else if ts_ch == 0 {
-                    self.nam_ts_l = [BiquadState::zeroed(); 3];
-                } else {
-                    self.nam_ts_r = [BiquadState::zeroed(); 3];
-                }
-                for s in buf.iter_mut() {
-                    let y = *s * out_base;
-                    *s = if y.is_finite() { y.clamp(-4.0, 4.0) } else { 0.0 };
-                }
             } else {
-                const SMOOTH: f32 = 0.006;
-                const KNEE: f32 = 0.75;
-                const HEAD: f32 = 0.40; // Asymptotic ceiling = 0.75 + 0.40 = 1.15
-                let mut post_gains = [1.0f32; 64];
+                const SMOOTH: f32 = 0.02;
                 let mut cur_pre = self.nam_pre_smooth;
-                let mut cur_post = self.nam_post_smooth;
-                for (i, s) in buf.iter_mut().enumerate() {
+                let mut pre_sum = 0.0f32;
+                for s in buf.iter_mut() {
                     cur_pre += (target_pre - cur_pre) * SMOOTH;
-                    cur_post += (target_post - cur_post) * SMOOTH;
-                    post_gains[i] = cur_post;
-                    let mut x = *s * in_cal * cur_pre;
-                    if cur_pre > 1.0001 {
-                        let ax = x.abs();
-                        if ax > KNEE {
-                            let over = ax - KNEE;
-                            x = (KNEE + HEAD * over / (HEAD + over)).copysign(x);
-                        }
-                    }
+                    let g = if target_pre == 0.0 && cur_pre < 1e-5 { 0.0 } else { cur_pre };
+                    pre_sum += g;
+                    let x = *s * in_cal * g;
                     *s = if x.is_finite() { x } else { 0.0 };
                 }
+                if target_pre == 0.0 && cur_pre < 1e-5 {
+                    cur_pre = 0.0;
+                }
                 self.nam_pre_smooth = flush_denorm(cur_pre);
-                self.nam_post_smooth = flush_denorm(cur_post);
+                self.nam_post_smooth = 1.0;
                 self.nam.process_block_with_scale(buf, 1.0);
-                // Block any DC rectification produced by asymmetric WaveNet drive (~19 Hz first-order DC block)
-                const DC_R: f32 = 0.9975;
-                let (dc_x, dc_y) = if ts_ch == 0 {
-                    (&mut self.dc_in_l[3], &mut self.dc_out_l[3])
-                } else {
-                    (&mut self.dc_in_r[3], &mut self.dc_out_r[3])
-                };
+                // When Gain == 0.0 is settled, force true mathematical silence even if neural biases exist.
+                if target_pre == 0.0 && pre_sum == 0.0 {
+                    buf.fill(0.0);
+                }
+            }
+            if eq_on {
+                self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
+            } else if ts_ch == 0 {
+                self.nam_ts_l = [BiquadState::zeroed(); 3];
+            } else {
+                self.nam_ts_r = [BiquadState::zeroed(); 3];
+            }
+            let pwr_stage = if ts_ch == 0 {
+                &mut self.nam_power_l
+            } else {
+                &mut self.nam_power_r
+            };
+            if pwr_voice != PowerTubeVoice::Off && !(target_pre == 0.0 && self.nam_pre_smooth == 0.0) {
                 for s in buf.iter_mut() {
-                    let x = if s.is_finite() { *s } else { 0.0 };
-                    let y = flush_denorm(x - *dc_x + DC_R * *dc_y);
-                    *dc_x = x;
-                    *dc_y = y;
-                    *s = y;
+                    let y = pwr_stage.process_sample(*s, pwr_voice, pres, res, 1.0, sr);
+                    *s = if y.is_finite() { y } else { 0.0 };
                 }
-                if eq_on {
-                    self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
-                } else if ts_ch == 0 {
-                    self.nam_ts_l = [BiquadState::zeroed(); 3];
-                } else {
-                    self.nam_ts_r = [BiquadState::zeroed(); 3];
-                }
-                for (i, s) in buf.iter_mut().enumerate() {
-                    let y = *s * out_base * post_gains[i];
-                    *s = if y.is_finite() { y.clamp(-4.0, 4.0) } else { 0.0 };
-                }
+            } else if pwr_voice == PowerTubeVoice::Off {
+                pwr_stage.clear();
+            }
+            for s in buf.iter_mut() {
+                let y = *s * out_base;
+                *s = if y.is_finite() { y } else { 0.0 };
             }
         };
 
@@ -3257,13 +3290,17 @@ impl DspEngine {
         }
         let sr = self.sample_rate.max(44_100) as f32;
         let lo_hz = if p[1].is_finite() { p[1].clamp(20.0, 2000.0) } else { 80.0 };
-        // Guard old v0.1.5 presets where unused params[2] defaulted to 50.0 -> treat < 200 as 12 kHz open.
-        let hi_raw = if !p[2].is_finite() || p[2] < 200.0 { 12_000.0 } else { p[2] };
+        // Guard old v0.1.5 presets where unused params[2] defaulted to 50.0 -> treat < 200 as 16 kHz open.
+        let hi_raw = if !p[2].is_finite() || p[2] < 200.0 { 16_000.0 } else { p[2] };
         let hi_hz = hi_raw.clamp(2000.0, 20_000.0);
         let lo_omega = TAU * lo_hz / sr;
         let hi_omega = TAU * hi_hz / sr;
-        let lo_alpha = (lo_omega / (1.0 + lo_omega)).clamp(0.001, 0.35);
-        let hi_alpha = (hi_omega / (1.0 + hi_omega)).clamp(0.15, 0.99);
+        let lo_alpha = (1.0 - exp2_f32(-lo_omega * core::f32::consts::LOG2_E)).clamp(0.001, 0.35);
+        let hi_alpha = if hi_hz >= 19_500.0 {
+            1.0
+        } else {
+            (1.0 - exp2_f32(-hi_omega * core::f32::consts::LOG2_E)).clamp(0.10, 0.999)
+        };
 
         let do_l = route != 2 && !self.no_cab_left;
         let do_r = route != 1 && !self.no_cab_right;
@@ -5559,6 +5596,15 @@ fn voice_ch(
 
 #[inline(always)]
 fn apply_cab_filters(block: &mut [f32], lo_state: &mut f32, hi_state: &mut f32, lo_alpha: f32, hi_alpha: f32) {
+    if hi_alpha >= 0.9999 {
+        for s in block.iter_mut() {
+            *lo_state = flush_denorm(*lo_state + lo_alpha * (*s - *lo_state));
+            let hp = *s - *lo_state;
+            *hi_state = hp;
+            *s = hp;
+        }
+        return;
+    }
     for s in block.iter_mut() {
         *lo_state = flush_denorm(*lo_state + lo_alpha * (*s - *lo_state));
         let hp = *s - *lo_state;
@@ -6008,7 +6054,7 @@ fn db_to_gain(db: f32) -> f32 {
     exp10_db(db).clamp(0.1, 8.0)
 }
 
-fn fast_log2(x: f32) -> f32 {
+pub(crate) fn fast_log2(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }

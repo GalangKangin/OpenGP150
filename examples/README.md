@@ -23,5 +23,5 @@ cargo run --release -- --inspect-whitebox examples/Citrus_Roar120_Whitebox.amp
 Utility example to inspect an `HTFW` `.bin` firmware package from the command line:
 
 ```bash
-cargo run --example diag_bl -- ../OpenGP150-FW-0.3.0-alpha-hotfix.3.bin
+cargo run --example diag_bl -- ../OpenGP150-FW-0.4.0-alpha.bin
 ```

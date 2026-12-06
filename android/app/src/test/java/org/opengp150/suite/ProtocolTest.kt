@@ -31,6 +31,7 @@ class ProtocolTest {
             midiTxFeedback = false,
             midiClockSync = false,
             autoSavePreset = true,
+            fineParamStep = true,
             globalCcVol = 7,
             globalCcGain = 14,
             globalCcStompMode = 85,
@@ -38,9 +39,19 @@ class ProtocolTest {
         val wire = g.encode()
         assertEquals(64, wire.size)
         assertEquals(1, wire[61].toInt() and 0xFF)
+        assertEquals(1, wire[62].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
         assertEquals(0, GlobalSettings().cpuMode)
         assertFalse(GlobalSettings().autoSavePreset)
+        assertFalse(GlobalSettings().fineParamStep)
+
+        val namParams = BlockCatalog.paramSpecs(3, BlockCatalog.effectIdForModel(3, 0))
+        assertEquals(12, namParams.size)
+        val outSpec = namParams.first { it.idx == 1 }
+        assertEquals("Mute", BlockCatalog.formatValue(outSpec, -24f, 3))
+        assertTrue(BlockCatalog.isNamPowerParamDisabled(3, 11, 0f))
+        assertTrue(BlockCatalog.isNamPowerParamDisabled(3, 12, 0f))
+        assertFalse(BlockCatalog.isNamPowerParamDisabled(3, 11, 1f))
 
         // Legacy 34-byte flash payload where byte[9] == 0 meant USB should migrate to All (3)
         val legacy = wire.copyOfRange(0, 34)
@@ -248,10 +259,10 @@ class ProtocolTest {
         assertEquals(0xE4040003L, BlockCatalog.effectIdForModel(4, 2))
 
         val namSpecs = BlockCatalog.paramSpecs(3, 0xE4030001L)
-        assertEquals(9, namSpecs.size)
+        assertEquals(12, namSpecs.size)
         assertTrue(namSpecs.any { it.idx == 1 && it.min == -24f && it.max == 12f })
         assertTrue(namSpecs.any { it.idx == 9 && it.min == -20f && it.max == 24f })
-        assertFalse(namSpecs.any { it.idx == 0 || it.idx == 10 })
+        assertFalse(namSpecs.any { it.idx == 0 })
         assertTrue(BlockCatalog.paramSpecs(5, 0xE4050001L).any { it.idx == 0 && it.min == -80f && it.max == -10f })
     }
 
@@ -287,5 +298,63 @@ class ProtocolTest {
         assertTrue(snap.presetDirty)
         assertTrue(snap.outputClip)
         assertEquals(0x0A55, snap.activeBlocksMask)
+    }
+
+    @Test
+    fun assetPrepCompilesWavIrAndNamA2LiteIntoImportRecord() {
+        // 1. Minimal 16-bit PCM 48kHz mono RIFF/WAVE IR -> exact 8192-byte i32 LE taps
+        val wav = java.io.ByteArrayOutputStream()
+        fun le16(v: Int) { wav.write(v and 0xFF); wav.write((v ushr 8) and 0xFF) }
+        fun le32(v: Int) { le16(v); le16(v ushr 16) }
+        wav.write("RIFF".toByteArray())
+        le32(36 + 8)
+        wav.write("WAVEfmt ".toByteArray())
+        le32(16)
+        le16(1) // PCM
+        le16(1) // mono
+        le32(48000)
+        le32(48000 * 2)
+        le16(2)
+        le16(16)
+        wav.write("data".toByteArray())
+        le32(8)
+        le16(16384); le16(-8192); le16(0); le16(0)
+
+        val irBytes = AssetPrep.prepareIrWav(wav.toByteArray(), 48000).getOrThrow()
+        assertEquals(AssetPrep.IMPORT_PAYLOAD_MAX, irBytes.size)
+        val recIr = AssetPrep.createImportRecord(false, 2, "OwnHammer_V30.wav", irBytes)
+        assertEquals(AssetPrep.IMPORT_RECORD_LEN, recIr.size)
+        assertEquals(0x40.toByte(), recIr[0])
+        assertEquals(0x10.toByte(), recIr[1])
+        assertEquals(2, recIr[4].toInt() and 0xFF)
+
+        // 2. 1871-weight NAM A2-Lite JSON -> valid OPNM v3 (7680 B) with matching CRC32 & NM48 tag
+        val weightsJson = List(AssetPrep.A2_LITE_WEIGHT_COUNT) { i -> "%.4f".format((i % 7 - 3) * 0.01) }.joinToString(",")
+        val namJson = """
+            {
+              "version": "0.5.4",
+              "architecture": "WaveNet",
+              "sample_rate": 48000,
+              "metadata": {"input_level_dbu": 12.0, "loudness": -18.0},
+              "config": {"head": {"dilation": 2}},
+              "weights": [$weightsJson]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val opnm = AssetPrep.prepareNamA2Lite(namJson).getOrThrow()
+        assertEquals(AssetPrep.OPNM_WIRE_LEN, opnm.size)
+        assertEquals("OPNM", String(opnm, 0, 4, Charsets.US_ASCII))
+        assertEquals(3, opnm[4].toInt() and 0xFF) // OPNM v3
+        assertEquals(2, opnm[10].toInt() and 0xFF) // head dilation
+        val bb = java.nio.ByteBuffer.wrap(opnm).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(AssetPrep.ieeeCrc32(opnm, AssetPrep.OPNM_V3_HDR_LEN, AssetPrep.OPNM_V3_DATA_LEN), bb.getInt(32))
+
+        val recNam = AssetPrep.createImportRecord(true, 1, "JCM800_Crunch.nam", opnm)
+        assertEquals(AssetPrep.IMPORT_RECORD_LEN, recNam.size)
+        assertEquals(0x50.toByte(), recNam[0])
+        assertEquals(0x10.toByte(), recNam[1])
+        assertEquals(1, recNam[4].toInt() and 0xFF)
+        assertEquals("NM48", String(recNam, 8168, 4, Charsets.US_ASCII))
+        assertTrue(String(recNam, 8172, 13, Charsets.US_ASCII) == "JCM800_Crunch")
     }
 }

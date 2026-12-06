@@ -22,7 +22,7 @@ use crate::{
     CMD_SLOTS_ALT, CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT,
     CMD_UPLOAD_CAB, CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
     DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
-    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V5, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V6, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
     CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
@@ -340,7 +340,7 @@ impl FwNode {
         self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let n = name.len().min(16);
@@ -430,12 +430,6 @@ impl FwNode {
             }
             let cat = effect_category_from_id(self.dsp.slots[i].effect_id, i);
             if cat == 3 {
-                // Sanitize legacy/uninitialized NAM slots where all tone/master params were 0.0 or slot > NAM_BANK.
-                if self.dsp.slots[i].params[1..=5].iter().all(|&v| v == 0.0) {
-                    for p in 0..=5 {
-                        self.dsp.slots[i].params[p] = 50.0;
-                    }
-                }
                 let raw_slot = self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX];
                 if !raw_slot.is_finite() || raw_slot < 0.0 || raw_slot > NAM_BANK as f32 {
                     let fallback = if self.nam_bank_ok[0] { 1.0 } else { 0.0 };
@@ -984,18 +978,23 @@ impl FwNode {
                 } else {
                     5.0
                 };
-                let gain_db = if gain_v >= 5.0 {
-                    (gain_v - 5.0) * 1.8
+                let gain_lin = crate::dsp::nam_gain_knob_to_linear(gain_v);
+                let gain_db = if gain_lin <= 1e-6 {
+                    -96.0
                 } else {
-                    (gain_v - 5.0) * 2.4
+                    crate::dsp::fast_log2(gain_lin) * 6.020_6
                 };
                 let in_cal = if p[NAM_IN_CAL_PARAM_IDX].is_finite() {
                     p[NAM_IN_CAL_PARAM_IDX].clamp(-20.0, 24.0)
                 } else {
                     12.0
                 };
-                let tot_in = (gain_db + (in_cal - 12.0)).clamp(-20.0, 20.0);
-                let l = if p[1].is_finite() { p[1].clamp(-24.0, 12.0) } else { 0.0 };
+                let tot_in = gain_db + (in_cal - 12.0);
+                let l = if p[1].is_finite() {
+                    if p[1] <= -23.95 { -96.0 } else { p[1].clamp(-24.0, 12.0) }
+                } else {
+                    0.0
+                };
                 return (tot_in, l);
             }
         }
@@ -1178,6 +1177,40 @@ impl FwNode {
             return EMPTY_LABELS[idx];
         }
         "Built-in A2 Drive"
+    }
+
+    /// Returns the human-readable display name for CAB slot param `0` (Whitebox Cab) or `1..=CAB_IR_BANK`.
+    pub fn cab_slot_display_name(&self, slot_param: usize) -> &str {
+        if slot_param == 0 {
+            return "Whitebox Cab";
+        }
+        let idx = slot_param - 1;
+        if idx < CAB_IR_BANK {
+            if self.cab_slots[idx].occupied {
+                let s = decode_cstr(&self.cab_long_names[idx]).trim();
+                if !s.is_empty() {
+                    return s;
+                }
+                let s16 = decode_cstr(&self.cab_slots[idx].name).trim();
+                if !s16.is_empty() {
+                    return s16;
+                }
+            }
+            const EMPTY_IR_LABELS: [&str; CAB_IR_BANK] = [
+                "IR Slot 1 (Empty)",
+                "IR Slot 2 (Empty)",
+                "IR Slot 3 (Empty)",
+                "IR Slot 4 (Empty)",
+                "IR Slot 5 (Empty)",
+                "IR Slot 6 (Empty)",
+                "IR Slot 7 (Empty)",
+                "IR Slot 8 (Empty)",
+                "IR Slot 9 (Empty)",
+                "IR Slot 10 (Empty)",
+            ];
+            return EMPTY_IR_LABELS[idx];
+        }
+        "Whitebox Cab"
     }
 
     /// Stores an uploaded IR into bank slot `bank_idx` (24-bit LE `i32` taps) and returns success.
@@ -1903,7 +1936,7 @@ impl FwNode {
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let preset_copy = self.active_preset;
@@ -2216,7 +2249,7 @@ impl FwNode {
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
                 self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
                 self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-                    .copy_from_slice(&PRESET_SCHEMA_V5.to_le_bytes());
+                    .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
                 self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
                     .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
                 let preset_copy = self.active_preset;
@@ -2379,21 +2412,6 @@ impl FwNode {
                                 enabled_any_nam = true;
                                 self.dsp.slots[s].enabled = true;
                                 self.active_preset[0x84 + s * 0x44] = 1;
-                                if self.dsp.slots[s].params[0..=5].iter().all(|&v| v == 0.0) {
-                                    let defs = default_params_for_effect(
-                                        self.dsp.slots[s].effect_id,
-                                        s,
-                                    );
-                                    for p_idx in 0..8usize {
-                                        if p_idx == NAM_SLOT_PARAM_IDX {
-                                            continue;
-                                        }
-                                        self.dsp.slots[s].params[p_idx] = defs[p_idx];
-                                        let off = 0x84 + s * 0x44 + 8 + p_idx * 4;
-                                        self.active_preset[off..off + 4]
-                                            .copy_from_slice(&defs[p_idx].to_le_bytes());
-                                    }
-                                }
                             }
                         }
                         if !enabled_any_nam && crate::is_effect_empty(self.dsp.slots[3].effect_id) {

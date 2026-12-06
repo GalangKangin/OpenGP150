@@ -3597,14 +3597,25 @@ impl OpenGp150App {
                                     })
                                     .map(|m| m.cc_num);
                                 let cab_ir_val = mod_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
+                                let nam_pwr_val = mod_params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
                                 let disabled_for_ir = opengp150_core::is_cab_param_disabled_for_ir(
                                     cat, p.index, cab_ir_val,
                                 );
-                                ui.add_enabled_ui(!disabled_for_ir, |ui| {
+                                let disabled_for_nam_pwr = opengp150_core::is_nam_power_param_disabled(
+                                    cat, p.index, nam_pwr_val,
+                                );
+                                let param_disabled = disabled_for_ir || disabled_for_nam_pwr;
+                                ui.add_enabled_ui(!param_disabled, |ui| {
                                     ui.vertical(|ui| {
                                         let val_ref = &mut mod_params[idx];
                                         let committed = render_param_control(
-                                            ui, p_eff, val_ref, slot_col, pal, card_w,
+                                            ui,
+                                            p_eff,
+                                            val_ref,
+                                            slot_col,
+                                            pal,
+                                            card_w,
+                                            self.global.fine_param_step,
                                         );
                                         if disabled_for_ir {
                                             ui.label(
@@ -3612,9 +3623,15 @@ impl OpenGp150App {
                                                     .size(9.5)
                                                     .color(pal.muted),
                                             );
+                                        } else if disabled_for_nam_pwr {
+                                            ui.label(
+                                                RichText::new("N/A (Power Off)")
+                                                    .size(9.5)
+                                                    .color(pal.muted),
+                                            );
                                         }
                                         let new_val = *val_ref;
-                                        if !disabled_for_ir && (new_val - prev_val).abs() > 1e-4 {
+                                        if !param_disabled && (new_val - prev_val).abs() > 1e-4 {
                                             any_param_changed = true;
                                             if cat == 8 && model_idx == 7 && idx == 2 {
                                                 let m = (new_val.clamp(0.0, 15.0) + 0.5) as usize;
@@ -3626,7 +3643,7 @@ impl OpenGp150App {
                                                 live_drag_updates.push((p.index, new_val));
                                             }
                                         }
-                                        if !disabled_for_ir && committed {
+                                        if !param_disabled && committed {
                                             pending_updates.push((p.index, new_val));
                                         }
                                         let lrn_lbl = if is_learning {
@@ -6528,7 +6545,7 @@ impl OpenGp150App {
                                     .changed();
                             });
                             ui.label("MIDI Sync & TX:");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 changed |= ui
                                     .checkbox(&mut self.global.midi_tx_feedback, "TX Feedback")
                                     .changed();
@@ -6537,6 +6554,9 @@ impl OpenGp150App {
                                     .changed();
                                 changed |= ui
                                     .checkbox(&mut self.global.auto_save_preset, "Auto-Save Preset")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.global.fine_param_step, "Extra-Fine Step (0.1)")
                                     .changed();
                             });
                             ui.label("EXP/FS Jack:");
@@ -8146,6 +8166,7 @@ fn render_param_control(
     accent: Color32,
     pal: Palette,
     card_w: f32,
+    fine_step_mode: bool,
 ) -> bool {
     let mut changed = false;
 
@@ -8245,7 +8266,7 @@ fn render_param_control(
                             });
                         });
                 } else {
-                    changed |= rotary_knob(ui, param, value, accent, pal);
+                    changed |= rotary_knob(ui, param, value, accent, pal, fine_step_mode);
                 }
             });
         });
@@ -8257,7 +8278,7 @@ fn widget_committed(resp: &egui::Response) -> bool {
     resp.drag_stopped() || (resp.changed() && !resp.dragged())
 }
 
-fn snap_knob_param(param: &ParamDef, next: f32) -> f32 {
+fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
     let desc = opengp150_core::BlockParamDesc {
         param_idx: param.index,
         name: "",
@@ -8268,9 +8289,20 @@ fn snap_knob_param(param: &ParamDef, next: f32) -> f32 {
         unit: param.unit,
         taper: param.taper,
     };
-    let fine_step = opengp150_core::fine_param_step(&desc);
-    if param.taper == crate::model::ParamTaper::Linear && fine_step > 0.0 {
-        param.low + ((next - param.low) / fine_step).round() * fine_step
+    let step = if fine_step_mode {
+        opengp150_core::fine_param_step(&desc)
+    } else if matches!(
+        param.unit,
+        crate::model::ParamUnit::Decimal1
+            | crate::model::ParamUnit::Q
+            | crate::model::ParamUnit::Ratio
+    ) {
+        param.step.max(0.1)
+    } else {
+        param.step.max(1.0)
+    };
+    if param.taper == crate::model::ParamTaper::Linear && step > 0.0 {
+        param.low + ((next - param.low) / step).round() * step
     } else if param.unit == crate::model::ParamUnit::Ms && next >= 100.0 {
         (next / 5.0).round() * 5.0
     } else if param.unit == crate::model::ParamUnit::Hz && next >= 1000.0 {
@@ -8281,8 +8313,8 @@ fn snap_knob_param(param: &ParamDef, next: f32) -> f32 {
         || (param.unit == crate::model::ParamUnit::Hz && param.high <= 25.0)
     {
         (next * 20.0).round() / 20.0
-    } else if fine_step > 0.0 {
-        (next / fine_step).round() * fine_step
+    } else if step > 0.0 {
+        (next / step).round() * step
     } else {
         next
     }
@@ -8295,6 +8327,7 @@ fn rotary_knob(
     value: &mut f32,
     accent: Color32,
     pal: Palette,
+    fine_step_mode: bool,
 ) -> bool {
     let size = Vec2::new(56.0, 56.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -8317,7 +8350,7 @@ fn rotary_knob(
         let delta = -resp.drag_delta().y / sens;
         let cur_n = opengp150_core::param_to_norm(&desc, *value);
         let next = opengp150_core::norm_to_param(&desc, (cur_n + delta).clamp(0.0, 1.0));
-        let stepped = snap_knob_param(param, next);
+        let stepped = snap_knob_param(param, next, fine_step_mode);
         if (stepped - *value).abs() > 1e-6 {
             *value = stepped;
         }
@@ -8328,7 +8361,7 @@ fn rotary_knob(
             let cur_n = opengp150_core::param_to_norm(&desc, *value);
             let step_dir = scroll_y.signum() * if ui.input(|i| i.modifiers.shift) { 0.01 } else { 0.03 };
             let next = opengp150_core::norm_to_param(&desc, (cur_n + step_dir).clamp(0.0, 1.0));
-            let stepped = snap_knob_param(param, next);
+            let stepped = snap_knob_param(param, next, fine_step_mode);
             if (stepped - *value).abs() > 1e-6 {
                 *value = stepped;
                 committed = true;

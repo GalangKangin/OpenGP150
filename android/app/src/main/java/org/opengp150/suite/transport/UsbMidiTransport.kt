@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.opengp150.suite.protocol.AssetPrep
 import org.opengp150.suite.protocol.CmdBuilders
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
@@ -43,14 +44,15 @@ class UsbMidiTransport private constructor(
     private val parser = SysExParser()
     private var nextTag = 1
 
-    private suspend fun exchange(
+    private suspend fun exchangeEvent(
         sub: Int,
         cmd: Int,
         payload: ByteArray,
         expectReply: Boolean = true,
+        waitAck: Boolean = false,
         timeoutMs: Int = 1800,
         onTxProgress: ((sent: Int, total: Int) -> Unit)? = null,
-    ): RxEvent.Packet? = withContext(Dispatchers.IO) {
+    ): RxEvent? = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             val tag = nextTag
             nextTag = (nextTag % 127) + 1
@@ -60,7 +62,7 @@ class UsbMidiTransport private constructor(
                 conn.bulkTransfer(epOut, pkts, pkts.size, 800)
                 onTxProgress?.invoke(idx + 1, frames.size)
             }
-            if (!expectReply) return@withLock null
+            if (!expectReply && !waitAck) return@withLock null
             val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
             val syx = mutableListOf<Byte>()
             var inSyx = false
@@ -80,7 +82,10 @@ class UsbMidiTransport private constructor(
                         if (u == 0xF7) {
                             inSyx = false
                             val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
-                            if (ev is RxEvent.Packet) {
+                            if (expectReply && ev is RxEvent.Packet && ev.cmd == cmd) {
+                                return@withLock ev
+                            }
+                            if (!expectReply && waitAck && ev is RxEvent.Ack && (ev.tag == tag || ev.tag == 0)) {
                                 return@withLock ev
                             }
                         }
@@ -90,6 +95,17 @@ class UsbMidiTransport private constructor(
             null
         }
     }
+
+    private suspend fun exchange(
+        sub: Int,
+        cmd: Int,
+        payload: ByteArray,
+        expectReply: Boolean = true,
+        timeoutMs: Int = 1800,
+        onTxProgress: ((sent: Int, total: Int) -> Unit)? = null,
+    ): RxEvent.Packet? = exchangeEvent(
+        sub, cmd, payload, expectReply = expectReply, waitAck = false, timeoutMs = timeoutMs, onTxProgress = onTxProgress,
+    ) as? RxEvent.Packet
 
     override suspend fun openSession(): Boolean {
         exchange(0, ProtocolConst.CMD_SESSION_OPEN, byteArrayOf(0x01), expectReply = true)
@@ -227,24 +243,26 @@ class UsbMidiTransport private constructor(
     ): Boolean {
         val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
         val label = if (isNam) "NAM" else "IR"
-        val cleanName = name.toByteArray(Charsets.UTF_8).copyOf(16)
-        val header = byteArrayOf(slot.coerceIn(0, 9).toByte(), 0, 0, 0) + cleanName
-        onProgress(0.03f, "Preparing $label '$name' for USB upload...")
-        val pkt = exchange(
-            0,
-            cmd,
-            header + rawBytes.take(ProtocolConst.MAX_PAYLOAD_LEN - 24).toByteArray(),
-            expectReply = true,
+        val record = AssetPrep.createImportRecord(isNam, slot, name, rawBytes)
+        onProgress(0.05f, "Streaming $label '$name' over USB...")
+        val ack = exchangeEvent(
+            sub = 1,
+            cmd = cmd,
+            payload = record,
+            expectReply = false,
+            waitAck = true,
+            timeoutMs = 15_000,
             onTxProgress = { sent, total ->
                 if (sent >= total) {
-                    onProgress(0.9f, "Sent $total/$total USB frames — waiting for pedal ACK...")
+                    onProgress(0.92f, "Sent $total/$total USB frames — saving to flash...")
                 } else {
                     onProgress(0.05f + 0.85f * sent / total.coerceAtLeast(1), "Uploading $label via USB ($sent/$total frames)...")
                 }
             },
-        )
-        if (pkt != null) onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
-        return pkt != null
+        ) as? RxEvent.Ack
+        val ok = ack?.ok == true
+        if (ok) onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
+        return ok
     }
 
     override fun close() {

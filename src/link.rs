@@ -230,7 +230,11 @@ fn send_sysex_frames_with_progress(
         on_frame(start_seq + offset + 1, total);
         if total > 1 && start_seq + offset + 1 < total {
             std::thread::sleep(if ble {
-                Duration::from_millis(4)
+                if total > 4 {
+                    Duration::from_millis(12)
+                } else {
+                    Duration::from_millis(4)
+                }
             } else {
                 Duration::from_micros(800)
             });
@@ -529,14 +533,14 @@ impl Link {
 
         let start = Instant::now();
         let deadline = start + timeout;
-        let retry_interval = if ble {
-            Duration::from_millis(1200)
+        let retry_interval = if ble && raw_frames.len() > 4 {
+            Duration::from_millis(15_000)
         } else {
             Duration::from_millis(1200)
         };
         let mut got_ack = false;
         let mut next_retry_at = start + retry_interval;
-        let mut retries_left = 2u8;
+        let mut retries_left = if ble && raw_frames.len() > 4 { 1u8 } else { 2u8 };
         while Instant::now() < deadline {
             if crate::ble::is_shutting_down() {
                 return Err("transport shutting down".to_string());

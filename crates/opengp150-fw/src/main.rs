@@ -1555,6 +1555,11 @@ mod bare_metal {
                             .clamp(0.0, opengp150_core::NAM_BANK as f32)
                             + 0.5) as usize;
                         node.nam_slot_display_name(nam_idx)
+                    } else if sel_c == 6 {
+                        let cab_idx = (node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
+                            .clamp(0.0, opengp150_core::CAB_IR_BANK as f32)
+                            + 0.5) as usize;
+                        node.cab_slot_display_name(cab_idx)
                     } else if opengp150_core::is_amp_mix_effect(sel_eid, sel) {
                         let ab = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
                         if ab >= 8 {
@@ -1724,12 +1729,20 @@ mod bare_metal {
             return;
         };
         let ir_val = node.dsp.slots[slot].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
-        if opengp150_core::is_cab_param_disabled_for_ir(cat, desc.param_idx, ir_val) {
+        let nam_pwr_val = node.dsp.slots[slot].params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
+        if opengp150_core::is_cab_param_disabled_for_ir(cat, desc.param_idx, ir_val)
+            || opengp150_core::is_nam_power_param_disabled(cat, desc.param_idx, nam_pwr_val)
+        {
             return;
         }
         let p_idx = (desc.param_idx as usize).min(14);
         let cur = node.dsp.slots[slot].params[p_idx];
-        let next = opengp150_core::step_param_value(desc, cur, delta);
+        let next = opengp150_core::step_param_value_with_mode(
+            desc,
+            cur,
+            delta,
+            node.global.fine_param_step,
+        );
         node.set_slot_param(slot, p_idx, next);
     }
 
@@ -1774,6 +1787,7 @@ mod bare_metal {
             18 => g.midi_tx_feedback = !g.midi_tx_feedback,
             19 => g.midi_clock_sync = !g.midi_clock_sync,
             20 => g.auto_save_preset = !g.auto_save_preset,
+            21 => g.fine_param_step = !g.fine_param_step,
             _ => return false,
         }
         true
@@ -2765,23 +2779,28 @@ mod bare_metal {
                                     sync_panel_param_menu_eid(&mut panel, new_eid, was_model);
                                     pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
                                 } else if count > 0 {
-                                    let (sel_cat, ir_val) = with_irq_off(|| {
+                                    let (sel_cat, ir_val, nam_pwr_val) = with_irq_off(|| {
                                         (
                                             effect_category_from_id(eid, sel),
                                             node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX],
+                                            node.dsp.slots[sel].params[opengp150_core::NAM_PWR_AMP_PARAM_IDX],
                                         )
                                     });
                                     let step_dir: i16 = if d_para >= 0 { 1 } else { -1 };
                                     let mut next_cur = ((panel.param_cursor as i16 + d_para as i16)
                                         .rem_euclid(count as i16))
                                         as usize;
-                                    // Skip greyed-out built-in cab parameters when a User IR is loaded on this Cab instance.
+                                    // Skip greyed-out built-in cab parameters or disabled NAM Power Amp EQ when inactive.
                                     for _ in 0..count {
                                         let d = descs[next_cur];
                                         if !opengp150_core::is_cab_param_disabled_for_ir(
                                             sel_cat,
                                             d.param_idx,
                                             ir_val,
+                                        ) && !opengp150_core::is_nam_power_param_disabled(
+                                            sel_cat,
+                                            d.param_idx,
+                                            nam_pwr_val,
                                         ) {
                                             break;
                                         }
@@ -3474,7 +3493,7 @@ mod bare_metal {
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
-                                                21 => {
+                                                22 => {
                                                     usb1::request_bootloader_reboot();
                                                 }
                                                 _ => {
@@ -3588,9 +3607,9 @@ mod bare_metal {
                                                 panel.page = lpspi::UiPage::ExpMenu;
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
-                                            } else if cur == 21 {
+                                            } else if cur == 22 {
                                                 usb1::request_bootloader_reboot();
-                                            } else if matches!(cur, 2 | 3 | 7 | 13 | 14 | 15 | 17 | 18 | 19 | 20) {
+                                            } else if matches!(cur, 2 | 3 | 7 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 21) {
                                                 let (_, should_persist) = apply_global_panel_step(
                                                     node, &mut panel, bt, cur, 1,
                                                 );

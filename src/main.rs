@@ -657,8 +657,18 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                 );
                 if !is_empty && cat == 3 {
                     println!(
-                        "       NAM params: Gain={:.1} Master={:.1} Bass={:.1} Mid={:.1} Treble={:.1} Pres={:.1} Slot={:.0}",
-                        m.params[0], m.params[1], m.params[2], m.params[3], m.params[4], m.params[5], m.params[6]
+                        "       NAM params: Gain={:.1} Out={:.1}dB B={:.1} M={:.1} T={:.1} EQ={:.0} Slot={:.0} InCal={:.1}dBu Pwr={:.0} Pres={:.1} Res={:.1}",
+                        m.params[opengp150_core::NAM_GAIN_PARAM_IDX],
+                        m.params[1],
+                        m.params[2],
+                        m.params[3],
+                        m.params[4],
+                        m.params[5],
+                        m.params[opengp150_core::NAM_SLOT_PARAM_IDX],
+                        m.params[opengp150_core::NAM_IN_CAL_PARAM_IDX],
+                        m.params[opengp150_core::NAM_PWR_AMP_PARAM_IDX],
+                        m.params[opengp150_core::NAM_PRES_PARAM_IDX],
+                        m.params[opengp150_core::NAM_RES_PARAM_IDX],
                     );
                 }
             }
