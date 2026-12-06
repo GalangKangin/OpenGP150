@@ -2,6 +2,15 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.4.0-alpha-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.4.0-alpha...v0.4.0-alpha-hotfix.1) (2026-12-06)
+
+### Bug Fixes
+* **ble,ota,fw:** fix BLE asset uploads hanging at `92% (uploading to flash)` by introducing a shared windowed, offset-ACKed, resumable bulk transfer engine (`CMD_CUSTOM_BULK_XFER` `0x330E6`) with yielded sector-by-sector SPI NOR commits, `FLASH_PROGRESS` keepalives, `GET_TRANSFER_STATUS` fallback polling, and audio mute + telemetry pause during active transfers
+* **ota,fw:** implement zero-brick two-phase staged OTA firmware updates (`SDRAM_BSS` 1.5 MiB staging + on-device full CRC-32 & Cortex-M7 vector validation before touching active SPI NOR + ITCM-resident sector-by-sector flasher with 3x readback verify + automatic post-reboot reconnect) across Firmware, Desktop Suite, and Android Suite
+* **ota,fw:** extend `CustomFwInfo` (`0x330F0`, 64-byte backward-compatible reply) to report the full pre-release SemVer string (e.g. `0.4.0-alpha-hotfix.1`), add strict SemVer 2.0 comparison (`-alpha < -beta < -rc < stable`), query `/releases?per_page=15` (including alpha pre-releases, ignoring drafts), and enforce the 6-state OTA UI (`Already on latest firmware` hides the Update button; Update button appears ONLY when outdated)
+* **ota,safety:** enforce mandatory host-side `--verify-fw` safety validation (`HtfwValidator` in Android, `FirmwarePackage::preflight()` on Desktop) before sending byte 0, and device + host `< 25%` unplugged battery guards (`ERR_LOW_BATTERY`)
+* **windows:** fix Windows `winit` 0.30 second-`EventLoop` panic during `Wgpu -> Glow` OpenGL fallback by cleanly relaunching with `OPENGP150_RENDERER=glow` when DX12/Wgpu initialization fails
+
 ## [0.3.0-alpha-hotfix.4](https://github.com/GalangKangin/OpenGP150/compare/v0.3.0-alpha-hotfix.3...v0.3.0-alpha-hotfix.4) (2026-12-04)
 
 

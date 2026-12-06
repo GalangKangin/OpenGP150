@@ -27,6 +27,7 @@ object ProtocolConst {
     const val CMD_UPLOAD_CAB = 0x11040
     const val CMD_UPLOAD_NAM = 0x11050
 
+    const val CMD_CUSTOM_BULK_XFER = 0x330E6
     const val CMD_CUSTOM_PRESET_NAMES = 0x330E7
     const val CMD_CUSTOM_MIDI_STOMP = 0x330E8
     const val CMD_CUSTOM_MIDI_CC_MAP = 0x330E9

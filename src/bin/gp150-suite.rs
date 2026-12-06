@@ -97,6 +97,22 @@ fn main() {
     }));
 
     if let Err(e) = opengp150::ui::launch_suite_gui() {
+        #[cfg(target_os = "windows")]
+        if e.starts_with("WGPU_INIT_FAILED:")
+            && std::env::var_os("OPENGP150_RENDERER").is_none()
+            && std::env::var_os("OPENGP150_RENDERER_FALLBACK").is_none()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            append_log(&format!("[WARN] {e}; relaunching cleanly with OpenGL (glow) fallback..."));
+            if let Ok(status) = std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .env("OPENGP150_RENDERER", "glow")
+                .env("OPENGP150_RENDERER_FALLBACK", "1")
+                .status()
+            {
+                std::process::exit(status.code().unwrap_or(0));
+            }
+        }
         report_fatal(&e);
         std::process::exit(1);
     }

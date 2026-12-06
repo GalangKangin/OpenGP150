@@ -2,7 +2,12 @@
 package org.opengp150.suite.transport
 
 import org.opengp150.suite.protocol.BlockCatalog
+import org.opengp150.suite.protocol.BulkError
+import org.opengp150.suite.protocol.BulkState
+import org.opengp150.suite.protocol.BulkStatus
+import org.opengp150.suite.protocol.BulkTarget
 import org.opengp150.suite.protocol.CmdBuilders
+import org.opengp150.suite.protocol.CustomFwInfoSnapshot
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
@@ -48,6 +53,7 @@ interface Gp150Transport {
     suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun cancelMidiLearn(): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun getMidiDiag(): MidiDiagSnapshot?
+    suspend fun getCustomInfo(): CustomFwInfoSnapshot?
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
@@ -59,6 +65,13 @@ interface Gp150Transport {
         rawBytes: ByteArray,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): Boolean
+    suspend fun bulkTransfer(
+        target: BulkTarget,
+        slot: Int,
+        data: ByteArray,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): Result<BulkStatus>
+    fun lastErrorMessage(): String? = null
     fun close()
 }
 
@@ -212,6 +225,8 @@ class DemoTransport : Gp150Transport {
         learn = learn,
     )
 
+    override suspend fun getCustomInfo(): CustomFwInfoSnapshot? = null
+
     override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot = TelemetrySnapshot(
         activeSlot = activeSlot,
         dspLoadPct = 18.0f,
@@ -248,6 +263,25 @@ class DemoTransport : Gp150Transport {
         val idx = slot.coerceIn(0, 9)
         bank[idx] = name.ifBlank { BlockCatalog.SLOT_NAMES[if (isNam) 3 else 6] + " #$idx" }
         return true
+    }
+
+    override suspend fun bulkTransfer(
+        target: BulkTarget,
+        slot: Int,
+        data: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Result<BulkStatus> {
+        onProgress(1f, "Demo bulk transfer complete")
+        return Result.success(
+            BulkStatus(
+                state = if (target == BulkTarget.OTA_APP) BulkState.READY_TO_REBOOT else BulkState.DONE,
+                error = BulkError.NONE,
+                progressPct = 100,
+                target = target,
+                confirmedOffset = data.size.toLong(),
+                totalLen = data.size.toLong(),
+            ),
+        )
     }
 
     override fun close() {}

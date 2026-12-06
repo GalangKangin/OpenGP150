@@ -19,6 +19,11 @@ pub mod simd_arm;
 pub mod uac2;
 pub mod whitebox;
 
+pub use bt_proto::{
+    BULK_ASSET_MAX_LEN, BULK_OP_ABORT, BULK_OP_CHUNK, BULK_OP_COMMIT, BULK_OP_REBOOT,
+    BULK_OP_START, BULK_OP_STATUS, BULK_OTA_MAX_LEN, BulkError, BulkState, BulkStatus, BulkTarget,
+    BulkTransferEngine, crc32_ieee, validate_ota_app_image,
+};
 pub use cab_sim::{CabMicModel, CabRoomType, WhiteboxCabId};
 
 pub const DEVICE_ID_GP150: u16 = 0x1500;
@@ -77,6 +82,7 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+pub const CMD_CUSTOM_BULK_XFER: u32 = 0x330E6;
 pub const CMD_CUSTOM_PRESET_NAMES: u32 = 0x330E7;
 pub const CMD_CUSTOM_MIDI_STOMP: u32 = 0x330E8;
 pub const CMD_CUSTOM_MIDI_CC_MAP: u32 = 0x330E9;
@@ -127,6 +133,8 @@ pub struct CustomFwInfo {
     pub block_samples: u16,
     pub banner: [u8; 16],
     pub arch: [u8; 16],
+    /// Full SemVer string (e.g., `"0.4.0-alpha"`), NUL-padded UTF-8. Zeroed on legacy 44-byte replies.
+    pub version_str: [u8; 20],
 }
 
 const fn parse_pkg_ver_u8(s: &str) -> u8 {
@@ -167,7 +175,8 @@ pub const FW_VERSION_BYTES: &[u8; 7] = &FW_VER_BYTES_VAL;
 pub const FW_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
 impl CustomFwInfo {
-    pub const WIRE_LEN: usize = 44;
+    pub const LEGACY_WIRE_LEN: usize = 44;
+    pub const WIRE_LEN: usize = 64;
 
     pub fn open_default() -> Self {
         let mut banner = [0u8; 16];
@@ -178,13 +187,29 @@ impl CustomFwInfo {
         let a = b"i.MX-RT10xx M7F";
         arch[..a.len()].copy_from_slice(a);
 
+        let mut version_str = [0u8; 20];
+        let vbytes = FW_VERSION_STR.as_bytes();
+        let vlen = vbytes.len().min(version_str.len());
+        version_str[..vlen].copy_from_slice(&vbytes[..vlen]);
+
         Self {
             version: FW_VERSION,
             sample_rate: SAMPLE_RATE,
             block_samples: AUDIO_BLOCK_SAMPLES as u16,
             banner,
             arch,
+            version_str,
         }
+    }
+
+    pub fn version_str_opt(&self) -> Option<&str> {
+        let end = self
+            .version_str
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.version_str.len());
+        let s = core::str::from_utf8(&self.version_str[..end]).ok()?.trim();
+        if s.is_empty() { None } else { Some(s) }
     }
 
     pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {
@@ -195,23 +220,29 @@ impl CustomFwInfo {
         out[8..12].copy_from_slice(&self.sample_rate.to_le_bytes());
         out[12..14].copy_from_slice(&self.block_samples.to_le_bytes());
         out[14..30].copy_from_slice(&self.banner);
-        out[30..46.min(44)].copy_from_slice(&self.arch[..14]);
+        out[30..44].copy_from_slice(&self.arch[..14]);
+        out[44..64].copy_from_slice(&self.version_str);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::WIRE_LEN || &bytes[0..4] != b"OGPF" {
+        if bytes.len() < Self::LEGACY_WIRE_LEN || &bytes[0..4] != b"OGPF" {
             return None;
         }
         let mut banner = [0u8; 16];
         banner.copy_from_slice(&bytes[14..30]);
         let mut arch = [0u8; 16];
         arch[..14].copy_from_slice(&bytes[30..44]);
+        let mut version_str = [0u8; 20];
+        if bytes.len() >= Self::WIRE_LEN {
+            version_str.copy_from_slice(&bytes[44..64]);
+        }
         Some(Self {
             version: [bytes[4], bytes[5], bytes[6]],
             sample_rate: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
             block_samples: u16::from_le_bytes([bytes[12], bytes[13]]),
             banner,
             arch,
+            version_str,
         })
     }
 }

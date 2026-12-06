@@ -347,9 +347,12 @@ pub struct OpenGp150App {
     fw_flash_rx: Option<std::sync::mpsc::Receiver<FwFlashEvent>>,
     lib_upload: Option<LibUploadJob>,
     ota_rx: Option<std::sync::mpsc::Receiver<OtaEvent>>,
+    ota_reconnect_rx: Option<std::sync::mpsc::Receiver<Result<Link, String>>>,
+    ota_state: crate::ota::OtaCheckState,
     ota_release: Option<crate::ota::OtaReleaseInfo>,
     ota_progress: f32,
     ota_msg: String,
+    ota_auto_flash: bool,
     bt_enabled: bool,
     bt_audio_connected: bool,
     ble_connected: bool,
@@ -463,9 +466,12 @@ impl Default for OpenGp150App {
             fw_flash_rx: None,
             lib_upload: None,
             ota_rx: None,
+            ota_reconnect_rx: None,
+            ota_state: crate::ota::OtaCheckState::Disconnected,
             ota_release: None,
             ota_progress: 0.0,
             ota_msg: String::new(),
+            ota_auto_flash: false,
             bt_enabled: false,
             bt_audio_connected: false,
             ble_connected: false,
@@ -772,6 +778,7 @@ impl OpenGp150App {
             None
         };
         self.link = Some(target);
+        self.reset_ota_state();
     }
 
     fn nam_display_name(&self, slot_param: usize) -> String {
@@ -953,13 +960,16 @@ impl OpenGp150App {
         self.bt_audio_connected = false;
         self.ble_connected = false;
         self.demo_mode = true;
+        self.reset_ota_state();
         self.status_msg = "Disconnected target — switched to Demo mode.".to_string();
     }
 
     fn poll_custom_telemetry(&mut self) {
+        let mut info_became_available = false;
         if let Some(link) = self.link.as_mut() {
             if self.custom_info.is_none() {
                 self.custom_info = link.custom_info().ok();
+                info_became_available = self.custom_info.is_some();
             }
             match link.custom_telemetry() {
                 Ok(t) => self.custom_telemetry = Some(t),
@@ -971,6 +981,9 @@ impl OpenGp150App {
             if let Ok(ed) = link.read_ext_diag() {
                 self.custom_ext_diag = Some(ed);
             }
+        }
+        if info_became_available && matches!(self.ota_state, crate::ota::OtaCheckState::Disconnected) {
+            self.reset_ota_state();
         }
     }
 
@@ -1030,6 +1043,8 @@ impl OpenGp150App {
 
     fn poll_live_hardware_sync(&mut self, ctx: &egui::Context) {
         if self.fw_flash_rx.is_some()
+            || self.ota_rx.is_some()
+            || self.ota_reconnect_rx.is_some()
             || self.lib_upload.is_some()
             || self.preset_name_scan_next.is_some()
             || self
@@ -1077,10 +1092,12 @@ impl OpenGp150App {
             .enumerate()
             .fold(0u16, |acc, (i, m)| if m.enabled { acc | (1 << i) } else { acc });
         let cur_slot = self.preset.slot;
+        let mut info_became_available = false;
 
         if let Some(link) = self.link.as_mut() {
             if self.custom_info.is_none() {
                 self.custom_info = link.custom_info().ok();
+                info_became_available = self.custom_info.is_some();
             }
             let telem = link.custom_telemetry_with_gr(edit_gr_slot).ok();
             let hw_state_changed = telem
@@ -1102,6 +1119,14 @@ impl OpenGp150App {
                     self.preset_dirty = t.preset_dirty;
                 }
                 self.custom_telemetry = Some(t);
+            }
+            if info_became_available && matches!(self.ota_state, crate::ota::OtaCheckState::Disconnected) {
+                self.ota_state = match self.custom_info.as_ref() {
+                    Some(info) => crate::ota::OtaCheckState::Idle {
+                        installed_version: crate::firmware::format_custom_fw_version(info),
+                    },
+                    None => crate::ota::OtaCheckState::Disconnected,
+                };
             }
 
             let mut midi_activity_refresh = false;
@@ -1493,6 +1518,7 @@ impl eframe::App for OpenGp150App {
             }
         }
         self.poll_fw_flash(ctx);
+        self.poll_ota_reconnect(ctx);
         self.poll_lib_upload(ctx);
         self.poll_ota(ctx);
         self.poll_ble_tasks(ctx);
@@ -1603,7 +1629,7 @@ impl eframe::App for OpenGp150App {
                         let hw_ver = match (&self.link, &self.custom_info) {
                             _ if self.fw_flash_rx.is_some() => "Flashing".to_string(),
                             (Some(_), Some(info)) => {
-                                format!("FW v{}", crate::firmware::format_fw_display(info.version))
+                                format!("FW v{}", crate::firmware::format_custom_fw_version(info))
                             }
                             (Some(TargetLink::Hardware(l)), None) if l.session_mode == Some(0) => {
                                 "DFU".to_string()
@@ -4925,7 +4951,7 @@ impl OpenGp150App {
         ui.label(
             RichText::new(format!(
                 "{banner} v{} ({arch})",
-                crate::firmware::format_fw_display(info.version)
+                crate::firmware::format_custom_fw_version(&info)
             ))
             .strong()
             .color(pal.ok),
@@ -5569,30 +5595,79 @@ impl OpenGp150App {
         }
     }
 
+    fn installed_fw_version(&self) -> Option<String> {
+        if self.link.is_none() {
+            return None;
+        }
+        self.custom_info
+            .as_ref()
+            .map(crate::firmware::format_custom_fw_version)
+    }
+
+    fn reset_ota_state(&mut self) {
+        self.ota_rx = None;
+        self.ota_release = None;
+        self.ota_progress = 0.0;
+        self.ota_msg.clear();
+        self.ota_auto_flash = false;
+        self.ota_state = match self.installed_fw_version() {
+            Some(ver) => crate::ota::OtaCheckState::Idle {
+                installed_version: ver,
+            },
+            None => crate::ota::OtaCheckState::Disconnected,
+        };
+    }
+
     fn start_ota_check(&mut self) {
-        if self.ota_rx.is_some() {
+        if self.ota_rx.is_some() || self.fw_flash_rx.is_some() {
             return;
         }
+        let Some(installed) = self.installed_fw_version() else {
+            self.ota_state = crate::ota::OtaCheckState::Disconnected;
+            return;
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         self.ota_rx = Some(rx);
+        self.ota_release = None;
+        self.ota_auto_flash = false;
         self.ota_progress = 0.0;
-        self.ota_msg = "Checking GitHub for the latest release...".to_string();
+        self.ota_msg = "Checking for updates...".to_string();
+        self.ota_state = crate::ota::OtaCheckState::Checking {
+            installed_version: installed,
+        };
         std::thread::spawn(move || {
             let _ = tx.send(OtaEvent::Checked(crate::ota::check_latest_github_release()));
         });
     }
 
-    fn start_ota_download(&mut self) {
-        if self.ota_rx.is_some() {
+    fn start_ota_update(&mut self) {
+        if self.ota_rx.is_some() || self.fw_flash_rx.is_some() {
             return;
         }
-        let Some(release) = self.ota_release.clone() else {
+        let crate::ota::OtaCheckState::UpdateAvailable { release, .. } = &self.ota_state else {
             return;
         };
+        let release = release.clone();
+        let is_usb_hw = self
+            .link
+            .as_ref()
+            .is_some_and(|l| matches!(l, TargetLink::Hardware(h) if !h.is_ble()));
+        if !is_usb_hw
+            && let Some(t) = &self.custom_telemetry
+            && !t.battery_charging
+            && t.battery_pct < 25
+        {
+            self.ota_msg = format!(
+                "Battery too low ({}%). Connect USB power or charge GP-150 to >=25% before updating.",
+                t.battery_pct
+            );
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         self.ota_rx = Some(rx);
+        self.ota_auto_flash = true;
         self.ota_progress = 0.0;
-        self.ota_msg = "Starting download...".to_string();
+        self.ota_msg = format!("Downloading v{}...", release.version);
         std::thread::spawn(move || {
             let ptx = tx.clone();
             let res = crate::ota::download_release_firmware_with_progress(&release, |p, m| {
@@ -5618,6 +5693,7 @@ impl OpenGp150App {
                 }
             }
         }
+        let mut trigger_flash = false;
         for ev in events {
             match ev {
                 OtaEvent::Progress(p, m) => {
@@ -5626,35 +5702,55 @@ impl OpenGp150App {
                 }
                 OtaEvent::Checked(res) => {
                     done = true;
-                    match res {
-                        Ok(rel) => {
-                            self.ota_msg = format!("Latest release: {} ({})", rel.tag_name, rel.name);
-                            self.ota_progress = 1.0;
-                            self.ota_release = Some(rel);
+                    let installed = self.installed_fw_version().unwrap_or_else(|| match &self.ota_state {
+                        crate::ota::OtaCheckState::Checking { installed_version }
+                        | crate::ota::OtaCheckState::Idle { installed_version }
+                        | crate::ota::OtaCheckState::UpToDate { installed_version, .. }
+                        | crate::ota::OtaCheckState::UpdateAvailable { installed_version, .. }
+                        | crate::ota::OtaCheckState::CheckError { installed_version, .. } => {
+                            installed_version.clone()
                         }
-                        Err(e) => {
-                            self.ota_release = None;
-                            self.ota_progress = 0.0;
-                            self.ota_msg = e;
-                        }
+                        crate::ota::OtaCheckState::Disconnected => String::new(),
+                    });
+                    if installed.is_empty() {
+                        self.ota_state = crate::ota::OtaCheckState::Disconnected;
+                        self.ota_release = None;
+                        self.ota_progress = 0.0;
+                        self.ota_msg.clear();
+                    } else {
+                        let next_state = crate::ota::evaluate_ota_check_result(&installed, res);
+                        self.ota_release = match &next_state {
+                            crate::ota::OtaCheckState::UpdateAvailable { release, .. } => {
+                                Some(release.clone())
+                            }
+                            _ => None,
+                        };
+                        self.ota_progress = 0.0;
+                        self.ota_msg.clear();
+                        self.ota_state = next_state;
                     }
                 }
                 OtaEvent::Downloaded(res) => {
                     done = true;
+                    let auto_flash = self.ota_auto_flash;
+                    self.ota_auto_flash = false;
                     match res {
                         Ok((path, pkg)) => {
                             self.ota_progress = 1.0;
-                            self.ota_msg = format!("Downloaded and verified {}.", path.display());
+                            self.ota_msg = format!("Verified {}. Starting flash...", path.display());
                             self.status_msg = format!(
-                                "OTA firmware {} {} verified — press 'Flash .bin -> Target' to install.",
+                                "OTA firmware {} {} verified.",
                                 pkg.device_name, pkg.version
                             );
                             self.firmware = Some(pkg);
                             self.firmware_path = Some(path);
+                            if auto_flash {
+                                trigger_flash = true;
+                            }
                         }
                         Err(e) => {
                             self.ota_progress = 0.0;
-                            self.ota_msg = format!("OTA failed: {e}");
+                            self.ota_msg = format!("OTA update failed: {e}");
                         }
                     }
                 }
@@ -5664,6 +5760,9 @@ impl OpenGp150App {
             self.ota_rx = None;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if trigger_flash {
+            self.flash_loaded_firmware();
         }
     }
 
@@ -5675,49 +5774,137 @@ impl OpenGp150App {
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.label(RichText::new("OTA UPDATE (GitHub Releases)").strong().color(pal.accent));
-                ui.label(format!("Suite version: {}", env!("CARGO_PKG_VERSION")));
-                let busy = self.ota_rx.is_some() || self.fw_flash_rx.is_some();
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Check for updates"))
-                        .clicked()
-                    {
-                        self.start_ota_check();
+                let busy = self.ota_rx.is_some()
+                    || self.fw_flash_rx.is_some()
+                    || self.ota_reconnect_rx.is_some();
+
+                match self.ota_state.clone() {
+                    crate::ota::OtaCheckState::Disconnected => {
+                        ui.colored_label(
+                            pal.muted,
+                            "Connect GP-150 (USB or BLE) to check for firmware updates.",
+                        );
                     }
-                    let can_dl = !busy
-                        && self
-                            .ota_release
-                            .as_ref()
-                            .is_some_and(|r| r.firmware_asset.is_some());
-                    if ui
-                        .add_enabled(can_dl, egui::Button::new("Download & verify firmware"))
-                        .on_hover_text("Downloads the .bin, checks SHA-256 and HTFW CRCs; flashing stays a separate click.")
-                        .clicked()
-                    {
-                        self.start_ota_download();
+                    crate::ota::OtaCheckState::Idle { installed_version } => {
+                        ui.label(format!("Installed Firmware: v{installed_version}"));
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                            .clicked()
+                        {
+                            self.start_ota_check();
+                        }
                     }
-                    if let Some(r) = &self.ota_release
-                        && ui.button("Release notes").clicked()
-                    {
-                        ctx_open_url(ui, &r.html_url);
+                    crate::ota::OtaCheckState::Checking { installed_version } => {
+                        ui.label(format!("Installed Firmware: v{installed_version}"));
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(false, egui::Button::new("Check for Updates"));
+                            ui.spinner();
+                            ui.colored_label(pal.muted, "Checking for updates...");
+                        });
                     }
-                });
-                if let Some(r) = &self.ota_release {
-                    let newer = r.version.as_str() != env!("CARGO_PKG_VERSION");
-                    ui.colored_label(
-                        if newer { pal.warn } else { pal.ok },
-                        format!(
-                            "{} — {}",
-                            r.tag_name,
-                            if newer { "differs from your suite version" } else { "suite is up to date" }
-                        ),
-                    );
-                    if r.firmware_asset.is_none() {
-                        ui.colored_label(pal.muted, "This release has no OpenGP150-FW-*.bin asset.");
+                    crate::ota::OtaCheckState::UpToDate {
+                        installed_version,
+                        latest_version,
+                    } => {
+                        ui.colored_label(
+                            pal.ok,
+                            RichText::new("Already on latest firmware").strong(),
+                        );
+                        ui.colored_label(
+                            pal.muted,
+                            format!("Installed: v{installed_version} | Latest: v{latest_version}"),
+                        );
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Check Again"))
+                            .clicked()
+                        {
+                            self.start_ota_check();
+                        }
+                    }
+                    crate::ota::OtaCheckState::UpdateAvailable {
+                        installed_version,
+                        release,
+                    } => {
+                        ui.colored_label(
+                            pal.warn,
+                            RichText::new(format!(
+                                "Update available: v{installed_version} -> v{}",
+                                release.version
+                            ))
+                            .strong(),
+                        );
+                        if !release.body.trim().is_empty() {
+                            egui::Frame::new()
+                                .fill(pal.bg)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("ota_release_notes_scroll")
+                                        .max_height(100.0)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(release.body.trim())
+                                                    .small()
+                                                    .color(pal.muted),
+                                            );
+                                        });
+                                });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if crate::ota::should_show_ota_update_button(&self.ota_state)
+                                && ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(format!(
+                                            "Update Firmware (v{})",
+                                            release.version
+                                        )),
+                                    )
+                                    .on_hover_text(
+                                        "Downloads the release .bin, verifies SHA-256 & HTFW safety preflight, and flashes your GP-150.",
+                                    )
+                                    .clicked()
+                            {
+                                self.start_ota_update();
+                            }
+                            if !release.html_url.is_empty() && ui.button("Release notes").clicked() {
+                                ctx_open_url(ui, &release.html_url);
+                            }
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Check Again"))
+                                .clicked()
+                            {
+                                self.start_ota_check();
+                            }
+                        });
+                    }
+                    crate::ota::OtaCheckState::CheckError {
+                        installed_version,
+                        reason,
+                    } => {
+                        ui.label(format!("Installed Firmware: v{installed_version}"));
+                        ui.colored_label(
+                            pal.warn,
+                            format!("Could not check updates: {reason}"),
+                        );
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Retry Check"))
+                            .clicked()
+                        {
+                            self.start_ota_check();
+                        }
                     }
                 }
-                if !self.ota_msg.is_empty() {
+
+                if self.ota_rx.is_some()
+                    && !matches!(self.ota_state, crate::ota::OtaCheckState::Checking { .. })
+                {
                     ui.add(egui::ProgressBar::new(self.ota_progress).text(&self.ota_msg));
+                } else if !self.ota_msg.is_empty()
+                    && !matches!(self.ota_state, crate::ota::OtaCheckState::Checking { .. })
+                {
+                    ui.colored_label(pal.warn, &self.ota_msg);
                 }
             });
         ui.add_space(6.0);
@@ -5725,149 +5912,6 @@ impl OpenGp150App {
 
     fn render_firmware_tab(&mut self, ui: &mut Ui, pal: Palette) {
         self.render_ota_card(ui, pal);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Open HTFW .bin...").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("HTFW Firmware", &["bin"])
-                    .pick_file()
-            {
-                self.load_firmware_from_path(path);
-            }
-
-            if ui
-                .button("Load Original Firmware (V1.1.1)")
-                .on_hover_text(
-                    "Locates and verifies stock GP-150 Firmware V1.1.1.bin so you can flash back to the factory firmware.",
-                )
-                .clicked()
-            {
-                let picked = find_stock_firmware_path().or_else(|| {
-                    rfd::FileDialog::new()
-                        .set_title("Locate Stock GP-150 Firmware V1.1.1 (.bin)")
-                        .add_filter("HTFW Firmware", &["bin"])
-                        .pick_file()
-                });
-                if let Some(path) = picked {
-                    self.load_firmware_from_path(path);
-                }
-            }
-
-            if ui.button("Pack ARM ELF -> .bin...").clicked()
-                && let Some(elf_path) = rfd::FileDialog::new().pick_file()
-                && let Some(out_path) = {
-                    rfd::FileDialog::new()
-                        .set_file_name(format!(
-                            "OpenGP150-FW-{}.bin",
-                            opengp150_core::FW_VERSION_STR
-                        ))
-                        .save_file()
-                }
-            {
-                let ver = opengp150_core::FW_VERSION;
-                match fs::read(&elf_path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|elf| FirmwarePackage::build_from_arm_elf(&elf, "GP-150", ver))
-                    .and_then(|bin| {
-                        fs::write(&out_path, &bin).map_err(|e| e.to_string())?;
-                        FirmwarePackage::parse(&bin)
-                    }) {
-                    Ok(pkg) => {
-                        self.status_msg = format!(
-                            "Built & verified {} ({} regions, {} bytes).",
-                            out_path.display(),
-                            pkg.regions.len(),
-                            pkg.actual_file_size
-                        );
-                        self.firmware = Some(pkg);
-                        self.firmware_path = Some(out_path);
-                    }
-                    Err(e) => self.status_msg = format!("Pack failed: {e}"),
-                }
-            }
-
-            if let Some(pkg) = &self.firmware
-                && ui.button("Unpack Regions...").clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                match pkg.unpack_regions(&dir) {
-                    Ok(n) => self.status_msg = format!("Unpacked {n} regions to {}", dir.display()),
-                    Err(e) => self.status_msg = format!("Unpack failed: {e}"),
-                }
-            }
-
-            let has_hw_link = self.link.as_ref().is_some_and(|l| !l.is_virtual());
-            let flashing = self.fw_flash_rx.is_some();
-            if ui
-                .add_enabled(
-                    has_hw_link && !flashing,
-                    egui::Button::new("Reboot -> Stock Bootloader (DFU)"),
-                )
-                .on_hover_text(
-                    "Detaches USB and reboots GP-150 into the Factory Bootloader (ready for OpenGP150 Suite).",
-                )
-                .clicked()
-                && let Some(link) = self.link.as_mut()
-            {
-                match link.reboot_to_bootloader() {
-                    Ok(()) => {
-                        self.custom_info = None;
-                        self.custom_telemetry = None;
-                        self.status_msg =
-                            "GP-150 rebooted into Stock USB Bootloader (DFU) — ready to flash V1.1.1 or OpenGP150 .bin."
-                                .to_string();
-                    }
-                    Err(e) => self.status_msg = format!("Bootloader reboot failed: {e}"),
-                }
-            }
-
-            let preflight = self.firmware.as_ref().map(|pkg| pkg.preflight());
-            let hw_blocked = has_hw_link
-                && preflight
-                    .as_ref()
-                    .is_some_and(|rep| !rep.hardware_flash_allowed);
-            if self.firmware_path.is_some() && (self.link.is_some() || flashing) {
-                let flash_lbl = if flashing {
-                    "Flashing Firmware..."
-                } else {
-                    "Flash .bin -> Target"
-                };
-                if ui
-                    .add_enabled(!hw_blocked && !flashing, egui::Button::new(flash_lbl))
-                    .clicked()
-                {
-                    self.flash_loaded_firmware();
-                }
-                if hw_blocked {
-                    ui.colored_label(
-                        pal.warn,
-                        "Bricking guard: physical GP-150 flash is blocked (experimental / missing bare-metal drivers or invalid CRC).",
-                    );
-                }
-            }
-
-            if ui
-                .button("Recover Bricked Pedal (SDP)")
-                .on_hover_text(
-                    "Restores erased Sector 0 FCB when pedal is stuck in NXP ROM SE Blank RT (1FC9:0135) and reboots to Firmware Update mode.",
-                )
-                .clicked()
-            {
-                match crate::sdp::recover_fcb_via_sdp(None) {
-                    Ok(rep) => {
-                        self.status_msg = format!(
-                            "Recovered Sector 0 FCB ({} B uploaded via SDP, HAB {:02X?}). Pedal is rebooting into Firmware Update screen...",
-                            rep.payload_bytes, rep.hab_status
-                        );
-                        self.refresh_ports();
-                    }
-                    Err(e) => self.status_msg = format!("SDP recovery failed: {e}"),
-                }
-            }
-        });
-        ui.colored_label(
-            pal.muted,
-            "Restore factory firmware: click 'Load Original Firmware (V1.1.1)' + 'Flash .bin -> Target', OR enter DFU via Global Menu item 21.",
-        );
 
         if !self.fw_stage_msg.is_empty() || self.fw_status.is_some() {
             ui.add_space(4.0);
@@ -5882,93 +5926,243 @@ impl OpenGp150App {
                     ),
                 );
             }
+            ui.add_space(6.0);
         }
 
-        ui.separator();
-        if let Some(pkg) = &self.firmware {
-            let report = pkg.preflight();
-            ui.label(
-                RichText::new(format!("{}  {}", pkg.device_name, pkg.version))
-                    .strong()
-                    .color(pal.accent),
-            );
-            let crc_col = if pkg.header_crc_ok { pal.ok } else { pal.warn };
-            ui.colored_label(
-                crc_col,
-                format!(
-                    "Header CRC-16: 0x{:04x} (actual 0x{:04x}) | Raw: {} B | 5868USB SysEx frames: {} (19 B/chunk)",
-                    pkg.header_crc_expected, pkg.header_crc_actual, pkg.decompressed_size, report.total_wire_frames
-                ),
-            );
-            let (verdict_col, verdict_text) = match report.verdict {
-                FlashSafetyVerdict::SafeForStockHardware => (
-                    pal.ok,
-                    "Preflight: Safe for stock GP-150 physical flash (all CRCs & partitions verified)",
-                ),
-                FlashSafetyVerdict::BlockedInvalidIntegrity => {
-                    (pal.warn, "Preflight: BLOCKED — HTFW CRC integrity check failed")
-                }
-                FlashSafetyVerdict::BlockedExperimentalFirmware => (
-                    pal.warn,
-                    "Preflight: BLOCKED on physical GP-150 — Virtual target allowed",
-                ),
-            };
-            ui.colored_label(verdict_col, verdict_text);
-            if let Some(app) = &report.app_header {
-                ui.label(format!(
-                    "App 0x62: tag='{}' SP={} Reset={} Active IRQs={}",
-                    app.tag_ascii,
-                    app.initial_sp
-                        .map(|v| format!("0x{v:08x}"))
-                        .unwrap_or_else(|| "?".into()),
-                    app.reset_vector
-                        .map(|v| format!("0x{v:08x}"))
-                        .unwrap_or_else(|| "?".into()),
-                    app.active_irq_handlers,
-                ));
-            }
-            for reason in &report.blocking_reasons {
-                ui.colored_label(pal.warn, format!("  • {reason}"));
-            }
-            for warn in &report.warnings {
-                ui.colored_label(pal.muted, format!("  ! {warn}"));
-            }
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("fw_region_grid").striped(true).show(ui, |ui| {
-                    ui.strong("#");
-                    ui.strong("Kind");
-                    ui.strong("Load Addr");
-                    ui.strong("Size");
-                    ui.strong("Partition Role");
-                    ui.strong("CRC-16");
-                    ui.end_row();
+        egui::CollapsingHeader::new("Advanced: Flash Local .bin File")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open HTFW .bin...").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("HTFW Firmware", &["bin"])
+                            .pick_file()
+                    {
+                        self.load_firmware_from_path(path);
+                    }
 
-                    for (r, diag) in pkg.regions.iter().zip(&report.region_diagnostics) {
-                        ui.label(format!("{}", r.index));
-                        ui.label(format!("0x{:02x}", r.kind));
-                        ui.label(format!("0x{:08x}", r.load_addr));
-                        ui.label(format!("{}", r.payload_len));
-                        ui.label(diag.expected_partition);
-                        let ok_col = if r.crc_ok { pal.ok } else { pal.warn };
-                        ui.colored_label(
-                            ok_col,
-                            format!(
-                                "0x{:04x} {}",
-                                r.crc16_expected,
-                                if r.crc_ok { "OK" } else { "BAD" }
-                            ),
-                        );
-                        ui.end_row();
+                    if ui
+                        .button("Load Original Firmware (V1.1.1)")
+                        .on_hover_text(
+                            "Locates and verifies stock GP-150 Firmware V1.1.1.bin so you can flash back to the factory firmware.",
+                        )
+                        .clicked()
+                    {
+                        let picked = find_stock_firmware_path().or_else(|| {
+                            rfd::FileDialog::new()
+                                .set_title("Locate Stock GP-150 Firmware V1.1.1 (.bin)")
+                                .add_filter("HTFW Firmware", &["bin"])
+                                .pick_file()
+                        });
+                        if let Some(path) = picked {
+                            self.load_firmware_from_path(path);
+                        }
+                    }
+
+                    if ui.button("Pack ARM ELF -> .bin...").clicked()
+                        && let Some(elf_path) = rfd::FileDialog::new().pick_file()
+                        && let Some(out_path) = {
+                            rfd::FileDialog::new()
+                                .set_file_name(format!(
+                                    "OpenGP150-FW-{}.bin",
+                                    opengp150_core::FW_VERSION_STR
+                                ))
+                                .save_file()
+                        }
+                    {
+                        let ver = opengp150_core::FW_VERSION;
+                        match fs::read(&elf_path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|elf| FirmwarePackage::build_from_arm_elf(&elf, "GP-150", ver))
+                            .and_then(|bin| {
+                                fs::write(&out_path, &bin).map_err(|e| e.to_string())?;
+                                FirmwarePackage::parse(&bin)
+                            }) {
+                            Ok(pkg) => {
+                                self.status_msg = format!(
+                                    "Built & verified {} ({} regions, {} bytes).",
+                                    out_path.display(),
+                                    pkg.regions.len(),
+                                    pkg.actual_file_size
+                                );
+                                self.firmware = Some(pkg);
+                                self.firmware_path = Some(out_path);
+                            }
+                            Err(e) => self.status_msg = format!("Pack failed: {e}"),
+                        }
+                    }
+
+                    if let Some(pkg) = &self.firmware
+                        && ui.button("Unpack Regions...").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        match pkg.unpack_regions(&dir) {
+                            Ok(n) => self.status_msg = format!("Unpacked {n} regions to {}", dir.display()),
+                            Err(e) => self.status_msg = format!("Unpack failed: {e}"),
+                        }
+                    }
+
+                    let has_hw_link = self.link.as_ref().is_some_and(|l| !l.is_virtual());
+                    let flashing = self.fw_flash_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            has_hw_link && !flashing,
+                            egui::Button::new("Reboot -> Stock Bootloader (DFU)"),
+                        )
+                        .on_hover_text(
+                            "Detaches USB and reboots GP-150 into the Factory Bootloader (ready for OpenGP150 Suite).",
+                        )
+                        .clicked()
+                        && let Some(link) = self.link.as_mut()
+                    {
+                        match link.reboot_to_bootloader() {
+                            Ok(()) => {
+                                self.custom_info = None;
+                                self.custom_telemetry = None;
+                                self.reset_ota_state();
+                                self.status_msg =
+                                    "GP-150 rebooted into Stock USB Bootloader (DFU) — ready to flash V1.1.1 or OpenGP150 .bin."
+                                        .to_string();
+                            }
+                            Err(e) => self.status_msg = format!("Bootloader reboot failed: {e}"),
+                        }
+                    }
+
+                    let preflight = self.firmware.as_ref().map(|pkg| pkg.preflight());
+                    let hw_blocked = has_hw_link
+                        && preflight
+                            .as_ref()
+                            .is_some_and(|rep| !rep.hardware_flash_allowed);
+                    if self.firmware_path.is_some() && (self.link.is_some() || flashing) {
+                        let flash_lbl = if flashing {
+                            "Flashing Firmware..."
+                        } else {
+                            "Flash .bin -> Target"
+                        };
+                        if ui
+                            .add_enabled(!hw_blocked && !flashing, egui::Button::new(flash_lbl))
+                            .clicked()
+                        {
+                            self.flash_loaded_firmware();
+                        }
+                        if hw_blocked {
+                            ui.colored_label(
+                                pal.warn,
+                                "Bricking guard: physical GP-150 flash is blocked (experimental / missing bare-metal drivers or invalid CRC).",
+                            );
+                        }
+                    }
+
+                    if ui
+                        .button("Recover Bricked Pedal (SDP)")
+                        .on_hover_text(
+                            "Restores erased Sector 0 FCB when pedal is stuck in NXP ROM SE Blank RT (1FC9:0135) and reboots to Firmware Update mode.",
+                        )
+                        .clicked()
+                    {
+                        match crate::sdp::recover_fcb_via_sdp(None) {
+                            Ok(rep) => {
+                                self.status_msg = format!(
+                                    "Recovered Sector 0 FCB ({} B uploaded via SDP, HAB {:02X?}). Pedal is rebooting into Firmware Update screen...",
+                                    rep.payload_bytes, rep.hab_status
+                                );
+                                self.refresh_ports();
+                            }
+                            Err(e) => self.status_msg = format!("SDP recovery failed: {e}"),
+                        }
                     }
                 });
+                ui.colored_label(
+                    pal.muted,
+                    "Restore factory firmware: click 'Load Original Firmware (V1.1.1)' + 'Flash .bin -> Target', OR enter DFU via Global Menu item 21.",
+                );
+
+                ui.separator();
+                if let Some(pkg) = &self.firmware {
+                    let report = pkg.preflight();
+                    ui.label(
+                        RichText::new(format!("{}  {}", pkg.device_name, pkg.version))
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    let crc_col = if pkg.header_crc_ok { pal.ok } else { pal.warn };
+                    ui.colored_label(
+                        crc_col,
+                        format!(
+                            "Header CRC-16: 0x{:04x} (actual 0x{:04x}) | Raw: {} B | 5868USB SysEx frames: {} (19 B/chunk)",
+                            pkg.header_crc_expected, pkg.header_crc_actual, pkg.decompressed_size, report.total_wire_frames
+                        ),
+                    );
+                    let (verdict_col, verdict_text) = match report.verdict {
+                        FlashSafetyVerdict::SafeForStockHardware => (
+                            pal.ok,
+                            "Preflight: Safe for stock GP-150 physical flash (all CRCs & partitions verified)",
+                        ),
+                        FlashSafetyVerdict::BlockedInvalidIntegrity => {
+                            (pal.warn, "Preflight: BLOCKED — HTFW CRC integrity check failed")
+                        }
+                        FlashSafetyVerdict::BlockedExperimentalFirmware => (
+                            pal.warn,
+                            "Preflight: BLOCKED on physical GP-150 — Virtual target allowed",
+                        ),
+                    };
+                    ui.colored_label(verdict_col, verdict_text);
+                    if let Some(app) = &report.app_header {
+                        ui.label(format!(
+                            "App 0x62: tag='{}' SP={} Reset={} Active IRQs={}",
+                            app.tag_ascii,
+                            app.initial_sp
+                                .map(|v| format!("0x{v:08x}"))
+                                .unwrap_or_else(|| "?".into()),
+                            app.reset_vector
+                                .map(|v| format!("0x{v:08x}"))
+                                .unwrap_or_else(|| "?".into()),
+                            app.active_irq_handlers,
+                        ));
+                    }
+                    for reason in &report.blocking_reasons {
+                        ui.colored_label(pal.warn, format!("  • {reason}"));
+                    }
+                    for warn in &report.warnings {
+                        ui.colored_label(pal.muted, format!("  ! {warn}"));
+                    }
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("fw_region_grid").striped(true).show(ui, |ui| {
+                            ui.strong("#");
+                            ui.strong("Kind");
+                            ui.strong("Load Addr");
+                            ui.strong("Size");
+                            ui.strong("Partition Role");
+                            ui.strong("CRC-16");
+                            ui.end_row();
+
+                            for (r, diag) in pkg.regions.iter().zip(&report.region_diagnostics) {
+                                ui.label(format!("{}", r.index));
+                                ui.label(format!("0x{:02x}", r.kind));
+                                ui.label(format!("0x{:08x}", r.load_addr));
+                                ui.label(format!("{}", r.payload_len));
+                                ui.label(diag.expected_partition);
+                                let ok_col = if r.crc_ok { pal.ok } else { pal.warn };
+                                ui.colored_label(
+                                    ok_col,
+                                    format!(
+                                        "0x{:04x} {}",
+                                        r.crc16_expected,
+                                        if r.crc_ok { "OK" } else { "BAD" }
+                                    ),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    });
+                } else {
+                    ui.colored_label(
+                        pal.muted,
+                        "Open a GP-150 HTFW .bin package to verify LZO1X decompression and CRC-16 checksums.",
+                    );
+                }
             });
-        } else {
-            ui.colored_label(
-                pal.muted,
-                "Open a GP-150 HTFW .bin package to verify LZO1X decompression and CRC-16 checksums.",
-            );
-        }
     }
 
     fn load_firmware_from_path(&mut self, path: PathBuf) {
@@ -6125,6 +6319,68 @@ impl OpenGp150App {
         };
     }
 
+    fn start_ota_reconnect(&mut self, was_ble: bool, ble_filter: Option<String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ota_reconnect_rx = Some(rx);
+        std::thread::spawn(move || {
+            // Wait for GP-150 bootloader/system reset & re-enumeration
+            std::thread::sleep(std::time::Duration::from_millis(3200));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut last_err = "GP-150 did not re-advertise within 20 s".to_string();
+            while std::time::Instant::now() < deadline {
+                if crate::ble::is_shutting_down() {
+                    return;
+                }
+                let attempt = if was_ble {
+                    Link::connect_ble(ble_filter.as_deref())
+                } else {
+                    Link::connect(None)
+                };
+                match attempt {
+                    Ok(link) if link.session_mode != Some(0) => {
+                        let _ = tx.send(Ok(link));
+                        return;
+                    }
+                    Ok(link) => {
+                        drop(link);
+                        last_err = "GP-150 still in bootloader".to_string();
+                    }
+                    Err(e) => last_err = e,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            let _ = tx.send(Err(last_err));
+        });
+    }
+
+    fn poll_ota_reconnect(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ota_reconnect_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(link)) => {
+                self.ota_reconnect_rx = None;
+                self.activate_link(TargetLink::Hardware(link));
+                let ver_label = self
+                    .installed_fw_version()
+                    .unwrap_or_else(|| opengp150_core::FW_VERSION_STR.to_string());
+                self.fw_stage_msg = format!("OTA Update Complete: v{ver_label}");
+                self.status_msg = format!("OTA Update Complete: v{ver_label}");
+            }
+            Ok(Err(e)) => {
+                self.ota_reconnect_rx = None;
+                self.fw_stage_msg = format!("Rebooted — reconnect manually ({e})");
+                self.status_msg = format!("GP-150 rebooted; auto-reconnect timed out ({e}).");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ota_reconnect_rx = None;
+            }
+        }
+    }
+
     fn poll_fw_flash(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.fw_flash_rx.as_ref() else {
             return;
@@ -6144,36 +6400,41 @@ impl OpenGp150App {
         if let Some((link, res)) = finished {
             self.fw_flash_rx = None;
             let was_virtual = link.is_virtual();
+            let was_ble = link.is_ble();
+            let ble_filter = self.selected_ble.clone();
             match res {
                 Ok(st) => {
                     self.fw_progress = 1.0;
-                    self.fw_stage_msg = "Flash complete".to_string();
                     self.fw_status = Some(st);
                     if was_virtual {
+                        self.fw_stage_msg = "Flash complete".to_string();
                         self.link = Some(*link);
+                        self.reset_ota_state();
                         self.status_msg = format!(
                             "HTFW transfer finished (rx={}/{} B crc=0x{:04X}).",
                             st.received_len, st.expected_len, st.crc16
                         );
                     } else {
-                        // Physical bootloader resets automatically after CMD_MODE2_FW_FINISH (0x00060).
+                        // Physical GP-150 resets automatically into the newly flashed firmware.
                         drop(link);
                         self.link = None;
                         self.custom_info = None;
                         self.custom_telemetry = None;
                         self.custom_dsp_report = None;
                         self.demo_mode = true;
-                        self.refresh_ports();
-                        self.status_msg = format!(
-                            "Firmware flash complete ({} B, CRC 0x{:04X}) — pedal is rebooting; click 'Scan' / 'Connect USB' once ready.",
-                            st.received_len, st.crc16
-                        );
+                        self.reset_ota_state();
+                        self.fw_stage_msg =
+                            "Installing & rebooting GP-150 — waiting to reconnect...".to_string();
+                        self.status_msg =
+                            "Installing & rebooting GP-150 — reconnecting automatically..."
+                                .to_string();
+                        self.start_ota_reconnect(was_ble, ble_filter);
                     }
                 }
                 Err(e) => {
                     self.link = Some(*link);
                     self.fw_stage_msg = format!("Failed: {e}");
-                    self.status_msg = format!("HTFW flash failed: {e}");
+                    self.status_msg = format!("Firmware update failed: {e}");
                 }
             }
         } else {
@@ -8705,33 +8966,28 @@ pub fn launch_suite_gui() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let forced = std::env::var("OPENGP150_RENDERER").ok();
-        let try_wgpu_first = !matches!(forced.as_deref(), Some("glow") | Some("gl") | Some("opengl"));
-        if try_wgpu_first {
-            let mut opts = make_opts();
-            opts.renderer = eframe::Renderer::Wgpu;
-            match eframe::run_native(
-                "OpenGP150",
-                opts,
-                Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(wgpu_err) => {
-                    eprintln!("Wgpu (DX12) renderer unavailable ({wgpu_err}); falling back to OpenGL (glow)...");
-                    let mut fb = make_opts();
-                    fb.renderer = eframe::Renderer::Glow;
-                    return eframe::run_native(
-                        "OpenGP150",
-                        fb,
-                        Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
-                    )
-                    .map_err(|gl_err| {
-                        format!("Graphics init failed on both DX12 ({wgpu_err}) and OpenGL ({gl_err})")
-                    });
-                }
+        let use_glow = matches!(forced.as_deref(), Some("glow") | Some("gl") | Some("opengl"));
+        let mut opts = make_opts();
+        opts.renderer = if use_glow {
+            eframe::Renderer::Glow
+        } else {
+            eframe::Renderer::Wgpu
+        };
+        return eframe::run_native(
+            "OpenGP150",
+            opts,
+            Box::new(|_cc| Ok(Box::new(OpenGp150App::default()))),
+        )
+        .map_err(|e| {
+            if use_glow {
+                format!("OpenGL (glow) renderer failed: {e}")
+            } else {
+                format!("WGPU_INIT_FAILED: {e}")
             }
-        }
+        });
     }
 
+    #[cfg(not(target_os = "windows"))]
     eframe::run_native(
         "OpenGP150",
         make_opts(),

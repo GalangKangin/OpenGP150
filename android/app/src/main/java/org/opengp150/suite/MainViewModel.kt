@@ -17,7 +17,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.BlockCatalog
+import org.opengp150.suite.protocol.BulkTarget
 import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.protocol.HtfwValidator
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
 import org.opengp150.suite.protocol.MidiLearnState
@@ -41,6 +43,14 @@ class MainViewModel : ViewModel() {
     var connectionKind by mutableStateOf(TransportKind.DEMO)
         private set
     var connectionLabel by mutableStateOf(transport.label)
+        private set
+    var installedFwVersion by mutableStateOf<String?>(null)
+        private set
+    var batteryPct by mutableIntStateOf(255)
+        private set
+    var batteryCharging by mutableStateOf(false)
+        private set
+    var connectionGeneration by mutableIntStateOf(0)
         private set
     var statusText by mutableStateOf("Ready — Demo Mode (Connect GP-150 via BLE or USB-C OTG)")
         private set
@@ -70,6 +80,18 @@ class MainViewModel : ViewModel() {
     var uploadProgress by mutableStateOf<Float?>(null)
     var uploadStage by mutableStateOf("")
         private set
+    var otaFlashing by mutableStateOf(false)
+        private set
+    var otaFlashProgress by mutableStateOf<Float?>(null)
+        private set
+    var otaFlashMessage by mutableStateOf("")
+        private set
+    var otaFlashError by mutableStateOf<String?>(null)
+        private set
+    var otaCompleteVersion by mutableStateOf<String?>(null)
+        private set
+    private var lastBleDevice: BluetoothDevice? = null
+    private var lastBleDisplayName: String? = null
     var saveStatusMessage by mutableStateOf<String?>(null)
         private set
     var presetNames by mutableStateOf<Map<Int, String>>(emptyMap())
@@ -137,10 +159,15 @@ class MainViewModel : ViewModel() {
                 if (!draggingNow && isUserDragging) {
                     isUserDragging = false
                 }
-                if (presetScanActive || draggingNow || isSaving) continue
+                if (presetScanActive || draggingNow || isSaving || uploadProgress != null || otaFlashing) continue
+                if (connectionKind != TransportKind.DEMO && installedFwVersion == null) {
+                    transport.getCustomInfo()?.displayVersion?.let { installedFwVersion = it }
+                }
                 if (connectionKind != TransportKind.DEMO || editGrSlot != null) {
                     transport.getTelemetry(editGrSlot)?.let { t ->
                         val now = System.currentTimeMillis()
+                        batteryPct = t.batteryPct
+                        batteryCharging = t.batteryCharging
                         val pk = maxOf(t.inputPeak, t.outputPeak).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
                         meterLevel = pk
                         if (t.outputClip || pk >= 0.999f) {
@@ -201,6 +228,10 @@ class MainViewModel : ViewModel() {
         transport = DemoTransport()
         connectionKind = TransportKind.DEMO
         connectionLabel = transport.label
+        installedFwVersion = null
+        batteryPct = 255
+        batteryCharging = false
+        connectionGeneration += 1
         statusText = "Connected to Offline GP-150 Simulator"
         viewModelScope.launch { refreshAll() }
     }
@@ -218,8 +249,12 @@ class MainViewModel : ViewModel() {
         usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
         transport = usb
         lastObservedBlocksMask = -1
+        installedFwVersion = null
+        batteryPct = 255
+        batteryCharging = false
         connectionKind = TransportKind.USB_OTG
         connectionLabel = usb.label
+        connectionGeneration += 1
         statusText = "Connected: ${usb.label}"
         viewModelScope.launch {
             transport.openSession()
@@ -293,8 +328,14 @@ class MainViewModel : ViewModel() {
             ble.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
             transport = ble
             lastObservedBlocksMask = -1
+            lastBleDevice = device
+            lastBleDisplayName = displayName
+            installedFwVersion = null
+            batteryPct = 255
+            batteryCharging = false
             connectionKind = TransportKind.BLE_MIDI
             connectionLabel = ble.label
+            connectionGeneration += 1
             statusText = "Connected wirelessly: ${ble.label}"
             isBleConnecting = false
             showBleDialog = false
@@ -304,6 +345,11 @@ class MainViewModel : ViewModel() {
 
     fun refreshAll() {
         viewModelScope.launch {
+            if (connectionKind != TransportKind.DEMO) {
+                installedFwVersion = transport.getCustomInfo()?.displayVersion
+            } else {
+                installedFwVersion = null
+            }
             refreshPresetAndMidi()
             transport.getGlobal()?.let { global = it }
             transport.getTuner()?.let { tuner = it }
@@ -686,7 +732,8 @@ class MainViewModel : ViewModel() {
                 statusText = if (ok) {
                     "Uploaded '$cleanName' to ${if (isNam) "NAM" else "IR"} #${slot + 1}"
                 } else {
-                    "Upload failed for '$cleanName' (check connection & retry)"
+                    val reason = transport.lastErrorMessage() ?: "check connection & retry"
+                    "Upload failed for '$cleanName': $reason"
                 }
                 if (ok) {
                     namSlots = transport.getLibrarySlots(true)
@@ -699,6 +746,106 @@ class MainViewModel : ViewModel() {
             } finally {
                 uploadProgress = null
                 uploadStage = ""
+            }
+        }
+    }
+
+    fun startOtaFlash(context: Context, binBytes: ByteArray) {
+        if (otaFlashing || uploadProgress != null) return
+        if (connectionKind == TransportKind.DEMO) {
+            otaFlashError = "Connect GP-150 via BLE or USB-C OTG before flashing."
+            return
+        }
+        otaFlashError = null
+        otaCompleteVersion = null
+
+        // Mandatory host-side HTFW safety preflight before transmitting byte 0
+        val app0x62 = HtfwValidator.validateAndExtractApp0x62(binBytes).getOrElse { err ->
+            otaFlashError = err.message ?: "Unsafe firmware image rejected"
+            statusText = otaFlashError!!
+            return
+        }
+
+        val wasBle = connectionKind == TransportKind.BLE_MIDI
+        val appContext = context.applicationContext
+        otaFlashing = true
+        otaFlashProgress = 0.01f
+        otaFlashMessage = "Staging verified firmware (${app0x62.size / 1024} KB)..."
+
+        viewModelScope.launch {
+            try {
+                val res = transport.bulkTransfer(BulkTarget.OTA_APP, 0, app0x62) { pct, msg ->
+                    otaFlashProgress = pct.coerceIn(0f, 1f)
+                    otaFlashMessage = msg
+                }
+                res.getOrElse { err ->
+                    otaFlashError = err.message ?: "OTA transfer failed"
+                    otaFlashMessage = "OTA failed: ${otaFlashError}"
+                    statusText = otaFlashMessage
+                    return@launch
+                }
+
+                // Expected reboot disconnect: do NOT treat as failure; wait & reconnect automatically
+                otaFlashProgress = 0.99f
+                otaFlashMessage = "Installing & rebooting GP-150..."
+                statusText = otaFlashMessage
+                transport.close()
+                installedFwVersion = null
+                connectionGeneration += 1
+
+                delay(3500L)
+                val deadline = System.currentTimeMillis() + 20_000L
+                var reconnected = false
+                while (System.currentTimeMillis() < deadline) {
+                    if (wasBle) {
+                        val dev = lastBleDevice
+                        if (dev != null) {
+                            val ble = BleMidiTransport.connect(appContext, dev, lastBleDisplayName)
+                            if (ble.awaitReady(timeoutMs = 5000L) && ble.openSession()) {
+                                ble.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
+                                transport = ble
+                                connectionKind = TransportKind.BLE_MIDI
+                                connectionLabel = ble.label
+                                reconnected = true
+                                break
+                            }
+                            ble.close()
+                        }
+                    } else {
+                        val dev = UsbMidiTransport.findDevice(appContext)
+                        val usb = dev?.let { UsbMidiTransport.open(appContext, it) }
+                        if (usb != null) {
+                            usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
+                            transport = usb
+                            usb.openSession()
+                            connectionKind = TransportKind.USB_OTG
+                            connectionLabel = usb.label
+                            reconnected = true
+                            break
+                        }
+                    }
+                    delay(1200L)
+                }
+
+                if (reconnected) {
+                    lastObservedBlocksMask = -1
+                    connectionGeneration += 1
+                    val newVer = transport.getCustomInfo()?.displayVersion ?: "?"
+                    installedFwVersion = newVer
+                    refreshPresetAndMidi()
+                    otaCompleteVersion = newVer
+                    otaFlashMessage = "OTA Update Complete: v$newVer"
+                    statusText = otaFlashMessage
+                } else {
+                    connectionKind = TransportKind.DEMO
+                    transport = DemoTransport()
+                    connectionLabel = transport.label
+                    otaFlashMessage = "GP-150 updated & rebooted — tap Connect to verify new version."
+                    statusText = otaFlashMessage
+                }
+            } finally {
+                otaFlashing = false
+                otaFlashProgress = null
             }
         }
     }

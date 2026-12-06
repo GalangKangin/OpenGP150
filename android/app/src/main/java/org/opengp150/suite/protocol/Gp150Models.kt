@@ -552,6 +552,59 @@ data class PresetSnapshot(
     }
 }
 
+data class CustomFwInfoSnapshot(
+    val major: Int,
+    val minor: Int,
+    val patch: Int,
+    val versionStr: String?,
+    val sampleRate: Int,
+    val blockSamples: Int,
+    val banner: String,
+) {
+    val displayVersion: String
+        get() = versionStr?.takeIf { it.isNotBlank() } ?: "$major.$minor.$patch"
+
+    companion object {
+        const val LEGACY_WIRE_LEN = 44
+        const val WIRE_LEN = 64
+
+        fun decode(bytes: ByteArray): CustomFwInfoSnapshot? {
+            if (bytes.size < LEGACY_WIRE_LEN) return null
+            if (bytes[0] != 'O'.code.toByte() ||
+                bytes[1] != 'G'.code.toByte() ||
+                bytes[2] != 'P'.code.toByte() ||
+                bytes[3] != 'F'.code.toByte()
+            ) {
+                return null
+            }
+            val major = bytes[4].toInt() and 0xFF
+            val minor = bytes[5].toInt() and 0xFF
+            val patch = bytes[6].toInt() and 0xFF
+            val sr = leU32(bytes, 8).toInt()
+            val bs = leU16(bytes, 12)
+            val rawBanner = bytes.copyOfRange(14, 30)
+            val bannerNul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
+            val banner = String(rawBanner, 0, bannerNul, Charsets.UTF_8).trim()
+            val versionStr = if (bytes.size >= WIRE_LEN) {
+                val rawVer = bytes.copyOfRange(44, 64)
+                val verNul = rawVer.indexOf(0).let { if (it < 0) rawVer.size else it }
+                String(rawVer, 0, verNul, Charsets.UTF_8).trim().ifEmpty { null }
+            } else {
+                null
+            }
+            return CustomFwInfoSnapshot(
+                major = major,
+                minor = minor,
+                patch = patch,
+                versionStr = versionStr,
+                sampleRate = sr,
+                blockSamples = bs,
+                banner = banner,
+            )
+        }
+    }
+}
+
 data class TelemetrySnapshot(
     val activeSlot: Int = 1,
     val activeBlocksMask: Int = 0,
@@ -561,6 +614,8 @@ data class TelemetrySnapshot(
     val grDb: Float = 0f,
     val presetDirty: Boolean = false,
     val outputClip: Boolean = false,
+    val batteryPct: Int = 255,
+    val batteryCharging: Boolean = false,
 ) {
     companion object {
         private fun cleanPeak(v: Float): Float = if (v.isFinite()) v.coerceIn(0f, 4f) else 0f
@@ -568,6 +623,8 @@ data class TelemetrySnapshot(
         fun decode(bytes: ByteArray): TelemetrySnapshot? {
             if (bytes.size < 36) return null
             val flags = bytes[24].toInt() and 0xFF
+            val batteryPct = if (bytes.size >= 37) (bytes[36].toInt() and 0xFF) else 255
+            val batteryCharging = bytes.size >= 37 && (flags and 0x08) != 0
             val grRaw = if (bytes.size >= 38) (bytes[37].toInt() and 0xFF).coerceAtMost(240) else 0
             return TelemetrySnapshot(
                 activeSlot = leU16(bytes, 20).coerceIn(1, 99),
@@ -578,6 +635,8 @@ data class TelemetrySnapshot(
                 grDb = -grRaw * 0.125f,
                 presetDirty = (flags and 0x10) != 0,
                 outputClip = (flags and 0x20) != 0,
+                batteryPct = batteryPct,
+                batteryCharging = batteryCharging,
             )
         }
 

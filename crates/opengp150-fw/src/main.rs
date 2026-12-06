@@ -82,6 +82,9 @@ mod bare_metal {
         StaticCell::new(([[0u8; 512]; 4], [0usize; 4]));
     #[unsafe(link_section = ".sdram_bss")]
     static TUNER_DEC4_BUF: StaticCell<[f32; 256]> = StaticCell::new([0.0; 256]);
+    #[unsafe(link_section = ".sdram_bss")]
+    static OTA_STAGE_BUF: StaticCell<[u8; opengp150_core::BULK_OTA_MAX_LEN]> =
+        StaticCell::new([0u8; opengp150_core::BULK_OTA_MAX_LEN]);
     const DMA_TX_WORDS: usize = AUDIO_BLOCK_SAMPLES * 4;  // 2 halves x 64 stereo frames (2 words/frame)
     const DMA_RX_WORDS: usize = AUDIO_BLOCK_SAMPLES * 12; // 2 halves x 64 3-line RX frames ([L0,L1,L2,R0,R1,R2] = 6 words/frame)
     #[unsafe(link_section = ".ocram_dma")]
@@ -971,6 +974,139 @@ mod bare_metal {
         }
     }
 
+    unsafe fn flush_tx_links(bt: &mut BtLinkState) {
+        let mut rx_dma = [0u8; opengp150_core::bt_proto::LPSPI1_DMA_FRAME_LEN];
+        let now_ms = TICK_MS.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            if !bt.has_pending_tx() {
+                break;
+            }
+            if !unsafe { lpspi::lpspi1_service(now_ms, bt, &mut rx_dma) } {
+                break;
+            }
+        }
+        usb1::flush_midi_tx(8192);
+    }
+
+    unsafe fn emit_bulk_status_both(node: &mut FwNode, bt: &mut BtLinkState) {
+        node.emit_bulk_status(|reply| {
+            let _ = unsafe { usb1::send_midi_sysex(reply) };
+            let _ = bt.queue_ble_midi_tx(reply);
+        });
+    }
+
+    unsafe fn step_yielded_bulk_flash(
+        node: &mut FwNode,
+        bt: &mut BtLinkState,
+        now_ms: u32,
+        ota_reboot_due_ms: &mut Option<u32>,
+    ) -> bool {
+        use opengp150_core::{BulkError, BulkTarget};
+
+        if !node.bulk_commit_pending {
+            return false;
+        }
+        let target = node.bulk.target;
+        let slot = node.bulk.slot as usize;
+        match target {
+            BulkTarget::CabIr => {
+                node.dirty_cab_mask &= !(1u16 << slot.min(15));
+                if let Some((meta, taps)) = node.cab_bank_slot_data(slot) {
+                    let long_nm = node.cab_long_names[slot];
+                    if !unsafe { flexspi::save_cab_slot_to_flash(slot, &meta.name, &long_nm, taps) } {
+                        node.bulk.fail_flash(BulkError::FlashWriteFailed);
+                        node.bulk_commit_pending = false;
+                        unsafe { emit_bulk_status_both(node, bt) };
+                        return true;
+                    }
+                }
+                let _ = unsafe { persist_active_bank(node) };
+                unsafe { resync_sai1_after_flash() };
+                node.flash_diag = unsafe { flexspi::flash_diag_bytes() };
+                node.bulk.finish_flash();
+                node.bulk_commit_pending = false;
+                unsafe { emit_bulk_status_both(node, bt) };
+            }
+            BulkTarget::Nam => {
+                let step = node.bulk.flash_sector_cursor as usize;
+                let ok = if step < 3 {
+                    if let Some((meta, true, opnm)) = node.nam_bank_slot_data(slot) {
+                        let long_nm = node.nam_long_names[slot];
+                        unsafe {
+                            flexspi::save_nam_slot_sector_step(
+                                slot,
+                                step,
+                                &meta.name,
+                                &long_nm,
+                                opnm,
+                            )
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    node.dirty_nam_mask &= !(1u16 << slot.min(15));
+                    let bank_ok = unsafe { persist_active_bank(node) };
+                    unsafe { resync_sai1_after_flash() };
+                    node.flash_diag = unsafe { flexspi::flash_diag_bytes() };
+                    bank_ok
+                };
+                if !ok {
+                    node.bulk.fail_flash(BulkError::FlashWriteFailed);
+                    node.bulk_commit_pending = false;
+                    unsafe { emit_bulk_status_both(node, bt) };
+                    return true;
+                }
+                let next_step = step + 1;
+                node.bulk.flash_sector_cursor = next_step as u32;
+                if next_step < 4 {
+                    node.bulk.advance_flash_progress(next_step as u32, 4);
+                } else {
+                    node.bulk.finish_flash();
+                    node.bulk_commit_pending = false;
+                }
+                unsafe { emit_bulk_status_both(node, bt) };
+            }
+            BulkTarget::OtaApp => {
+                let total_len = node.bulk.total_len as usize;
+                let total_sectors = total_len.div_ceil(flexspi::FLASH_SECTOR_SIZE as usize) as u32;
+                let sec_idx = node.bulk.flash_sector_cursor;
+                let byte_off = (sec_idx as usize) * (flexspi::FLASH_SECTOR_SIZE as usize);
+                let end = (byte_off + flexspi::FLASH_SECTOR_SIZE as usize).min(total_len);
+                let ok = {
+                    let stage = node.ota_stage_slice();
+                    if byte_off >= end || end > stage.len() {
+                        false
+                    } else {
+                        unsafe {
+                            flexspi::ota_program_sector_4k_verified(
+                                flexspi::FLASH_OTA_APP_BASE + byte_off as u32,
+                                &stage[byte_off..end],
+                            )
+                        }
+                    }
+                };
+                if !ok {
+                    node.bulk.fail_flash(BulkError::FlashVerifyFailed);
+                    node.bulk_commit_pending = false;
+                    unsafe { emit_bulk_status_both(node, bt) };
+                    return true;
+                }
+                let next_sec = sec_idx + 1;
+                node.bulk.flash_sector_cursor = next_sec;
+                if next_sec < total_sectors {
+                    node.bulk.advance_flash_progress(next_sec, total_sectors);
+                } else {
+                    node.bulk.finish_flash();
+                    node.bulk_commit_pending = false;
+                    *ota_reboot_due_ms = Some(now_ms.wrapping_add(450));
+                }
+                unsafe { emit_bulk_status_both(node, bt) };
+            }
+        }
+        true
+    }
+
     unsafe fn persist_dirty_banks(node: &mut FwNode) {
         let mut wrote = false;
         let cab_mask = node.dirty_cab_mask;
@@ -1222,7 +1358,7 @@ mod bare_metal {
         let pgm = (node.active_slot.saturating_sub(1) as u8) & 0x7F;
         let msg = [0xC0 | ch, pgm];
         let _ = unsafe { usb1::send_midi_short(&msg) };
-        if bt.link_up {
+        if bt.link_up && !node.bulk.is_active() && !node.bulk_commit_pending {
             let _ = bt.queue_ble_midi_tx(&msg);
         }
         node.midi_router.usb_tx_cnt = node.midi_router.usb_tx_cnt.wrapping_add(1);
@@ -1999,6 +2135,8 @@ mod bare_metal {
             };
             boot_step(flash_step_label);
             node.init_defaults();
+            node.attach_ota_stage_buf(OTA_STAGE_BUF.borrow_mut());
+            node.hw_deferred_bulk_flash = true;
             node.defer_nam_prewarm = true;
             bt.init_defaults();
             let target_slot = restore_from_nor_flash(node);
@@ -2201,9 +2339,24 @@ mod bare_metal {
             let mut dvfs_thermal_cap: u16 = 792;
             let mut dvfs_last_blk: u32 = with_irq_off(|| node.dsp.blocks_processed);
             let mut dvfs_last_mode: u8 = node.global.cpu_mode;
+            let mut bulk_muted_audio = false;
+            let mut ota_reboot_due_ms: Option<u32> = None;
 
             loop {
                 let mut did_work = false;
+                let now_loop_ms = TICK_MS.load(Ordering::Relaxed);
+                if node.bulk_reboot_requested
+                    || ota_reboot_due_ms
+                        .is_some_and(|due| now_loop_ms.wrapping_sub(due) < 0x8000_0000)
+                {
+                    flush_tx_links(bt);
+                    usb1::flush_midi_tx(400_000);
+                    lpspi::delay_ms(40);
+                    usb1::detach_bus();
+                    lpspi::delay_ms(120);
+                    clocks::system_reset_into_app();
+                }
+
                 // 0) Reboot into stock Valeton USB bootloader if host requested firmware update or user triggered DFU.
                 if usb1::bootloader_reboot_requested() || node.fw_status.state == 1 {
                     controls_uart::set_panel_led(false);
@@ -2351,28 +2504,35 @@ mod bare_metal {
                         if node.fw_status.state == 1 && prev_fw != 1 {
                             usb1::request_bootloader_reboot();
                         }
-                        if node.dirty_factory_reset.is_some() {
-                            handle_dirty_factory_reset(node, &mut pending_bank_save, &mut global_save_due_ms);
-                        } else if let Some(save_slot) = node.dirty_save_slot.take() {
-                            let _ = persist_bank_slot(node, save_slot);
-                            persist_globals(node);
-                            pending_bank_save = None;
-                            node.flash_diag = flexspi::flash_diag_bytes();
-                        } else if node.global != prev_g || node.active_slot != prev_s || wb_changed {
-                            persist_globals(node);
-                        }
-                        if node.dirty_cab_mask != 0 || node.dirty_nam_mask != 0 {
-                            persist_dirty_banks(node);
-                            let _ = persist_active_bank(node);
-                            pending_bank_save = None;
-                            node.flash_diag = flexspi::flash_diag_bytes();
-                        } else if node.active_slot != prev_s {
-                            flush_pending_bank_save(node, &mut pending_bank_save);
-                        } else if node.ctrl_map != prev_c
-                            || node.midi_cfg != prev_m
-                            || node.active_preset != prev_p
-                        {
-                            pending_bank_save = Some((node.active_slot, now_tick_fast.wrapping_add(600)));
+                        if !node.bulk_commit_pending {
+                            if node.dirty_factory_reset.is_some() {
+                                handle_dirty_factory_reset(node, &mut pending_bank_save, &mut global_save_due_ms);
+                            } else if let Some(save_slot) = node.dirty_save_slot.take() {
+                                flush_tx_links(bt);
+                                let _ = persist_bank_slot(node, save_slot);
+                                persist_globals(node);
+                                pending_bank_save = None;
+                                node.flash_diag = flexspi::flash_diag_bytes();
+                            } else if !node.bulk.is_active()
+                                && (node.global != prev_g || node.active_slot != prev_s || wb_changed)
+                            {
+                                persist_globals(node);
+                            }
+                            if node.dirty_cab_mask != 0 || node.dirty_nam_mask != 0 {
+                                flush_tx_links(bt);
+                                persist_dirty_banks(node);
+                                let _ = persist_active_bank(node);
+                                pending_bank_save = None;
+                                node.flash_diag = flexspi::flash_diag_bytes();
+                            } else if node.active_slot != prev_s {
+                                flush_pending_bank_save(node, &mut pending_bank_save);
+                            } else if !node.bulk.is_active()
+                                && (node.ctrl_map != prev_c
+                                    || node.midi_cfg != prev_m
+                                    || node.active_preset != prev_p)
+                            {
+                                pending_bank_save = Some((node.active_slot, now_tick_fast.wrapping_add(600)));
+                            }
                         }
                         ui_dirty = true;
                     }
@@ -2381,6 +2541,28 @@ mod bare_metal {
                     node.spi_tx_frames = bt.tx_frames;
                     node.spi_rx_frames = bt.rx_frames;
                 });
+
+                // Yielded sector-by-sector flash commit for bulk asset uploads & staged OTA (1 sector/turn).
+                let bulk_busy_now = node.bulk.is_active() || node.bulk_commit_pending;
+                if bulk_busy_now && !bulk_muted_audio {
+                    begin_preset_switch(node);
+                    bulk_muted_audio = true;
+                }
+                if node.bulk_commit_pending {
+                    let step_ms = TICK_MS.load(Ordering::Relaxed);
+                    if step_yielded_bulk_flash(node, bt, step_ms, &mut ota_reboot_due_ms) {
+                        did_work = true;
+                        flush_tx_links(bt);
+                    }
+                }
+                if !node.bulk.is_active()
+                    && !node.bulk_commit_pending
+                    && bulk_muted_audio
+                    && node.bulk.state != opengp150_core::BulkState::ReadyToReboot
+                {
+                    finish_switch_fade_in(node);
+                    bulk_muted_audio = false;
+                }
 
                 // 3) Audio I/O runs deterministically in `DMA10_DMA26_IRQHandler` (SAI1 RX/TX ping-pong).
                 if AUDIO_RESYNC_REQ.swap(false, Ordering::AcqRel) {
@@ -2517,33 +2699,43 @@ mod bare_metal {
                             if node.fw_status.state == 1 && prev_fw_state != 1 {
                                 usb1::request_bootloader_reboot();
                             }
-                            if node.dirty_factory_reset.is_some() {
-                                handle_dirty_factory_reset(
-                                    node,
-                                    &mut pending_bank_save,
-                                    &mut global_save_due_ms,
-                                );
-                            } else if let Some(save_slot) = node.dirty_save_slot.take() {
-                                let _ = persist_bank_slot(node, save_slot);
-                                persist_globals(node);
-                                pending_bank_save = None;
-                                node.flash_diag = flexspi::flash_diag_bytes();
-                            } else if node.global != prev_global || node.active_slot != prev_slot || wb_changed {
-                                persist_globals(node);
-                            }
-                            if node.dirty_cab_mask != 0 || node.dirty_nam_mask != 0 {
-                                persist_dirty_banks(node);
-                                let _ = persist_active_bank(node);
-                                pending_bank_save = None;
-                                node.flash_diag = flexspi::flash_diag_bytes();
-                            } else if node.active_slot != prev_slot {
-                                flush_pending_bank_save(node, &mut pending_bank_save);
-                            } else if node.ctrl_map != prev_ctrl
-                                || node.midi_cfg != prev_midi
-                                || node.active_preset != prev_preset
-                            {
-                                let now_tick = TICK_MS.load(Ordering::Relaxed);
-                                pending_bank_save = Some((node.active_slot, now_tick.wrapping_add(600)));
+                            if !node.bulk_commit_pending {
+                                if node.dirty_factory_reset.is_some() {
+                                    handle_dirty_factory_reset(
+                                        node,
+                                        &mut pending_bank_save,
+                                        &mut global_save_due_ms,
+                                    );
+                                } else if let Some(save_slot) = node.dirty_save_slot.take() {
+                                    flush_tx_links(bt);
+                                    let _ = persist_bank_slot(node, save_slot);
+                                    persist_globals(node);
+                                    pending_bank_save = None;
+                                    node.flash_diag = flexspi::flash_diag_bytes();
+                                } else if !node.bulk.is_active()
+                                    && (node.global != prev_global
+                                        || node.active_slot != prev_slot
+                                        || wb_changed)
+                                {
+                                    persist_globals(node);
+                                }
+                                if node.dirty_cab_mask != 0 || node.dirty_nam_mask != 0 {
+                                    flush_tx_links(bt);
+                                    persist_dirty_banks(node);
+                                    let _ = persist_active_bank(node);
+                                    pending_bank_save = None;
+                                    node.flash_diag = flexspi::flash_diag_bytes();
+                                } else if node.active_slot != prev_slot {
+                                    flush_pending_bank_save(node, &mut pending_bank_save);
+                                } else if !node.bulk.is_active()
+                                    && (node.ctrl_map != prev_ctrl
+                                        || node.midi_cfg != prev_midi
+                                        || node.active_preset != prev_preset)
+                                {
+                                    let now_tick = TICK_MS.load(Ordering::Relaxed);
+                                    pending_bank_save =
+                                        Some((node.active_slot, now_tick.wrapping_add(600)));
+                                }
                             }
                             ui_dirty = true;
                             sysex_len = 0;
@@ -3915,19 +4107,21 @@ mod bare_metal {
                         });
                     }
 
-                    if let Some(due) = global_save_due_ms
-                        && now_ms.wrapping_sub(due) < 0x8000_0000
-                    {
-                        persist_globals(node);
-                        global_save_due_ms = None;
-                    }
-                    if let Some((dirty_slot, due)) = pending_bank_save
-                        && now_ms.wrapping_sub(due) < 0x8000_0000
-                    {
-                        if node.global.auto_save_preset {
-                            let _ = persist_bank_slot(node, dirty_slot);
+                    if !node.bulk.is_active() && !node.bulk_commit_pending {
+                        if let Some(due) = global_save_due_ms
+                            && now_ms.wrapping_sub(due) < 0x8000_0000
+                        {
+                            persist_globals(node);
+                            global_save_due_ms = None;
                         }
-                        pending_bank_save = None;
+                        if let Some((dirty_slot, due)) = pending_bank_save
+                            && now_ms.wrapping_sub(due) < 0x8000_0000
+                        {
+                            if node.global.auto_save_preset {
+                                let _ = persist_bank_slot(node, dirty_slot);
+                            }
+                            pending_bank_save = None;
+                        }
                     }
 
                     if panel.save_banner && now_ms.wrapping_sub(save_banner_until) < 0x8000_0000 {

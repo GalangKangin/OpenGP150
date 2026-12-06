@@ -1203,3 +1203,411 @@ impl BtLinkState {
         out
     }
 }
+
+/// Maximum staging size for single NAM / Cab IR / Alt assets via `CMD_CUSTOM_BULK_XFER`.
+pub const BULK_ASSET_MAX_LEN: usize = 8448;
+/// Maximum staging size for staged OTA Region `0x62` app images in external SDRAM (1.5 MiB).
+pub const BULK_OTA_MAX_LEN: usize = 1_572_864;
+
+pub const BULK_OP_START: u8 = 0x01;
+pub const BULK_OP_CHUNK: u8 = 0x02;
+pub const BULK_OP_COMMIT: u8 = 0x03;
+pub const BULK_OP_STATUS: u8 = 0x04;
+pub const BULK_OP_ABORT: u8 = 0x05;
+pub const BULK_OP_REBOOT: u8 = 0x06;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkTarget {
+    CabIr = 0,
+    Nam = 1,
+    OtaApp = 2,
+}
+
+impl BulkTarget {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::CabIr),
+            1 => Some(Self::Nam),
+            2 => Some(Self::OtaApp),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkState {
+    Idle = 0,
+    Receiving = 1,
+    Verifying = 2,
+    Flashing = 3,
+    ReadyToReboot = 4,
+    Done = 5,
+    Error = 6,
+}
+
+impl BulkState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Receiving,
+            2 => Self::Verifying,
+            3 => Self::Flashing,
+            4 => Self::ReadyToReboot,
+            5 => Self::Done,
+            6 => Self::Error,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkError {
+    None = 0,
+    InvalidArgs = 1,
+    LowBattery = 2,
+    CrcMismatch = 3,
+    InvalidImage = 4,
+    Incomplete = 5,
+    FlashWriteFailed = 6,
+    FlashVerifyFailed = 7,
+    Busy = 8,
+}
+
+impl BulkError {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::None,
+            1 => Self::InvalidArgs,
+            2 => Self::LowBattery,
+            3 => Self::CrcMismatch,
+            4 => Self::InvalidImage,
+            5 => Self::Incomplete,
+            6 => Self::FlashWriteFailed,
+            7 => Self::FlashVerifyFailed,
+            8 => Self::Busy,
+            _ => Self::InvalidArgs,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::None => "OK",
+            Self::InvalidArgs => "Invalid transfer parameters or slot out of range",
+            Self::LowBattery => "Low battery (< 25%) while unplugged — connect USB power or charge GP-150",
+            Self::CrcMismatch => "CRC-32 integrity check failed — transfer corrupted",
+            Self::InvalidImage => "Unsafe or malformed firmware image rejected",
+            Self::Incomplete => "Incomplete transfer — missing chunks before commit",
+            Self::FlashWriteFailed => "SPI NOR flash erase/program failed",
+            Self::FlashVerifyFailed => "SPI NOR flash readback verification error",
+            Self::Busy => "Another bulk transfer or flash commit is already active",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkStatus {
+    pub state: BulkState,
+    pub error: BulkError,
+    pub progress_pct: u8,
+    pub target: BulkTarget,
+    pub confirmed_offset: u32,
+    pub total_len: u32,
+}
+
+impl BulkStatus {
+    pub const WIRE_LEN: usize = 12;
+
+    pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {
+        out[0] = self.state as u8;
+        out[1] = self.error as u8;
+        out[2] = self.progress_pct.min(100);
+        out[3] = self.target as u8;
+        out[4..8].copy_from_slice(&self.confirmed_offset.to_le_bytes());
+        out[8..12].copy_from_slice(&self.total_len.to_le_bytes());
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            state: BulkState::from_u8(bytes[0]),
+            error: BulkError::from_u8(bytes[1]),
+            progress_pct: bytes[2].min(100),
+            target: BulkTarget::from_u8(bytes[3]).unwrap_or(BulkTarget::CabIr),
+            confirmed_offset: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            total_len: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        })
+    }
+}
+
+/// Standard IEEE 802.3 CRC-32 used for full-image verification of staged bulk/OTA transfers.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Validates a Region `0x62` GP-150 bare-metal application image before flashing active SPI NOR.
+pub fn validate_ota_app_image(img: &[u8]) -> Result<(), BulkError> {
+    if img.len() < 4096 || img.len() > BULK_OTA_MAX_LEN {
+        return Err(BulkError::InvalidImage);
+    }
+    if img[0..8] != [0xFFu8; 8] || img[8] != b'V' {
+        return Err(BulkError::InvalidImage);
+    }
+    let s1_off = u32::from_le_bytes([img[0x10], img[0x11], img[0x12], img[0x13]]) as usize;
+    let s1_len = u32::from_le_bytes([img[0x14], img[0x15], img[0x16], img[0x17]]) as usize;
+    let s1_dst = u32::from_le_bytes([img[0x18], img[0x19], img[0x1A], img[0x1B]]);
+    let s2_off = u32::from_le_bytes([img[0x1C], img[0x1D], img[0x1E], img[0x1F]]) as usize;
+    let s2_len = u32::from_le_bytes([img[0x20], img[0x21], img[0x22], img[0x23]]) as usize;
+    let s2_dst = u32::from_le_bytes([img[0x24], img[0x25], img[0x26], img[0x27]]);
+
+    if s1_dst != 0x0000_0000
+        || s2_dst != 0x8000_0000
+        || s1_off != 0x0003_8028
+        || s1_len < 1024
+        || s1_len > 224 * 1024
+        || s2_len < 256
+        || s2_off != s1_off.saturating_add(s1_len)
+        || 0x28usize.saturating_add(s1_len).saturating_add(s2_len) > img.len()
+    {
+        return Err(BulkError::InvalidImage);
+    }
+
+    let itcm = &img[0x28..0x28 + s1_len];
+    let sp = u32::from_le_bytes([itcm[0], itcm[1], itcm[2], itcm[3]]);
+    let reset = u32::from_le_bytes([itcm[4], itcm[5], itcm[6], itcm[7]]);
+    if !(0x2000_1000..=0x2000_8000).contains(&sp) || (sp & 7) != 0 {
+        return Err(BulkError::InvalidImage);
+    }
+    if (reset & 1) == 0 || reset < 0x0000_0040 || reset >= s1_len as u32 {
+        return Err(BulkError::InvalidImage);
+    }
+    let mut irq_handlers = 0usize;
+    let vec_max = itcm.len().min(192 * 4);
+    let mut off = 16 * 4;
+    while off + 4 <= vec_max {
+        let v = u32::from_le_bytes([itcm[off], itcm[off + 1], itcm[off + 2], itcm[off + 3]]);
+        if (v & 1) == 1 && v < s1_len as u32 {
+            irq_handlers += 1;
+        }
+        off += 4;
+    }
+    if irq_handlers < 5 {
+        return Err(BulkError::InvalidImage);
+    }
+    Ok(())
+}
+
+/// Reusable, heap-free windowed bulk transfer & two-phase staging state machine.
+#[derive(Debug, Clone, Copy)]
+pub struct BulkTransferEngine {
+    pub state: BulkState,
+    pub error: BulkError,
+    pub target: BulkTarget,
+    pub slot: u16,
+    pub total_len: u32,
+    pub confirmed_offset: u32,
+    pub expected_crc32: u32,
+    pub progress_pct: u8,
+    pub flash_sector_cursor: u32,
+}
+
+impl BulkTransferEngine {
+    pub const fn new() -> Self {
+        Self {
+            state: BulkState::Idle,
+            error: BulkError::None,
+            target: BulkTarget::CabIr,
+            slot: 0,
+            total_len: 0,
+            confirmed_offset: 0,
+            expected_crc32: 0,
+            progress_pct: 0,
+            flash_sector_cursor: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            BulkState::Receiving | BulkState::Verifying | BulkState::Flashing
+        )
+    }
+
+    pub fn status(&self) -> BulkStatus {
+        BulkStatus {
+            state: self.state,
+            error: self.error,
+            progress_pct: self.progress_pct,
+            target: self.target,
+            confirmed_offset: self.confirmed_offset,
+            total_len: self.total_len,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        target: BulkTarget,
+        slot: u16,
+        total_len: u32,
+        expected_crc32: u32,
+        battery_pct: u8,
+        battery_charging: bool,
+        max_stage_len: usize,
+    ) -> BulkStatus {
+        if matches!(self.state, BulkState::Verifying | BulkState::Flashing) {
+            return BulkStatus {
+                state: BulkState::Error,
+                error: BulkError::Busy,
+                progress_pct: self.progress_pct,
+                target: self.target,
+                confirmed_offset: self.confirmed_offset,
+                total_len: self.total_len,
+            };
+        }
+        if total_len == 0 || (total_len as usize) > max_stage_len {
+            self.state = BulkState::Error;
+            self.error = BulkError::InvalidArgs;
+            self.progress_pct = 0;
+            return self.status();
+        }
+        if target == BulkTarget::OtaApp && !battery_charging && battery_pct < 25 {
+            self.state = BulkState::Error;
+            self.error = BulkError::LowBattery;
+            self.progress_pct = 0;
+            return self.status();
+        }
+        // Offset-based resume if the exact same transfer was interrupted mid-stream.
+        if self.state == BulkState::Receiving
+            && self.target == target
+            && self.slot == slot
+            && self.total_len == total_len
+            && self.expected_crc32 == expected_crc32
+            && self.confirmed_offset <= total_len
+        {
+            self.error = BulkError::None;
+            self.progress_pct = ((self.confirmed_offset as u64 * 90) / total_len as u64) as u8;
+            return self.status();
+        }
+        self.state = BulkState::Receiving;
+        self.error = BulkError::None;
+        self.target = target;
+        self.slot = slot;
+        self.total_len = total_len;
+        self.confirmed_offset = 0;
+        self.expected_crc32 = expected_crc32;
+        self.progress_pct = 0;
+        self.flash_sector_cursor = 0;
+        self.status()
+    }
+
+    /// Feeds one chunk at `offset`. Returns `(status, should_reply_now)`.
+    /// In-order sequential chunks advance `confirmed_offset`; out-of-order gaps trigger an immediate
+    /// status reply with the current `confirmed_offset` so the host rewinds cleanly.
+    pub fn receive_chunk(
+        &mut self,
+        offset: u32,
+        data: &[u8],
+        req_ack: bool,
+        stage_buf: &mut [u8],
+    ) -> (BulkStatus, bool) {
+        if self.state != BulkState::Receiving {
+            return (self.status(), true);
+        }
+        let end = offset.saturating_add(data.len() as u32);
+        if data.is_empty() || end > self.total_len || (end as usize) > stage_buf.len() {
+            self.state = BulkState::Error;
+            self.error = BulkError::InvalidArgs;
+            return (self.status(), true);
+        }
+        if offset == self.confirmed_offset {
+            let off = offset as usize;
+            stage_buf[off..off + data.len()].copy_from_slice(data);
+            self.confirmed_offset = end;
+            self.progress_pct = ((end as u64 * 90) / self.total_len as u64) as u8;
+            (self.status(), req_ack || self.confirmed_offset == self.total_len)
+        } else if offset < self.confirmed_offset {
+            // Idempotent duplicate chunk already committed to staging buffer.
+            (self.status(), req_ack)
+        } else {
+            // Gap detected (`offset > confirmed_offset`): force immediate ACK so host rewinds.
+            (self.status(), true)
+        }
+    }
+
+    pub fn begin_commit(&mut self, stage_buf: &[u8]) -> Result<(), BulkError> {
+        if self.state != BulkState::Receiving {
+            return Err(BulkError::InvalidArgs);
+        }
+        if self.confirmed_offset != self.total_len || (self.total_len as usize) > stage_buf.len() {
+            self.state = BulkState::Error;
+            self.error = BulkError::Incomplete;
+            return Err(BulkError::Incomplete);
+        }
+        self.state = BulkState::Verifying;
+        self.progress_pct = 91;
+        let payload = &stage_buf[..self.total_len as usize];
+        if crc32_ieee(payload) != self.expected_crc32 {
+            self.state = BulkState::Error;
+            self.error = BulkError::CrcMismatch;
+            return Err(BulkError::CrcMismatch);
+        }
+        if self.target == BulkTarget::OtaApp
+            && let Err(e) = validate_ota_app_image(payload)
+        {
+            self.state = BulkState::Error;
+            self.error = e;
+            return Err(e);
+        }
+        self.state = BulkState::Flashing;
+        self.error = BulkError::None;
+        self.progress_pct = 92;
+        self.flash_sector_cursor = 0;
+        Ok(())
+    }
+
+    pub fn advance_flash_progress(&mut self, done: u32, total: u32) {
+        if self.state == BulkState::Flashing {
+            let pct = if total == 0 {
+                99
+            } else {
+                92 + ((done.min(total) as u64 * 7) / total as u64) as u8
+            };
+            self.progress_pct = pct.clamp(92, 99);
+        }
+    }
+
+    pub fn finish_flash(&mut self) {
+        self.state = if self.target == BulkTarget::OtaApp {
+            BulkState::ReadyToReboot
+        } else {
+            BulkState::Done
+        };
+        self.error = BulkError::None;
+        self.progress_pct = 100;
+    }
+
+    pub fn fail_flash(&mut self, err: BulkError) {
+        self.state = BulkState::Error;
+        self.error = err;
+    }
+
+    pub fn abort(&mut self) {
+        self.state = BulkState::Idle;
+        self.error = BulkError::None;
+        self.progress_pct = 0;
+        self.confirmed_offset = 0;
+        self.total_len = 0;
+        self.flash_sector_cursor = 0;
+    }
+}

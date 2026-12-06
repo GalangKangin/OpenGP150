@@ -13,7 +13,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.AssetPrep
+import org.opengp150.suite.protocol.BulkLinkAdapter
+import org.opengp150.suite.protocol.BulkStatus
+import org.opengp150.suite.protocol.BulkTarget
+import org.opengp150.suite.protocol.BulkTransferRunner
 import org.opengp150.suite.protocol.CmdBuilders
+import org.opengp150.suite.protocol.CustomFwInfoSnapshot
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
@@ -207,6 +212,11 @@ class UsbMidiTransport private constructor(
         return MidiDiagSnapshot.decode(pkt.body)
     }
 
+    override suspend fun getCustomInfo(): CustomFwInfoSnapshot? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_INFO, byteArrayOf()) ?: return null
+        return CustomFwInfoSnapshot.decode(pkt.body)
+    }
+
     override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot? {
         val req = byteArrayOf(1, (grSlot?.takeIf { it in 0..11 } ?: 0xFF).toByte())
         val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_TELEMETRY, req) ?: return null
@@ -263,6 +273,57 @@ class UsbMidiTransport private constructor(
         val ok = ack?.ok == true
         if (ok) onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
         return ok
+    }
+
+    override suspend fun bulkTransfer(
+        target: BulkTarget,
+        slot: Int,
+        data: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Result<BulkStatus> {
+        val adapter = object : BulkLinkAdapter {
+            override val transportLabel: String = "USB"
+            override suspend fun sendCommandAndWaitStatus(payload: ByteArray, timeoutMs: Long): BulkStatus? {
+                val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_BULK_XFER, payload, expectReply = true, timeoutMs = timeoutMs.toInt())
+                    ?: return null
+                return BulkStatus.decode(pkt.body)
+            }
+
+            override suspend fun sendChunkFireAndForget(payload: ByteArray): Boolean {
+                exchange(3, ProtocolConst.CMD_CUSTOM_BULK_XFER, payload, expectReply = false)
+                return true
+            }
+
+            override suspend fun waitStatusUpdate(timeoutMs: Long): BulkStatus? = withContext(Dispatchers.IO) {
+                ioMutex.withLock {
+                    val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
+                    val syx = mutableListOf<Byte>()
+                    var inSyx = false
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    while (System.currentTimeMillis() < deadline) {
+                        val n = conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 120)
+                        if (n <= 0) continue
+                        for (b in UsbMidiPackets.extractBytes(rxBuf, n)) {
+                            val u = b.toInt() and 0xFF
+                            if (u == 0xF0) {
+                                syx.clear(); syx.add(b); inSyx = true
+                            } else if (inSyx) {
+                                syx.add(b)
+                                if (u == 0xF7) {
+                                    inSyx = false
+                                    val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
+                                    if (ev is RxEvent.Packet && ev.cmd == ProtocolConst.CMD_CUSTOM_BULK_XFER) {
+                                        return@withLock BulkStatus.decode(ev.body)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    null
+                }
+            }
+        }
+        return BulkTransferRunner.run(adapter, target, slot, data, onProgress)
     }
 
     override fun close() {

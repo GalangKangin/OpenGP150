@@ -10,18 +10,20 @@ use crate::midi::{
 };
 use crate::whitebox::{OWBX_WIRE_LEN, WhiteboxSpec};
 use crate::{
-    AudioEngineConfig, BLOCK_COUNT, CMD_CHAIN_ORDER, CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG,
-    CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
-    CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET, CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS,
-    CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG,
-    CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES,
-    CMD_CUSTOM_SLOT_ROUTES,
-    CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO,
-    CMD_FW_UPDATE_END, CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER,
-    CMD_FX_SELECT, CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN,
-    CMD_SLOTS_ALT, CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT,
-    CMD_UPLOAD_CAB, CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
-    DEVICE_ID_GP150, DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
+    AudioEngineConfig, BLOCK_COUNT, BULK_ASSET_MAX_LEN, BULK_OP_ABORT, BULK_OP_CHUNK,
+    BULK_OP_COMMIT, BULK_OP_REBOOT, BULK_OP_START, BULK_OP_STATUS, BulkError, BulkState,
+    BulkStatus, BulkTarget, BulkTransferEngine, CMD_CHAIN_ORDER, CMD_CUSTOM_AUDIO_CFG,
+    CMD_CUSTOM_AUDIO_DIAG, CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_BULK_XFER, CMD_CUSTOM_CTRL_MAP,
+    CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST, CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
+    CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
+    CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG,
+    CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
+    CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END,
+    CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
+    CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT,
+    CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB,
+    CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
+    DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
     PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V6, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
@@ -188,6 +190,17 @@ pub struct FwNode {
     fw_crc16_acc: u16,
     fw_wire_prefix_left: u8,
     fw_wire_prefix_bad: bool,
+    pub bulk: BulkTransferEngine,
+    pub bulk_asset_buf: [u8; BULK_ASSET_MAX_LEN],
+    pub bulk_commit_pending: bool,
+    pub bulk_reboot_requested: bool,
+    pub hw_deferred_bulk_flash: bool,
+    #[cfg(target_os = "none")]
+    ota_stage_ptr: usize,
+    #[cfg(target_os = "none")]
+    ota_stage_len: usize,
+    #[cfg(not(target_os = "none"))]
+    ota_stage_host: alloc::vec::Vec<u8>,
 }
 
 impl Default for FwNode {
@@ -274,6 +287,54 @@ impl FwNode {
             fw_crc16_acc: 0,
             fw_wire_prefix_left: 0,
             fw_wire_prefix_bad: false,
+            bulk: BulkTransferEngine::new(),
+            bulk_asset_buf: [0u8; BULK_ASSET_MAX_LEN],
+            bulk_commit_pending: false,
+            bulk_reboot_requested: false,
+            hw_deferred_bulk_flash: false,
+            #[cfg(target_os = "none")]
+            ota_stage_ptr: 0,
+            #[cfg(target_os = "none")]
+            ota_stage_len: 0,
+            #[cfg(not(target_os = "none"))]
+            ota_stage_host: alloc::vec::Vec::new(),
+        }
+    }
+
+    #[cfg(target_os = "none")]
+    pub unsafe fn attach_ota_stage_buf(&mut self, buf: &'static mut [u8]) {
+        self.ota_stage_ptr = buf.as_mut_ptr() as usize;
+        self.ota_stage_len = buf.len();
+    }
+
+    pub fn ota_stage_slice(&self) -> &[u8] {
+        let len = self.bulk.total_len as usize;
+        #[cfg(target_os = "none")]
+        {
+            if self.ota_stage_ptr == 0 || len > self.ota_stage_len {
+                &[]
+            } else {
+                unsafe { core::slice::from_raw_parts(self.ota_stage_ptr as *const u8, len) }
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            if len <= self.ota_stage_host.len() {
+                &self.ota_stage_host[..len]
+            } else {
+                &[]
+            }
+        }
+    }
+
+    fn ota_stage_cap(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            self.ota_stage_len
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            crate::BULK_OTA_MAX_LEN
         }
     }
 
@@ -299,6 +360,9 @@ impl FwNode {
         self.fw_crc16_acc = 0xFFFF;
         self.fw_wire_prefix_left = 0;
         self.fw_wire_prefix_bad = false;
+        self.bulk.abort();
+        self.bulk_commit_pending = false;
+        self.bulk_reboot_requested = false;
         self.cab_slots = [LibSlotMeta::empty(); LIB_SLOTS];
         self.nam_slots = [LibSlotMeta::empty(); LIB_SLOTS];
         self.alt_slots = [LibSlotMeta::empty(); LIB_SLOTS];
@@ -2209,6 +2273,93 @@ impl FwNode {
         }
     }
 
+    fn apply_import_record_body(&mut self, cmd: u32, body: &[u8]) -> bool {
+        if body.len() < 28 {
+            return false;
+        }
+        let slot = u16::from_le_bytes([body[4], body[5]]) as usize;
+        let valid = match cmd {
+            CMD_UPLOAD_CAB => {
+                slot < CAB_IR_BANK && body.len() > 28 && self.store_cab_ir(slot, &body[28..])
+            }
+            CMD_UPLOAD_NAM => {
+                slot < NAM_BANK
+                    && body.len() >= 28 + OPNM_WIRE_LEN
+                    && if self.defer_nam_prewarm {
+                        self.dsp.nam.decode_opnm_deferred(&body[28..]).is_ok()
+                    } else {
+                        self.dsp.nam.decode_opnm(&body[28..]).is_ok()
+                    }
+            }
+            _ => {
+                slot < LIB_SLOTS
+                    && body.len() >= 28 + OWBX_WIRE_LEN
+                    && WhiteboxSpec::decode(&body[28..]).is_some()
+            }
+        };
+        if !valid {
+            return false;
+        }
+        let table = match cmd {
+            CMD_UPLOAD_CAB => &mut self.cab_slots,
+            CMD_UPLOAD_NAM => &mut self.nam_slots,
+            _ => &mut self.alt_slots,
+        };
+        table[slot].occupied = true;
+        table[slot].name.fill(0);
+        table[slot].name[..15].copy_from_slice(&body[12..27]);
+        let mut long_nm = [0u8; SLOT_LONG_NAME_LEN];
+        if body.len() >= 8220 && &body[8168..8172] == b"NM48" {
+            sanitize_model_display_name(&body[8172..8220], &mut long_nm);
+        } else {
+            sanitize_model_display_name(&body[12..27], &mut long_nm);
+        }
+        if cmd == CMD_UPLOAD_CAB {
+            self.cab_long_names[slot] = long_nm;
+            self.point_blocks_at(6, CAB_IR_SLOT_PARAM_IDX, (slot + 1) as f32);
+            self.dsp.load_cab_ir_i32(&body[28..]);
+            self.loaded_cab_slot = Some(slot + 1);
+            self.loaded_cab_b_slot = None;
+            self.sync_amp_mix_assets();
+            self.dirty_cab_mask |= 1u16 << slot;
+        } else if cmd == CMD_UPLOAD_NAM {
+            self.nam_long_names[slot] = long_nm;
+            self.nam_bank_mut()[slot].copy_from_slice(&body[28..28 + OPNM_WIRE_LEN]);
+            self.nam_bank_ok[slot] = true;
+            self.point_blocks_at(3, NAM_SLOT_PARAM_IDX, (slot + 1) as f32);
+            let mut enabled_any_nam = false;
+            for s in 0..BLOCK_COUNT {
+                if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                    && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 3
+                {
+                    enabled_any_nam = true;
+                    self.dsp.slots[s].enabled = true;
+                    self.active_preset[0x84 + s * 0x44] = 1;
+                }
+            }
+            if !enabled_any_nam && crate::is_effect_empty(self.dsp.slots[3].effect_id) {
+                let nam_id = crate::default_effect_id_for_category(3);
+                self.set_slot_effect_id(3, nam_id);
+                self.dsp.slots[3].enabled = true;
+                self.dsp.slots[3].params[NAM_SLOT_PARAM_IDX] = (slot + 1) as f32;
+                let base3 = 0x84 + 3 * 0x44;
+                self.active_preset[base3] = 1;
+                let off3 = base3 + 8 + NAM_SLOT_PARAM_IDX * 4;
+                self.active_preset[off3..off3 + 4]
+                    .copy_from_slice(&((slot + 1) as f32).to_le_bytes());
+            }
+            self.loaded_nam_slot = Some(slot + 1);
+            self.dirty_nam_mask |= 1u16 << slot;
+        } else if let Some(mut spec) = WhiteboxSpec::decode(&body[28..]) {
+            spec.enabled = true;
+            self.dsp.whitebox.load_spec(spec);
+            self.dsp.slots[4].enabled = true;
+            self.active_preset[0x84 + 4 * 0x44] = 1;
+        }
+        self.save_active_to_bank_if_auto();
+        true
+    }
+
     /// Handles one assembled firmware command `(sub, cmd, body)` and emits zero or more response SysEx frames.
     pub fn handle_command<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, mut emit_sysex: F)
     where
@@ -2356,87 +2507,168 @@ impl FwNode {
                 self.emit_packet(3, cmd, &reply, tag, &mut emit_sysex);
             }
             CMD_UPLOAD_CAB | CMD_UPLOAD_NAM | CMD_UPLOAD_ALT if body.len() >= 28 => {
-                let slot = u16::from_le_bytes([body[4], body[5]]) as usize;
-                let valid = match cmd {
-                    CMD_UPLOAD_CAB => {
-                        slot < CAB_IR_BANK && body.len() > 28 && self.store_cab_ir(slot, &body[28..])
+                let ok = self.apply_import_record_body(cmd, body);
+                emit_ack(tag, ok, &mut emit_sysex);
+            }
+            CMD_CUSTOM_BULK_XFER => {
+                let op = body.first().copied().unwrap_or(0);
+                let mut reply_status: Option<BulkStatus> = None;
+                match op {
+                    BULK_OP_START if body.len() >= 12 => {
+                        let Some(target) = BulkTarget::from_u8(body[1]) else {
+                            let mut err_st = self.bulk.status();
+                            err_st.state = BulkState::Error;
+                            err_st.error = BulkError::InvalidArgs;
+                            let mut wire = [0u8; BulkStatus::WIRE_LEN];
+                            err_st.encode(&mut wire);
+                            self.emit_packet(3, CMD_CUSTOM_BULK_XFER, &wire, tag, &mut emit_sysex);
+                            return;
+                        };
+                        let slot = u16::from_le_bytes([body[2], body[3]]);
+                        let total_len = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                        let expected_crc32 =
+                            u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+                        let max_len = match target {
+                            BulkTarget::CabIr | BulkTarget::Nam => BULK_ASSET_MAX_LEN,
+                            BulkTarget::OtaApp => self.ota_stage_cap(),
+                        };
+                        let st = self.bulk.start(
+                            target,
+                            slot,
+                            total_len,
+                            expected_crc32,
+                            self.battery_pct,
+                            self.battery_charging,
+                            max_len,
+                        );
+                        reply_status = Some(st);
                     }
-                    CMD_UPLOAD_NAM => {
-                        slot < NAM_BANK
-                            && body.len() >= 28 + OPNM_WIRE_LEN
-                            && if self.defer_nam_prewarm {
-                                self.dsp.nam.decode_opnm_deferred(&body[28..]).is_ok()
-                            } else {
-                                self.dsp.nam.decode_opnm(&body[28..]).is_ok()
+                    BULK_OP_CHUNK if body.len() > 6 => {
+                        let req_ack = (body[1] & 1) != 0;
+                        let offset = u32::from_le_bytes([body[2], body[3], body[4], body[5]]);
+                        let data = &body[6..];
+                        let target = self.bulk.target;
+                        let (st, should_reply) = match target {
+                            BulkTarget::CabIr | BulkTarget::Nam => {
+                                self.bulk.receive_chunk(offset, data, req_ack, &mut self.bulk_asset_buf)
                             }
+                            BulkTarget::OtaApp => {
+                                #[cfg(target_os = "none")]
+                                {
+                                    let buf = if self.ota_stage_ptr == 0 || self.ota_stage_len == 0 {
+                                        &mut [][..]
+                                    } else {
+                                        unsafe {
+                                            core::slice::from_raw_parts_mut(
+                                                self.ota_stage_ptr as *mut u8,
+                                                self.ota_stage_len,
+                                            )
+                                        }
+                                    };
+                                    self.bulk.receive_chunk(offset, data, req_ack, buf)
+                                }
+                                #[cfg(not(target_os = "none"))]
+                                {
+                                    if self.ota_stage_host.len() < crate::BULK_OTA_MAX_LEN {
+                                        self.ota_stage_host.resize(crate::BULK_OTA_MAX_LEN, 0);
+                                    }
+                                    self.bulk.receive_chunk(
+                                        offset,
+                                        data,
+                                        req_ack,
+                                        &mut self.ota_stage_host,
+                                    )
+                                }
+                            }
+                        };
+                        if should_reply {
+                            reply_status = Some(st);
+                        }
+                    }
+                    BULK_OP_COMMIT => {
+                        let target = self.bulk.target;
+                        let total = self.bulk.total_len as usize;
+                        let check_res = match target {
+                            BulkTarget::CabIr | BulkTarget::Nam => {
+                                self.bulk.begin_commit(&self.bulk_asset_buf)
+                            }
+                            BulkTarget::OtaApp => {
+                                #[cfg(target_os = "none")]
+                                {
+                                    let s = if self.ota_stage_ptr == 0 || self.ota_stage_len == 0 {
+                                        &[][..]
+                                    } else {
+                                        unsafe {
+                                            core::slice::from_raw_parts(
+                                                self.ota_stage_ptr as *const u8,
+                                                self.ota_stage_len,
+                                            )
+                                        }
+                                    };
+                                    self.bulk.begin_commit(s)
+                                }
+                                #[cfg(not(target_os = "none"))]
+                                {
+                                    self.bulk.begin_commit(&self.ota_stage_host)
+                                }
+                            }
+                        };
+                        if check_res.is_ok() {
+                            match target {
+                                BulkTarget::CabIr | BulkTarget::Nam => {
+                                    let rec_cmd = if target == BulkTarget::CabIr {
+                                        CMD_UPLOAD_CAB
+                                    } else {
+                                        CMD_UPLOAD_NAM
+                                    };
+                                    let mut rec_copy = [0u8; BULK_ASSET_MAX_LEN];
+                                    let take = total.min(BULK_ASSET_MAX_LEN);
+                                    rec_copy[..take].copy_from_slice(&self.bulk_asset_buf[..take]);
+                                    if !self.apply_import_record_body(rec_cmd, &rec_copy[..take]) {
+                                        self.bulk.fail_flash(BulkError::InvalidArgs);
+                                    } else if self.hw_deferred_bulk_flash {
+                                        self.bulk_commit_pending = true;
+                                    } else {
+                                        self.bulk.finish_flash();
+                                    }
+                                }
+                                BulkTarget::OtaApp => {
+                                    if self.hw_deferred_bulk_flash {
+                                        self.bulk_commit_pending = true;
+                                    } else {
+                                        self.bulk.finish_flash();
+                                    }
+                                }
+                            }
+                        }
+                        reply_status = Some(self.bulk.status());
+                    }
+                    BULK_OP_STATUS => {
+                        reply_status = Some(self.bulk.status());
+                    }
+                    BULK_OP_ABORT => {
+                        self.bulk.abort();
+                        self.bulk_commit_pending = false;
+                        self.bulk_reboot_requested = false;
+                        reply_status = Some(self.bulk.status());
+                    }
+                    BULK_OP_REBOOT => {
+                        if self.bulk.state == BulkState::ReadyToReboot {
+                            self.bulk_reboot_requested = true;
+                        }
+                        reply_status = Some(self.bulk.status());
                     }
                     _ => {
-                        slot < LIB_SLOTS
-                            && body.len() >= 28 + OWBX_WIRE_LEN
-                            && WhiteboxSpec::decode(&body[28..]).is_some()
+                        let mut st = self.bulk.status();
+                        st.state = BulkState::Error;
+                        st.error = BulkError::InvalidArgs;
+                        reply_status = Some(st);
                     }
-                };
-                if valid {
-                    let table = match cmd {
-                        CMD_UPLOAD_CAB => &mut self.cab_slots,
-                        CMD_UPLOAD_NAM => &mut self.nam_slots,
-                        _ => &mut self.alt_slots,
-                    };
-                    table[slot].occupied = true;
-                    table[slot].name.fill(0);
-                    table[slot].name[..15].copy_from_slice(&body[12..27]);
-                    let mut long_nm = [0u8; SLOT_LONG_NAME_LEN];
-                    if body.len() >= 8220 && &body[8168..8172] == b"NM48" {
-                        sanitize_model_display_name(&body[8172..8220], &mut long_nm);
-                    } else {
-                        sanitize_model_display_name(&body[12..27], &mut long_nm);
-                    }
-                    if cmd == CMD_UPLOAD_CAB {
-                        self.cab_long_names[slot] = long_nm;
-                        self.point_blocks_at(6, CAB_IR_SLOT_PARAM_IDX, (slot + 1) as f32);
-                        self.dsp.load_cab_ir_i32(&body[28..]);
-                        self.loaded_cab_slot = Some(slot + 1);
-                        self.loaded_cab_b_slot = None;
-                        self.sync_amp_mix_assets();
-                        self.dirty_cab_mask |= 1u16 << slot;
-                    } else if cmd == CMD_UPLOAD_NAM {
-                        self.nam_long_names[slot] = long_nm;
-                        self.nam_bank_mut()[slot].copy_from_slice(&body[28..28 + OPNM_WIRE_LEN]);
-                        self.nam_bank_ok[slot] = true;
-                        self.point_blocks_at(3, NAM_SLOT_PARAM_IDX, (slot + 1) as f32);
-                        let mut enabled_any_nam = false;
-                        for s in 0..BLOCK_COUNT {
-                            if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
-                                && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 3
-                            {
-                                enabled_any_nam = true;
-                                self.dsp.slots[s].enabled = true;
-                                self.active_preset[0x84 + s * 0x44] = 1;
-                            }
-                        }
-                        if !enabled_any_nam && crate::is_effect_empty(self.dsp.slots[3].effect_id) {
-                            let nam_id = crate::default_effect_id_for_category(3);
-                            self.set_slot_effect_id(3, nam_id);
-                            self.dsp.slots[3].enabled = true;
-                            self.dsp.slots[3].params[NAM_SLOT_PARAM_IDX] = (slot + 1) as f32;
-                            let base3 = 0x84 + 3 * 0x44;
-                            self.active_preset[base3] = 1;
-                            let off3 = base3 + 8 + NAM_SLOT_PARAM_IDX * 4;
-                            self.active_preset[off3..off3 + 4]
-                                .copy_from_slice(&((slot + 1) as f32).to_le_bytes());
-                        }
-                        self.loaded_nam_slot = Some(slot + 1);
-                        self.dirty_nam_mask |= 1u16 << slot;
-                    } else if let Some(mut spec) = WhiteboxSpec::decode(&body[28..]) {
-                        spec.enabled = true;
-                        self.dsp.whitebox.load_spec(spec);
-                        self.dsp.slots[4].enabled = true;
-                        self.active_preset[0x84 + 4 * 0x44] = 1;
-                    }
-                    self.save_active_to_bank_if_auto();
-                    emit_ack(tag, true, &mut emit_sysex);
-                } else {
-                    emit_ack(tag, false, &mut emit_sysex);
+                }
+                if let Some(st) = reply_status {
+                    let mut wire = [0u8; BulkStatus::WIRE_LEN];
+                    st.encode(&mut wire);
+                    self.emit_packet(3, CMD_CUSTOM_BULK_XFER, &wire, tag, &mut emit_sysex);
                 }
             }
             CMD_CUSTOM_INFO => {
@@ -2953,6 +3185,15 @@ impl FwNode {
         self.mark_preset_saved();
     }
 
+    pub fn emit_bulk_status<F>(&mut self, mut emit_sysex: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        let mut wire = [0u8; BulkStatus::WIRE_LEN];
+        self.bulk.status().encode(&mut wire);
+        self.emit_packet(3, CMD_CUSTOM_BULK_XFER, &wire, 0, &mut emit_sysex);
+    }
+
     fn emit_packet<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, emit_sysex: &mut F)
     where
         F: FnMut(&[u8]),
@@ -3076,6 +3317,7 @@ impl FwSysExReceiver {
                     || (slot == 7 && (p_idx == 0 || p_idx == 7 || p_idx == MODEL_PARAM_IDX as u8))
             }
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
+            CMD_CUSTOM_BULK_XFER => take_n >= 13 && matches!(hdr[12], BULK_OP_START | BULK_OP_COMMIT),
             _ => false,
         }
     }
@@ -3153,6 +3395,7 @@ impl FwSysExReceiver {
                 })
             }
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
+            CMD_CUSTOM_BULK_XFER => take_n >= 13 && matches!(hdr[12], BULK_OP_START | BULK_OP_COMMIT),
             _ => false,
         }
     }

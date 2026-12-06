@@ -9710,3 +9710,370 @@ fn pass3_fine_step_global_and_cab_ir_display_name() {
     assert_eq!(node.cab_slot_display_name(1), "OwnHammer_V30");
     assert_eq!(node.dsp.slots[6].params[CAB_IR_SLOT_PARAM_IDX], 0.0);
 }
+
+#[test]
+fn custom_fw_info_extended_and_legacy_decode() {
+    use opengp150::firmware::format_custom_fw_version;
+    use opengp150_core::CustomFwInfo;
+
+    // 64-byte extended wire payload preserves full prerelease SemVer string
+    let info = CustomFwInfo::open_default();
+    let mut wire64 = [0u8; CustomFwInfo::WIRE_LEN];
+    info.encode(&mut wire64);
+    let dec64 = CustomFwInfo::decode(&wire64).expect("decode 64-byte CustomFwInfo");
+    assert_eq!(dec64.version, opengp150_core::FW_VERSION);
+    assert_eq!(dec64.version_str_opt(), Some(opengp150_core::FW_VERSION_STR));
+    assert_eq!(format_custom_fw_version(&dec64), opengp150_core::FW_VERSION_STR);
+
+    // 44-byte legacy wire payload decodes cleanly without prerelease suffix
+    let mut wire44 = [0u8; CustomFwInfo::LEGACY_WIRE_LEN];
+    wire44.copy_from_slice(&wire64[..CustomFwInfo::LEGACY_WIRE_LEN]);
+    let dec44 = CustomFwInfo::decode(&wire44).expect("decode 44-byte legacy CustomFwInfo");
+    assert_eq!(dec44.version, opengp150_core::FW_VERSION);
+    assert_eq!(dec44.version_str_opt(), None);
+    assert_eq!(format_custom_fw_version(&dec44), opengp150_core::FW_VERSION_STR);
+}
+
+#[test]
+fn ota_semver_comparison_matrix() {
+    use opengp150::ota::{compare_semver, is_newer_version};
+    use std::cmp::Ordering;
+
+    assert!(is_newer_version("0.1.0-alpha", "0.2.0-alpha"));
+    assert!(!is_newer_version("0.2.0-alpha", "0.2.0-alpha"));
+    assert!(!is_newer_version("0.2.0", "0.2.0-alpha"));
+    assert!(is_newer_version("0.2.0-alpha", "0.2.0"));
+    assert!(is_newer_version("0.2.0", "0.2.1-alpha"));
+
+    assert_eq!(compare_semver("v0.2.0-alpha", "0.2.0-alpha+build12"), Ordering::Equal);
+    assert_eq!(compare_semver("0.2.0-alpha", "0.2.0-beta"), Ordering::Less);
+    assert_eq!(compare_semver("0.2.0-beta", "0.2.0-rc.1"), Ordering::Less);
+    assert_eq!(compare_semver("0.2.0-rc.1", "0.2.0-rc.2"), Ordering::Less);
+    assert_eq!(compare_semver("0.2.0-rc.2", "0.2.0"), Ordering::Less);
+    assert_eq!(compare_semver("0.2.0-alpha", "0.2.0-alpha.1"), Ordering::Less);
+}
+
+#[test]
+fn ota_state_machine_update_button_visibility() {
+    use opengp150::ota::{
+        OtaAsset, OtaCheckState, OtaReleaseInfo, evaluate_ota_check_result,
+        should_show_ota_update_button,
+    };
+
+    let sample_release = OtaReleaseInfo {
+        tag_name: "v0.4.0-alpha".to_string(),
+        version: "0.4.0-alpha".to_string(),
+        name: "OpenGP150 v0.4.0-alpha".to_string(),
+        html_url: "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.4.0-alpha".to_string(),
+        published_at: String::new(),
+        body: "Release notes".to_string(),
+        firmware_asset: Some(OtaAsset {
+            name: "OpenGP150-FW-0.4.0-alpha.bin".to_string(),
+            download_url: "https://example.invalid/fw.bin".to_string(),
+            size: 1234,
+        }),
+        sha256_asset: None,
+        windows_asset: None,
+        macos_asset: None,
+        android_asset: None,
+    };
+
+    assert!(!should_show_ota_update_button(&OtaCheckState::Disconnected));
+    assert!(!should_show_ota_update_button(&OtaCheckState::Idle {
+        installed_version: "0.4.0-alpha".into(),
+    }));
+    assert!(!should_show_ota_update_button(&OtaCheckState::Checking {
+        installed_version: "0.4.0-alpha".into(),
+    }));
+
+    let up_to_date = evaluate_ota_check_result("0.4.0-alpha", Ok(sample_release.clone()));
+    assert!(matches!(up_to_date, OtaCheckState::UpToDate { .. }));
+    assert!(!should_show_ota_update_button(&up_to_date));
+
+    let newer_installed = evaluate_ota_check_result("0.4.0", Ok(sample_release.clone()));
+    assert!(matches!(newer_installed, OtaCheckState::UpToDate { .. }));
+    assert!(!should_show_ota_update_button(&newer_installed));
+
+    let outdated = evaluate_ota_check_result("0.3.0-alpha", Ok(sample_release));
+    assert!(matches!(outdated, OtaCheckState::UpdateAvailable { .. }));
+    assert!(should_show_ota_update_button(&outdated));
+
+    let err_state = evaluate_ota_check_result("0.3.0-alpha", Err("offline".into()));
+    assert!(matches!(err_state, OtaCheckState::CheckError { .. }));
+    assert!(!should_show_ota_update_button(&err_state));
+}
+
+#[test]
+fn ota_github_releases_json_picks_highest_semver_and_skips_drafts() {
+    use opengp150::ota::parse_github_releases_json;
+
+    let json = r#"[
+      {
+        "tag_name": "v9.9.9",
+        "name": "Secret Draft",
+        "draft": true,
+        "prerelease": false,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v9.9.9",
+        "body": "draft",
+        "assets": [
+          { "name": "OpenGP150-FW-9.9.9.bin", "browser_download_url": "https://example.invalid/9.9.9.bin", "size": 100 }
+        ]
+      },
+      {
+        "tag_name": "v0.5.0",
+        "name": "No Firmware Asset",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.0",
+        "body": "docs only",
+        "assets": [
+          { "name": "README.txt", "browser_download_url": "https://example.invalid/readme.txt", "size": 10 }
+        ]
+      },
+      {
+        "tag_name": "v0.1.0-alpha",
+        "name": "Alpha 1",
+        "draft": false,
+        "prerelease": true,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.1.0-alpha",
+        "body": "alpha 1",
+        "assets": [
+          { "name": "OpenGP150-FW-0.1.0-alpha.bin", "browser_download_url": "https://example.invalid/0.1.0-alpha.bin", "size": 200 }
+        ]
+      },
+      {
+        "tag_name": "v0.2.0-beta",
+        "name": "Beta 2",
+        "draft": false,
+        "prerelease": true,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.2.0-beta",
+        "body": "beta 2",
+        "assets": [
+          { "name": "OpenGP150-FW-0.2.0-beta.bin", "browser_download_url": "https://example.invalid/0.2.0-beta.bin", "size": 300 },
+          { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt", "size": 64 }
+        ]
+      },
+      {
+        "tag_name": "v0.2.0-alpha",
+        "name": "Alpha 2",
+        "draft": false,
+        "prerelease": true,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.2.0-alpha",
+        "body": "alpha 2",
+        "assets": [
+          { "name": "OpenGP150-FW-0.2.0-alpha.bin", "browser_download_url": "https://example.invalid/0.2.0-alpha.bin", "size": 250 }
+        ]
+      }
+    ]"#;
+
+    let best = parse_github_releases_json(json).expect("parse releases");
+    assert_eq!(best.tag_name, "v0.2.0-beta");
+    assert_eq!(best.version, "0.2.0-beta");
+    assert_eq!(best.firmware_asset.as_ref().unwrap().name, "OpenGP150-FW-0.2.0-beta.bin");
+    assert_eq!(best.sha256_asset.as_ref().unwrap().name, "SHA256SUMS.txt");
+}
+
+#[test]
+fn bulk_xfer_dropped_out_of_order_and_resume_completes_100pct() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150_core::{
+        BULK_OP_CHUNK, BULK_OP_START, BulkState, BulkStatus, BulkTarget, CMD_CUSTOM_BULK_XFER,
+        crc32_ieee,
+    };
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let raw_payload = vec![0x5Au8; 1024];
+    let rec = opengp150::model::create_import_record(
+        opengp150::protocol::LibraryKind::CabIr,
+        2,
+        "TestIR",
+        &raw_payload,
+    )
+    .unwrap();
+    let crc = crc32_ieee(&rec);
+
+    // 1. Start transfer
+    let mut start = [0u8; 12];
+    start[0] = BULK_OP_START;
+    start[1] = BulkTarget::CabIr as u8;
+    start[2..4].copy_from_slice(&2u16.to_le_bytes());
+    start[4..8].copy_from_slice(&(rec.len() as u32).to_le_bytes());
+    start[8..12].copy_from_slice(&crc.to_le_bytes());
+    let TargetLink::Virtual(ref mut vf) = link else { unreachable!() };
+    let st_pkt = vf.command(3, CMD_CUSTOM_BULK_XFER, &start, true).unwrap().unwrap();
+    let st = BulkStatus::decode(&st_pkt.body).unwrap();
+    assert_eq!(st.state, BulkState::Receiving);
+    assert_eq!(st.confirmed_offset, 0);
+
+    // 2. Send chunk 0 (0..96)
+    let mut c0 = vec![BULK_OP_CHUNK, 1];
+    c0.extend_from_slice(&0u32.to_le_bytes());
+    c0.extend_from_slice(&rec[0..96]);
+    let st0 = BulkStatus::decode(&vf.command(3, CMD_CUSTOM_BULK_XFER, &c0, true).unwrap().unwrap().body).unwrap();
+    assert_eq!(st0.confirmed_offset, 96);
+
+    // 3. Drop chunk 1 (96..192) and send out-of-order chunk 2 (192..288) -> must NOT advance confirmed_offset
+    let mut c2 = vec![BULK_OP_CHUNK, 0];
+    c2.extend_from_slice(&192u32.to_le_bytes());
+    c2.extend_from_slice(&rec[192..288]);
+    let st_ooo = BulkStatus::decode(&vf.command(3, CMD_CUSTOM_BULK_XFER, &c2, true).unwrap().unwrap().body).unwrap();
+    assert_eq!(st_ooo.state, BulkState::Receiving);
+    assert_eq!(st_ooo.confirmed_offset, 96);
+
+    // 4. Simulate BLE disconnect & reconnect -> re-send START -> resumes from confirmed_offset = 96!
+    let st_res = BulkStatus::decode(&vf.command(3, CMD_CUSTOM_BULK_XFER, &start, true).unwrap().unwrap().body).unwrap();
+    assert_eq!(st_res.confirmed_offset, 96);
+
+    // 5. Run full bulk_transfer_with_progress from Virtual link -> finishes at 100%
+    let mut last_pct = 0.0f32;
+    let final_st = link
+        .bulk_transfer_with_progress(BulkTarget::CabIr, 2, &rec, &mut |p, _| {
+            last_pct = p;
+        })
+        .expect("resumed bulk transfer succeeds");
+    assert_eq!(final_st.state, BulkState::Done);
+    assert_eq!(final_st.confirmed_offset as usize, rec.len());
+    assert!((last_pct - 1.0).abs() < 1e-4);
+}
+
+fn build_synthetic_valid_app_0x62() -> Vec<u8> {
+    let mut img = vec![0u8; 0x28 + 2048];
+    img[0..8].fill(0xFF);
+    img[8..12].copy_from_slice(b"V040");
+    let s1_off = 0x0003_8028u32;
+    let s1_len = 1024u32;
+    let s2_off = s1_off + s1_len;
+    let s2_len = 1024u32;
+    img[0x10..0x14].copy_from_slice(&s1_off.to_le_bytes());
+    img[0x14..0x18].copy_from_slice(&s1_len.to_le_bytes());
+    img[0x18..0x1C].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    img[0x1C..0x20].copy_from_slice(&s2_off.to_le_bytes());
+    img[0x20..0x24].copy_from_slice(&s2_len.to_le_bytes());
+    img[0x24..0x28].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    // ITCM vector table
+    img[0x28..0x2C].copy_from_slice(&0x2000_8000u32.to_le_bytes());
+    img[0x2C..0x30].copy_from_slice(&0x0000_0101u32.to_le_bytes());
+    for i in 16..24 {
+        let off = 0x28 + i * 4;
+        img[off..off + 4].copy_from_slice(&0x0000_0201u32.to_le_bytes());
+    }
+    img
+}
+
+#[test]
+fn bulk_ota_corrupted_1byte_rejected_with_zero_flash_erases() {
+    use opengp150::link::VirtualFirmware;
+    use opengp150_core::{
+        BULK_OP_CHUNK, BULK_OP_COMMIT, BULK_OP_START, BulkError, BulkState, BulkStatus,
+        BulkTarget, CMD_CUSTOM_BULK_XFER, crc32_ieee,
+    };
+
+    let mut vf = VirtualFirmware::default();
+    vf.node.hw_deferred_bulk_flash = true;
+    let app = build_synthetic_valid_app_0x62();
+    let expected_crc = crc32_ieee(&app);
+
+    let mut start = [0u8; 12];
+    start[0] = BULK_OP_START;
+    start[1] = BulkTarget::OtaApp as u8;
+    start[4..8].copy_from_slice(&(app.len() as u32).to_le_bytes());
+    start[8..12].copy_from_slice(&expected_crc.to_le_bytes());
+    vf.command(3, CMD_CUSTOM_BULK_XFER, &start, true).unwrap();
+
+    // Flip 1 byte in chunk stream
+    let mut bad = app.clone();
+    bad[512] ^= 0x01;
+    let mut off = 0usize;
+    while off < bad.len() {
+        let end = (off + 512).min(bad.len());
+        let mut pkt = vec![BULK_OP_CHUNK, 1];
+        pkt.extend_from_slice(&(off as u32).to_le_bytes());
+        pkt.extend_from_slice(&bad[off..end]);
+        vf.command(3, CMD_CUSTOM_BULK_XFER, &pkt, true).unwrap();
+        off = end;
+    }
+
+    let st_pkt = vf.command(3, CMD_CUSTOM_BULK_XFER, &[BULK_OP_COMMIT], true).unwrap().unwrap();
+    let st = BulkStatus::decode(&st_pkt.body).unwrap();
+    assert_eq!(st.state, BulkState::Error);
+    assert_eq!(st.error, BulkError::CrcMismatch);
+    assert!(!vf.node.bulk_commit_pending, "zero active-flash erases permitted on CRC mismatch");
+}
+
+#[test]
+fn bulk_ota_unsafe_bin_rejected_before_byte_zero() {
+    use opengp150::firmware::FirmwarePackage;
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150_core::{BulkError, validate_ota_app_image};
+
+    // 1. Experimental / wrong-device HTFW binary must fail physical hardware preflight
+    let app = build_synthetic_valid_app_0x62();
+    let wrong_dev_bin =
+        FirmwarePackage::pack_htfw("WRONG-DEV", [0, 4, 0], &[(0x62, 0x0003_8000, &app)]).unwrap();
+    let rep = FirmwarePackage::parse(&wrong_dev_bin).unwrap().preflight();
+    assert!(!rep.hardware_flash_allowed);
+
+    // 2. Corrupt HTFW header/CRC binary must be refused BEFORE sending byte 0 to target
+    let mut bad_crc_bin =
+        FirmwarePackage::pack_htfw("GP-150", [0, 4, 0], &[(0x62, 0x0003_8000, &app)]).unwrap();
+    bad_crc_bin[4] ^= 0xFF;
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    let err = link
+        .flash_firmware_htfw(&bad_crc_bin, |_, _| {})
+        .expect_err("corrupt HTFW .bin must be refused before sending byte 0");
+    assert!(err.contains("refusing to flash") || err.contains("CRC"), "unexpected err: {err}");
+    if let TargetLink::Virtual(ref vf) = link {
+        assert_eq!(vf.node.midi_rx_packets, 0, "zero packets sent on unsafe image");
+    }
+
+    // 3. Malformed 0x62 app image lacking 0xFF*8 prefix is rejected by validate_ota_app_image
+    let mut bad_app = app;
+    bad_app[0] = 0x00;
+    assert_eq!(validate_ota_app_image(&bad_app), Err(BulkError::InvalidImage));
+}
+
+#[test]
+fn bulk_ota_low_battery_unplugged_rejected() {
+    use opengp150::link::VirtualFirmware;
+    use opengp150_core::{
+        BULK_OP_START, BulkError, BulkState, BulkStatus, BulkTarget, CMD_CUSTOM_BULK_XFER,
+        crc32_ieee,
+    };
+
+    let mut vf = VirtualFirmware::default();
+    vf.node.battery_pct = 15;
+    vf.node.battery_charging = false;
+
+    let app = build_synthetic_valid_app_0x62();
+    let mut start = [0u8; 12];
+    start[0] = BULK_OP_START;
+    start[1] = BulkTarget::OtaApp as u8;
+    start[4..8].copy_from_slice(&(app.len() as u32).to_le_bytes());
+    start[8..12].copy_from_slice(&crc32_ieee(&app).to_le_bytes());
+    let st = BulkStatus::decode(&vf.command(3, CMD_CUSTOM_BULK_XFER, &start, true).unwrap().unwrap().body).unwrap();
+    assert_eq!(st.state, BulkState::Error);
+    assert_eq!(st.error, BulkError::LowBattery);
+}
+
+#[test]
+fn bulk_xfer_dropped_final_ack_recovers_via_status_poll() {
+    use opengp150_core::{
+        BULK_ASSET_MAX_LEN, BulkState, BulkTarget, BulkTransferEngine, crc32_ieee,
+    };
+
+    let payload = [0x33u8; 512];
+    let mut stage = [0u8; BULK_ASSET_MAX_LEN];
+    let mut eng = BulkTransferEngine::new();
+    let st = eng.start(BulkTarget::Nam, 1, payload.len() as u32, crc32_ieee(&payload), 100, true, stage.len());
+    assert_eq!(st.state, BulkState::Receiving);
+    let (st2, _) = eng.receive_chunk(0, &payload, true, &mut stage);
+    assert_eq!(st2.confirmed_offset, 512);
+    eng.begin_commit(&stage).unwrap();
+    eng.advance_flash_progress(2, 4);
+    assert_eq!(eng.status().state, BulkState::Flashing);
+    eng.finish_flash();
+    // Even if the BLE final Done notification is dropped over RF, querying GET_TRANSFER_STATUS returns Done(100%)
+    let polled = eng.status();
+    assert_eq!(polled.state, BulkState::Done);
+    assert_eq!(polled.progress_pct, 100);
+}

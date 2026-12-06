@@ -13,29 +13,27 @@ use crate::ble::BleMidiTransport;
 use crate::firmware::FirmwarePackage;
 use crate::model::{Preset, SlotEntry, create_import_record, parse_slot_entries};
 use crate::protocol::{
-    AudioEngineConfig, CMD_CHAIN_ORDER, CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG,
-    CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST,
-    CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
-    CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
-    CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
+    AudioEngineConfig, BULK_OP_ABORT, BULK_OP_CHUNK, BULK_OP_COMMIT, BULK_OP_START,
+    BULK_OP_STATUS, BulkError, BulkState, BulkStatus, BulkTarget, CMD_CHAIN_ORDER,
+    CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG, CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_BULK_XFER,
+    CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST, CMD_CUSTOM_EXT_DIAG,
+    CMD_CUSTOM_FACTORY_RESET, CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL,
+    CMD_CUSTOM_INFO, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
     CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES,
-    CMD_CUSTOM_TELEMETRY,
-    CMD_CUSTOM_TUNER,
-    CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
-    CMD_MODE2_FW_BLOCK,
-    CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_FINISH, CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC,
-    CMD_MODE2_FW_VERIFY, CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN,
-    ControlFrame, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
-    DrumState,
-    FRAME_SIZE_DEFAULT, FwUpdateStatus, GlobalSettings, HTFW_MAX_RETRIES, HTFW_NIBBLE_CHUNK,
-    LibraryKind, MIDI_CC_MAP_COUNT, MODE2_FW_BLOCK_SIZE, MidiCcParamMap, MidiDiagSnapshot,
-    MidiLearnState, OWBX_WIRE_LEN, Packet, Parser, PresetControlMap, RxEvent, STOMP_SLOT_COUNT,
-    StompAssign, TunerState, WhiteboxSpec, ack_sysex, build_chain_order, build_custom_dsp_test,
-    build_fx_param, build_fx_power, build_fx_select, build_htfw_region_start, build_mode2_fw_block,
+    CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER,
+    CMD_FX_SELECT, CMD_MODE2_FW_BLOCK, CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_FINISH,
+    CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC, CMD_MODE2_FW_VERIFY, CMD_PRESET_READ,
+    CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, ControlFrame, CustomDspTestReport,
+    CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DrumState, FRAME_SIZE_DEFAULT,
+    FwUpdateStatus, GlobalSettings, HTFW_MAX_RETRIES, HTFW_NIBBLE_CHUNK, LibraryKind,
+    MIDI_CC_MAP_COUNT, MODE2_FW_BLOCK_SIZE, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState,
+    OWBX_WIRE_LEN, Packet, Parser, PresetControlMap, RxEvent, STOMP_SLOT_COUNT, StompAssign,
+    TunerState, WhiteboxSpec, ack_sysex, build_chain_order, build_custom_dsp_test, build_fx_param,
+    build_fx_power, build_fx_select, build_htfw_region_start, build_mode2_fw_block,
     build_mode2_fw_head, build_mode2_region_spec, build_preset_read, build_preset_rename,
     build_preset_save, build_slots_read, build_syn_ack_sysex, build_syn_sysex, crc16_modbus,
+    crc32_ieee, encode_custom_write, encode_ht_midi_frame, frames, parse_ht_midi_ack, to_sysex,
     validate_mode2_step_reply,
-    encode_custom_write, encode_ht_midi_frame, frames, parse_ht_midi_ack, to_sysex,
 };
 
 fn decode_stomp_reply(bytes: &[u8]) -> Option<(u8, [StompAssign; STOMP_SLOT_COUNT])> {
@@ -657,6 +655,43 @@ impl Link {
         self.transport.send(msg)
     }
 
+    pub fn send_bulk_fire_and_forget(&mut self, payload: &[u8]) -> Result<(), String> {
+        let tag = self.next_tag;
+        self.next_tag = (self.next_tag % 127) + 1;
+        let raw_frames = frames(3, CMD_CUSTOM_BULK_XFER, payload, tag, FRAME_SIZE_DEFAULT)?;
+        send_sysex_frames(&mut self.transport, &raw_frames, 0, CMD_CUSTOM_BULK_XFER, "BULK", false)
+    }
+
+    pub fn wait_bulk_status_update(&mut self, timeout: Duration) -> Result<Option<BulkStatus>, String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remain.min(Duration::from_millis(60))) {
+                Ok(Ok(RxEvent::Packet(pkt))) => {
+                    let rx_tag = self.last_rx_tag.load(Ordering::Relaxed);
+                    let _ = self.transport.send_nonblocking(&ack_sysex(rx_tag));
+                    if pkt.cmd == CMD_CUSTOM_BULK_XFER
+                        && let Some(st) = BulkStatus::decode(&pkt.body)
+                    {
+                        return Ok(Some(st));
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => {
+                    if self.is_ble() {
+                        continue;
+                    }
+                    return Err(format!("SysEx receive error: {e}"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("MIDI link disconnected".to_string());
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
         let mut last_err = "timed out waiting for HTFW ACK".to_string();
@@ -992,6 +1027,28 @@ impl TargetLink {
         };
         let label = kind.label();
         on_progress(0.03, &format!("Preparing {label} '{name}' for {via} upload..."));
+
+        // Use windowed ACKed bulk transfer on BLE (or when supported) to prevent silent packet drops & 92% hangs.
+        if self.is_ble() {
+            let bulk_target = match kind {
+                LibraryKind::CabIr => Some(BulkTarget::CabIr),
+                LibraryKind::Nam => Some(BulkTarget::Nam),
+                LibraryKind::Alt => None,
+            };
+            if let Some(bt_target) = bulk_target {
+                match self.bulk_transfer_with_progress(bt_target, slot, &req, &mut on_progress) {
+                    Ok(_) => {
+                        on_progress(1.0, &format!("Uploaded {label} '{name}' to slot #{}.", slot + 1));
+                        return Ok(());
+                    }
+                    Err(e) if e.contains("timed out waiting for GP-150 reply to 0x330e6") => {
+                        on_progress(0.05, "Legacy firmware detected — falling back to SysEx upload...");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         let timeout = if self.is_ble() {
             Duration::from_millis(60_000)
         } else {
@@ -1026,6 +1083,171 @@ impl TargetLink {
         )?;
         on_progress(1.0, &format!("Uploaded {label} '{name}' to slot #{}.", slot + 1));
         Ok(())
+    }
+
+    fn bulk_cmd_reply(&mut self, payload: &[u8], timeout: Duration) -> Result<BulkStatus, String> {
+        let pkt = match self {
+            Self::Hardware(l) => {
+                l.command_with_timeout(3, CMD_CUSTOM_BULK_XFER, payload, true, false, timeout)?
+            }
+            Self::Virtual(v) => v.command(3, CMD_CUSTOM_BULK_XFER, payload, true)?,
+        }
+        .ok_or_else(|| "missing GP-150 bulk transfer reply".to_string())?;
+        BulkStatus::decode(&pkt.body)
+            .ok_or_else(|| "malformed GP-150 BulkStatus reply".to_string())
+    }
+
+    /// Windowed, offset-ACKed, resumable bulk transfer over BLE or USB with yielded flash-commit keepalives.
+    pub fn bulk_transfer_with_progress(
+        &mut self,
+        target: BulkTarget,
+        slot: u16,
+        data: &[u8],
+        on_progress: &mut impl FnMut(f32, &str),
+    ) -> Result<BulkStatus, String> {
+        let crc32 = crc32_ieee(data);
+        let mut start_req = [0u8; 12];
+        start_req[0] = BULK_OP_START;
+        start_req[1] = target as u8;
+        start_req[2..4].copy_from_slice(&slot.to_le_bytes());
+        start_req[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        start_req[8..12].copy_from_slice(&crc32.to_le_bytes());
+
+        let mut st = self.bulk_cmd_reply(&start_req, Duration::from_millis(3000))?;
+        if st.state == BulkState::Error {
+            return Err(st.error.message().to_string());
+        }
+
+        let via = if self.is_ble() {
+            "BLE"
+        } else if self.is_virtual() {
+            "Virtual"
+        } else {
+            "USB"
+        };
+        const CHUNK_SIZE: usize = 96;
+        const WINDOW_CHUNKS: usize = 4;
+
+        let mut offset = (st.confirmed_offset as usize).min(data.len());
+        if offset > 0 {
+            on_progress(
+                0.05 + 0.85 * (offset as f32 / data.len().max(1) as f32),
+                &format!("Resuming {via} transfer at {offset}/{} B...", data.len()),
+            );
+        }
+
+        let mut window_retries = 0usize;
+        while offset < data.len() {
+            let win_start = offset;
+            let mut cursor = win_start;
+            let mut sent_in_win = 0usize;
+            let mut last_chunk_payload = Vec::with_capacity(6 + CHUNK_SIZE);
+            while cursor < data.len() && sent_in_win < WINDOW_CHUNKS {
+                let end = (cursor + CHUNK_SIZE).min(data.len());
+                let is_win_end = end == data.len() || sent_in_win + 1 == WINDOW_CHUNKS;
+                last_chunk_payload.clear();
+                last_chunk_payload.push(BULK_OP_CHUNK);
+                last_chunk_payload.push(u8::from(is_win_end));
+                last_chunk_payload.extend_from_slice(&(cursor as u32).to_le_bytes());
+                last_chunk_payload.extend_from_slice(&data[cursor..end]);
+                if is_win_end {
+                    st = match self.bulk_cmd_reply(&last_chunk_payload, Duration::from_millis(2500)) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // Poll authoritative confirmed_offset on missed window ACK
+                            match self.bulk_cmd_reply(&[BULK_OP_STATUS], Duration::from_millis(1500)) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    window_retries += 1;
+                                    if window_retries > 5 {
+                                        return Err(format!(
+                                            "BLE/USB link interrupted at {offset}/{} B ({e}) — tap Retry to resume",
+                                            data.len()
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                } else {
+                    match self {
+                        Self::Hardware(l) => l.send_bulk_fire_and_forget(&last_chunk_payload)?,
+                        Self::Virtual(v) => {
+                            let _ = v.command(3, CMD_CUSTOM_BULK_XFER, &last_chunk_payload, false)?;
+                        }
+                    }
+                }
+                cursor = end;
+                sent_in_win += 1;
+            }
+
+            if st.state == BulkState::Error {
+                let _ = self.bulk_cmd_reply(&[BULK_OP_ABORT], Duration::from_millis(800));
+                return Err(st.error.message().to_string());
+            }
+            let confirmed = (st.confirmed_offset as usize).min(data.len());
+            if confirmed > win_start {
+                offset = confirmed;
+                window_retries = 0;
+                let frac = offset as f32 / data.len().max(1) as f32;
+                on_progress(
+                    0.05 + 0.85 * frac,
+                    &format!("Uploading via {via} ({}/{} KB)...", offset / 1024, data.len() / 1024),
+                );
+            } else {
+                offset = confirmed;
+                window_retries += 1;
+                if window_retries > 5 {
+                    return Err(format!(
+                        "BLE chunk loss at {offset}/{} B after 5 retries — tap Retry to resume",
+                        data.len()
+                    ));
+                }
+            }
+        }
+
+        on_progress(0.91, "Verifying staged CRC-32 & committing to flash...");
+        st = self.bulk_cmd_reply(&[BULK_OP_COMMIT], Duration::from_millis(4000))?;
+        if st.state == BulkState::Error {
+            return Err(st.error.message().to_string());
+        }
+        if matches!(st.state, BulkState::Done | BulkState::ReadyToReboot) {
+            on_progress(1.0, "Committed & verified in flash.");
+            return Ok(st);
+        }
+
+        // Yielded sector-by-sector flash commit watchdog: resets 30 s timer on every progress packet,
+        // and polls GET_TRANSFER_STATUS every 1.5 s if a BLE notification was dropped.
+        let mut last_progress = Instant::now();
+        let mut last_poll = Instant::now();
+        while last_progress.elapsed() < Duration::from_secs(30) {
+            let pct = (st.progress_pct as f32 / 100.0).clamp(0.92, 0.99);
+            on_progress(pct, &format!("Committing to flash ({}%)...", st.progress_pct));
+
+            let next_st = match self {
+                Self::Hardware(l) => l.wait_bulk_status_update(Duration::from_millis(500))?,
+                Self::Virtual(_) => None,
+            };
+            if let Some(upd) = next_st {
+                st = upd;
+                last_progress = Instant::now();
+            } else if last_poll.elapsed() >= Duration::from_millis(1500) {
+                last_poll = Instant::now();
+                if let Ok(polled) = self.bulk_cmd_reply(&[BULK_OP_STATUS], Duration::from_millis(1500)) {
+                    st = polled;
+                    last_progress = Instant::now();
+                }
+            }
+            if st.state == BulkState::Error {
+                return Err(st.error.message().to_string());
+            }
+            if matches!(st.state, BulkState::Done | BulkState::ReadyToReboot) {
+                on_progress(1.0, "Committed & verified in flash.");
+                return Ok(st);
+            }
+        }
+        Err(BulkError::FlashWriteFailed.message().to_string())
     }
 
     pub fn custom_info(&mut self) -> Result<CustomFwInfo, String> {
@@ -1449,6 +1671,32 @@ impl TargetLink {
                 pkg.device_name,
                 report.blocking_reasons.join("; ")
             ));
+        }
+
+        if self.is_ble() {
+            let app_region = pkg
+                .regions
+                .iter()
+                .find(|r| r.kind == 0x62 && r.load_addr == 0x0003_8000)
+                .ok_or_else(|| "OTA package missing verified 0x62 application region".to_string())?;
+            on_progress(0.02, "Staging verified firmware over BLE...");
+            let st = self.bulk_transfer_with_progress(
+                BulkTarget::OtaApp,
+                0,
+                &app_region.data,
+                &mut on_progress,
+            )?;
+            let expected = app_region.data.len() as u32;
+            return Ok(FwUpdateStatus {
+                state: if st.state == BulkState::ReadyToReboot { 3 } else { 2 },
+                region_kind: 0x62,
+                regions_done: 1,
+                expected_len: expected,
+                received_len: st.confirmed_offset,
+                crc16: app_region.crc16_expected,
+                chunks_rx: 1,
+                ok: matches!(st.state, BulkState::Done | BulkState::ReadyToReboot),
+            });
         }
 
         if !self.is_virtual() {

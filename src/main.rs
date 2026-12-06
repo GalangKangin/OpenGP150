@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use opengp150::ble::scan_ble_devices;
 use opengp150::firmware::{
-    FirmwarePackage, FirmwarePreflightReport, FlashSafetyVerdict, format_fw_display,
+    FirmwarePackage, FirmwarePreflightReport, FlashSafetyVerdict, format_custom_fw_version,
+    format_fw_display,
 };
 use opengp150::link::{Link, TargetLink, VirtualFirmware, discover_ports};
 
@@ -560,7 +561,7 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                 .to_string();
             println!(
                 "Firmware: {banner} v{} ({arch}, {} Hz / {} samples)",
-                format_fw_display(info.version),
+                format_custom_fw_version(&info),
                 info.sample_rate,
                 info.block_samples
             );

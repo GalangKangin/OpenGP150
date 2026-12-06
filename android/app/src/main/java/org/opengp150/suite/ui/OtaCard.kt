@@ -3,19 +3,26 @@ package org.opengp150.suite.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,115 +33,65 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
+import org.opengp150.suite.MainViewModel
+import org.opengp150.suite.protocol.OtaCheckState
+import org.opengp150.suite.protocol.OtaUpdater
+import org.opengp150.suite.transport.TransportKind
 
-private const val RELEASES_LATEST = "https://api.github.com/repos/GalangKangin/OpenGP150/releases/latest"
-private const val RELEASES_LIST = "https://api.github.com/repos/GalangKangin/OpenGP150/releases?per_page=1"
+@Composable
+fun OtaCard(vm: MainViewModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var otaState by remember { mutableStateOf<OtaCheckState>(OtaCheckState.Disconnected) }
+    var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var downloadMessage by remember { mutableStateOf("") }
+    var showAdvancedLocal by remember { mutableStateOf(false) }
 
-private data class OtaAsset(val name: String, val url: String, val size: Long)
-
-private data class OtaRelease(
-    val tag: String,
-    val name: String,
-    val pageUrl: String,
-    val firmware: OtaAsset?,
-    val sha256: OtaAsset?,
-    val apk: OtaAsset?,
-)
-
-private fun open(url: String): HttpURLConnection =
-    (URL(url).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 10_000
-        readTimeout = 30_000
-        setRequestProperty("User-Agent", "OpenGP150-Suite")
-        setRequestProperty("Accept", "application/vnd.github+json")
-    }
-
-private fun fetchLatest(): OtaRelease {
-    var conn = open(RELEASES_LATEST)
-    if (conn.responseCode == 404) conn = open(RELEASES_LIST)
-    check(conn.responseCode in 200..299) { "GitHub returned HTTP ${conn.responseCode}" }
-    val text = conn.inputStream.bufferedReader().use { it.readText() }
-    val obj: JSONObject = if (text.trimStart().startsWith("[")) {
-        JSONArray(text).optJSONObject(0) ?: error("No GitHub releases published yet")
-    } else JSONObject(text)
-    val assets = obj.optJSONArray("assets") ?: JSONArray()
-    val list = (0 until assets.length()).map {
-        val a = assets.getJSONObject(it)
-        OtaAsset(a.getString("name"), a.getString("browser_download_url"), a.optLong("size"))
-    }
-    return OtaRelease(
-        tag = obj.getString("tag_name"),
-        name = obj.optString("name", ""),
-        pageUrl = obj.optString("html_url", ""),
-        firmware = list.firstOrNull { it.name.startsWith("OpenGP150-FW-") && it.name.endsWith(".bin") },
-        sha256 = list.firstOrNull { it.name.contains("SHA256", ignoreCase = true) },
-        apk = list.firstOrNull { it.name.endsWith(".apk") },
-    )
-}
-
-private fun downloadVerified(
-    dir: File,
-    fw: OtaAsset,
-    sums: OtaAsset?,
-    onProgress: (Float, String) -> Unit,
-): File {
-    onProgress(0.02f, "Downloading ${fw.name}...")
-    val conn = open(fw.url)
-    check(conn.responseCode in 200..299) { "Download failed: HTTP ${conn.responseCode}" }
-    val total = conn.contentLengthLong.takeIf { it > 0 } ?: fw.size
-    val out = java.io.ByteArrayOutputStream()
-    conn.inputStream.use { input ->
-        val buf = ByteArray(8192)
-        var done = 0L
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            out.write(buf, 0, n)
-            done += n
-            if (total > 0) {
-                onProgress(0.05f + 0.85f * (done.toFloat() / total).coerceIn(0f, 1f), "Downloading ${fw.name} (${done / 1024} / ${total / 1024} KB)...")
+    val localBinPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }
+                if (bytes != null) {
+                    vm.startOtaFlash(context, bytes)
+                } else {
+                    downloadMessage = "Could not read selected .bin file."
+                }
             }
         }
     }
-    val bytes = out.toByteArray()
-    if (sums != null) {
-        onProgress(0.93f, "Verifying SHA-256 checksum...")
-        val expected = runCatching {
-            open(sums.url).inputStream.bufferedReader().use { it.readText() }
-                .lines().map { it.trim().split(Regex("\\s+")) }
-                .firstOrNull { it.size >= 2 && it.last().trimStart('*') == fw.name }?.first()?.lowercase()
-        }.getOrNull()
-        if (expected != null) {
-            val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-            check(actual == expected) { "SHA-256 mismatch: expected $expected, got $actual" }
+
+    val connectedFw = if (vm.connectionKind == TransportKind.DEMO) null else vm.installedFwVersion
+    LaunchedEffect(vm.connectionKind, connectedFw, vm.connectionGeneration) {
+        if (!vm.otaFlashing) {
+            downloadProgress = null
+            if (vm.otaCompleteVersion == null) {
+                downloadMessage = ""
+            }
+            otaState = if (connectedFw != null) {
+                OtaCheckState.Idle(connectedFw)
+            } else {
+                OtaCheckState.Disconnected
+            }
         }
     }
-    dir.mkdirs()
-    val safe = fw.name.filter { it.isLetterOrDigit() || it in ".-_" }
-    val file = File(dir, safe)
-    file.writeBytes(bytes)
-    onProgress(1f, "Verified ${fw.name} (${bytes.size / 1024} KB).")
-    return file
-}
 
-@Composable
-fun OtaCard() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var release by remember { mutableStateOf<OtaRelease?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf<Float?>(null) }
-    var message by remember { mutableStateOf("") }
-    val appVersion = remember {
-        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+    val busy = otaState is OtaCheckState.Checking || downloadProgress != null || vm.otaFlashing
+
+    fun startCheck(installed: String) {
+        if (busy) return
+        otaState = OtaCheckState.Checking(installed)
+        downloadMessage = ""
+        scope.launch {
+            val res = runCatching { withContext(Dispatchers.IO) { OtaUpdater.fetchLatestGithubRelease() } }
+            if (vm.connectionKind != TransportKind.DEMO && vm.installedFwVersion != null) {
+                otaState = OtaUpdater.evaluateOtaCheckResult(vm.installedFwVersion ?: installed, res)
+            }
+        }
     }
 
     Card(
@@ -144,50 +101,179 @@ fun OtaCard() {
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("OTA UPDATE (GitHub Releases)", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-            Text("App version: $appVersion", color = StudioColors.Muted)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = !busy, onClick = {
-                    busy = true; progress = null; message = "Checking GitHub for the latest release..."
-                    scope.launch {
-                        runCatching { withContext(Dispatchers.IO) { fetchLatest() } }
-                            .onSuccess { release = it; message = "Latest release: ${it.tag} ${it.name}" }
-                            .onFailure { release = null; message = "Check failed: ${it.message}" }
-                        busy = false
+
+            when (val st = otaState) {
+                is OtaCheckState.Disconnected -> {
+                    Text(
+                        "Connect GP-150 (USB or BLE) to check for firmware updates.",
+                        color = StudioColors.Muted,
+                    )
+                }
+
+                is OtaCheckState.Idle -> {
+                    Text("Installed Firmware: v${st.installedVersion}", color = StudioColors.Text)
+                    Button(
+                        enabled = !busy,
+                        onClick = { startCheck(st.installedVersion) },
+                    ) {
+                        Text("Check for Updates")
                     }
-                }) { Text("Check") }
-                OutlinedButton(enabled = !busy && release?.apk != null, onClick = {
-                    release?.apk?.let {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+
+                is OtaCheckState.Checking -> {
+                    Text("Installed Firmware: v${st.installedVersion}", color = StudioColors.Text)
+                    Button(enabled = false, onClick = {}) {
+                        Text("Checking for updates...")
                     }
-                }) { Text("Update app") }
-            }
-            release?.let { r ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(enabled = !busy && r.firmware != null, onClick = {
-                        val fw = r.firmware ?: return@OutlinedButton
-                        busy = true; progress = 0f
-                        scope.launch {
-                            runCatching {
-                                withContext(Dispatchers.IO) {
-                                    downloadVerified(File(context.getExternalFilesDir(null) ?: context.filesDir, "ota"), fw, r.sha256) { p, m ->
-                                        progress = p; message = m
-                                    }
-                                }
-                            }.onSuccess { message = "Firmware saved to ${it.absolutePath}. Flash it from the desktop Suite." }
-                                .onFailure { message = "OTA failed: ${it.message}" }
-                            progress = null
-                            busy = false
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = StudioColors.Accent)
+                }
+
+                is OtaCheckState.UpToDate -> {
+                    Text(
+                        "Already on latest firmware",
+                        fontWeight = FontWeight.Bold,
+                        color = StudioColors.Green,
+                    )
+                    Text(
+                        "Installed: v${st.installedVersion} | Latest: v${st.latestVersion}",
+                        color = StudioColors.Muted,
+                    )
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { startCheck(st.installedVersion) },
+                    ) {
+                        Text("Check Again")
+                    }
+                }
+
+                is OtaCheckState.UpdateAvailable -> {
+                    val rel = st.release
+                    Text(
+                        "Update available: v${st.installedVersion} -> v${rel.version}",
+                        fontWeight = FontWeight.Bold,
+                        color = StudioColors.Amber,
+                    )
+                    if (rel.body.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 120.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            Text(rel.body.trim(), color = StudioColors.Muted)
                         }
-                    }) { Text("Download firmware") }
-                    if (r.pageUrl.isNotBlank()) {
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (OtaUpdater.shouldShowOtaUpdateButton(st)) {
+                            Button(
+                                enabled = !busy && rel.firmware != null,
+                                onClick = {
+                                    val fw = rel.firmware ?: return@Button
+                                    val isUsb = vm.connectionKind == TransportKind.USB_OTG
+                                    if (!isUsb && !vm.batteryCharging && vm.batteryPct < 25) {
+                                        downloadMessage =
+                                            "Battery too low (${vm.batteryPct}%). Connect USB power or charge GP-150 to >=25% before updating."
+                                        return@Button
+                                    }
+                                    downloadProgress = 0f
+                                    downloadMessage = "Starting download..."
+                                    scope.launch {
+                                        val dlRes = runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                OtaUpdater.downloadVerifiedFirmware(
+                                                    File(context.getExternalFilesDir(null) ?: context.filesDir, "ota"),
+                                                    fw,
+                                                    rel.sha256,
+                                                ) { p, m ->
+                                                    downloadProgress = p
+                                                    downloadMessage = m
+                                                }
+                                            }
+                                        }
+                                        downloadProgress = null
+                                        dlRes.onSuccess { savedFile ->
+                                            val bytes = withContext(Dispatchers.IO) { savedFile.readBytes() }
+                                            downloadMessage = ""
+                                            vm.startOtaFlash(context, bytes)
+                                        }.onFailure { err ->
+                                            downloadMessage = "OTA download failed: ${err.message}"
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("Update Firmware (v${rel.version})")
+                            }
+                        }
+                        if (rel.pageUrl.isNotBlank()) {
+                            OutlinedButton(onClick = {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(rel.pageUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }) {
+                                Text("Release notes")
+                            }
+                        }
+                    }
+                    if (rel.apk != null) {
                         OutlinedButton(onClick = {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.pageUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }) { Text("Release notes") }
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(rel.apk.url))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }) {
+                            Text("Download Android APK")
+                        }
+                    }
+                }
+
+                is OtaCheckState.CheckError -> {
+                    Text("Installed Firmware: v${st.installedVersion}", color = StudioColors.Text)
+                    Text("Could not check updates: ${st.reason}", color = StudioColors.Amber)
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = { startCheck(st.installedVersion) },
+                    ) {
+                        Text("Retry Check")
                     }
                 }
             }
-            progress?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth(), color = StudioColors.Accent) }
-            if (message.isNotEmpty()) Text(message, color = StudioColors.Muted)
+
+            downloadProgress?.let {
+                LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth(), color = StudioColors.Accent)
+            }
+            vm.otaFlashProgress?.let {
+                LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth(), color = StudioColors.Accent)
+            }
+            if (vm.otaFlashMessage.isNotEmpty()) {
+                val col = when {
+                    vm.otaFlashError != null -> StudioColors.Red
+                    vm.otaCompleteVersion != null -> StudioColors.Green
+                    else -> StudioColors.Text
+                }
+                Text(vm.otaFlashMessage, color = col)
+            } else if (vm.otaFlashError != null) {
+                Text(vm.otaFlashError!!, color = StudioColors.Red)
+            }
+            if (downloadMessage.isNotEmpty()) {
+                Text(downloadMessage, color = StudioColors.Amber)
+            }
+
+            TextButton(onClick = { showAdvancedLocal = !showAdvancedLocal }) {
+                Text(
+                    if (showAdvancedLocal) "▼ Advanced: Flash Local .bin File"
+                    else "▶ Advanced: Flash Local .bin File",
+                    color = StudioColors.Muted,
+                )
+            }
+            if (showAdvancedLocal) {
+                OutlinedButton(
+                    enabled = !busy && vm.connectionKind != TransportKind.DEMO,
+                    onClick = { localBinPicker.launch(arrayOf("*/*")) },
+                ) {
+                    Text("Select & Flash Local .bin...")
+                }
+            }
         }
     }
 }

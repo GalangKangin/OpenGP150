@@ -591,7 +591,7 @@ pub unsafe fn gpt_init_free_run(base: usize) {
 /// to `IOMUXC_SNVS_GPR0` (`0x400A_4000`), waits 500 ms, and asserts `SCB_AIRCR.SYSRESETREQ`
 /// (matching stock V1.1.1 `FUN_0002a1fc`).
 #[unsafe(link_section = ".text.itcm")]
-pub unsafe fn reboot_to_bootloader() -> ! {
+unsafe fn prepare_and_reset_with_snvs_gpr0(gpr0_val: u32, wait_us: u32) -> ! {
     unsafe {
         core::arch::asm!("cpsid if", options(nomem, nostack));
         dsb();
@@ -634,16 +634,17 @@ pub unsafe fn reboot_to_bootloader() -> ! {
         dsb();
         isb();
 
-        IOMUXC_SNVS_GPR0.write(0x5A5A_5A5A);
+        IOMUXC_SNVS_GPR0.write(gpr0_val);
         dsb();
 
-        // Wait 500 ms via 1 MHz GPT1 free-running counter before SYSRESETREQ.
-        gpt_init_free_run(GPT1_BASE);
-        let start = mmio_read32(GPT1_BASE + 0x24);
-        let mut guard = 0u32;
-        while mmio_read32(GPT1_BASE + 0x24).wrapping_sub(start) < 500_000 && guard < 30_000_000 {
-            core::hint::spin_loop();
-            guard += 1;
+        if wait_us > 0 {
+            gpt_init_free_run(GPT1_BASE);
+            let start = mmio_read32(GPT1_BASE + 0x24);
+            let mut guard = 0u32;
+            while mmio_read32(GPT1_BASE + 0x24).wrapping_sub(start) < wait_us && guard < 30_000_000 {
+                core::hint::spin_loop();
+                guard += 1;
+            }
         }
         dsb();
         isb();
@@ -655,4 +656,13 @@ pub unsafe fn reboot_to_bootloader() -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+pub unsafe fn reboot_to_bootloader() -> ! {
+    unsafe { prepare_and_reset_with_snvs_gpr0(0x5A5A_5A5A, 500_000) }
+}
+
+/// Resets cleanly into the newly programmed application in SPI NOR (`0x0003_8000`).
+pub unsafe fn system_reset_into_app() -> ! {
+    unsafe { prepare_and_reset_with_snvs_gpr0(0, 100_000) }
 }

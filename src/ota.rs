@@ -8,10 +8,8 @@ use std::time::Duration;
 
 use crate::firmware::FirmwarePackage;
 
-pub const GITHUB_RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/GalangKangin/OpenGP150/releases/latest";
 pub const GITHUB_RELEASES_LIST_URL: &str =
-    "https://api.github.com/repos/GalangKangin/OpenGP150/releases?per_page=1";
+    "https://api.github.com/repos/GalangKangin/OpenGP150/releases?per_page=15";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtaAsset {
@@ -146,56 +144,134 @@ pub fn parse_sha256sums(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_ver_tuple(ver: &str) -> ((u64, u64, u64), u8, u64) {
-    let clean = ver.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match clean.split_once('-') {
-        Some((c, p)) => (c, p),
-        None => (clean, ""),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaCheckState {
+    Disconnected,
+    Idle {
+        installed_version: String,
+    },
+    Checking {
+        installed_version: String,
+    },
+    UpToDate {
+        installed_version: String,
+        latest_version: String,
+    },
+    UpdateAvailable {
+        installed_version: String,
+        release: OtaReleaseInfo,
+    },
+    CheckError {
+        installed_version: String,
+        reason: String,
+    },
+}
+
+/// Returns `true` ONLY when the device firmware is confirmed outdated compared to the latest release.
+pub fn should_show_ota_update_button(state: &OtaCheckState) -> bool {
+    matches!(state, OtaCheckState::UpdateAvailable { .. })
+}
+
+/// Maps a GitHub release query result into `UpToDate`, `UpdateAvailable`, or `CheckError`.
+pub fn evaluate_ota_check_result(
+    installed_version: &str,
+    res: Result<OtaReleaseInfo, String>,
+) -> OtaCheckState {
+    let installed = installed_version.trim().trim_start_matches(['v', 'V']).to_string();
+    match res {
+        Ok(release) => {
+            if is_newer_version(&installed, &release.version) {
+                OtaCheckState::UpdateAvailable {
+                    installed_version: installed,
+                    release,
+                }
+            } else {
+                OtaCheckState::UpToDate {
+                    installed_version: installed,
+                    latest_version: release.version,
+                }
+            }
+        }
+        Err(reason) => OtaCheckState::CheckError {
+            installed_version: installed,
+            reason,
+        },
+    }
+}
+
+fn parse_semver_parts(ver: &str) -> ((u64, u64, u64), Option<Vec<&str>>) {
+    let no_v = ver.trim().trim_start_matches(['v', 'V']);
+    let no_build = no_v.split_once('+').map_or(no_v, |(before, _)| before);
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((c, _)) => (c, None),
+        None => (no_build, None),
     };
     let mut nums = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
     let maj = nums.next().unwrap_or(0);
     let min = nums.next().unwrap_or(0);
     let pat = nums.next().unwrap_or(0);
-
-    // Ranking: stable ("" => tier 4) > rc (3) > beta (2) > alpha (1) > other (0), plus hotfix.N
-    let lower = pre.to_ascii_lowercase();
-    let tier = if lower.is_empty() {
-        4
-    } else if lower.contains("rc") {
-        3
-    } else if lower.contains("beta") {
-        2
-    } else if lower.contains("alpha") {
-        1
-    } else {
-        0
-    };
-    let hotfix = lower
-        .rsplit('.')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    ((maj, min, pat), tier, hotfix)
+    let pre_ids = pre.map(|p| p.split('.').collect::<Vec<_>>());
+    ((maj, min, pat), pre_ids)
 }
 
-pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    parse_ver_tuple(candidate) > parse_ver_tuple(current)
+fn cmp_prerelease_id(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        (true, true) => {
+            let av = a.parse::<u128>().unwrap_or(0);
+            let bv = b.parse::<u128>().unwrap_or(0);
+            av.cmp(&bv)
+        }
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+    }
 }
 
-pub fn parse_github_release_json(json_str: &str) -> Result<OtaReleaseInfo, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
-    let obj = if let Some(arr) = val.as_array() {
-        arr.first()
-            .ok_or_else(|| "No GitHub releases published yet".to_string())?
-    } else {
-        &val
-    };
+/// Strict SemVer 2.0 comparator supporting pre-release suffixes (`-alpha`, `-beta`, `-rc.1`).
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ((amaj, amin, apat), apre) = parse_semver_parts(a);
+    let ((bmaj, bmin, bpat), bpre) = parse_semver_parts(b);
+    let core_cmp = (amaj, amin, apat).cmp(&(bmaj, bmin, bpat));
+    if core_cmp != Ordering::Equal {
+        return core_cmp;
+    }
+    match (apre, bpre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater, // stable > pre-release
+        (Some(_), None) => Ordering::Less,
+        (Some(a_ids), Some(b_ids)) => {
+            for (ai, bi) in a_ids.iter().zip(b_ids.iter()) {
+                let c = cmp_prerelease_id(ai, bi);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            a_ids.len().cmp(&b_ids.len())
+        }
+    }
+}
+
+pub fn is_newer_version(installed: &str, candidate: &str) -> bool {
+    compare_semver(candidate, installed) == std::cmp::Ordering::Greater
+}
+
+fn parse_single_release_obj(obj: &serde_json::Value) -> Option<OtaReleaseInfo> {
+    if obj.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
     let tag_name = obj
         .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "GitHub release missing tag_name".to_string())?
+        .and_then(|v| v.as_str())?
+        .trim()
         .to_string();
+    if tag_name.is_empty() {
+        return None;
+    }
     let version = tag_name.trim_start_matches(['v', 'V']).to_string();
     let name = obj
         .get("name")
@@ -252,7 +328,9 @@ pub fn parse_github_release_json(json_str: &str) -> Result<OtaReleaseInfo, Strin
         }
     }
 
-    Ok(OtaReleaseInfo {
+    firmware_asset.as_ref()?;
+
+    Some(OtaReleaseInfo {
         tag_name,
         version,
         name,
@@ -267,6 +345,32 @@ pub fn parse_github_release_json(json_str: &str) -> Result<OtaReleaseInfo, Strin
     })
 }
 
+pub fn parse_github_releases_json(json_str: &str) -> Result<OtaReleaseInfo, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+    let mut best: Option<OtaReleaseInfo> = None;
+    if let Some(arr) = val.as_array() {
+        for obj in arr {
+            if let Some(cand) = parse_single_release_obj(obj) {
+                let take = match &best {
+                    None => true,
+                    Some(cur) => compare_semver(&cand.version, &cur.version) == std::cmp::Ordering::Greater,
+                };
+                if take {
+                    best = Some(cand);
+                }
+            }
+        }
+    } else if let Some(cand) = parse_single_release_obj(&val) {
+        best = Some(cand);
+    }
+    best.ok_or_else(|| "No published OpenGP150 firmware releases found".to_string())
+}
+
+pub fn parse_github_release_json(json_str: &str) -> Result<OtaReleaseInfo, String> {
+    parse_github_releases_json(json_str)
+}
+
 pub fn ota_cache_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -279,34 +383,32 @@ pub fn ota_cache_dir() -> PathBuf {
     std::env::temp_dir().join("opengp150-ota")
 }
 
-fn ota_agent() -> ureq::Agent {
+fn ota_check_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(8))
+        .build()
+}
+
+fn ota_download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(30))
         .build()
 }
 
 pub fn check_latest_github_release() -> Result<OtaReleaseInfo, String> {
-    let agent = ota_agent();
-    let resp = match agent
-        .get(GITHUB_RELEASES_LATEST_URL)
+    let agent = ota_check_agent();
+    let resp = agent
+        .get(GITHUB_RELEASES_LIST_URL)
         .set("User-Agent", "OpenGP150-Suite")
         .set("Accept", "application/vnd.github+json")
         .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => agent
-            .get(GITHUB_RELEASES_LIST_URL)
-            .set("User-Agent", "OpenGP150-Suite")
-            .set("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(|e| format!("GitHub OTA check failed: {e}"))?,
-        Err(e) => return Err(format!("GitHub OTA check failed: {e}")),
-    };
+        .map_err(|e| format!("GitHub OTA check failed: {e}"))?;
     let text = resp
         .into_string()
         .map_err(|e| format!("Failed to read GitHub OTA response: {e}"))?;
-    parse_github_release_json(&text)
+    parse_github_releases_json(&text)
 }
 
 pub fn download_release_firmware_with_progress(
@@ -317,7 +419,7 @@ pub fn download_release_firmware_with_progress(
         .firmware_asset
         .as_ref()
         .ok_or_else(|| format!("Release {} has no OpenGP150-FW-*.bin asset", release.tag_name))?;
-    let agent = ota_agent();
+    let agent = ota_download_agent();
 
     on_progress(0.02, &format!("Downloading {}...", fw_asset.name));
     let resp = agent

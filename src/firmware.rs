@@ -163,12 +163,22 @@ pub fn format_fw_version(v: [u8; 3]) -> String {
     }
 }
 
-/// Formats a `CustomFwInfo` 3-byte version for host UI / CLI display, suffixing `-alpha` for `[0, 1, 0]`.
+/// Formats a `CustomFwInfo` 3-byte version for host UI / CLI display, suffixing `-alpha` for current `FW_VERSION`.
 pub fn format_fw_display(v: [u8; 3]) -> String {
     if v == opengp150_core::FW_VERSION {
         opengp150_core::FW_VERSION_STR.to_string()
     } else {
         format_fw_version(v)
+    }
+}
+
+/// Formats a `CustomFwInfo` reply preferring the device-reported full SemVer string (e.g. `"0.4.0-alpha"`)
+/// and falling back to `format_fw_display(info.version)` on legacy 44-byte replies.
+pub fn format_custom_fw_version(info: &opengp150_core::CustomFwInfo) -> String {
+    if let Some(s) = info.version_str_opt() {
+        s.to_string()
+    } else {
+        format_fw_display(info.version)
     }
 }
 

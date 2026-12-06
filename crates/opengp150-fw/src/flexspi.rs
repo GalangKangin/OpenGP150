@@ -550,6 +550,7 @@ pub unsafe fn flash_diag_bytes() -> [u8; 16] {
 }
 
 /// Reads SPI NOR bytes via IP `0x0B` Fast Read (`FastReadSingle`) so readback works reliably across all clocks & QE states.
+#[unsafe(link_section = ".text.itcm")]
 pub unsafe fn ip_read(flash_offset: u32, dst: &mut [u8]) -> bool {
     for (idx, chunk) in dst.chunks_mut(128).enumerate() {
         let addr = flash_offset + (idx as u32) * 128;
@@ -560,11 +561,11 @@ pub unsafe fn ip_read(flash_offset: u32, dst: &mut [u8]) -> bool {
     true
 }
 
-/// Erases a 4 KB sector inside the isolated user-settings save region (`FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`).
-pub unsafe fn erase_sector_4k(flash_offset: u32) -> bool {
-    if flash_offset < FLASH_SAVE_BASE
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn erase_sector_4k_checked(flash_offset: u32, min_base: u32, max_limit: u32) -> bool {
+    if flash_offset < min_base
         || (flash_offset & (FLASH_SECTOR_SIZE - 1)) != 0
-        || flash_offset >= FLASH_TOTAL_SIZE_BYTES
+        || flash_offset.saturating_add(FLASH_SECTOR_SIZE) > max_limit
         || unsafe { is_write_protected() }
     {
         return false;
@@ -576,13 +577,12 @@ pub unsafe fn erase_sector_4k(flash_offset: u32) -> bool {
     }
 }
 
-/// Programs up to 256 bytes inside the isolated user-settings save region (`FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`).
-/// Uses 1-bit `0x02` Single Page Program so writes succeed cleanly regardless of `SR2.QE` state.
-pub unsafe fn program_page(flash_offset: u32, data: &[u8]) -> bool {
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn program_page_checked(flash_offset: u32, data: &[u8], min_base: u32, max_limit: u32) -> bool {
     if data.is_empty()
         || data.len() > FLASH_PAGE_SIZE as usize
-        || flash_offset < FLASH_SAVE_BASE
-        || flash_offset >= FLASH_TOTAL_SIZE_BYTES
+        || flash_offset < min_base
+        || flash_offset.saturating_add(data.len() as u32) > max_limit
         || unsafe { is_write_protected() }
     {
         return false;
@@ -592,6 +592,70 @@ pub unsafe fn program_page(flash_offset: u32, data: &[u8]) -> bool {
             && exec_ip_cmd(LutSeq::PageProgramSingle, flash_offset, None, Some(data))
             && wait_wip_clear()
     }
+}
+
+/// Erases a 4 KB sector inside the isolated user-settings save region (`FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`).
+pub unsafe fn erase_sector_4k(flash_offset: u32) -> bool {
+    unsafe { erase_sector_4k_checked(flash_offset, FLASH_SAVE_BASE, FLASH_TOTAL_SIZE_BYTES) }
+}
+
+/// Programs up to 256 bytes inside the isolated user-settings save region (`FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`).
+/// Uses 1-bit `0x02` Single Page Program so writes succeed cleanly regardless of `SR2.QE` state.
+pub unsafe fn program_page(flash_offset: u32, data: &[u8]) -> bool {
+    unsafe { program_page_checked(flash_offset, data, FLASH_SAVE_BASE, FLASH_TOTAL_SIZE_BYTES) }
+}
+
+/// Active application flash region (`0x0003_8000..0x0020_0000`).
+/// Strictly preserves the stock bootloader/FCB (`0x0000_0000..0x0003_7FFF`) and stock FX/preset partitions (`0x0074_0000+`).
+pub const FLASH_OTA_APP_BASE: u32 = 0x0003_8000;
+pub const FLASH_OTA_APP_LIMIT: u32 = 0x0020_0000;
+
+/// Erases, programs, and readback-verifies one 4 KB sector in the active OTA app flash region
+/// (`0x0003_8000..0x0020_0000`) strictly from ITCM, retrying up to 3 times on verification mismatch.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn ota_program_sector_4k_verified(flash_offset: u32, sector_data: &[u8]) -> bool {
+    if sector_data.is_empty()
+        || sector_data.len() > FLASH_SECTOR_SIZE as usize
+        || flash_offset < FLASH_OTA_APP_BASE
+        || flash_offset.saturating_add(FLASH_SECTOR_SIZE) > FLASH_OTA_APP_LIMIT
+        || (flash_offset & (FLASH_SECTOR_SIZE - 1)) != 0
+        || unsafe { is_write_protected() }
+    {
+        return false;
+    }
+
+    let mut page_buf = [0xFFu8; FLASH_PAGE_SIZE as usize];
+    for _attempt in 0..3 {
+        if !unsafe { erase_sector_4k_checked(flash_offset, FLASH_OTA_APP_BASE, FLASH_OTA_APP_LIMIT) } {
+            continue;
+        }
+        let mut prog_ok = true;
+        for (p_idx, chunk) in sector_data.chunks(FLASH_PAGE_SIZE as usize).enumerate() {
+            let p_addr = flash_offset + (p_idx as u32) * FLASH_PAGE_SIZE;
+            page_buf.fill(0xFF);
+            page_buf[..chunk.len()].copy_from_slice(chunk);
+            if !unsafe {
+                program_page_checked(
+                    p_addr,
+                    &page_buf[..chunk.len()],
+                    FLASH_OTA_APP_BASE,
+                    FLASH_OTA_APP_LIMIT,
+                )
+            } {
+                prog_ok = false;
+                break;
+            }
+        }
+        if prog_ok && unsafe { verify_span_ip(flash_offset, sector_data) } {
+            unsafe {
+                SCB_ICIALLU.write(0);
+                dsb();
+                isb();
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// Non-colliding OpenGP150 settings & preset persistence region at 15 MiB (`0x00F0_0000..0x00FA_0000`).
@@ -607,6 +671,7 @@ const SAVE_MAGIC_PRESET: [u8; 4] = *b"OGP1";
 const SAVE_MAGIC_CAB: [u8; 4] = *b"OGC1";
 const SAVE_MAGIC_NAM: [u8; 4] = *b"OGN1";
 
+#[unsafe(link_section = ".text.itcm")]
 unsafe fn verify_span_ip(flash_offset: u32, expected: &[u8]) -> bool {
     let mut buf = [0u8; 128];
     for (idx, chunk) in expected.chunks(128).enumerate() {
@@ -930,6 +995,66 @@ fn update_crc16(mut crc: u16, bytes: &[u8]) -> u16 {
         }
     }
     crc
+}
+
+/// Persists one 4 KB sector (`step` in `0..=2`) of a NAM bank slot so BLE/USB LPSPI keeps servicing
+/// between sector erases without stalling.
+pub unsafe fn save_nam_slot_sector_step(
+    bank_idx: usize,
+    step: usize,
+    name: &[u8; 16],
+    long_name: &[u8; opengp150_core::SLOT_LONG_NAME_LEN],
+    opnm: &[u8],
+) -> bool {
+    let Some(base_addr) = opengp150_core::nam_slot_flash_addr(bank_idx) else {
+        return false;
+    };
+    if opnm.len() != opengp150_core::nam::OPNM_WIRE_LEN {
+        return false;
+    }
+    let split = (FLASH_SECTOR_SIZE as usize) - 256; // 3840 B in sector 0, remainder in sector 1
+    match step {
+        0 => {
+            let mut page_hdr = [0u8; 256];
+            page_hdr[0..4].copy_from_slice(&SAVE_MAGIC_NAM);
+            page_hdr[4..6].copy_from_slice(&(opnm.len() as u16).to_le_bytes());
+            page_hdr[8..24].copy_from_slice(name);
+            page_hdr[28..32].copy_from_slice(b"NM48");
+            page_hdr[32..80].copy_from_slice(long_name);
+            let crc = opengp150_core::crc16_modbus(&page_hdr[0..6])
+                ^ opengp150_core::crc16_modbus(name)
+                ^ opengp150_core::crc16_modbus(opnm);
+            page_hdr[6..8].copy_from_slice(&crc.to_le_bytes());
+
+            for _attempt in 0..2 {
+                if unsafe {
+                    erase_sector_4k(base_addr)
+                        && program_span(base_addr, &page_hdr)
+                        && program_span(base_addr + 256, &opnm[..split])
+                        && verify_span_ip(base_addr, &page_hdr[..80])
+                        && verify_span_ip(base_addr + 256, &opnm[..split])
+                } {
+                    return true;
+                }
+            }
+            false
+        }
+        1 => {
+            let sec1 = base_addr + FLASH_SECTOR_SIZE;
+            for _attempt in 0..2 {
+                if unsafe {
+                    erase_sector_4k(sec1)
+                        && program_span(sec1, &opnm[split..])
+                        && verify_span_ip(sec1, &opnm[split..])
+                } {
+                    return true;
+                }
+            }
+            false
+        }
+        2 => unsafe { erase_sector_4k(base_addr + 2 * FLASH_SECTOR_SIZE) },
+        _ => false,
+    }
 }
 
 /// Persists user NAM bank slot (`0..NAM_BANK`) across 3 x 4 KB sectors (`nam_slot_flash_addr`).

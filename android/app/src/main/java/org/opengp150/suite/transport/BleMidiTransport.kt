@@ -35,7 +35,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.opengp150.suite.protocol.AssetPrep
 import org.opengp150.suite.protocol.BleMidiCodec
 import org.opengp150.suite.protocol.BleMidiStreamParser
+import org.opengp150.suite.protocol.BulkLinkAdapter
+import org.opengp150.suite.protocol.BulkStatus
+import org.opengp150.suite.protocol.BulkTarget
+import org.opengp150.suite.protocol.BulkTransferRunner
 import org.opengp150.suite.protocol.CmdBuilders
+import org.opengp150.suite.protocol.CustomFwInfoSnapshot
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
@@ -179,6 +184,8 @@ class BleMidiTransport private constructor(
     private var preferredWriteType: Int = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
     @Volatile
     private var maxBlePacketLen: Int = 20
+    @Volatile
+    private var lastError: String? = null
 
     private val readyDeferred = CompletableDeferred<Boolean>()
     private val rxEventQueue = LinkedBlockingQueue<RxEvent>()
@@ -658,6 +665,9 @@ class BleMidiTransport private constructor(
     override suspend fun getMidiDiag() =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0))?.let { MidiDiagSnapshot.decode(it.body) }
 
+    override suspend fun getCustomInfo() =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_INFO, byteArrayOf())?.let { CustomFwInfoSnapshot.decode(it.body) }
+
     override suspend fun getTelemetry(grSlot: Int?): TelemetrySnapshot? {
         val req = byteArrayOf(1, (grSlot?.takeIf { it in 0..11 } ?: 0xFF).toByte())
         return exchangePacket(3, ProtocolConst.CMD_CUSTOM_TELEMETRY, req, timeoutMs = 600L)
@@ -689,6 +699,53 @@ class BleMidiTransport private constructor(
         }
     }
 
+    override fun lastErrorMessage(): String? = lastError
+
+    override suspend fun bulkTransfer(
+        target: BulkTarget,
+        slot: Int,
+        data: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Result<BulkStatus> {
+        lastError = null
+        val adapter = object : BulkLinkAdapter {
+            override val transportLabel: String = "BLE"
+
+            override suspend fun sendCommandAndWaitStatus(payload: ByteArray, timeoutMs: Long): BulkStatus? {
+                val pkt = exchangePacket(3, ProtocolConst.CMD_CUSTOM_BULK_XFER, payload, timeoutMs = timeoutMs)
+                    ?: return null
+                return BulkStatus.decode(pkt.body)
+            }
+
+            override suspend fun sendChunkFireAndForget(payload: ByteArray): Boolean {
+                if (txChar == null || gatt == null || !isConnected) return false
+                ioMutex.withLock {
+                    val tag = nextTag
+                    nextTag = (nextTag % 127) + 1
+                    val frames = SysExFramer.buildCommandFrames(3, ProtocolConst.CMD_CUSTOM_BULK_XFER, payload, tag)
+                    for (sysex in frames) {
+                        if (!sendRawMidiSerialized(sysex)) return false
+                    }
+                }
+                return true
+            }
+
+            override suspend fun waitStatusUpdate(timeoutMs: Long): BulkStatus? = withContext(Dispatchers.IO) {
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (System.currentTimeMillis() < deadline) {
+                    val ev = rxEventQueue.poll(80, TimeUnit.MILLISECONDS) ?: continue
+                    if (ev is RxEvent.Packet && ev.cmd == ProtocolConst.CMD_CUSTOM_BULK_XFER) {
+                        return@withContext BulkStatus.decode(ev.body)
+                    }
+                }
+                null
+            }
+        }
+        val res = BulkTransferRunner.run(adapter, target, slot, data, onProgress)
+        lastError = res.exceptionOrNull()?.message
+        return res
+    }
+
     override suspend fun uploadLibraryAsset(
         isNam: Boolean,
         slot: Int,
@@ -696,17 +753,32 @@ class BleMidiTransport private constructor(
         rawBytes: ByteArray,
         onProgress: (Float, String) -> Unit,
     ): Boolean {
-        val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
+        lastError = null
         val label = if (isNam) "NAM" else "IR"
         val record = AssetPrep.createImportRecord(isNam, slot, name, rawBytes)
-        onProgress(0.05f, "Streaming $label '$name' over BLE...")
+        val target = if (isNam) BulkTarget.NAM else BulkTarget.CAB_IR
+        onProgress(0.03f, "Preparing $label '$name' for BLE upload...")
+        val bulkRes = bulkTransfer(target, slot, record, onProgress)
+        if (bulkRes.isSuccess) {
+            onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
+            return true
+        }
+        val errMsg = bulkRes.exceptionOrNull()?.message.orEmpty()
+        if (!errMsg.contains("0x330E6")) {
+            lastError = errMsg
+            return false
+        }
+
+        // Fallback only for older firmware lacking 0x330E6
+        val cmd = if (isNam) ProtocolConst.CMD_UPLOAD_NAM else ProtocolConst.CMD_UPLOAD_CAB
+        onProgress(0.05f, "Streaming $label '$name' over BLE (legacy)...")
         val ack = exchange(
             sub = 1,
             cmd = cmd,
             payload = record,
             expectReply = false,
             waitAck = true,
-            timeoutMs = 60_000L,
+            timeoutMs = 30_000L,
             onTxProgress = { sent, total ->
                 if (sent >= total) {
                     onProgress(0.92f, "Sent $total/$total BLE frames — saving to flash...")
@@ -716,7 +788,11 @@ class BleMidiTransport private constructor(
             },
         ) as? RxEvent.Ack
         val ok = ack?.ok == true
-        if (ok) onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
+        if (ok) {
+            onProgress(1f, "Uploaded $label '$name' to slot #${slot + 1}.")
+        } else {
+            lastError = "Legacy BLE upload timed out waiting for flash commit ACK"
+        }
         return ok
     }
 

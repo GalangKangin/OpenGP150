@@ -1014,7 +1014,7 @@ fun VaultScreen(vm: MainViewModel) {
         modifier = Modifier.fillMaxSize().padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item { OtaCard() }
+        item { OtaCard(vm) }
         if (vm.uploadProgress != null || vm.statusText.isNotBlank()) {
             item {
                 Card(
