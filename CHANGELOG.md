@@ -2,6 +2,13 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.4.1-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.0-alpha...v0.4.1-alpha) (2026-12-06)
+
+
+### Bug Fixes
+
+* **ota,ble,windows:** release v0.4.0-alpha-hotfix.1 ([af906f8](https://github.com/GalangKangin/OpenGP150/commit/af906f8a9f25f4374e718e8d62aa8add3eabeddf))
+
 ## [0.4.0-alpha-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.4.0-alpha...v0.4.0-alpha-hotfix.1) (2026-12-06)
 
 ### Bug Fixes
