@@ -1,0 +1,2046 @@
+<!DOCTYPE html>
+<html lang="en" class="dark scroll-smooth">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OpenGP150: Open-Source Rust Firmware and Suite for GP-150 Hardware</title>
+  <meta name="description" content="Open-source GPLv3 no_std Rust custom firmware, NAM A2-Lite amp modeling, Cab IR, MIDI and stomp control, and macOS, Windows, and Android editing suites for GP-150 i.MX RT1062 hardware.">
+  <link rel="canonical" href="https://galangkangin.github.io/OpenGP150/">
+
+  <!-- Paste your Google Search Console verification meta tag below: -->
+  <!-- <meta name="google-site-verification" content="YOUR_VERIFICATION_CODE_HERE"> -->
+
+  <!-- Open Graph Metadata -->
+  <meta property="og:title" content="OpenGP150: Open-Source Rust Firmware and Suite for GP-150 Hardware">
+  <meta property="og:description" content="Bare-metal Rust DSP, NAM A2-Lite modeling, studio cabinet physics, full MIDI control, and cross-platform editing suites under GPLv3.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://galangkangin.github.io/OpenGP150/">
+
+  <!-- Twitter Card Metadata -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="OpenGP150: Open-Source Rust Firmware and Suite for GP-150 Hardware">
+  <meta name="twitter:description" content="Bare-metal Rust DSP, NAM A2-Lite modeling, studio cabinet physics, full MIDI control, and cross-platform editing suites under GPLv3.">
+
+  <!-- Inline SVG Data-URI Favicon (Studio Vermilion Signal Wave on Obsidian Chassis) -->
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230B0D10'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%23232832' stroke-width='2'/%3E%3Cpath d='M10 34h8l5-16 8 32 8-24 5 8h10' fill='none' stroke='%23F05A28' stroke-width='4.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+
+  <!-- Structured Data: SoftwareApplication Schema -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "OpenGP150",
+    "description": "Open-source GPLv3 no_std Rust custom firmware, NAM A2-Lite amp modeling, Cab IR, MIDI and stomp control, and macOS, Windows, and Android editing suites for GP-150 NXP i.MX RT1062 hardware.",
+    "url": "https://galangkangin.github.io/OpenGP150/",
+    "codeRepository": "https://github.com/GalangKangin/OpenGP150",
+    "downloadUrl": "https://github.com/GalangKangin/OpenGP150/releases",
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Android",
+    "softwareVersion": "v0.2.0-alpha",
+    "author": {
+      "@type": "Person",
+      "name": "GalangKangin",
+      "url": "https://github.com/GalangKangin"
+    }
+  }
+  </script>
+
+  <!-- Typography: Space Grotesk (Display) and Inter (Body & UI) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            obsidian: '#0B0D10',
+            graphite: '#13161B',
+            chassis: '#171B22',
+            hairline: '#232832',
+            alabaster: '#F3F4F6',
+            silver: '#9CA3AF',
+            vermilion: '#F05A28',
+            vermilionHover: '#FF6F3D'
+          },
+          fontFamily: {
+            display: ['"Space Grotesk"', 'system-ui', 'sans-serif'],
+            sans: ['"Inter"', 'system-ui', 'sans-serif']
+          }
+        }
+      }
+    };
+  </script>
+
+  <style>
+    :root {
+      --bg-obsidian: #0B0D10;
+      --bg-graphite: #13161B;
+      --border-hairline: #232832;
+      --text-primary: #F3F4F6;
+      --text-muted: #9CA3AF;
+      --accent-vermilion: #F05A28;
+      --accent-vermilion-hover: #FF6F3D;
+      --text-heading: clamp(1.75rem, 3vw, 2.4rem);
+      --text-body: 1rem;
+      --text-sm: 0.875rem;
+      --ease-hw: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    html, body {
+      background-color: var(--bg-obsidian);
+      color: var(--text-primary);
+      font-family: 'Inter', system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+
+    /* Display & Heading Scale */
+    h1, h2, h3, .font-display {
+      font-family: 'Space Grotesk', system-ui, sans-serif;
+    }
+
+    .hero-title {
+      font-size: clamp(3rem, 6.8vw, 6.2rem);
+      line-height: 0.96;
+      letter-spacing: -0.04em;
+      font-weight: 700;
+    }
+
+    .section-heading {
+      font-size: var(--text-heading);
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .body-text {
+      font-size: var(--text-body);
+      line-height: 1.65;
+      color: var(--text-muted);
+      max-width: 65ch;
+    }
+
+    .ui-text {
+      font-size: var(--text-sm);
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Full-width subtle top-edge studio instrument glow */
+    .hero-illumination {
+      background:
+        radial-gradient(ellipse 72% 46% at 50% 0%, rgba(240, 90, 40, 0.14), rgba(19, 22, 27, 0.22) 56%, rgba(11, 13, 16, 0) 100%);
+    }
+
+    /* Explicit Hardware Transitions Only (never transition: all) */
+    .hw-transition {
+      transition-property: transform, opacity, border-color, background-color;
+      transition-duration: 180ms;
+      transition-timing-function: var(--ease-hw);
+    }
+
+    .header-bar {
+      transition-property: background-color, border-color;
+      transition-duration: 180ms;
+      transition-timing-function: var(--ease-hw);
+      border-bottom: 1px solid transparent;
+      background-color: transparent;
+    }
+
+    .header-bar.is-scrolled {
+      background-color: rgba(19, 22, 27, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom-color: var(--border-hairline);
+    }
+
+    /* Machined Custom Range Sliders */
+    input[type="range"].hw-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: #232832;
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"].hw-slider:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    input[type="range"].hw-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #F3F4F6;
+      border: 2px solid #F05A28;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+      transition-property: transform, background-color, border-color;
+      transition-duration: 180ms;
+      transition-timing-function: var(--ease-hw);
+    }
+
+    input[type="range"].hw-slider:not(:disabled):hover::-webkit-slider-thumb {
+      background: #FFFFFF;
+      border-color: #FF6F3D;
+      transform: scale(1.1);
+    }
+
+    input[type="range"].hw-slider::-moz-range-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #F3F4F6;
+      border: 2px solid #F05A28;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+      transition-property: transform, background-color, border-color;
+      transition-duration: 180ms;
+      transition-timing-function: var(--ease-hw);
+    }
+
+    /* Segmented Control Track */
+    .segmented-group {
+      display: inline-flex;
+      background-color: #0B0D10;
+      border: 1px solid #232832;
+      border-radius: 10px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .segmented-btn {
+      font-size: var(--text-sm);
+      font-weight: 500;
+      color: #9CA3AF;
+      padding: 0.45rem 0.85rem;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background-color: transparent;
+      cursor: pointer;
+      white-space: nowrap;
+      transition-property: background-color, border-color, color;
+      transition-duration: 180ms;
+      transition-timing-function: var(--ease-hw);
+    }
+
+    .segmented-btn:hover {
+      color: #F3F4F6;
+    }
+
+    .segmented-btn[aria-pressed="true"],
+    .segmented-btn[aria-selected="true"] {
+      background-color: #1B2029;
+      border-color: #313846;
+      color: #F3F4F6;
+    }
+
+    /* Studio Hardware Canvas Container */
+    .hw-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+
+    /* Focus Ring Accessibility */
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid #F05A28;
+      outline-offset: 2px;
+    }
+
+    /* Respect Reduced Motion */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body class="bg-obsidian text-alabaster selection:bg-vermilion/30 selection:text-alabaster">
+
+  <!-- Fixed Single-Line Header -->
+  <header id="site-header" class="header-bar fixed top-0 inset-x-0 z-50">
+    <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <a href="#top" class="font-display font-bold text-xl tracking-tight text-alabaster hover:text-white hw-transition flex items-center gap-2.5 shrink-0">
+        <svg class="w-5 h-5 text-vermilion shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M2 13h4l2.5-7 3.5 14 3.5-10 2 3H22" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>OpenGP150</span>
+      </a>
+
+      <!-- Desktop Navigation -->
+      <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-7 ui-text font-medium text-silver">
+        <a href="#workbench" class="hover:text-alabaster hw-transition">Workbench</a>
+        <a href="#cab-visualizer" class="hover:text-alabaster hw-transition">Cab visualizer</a>
+        <a href="#capabilities" class="hover:text-alabaster hw-transition">Capabilities</a>
+        <a href="#downloads" class="hover:text-alabaster hw-transition">Downloads</a>
+        <a href="https://github.com/GalangKangin/OpenGP150" target="_blank" rel="noopener noreferrer" class="text-alabaster hover:text-vermilionHover hw-transition flex items-center gap-1.5 pl-3 border-l border-hairline">
+          <span>GitHub</span>
+          <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M5 11L11 5M11 5H6M11 5V10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </a>
+      </nav>
+
+      <!-- Mobile Menu Toggle -->
+      <button id="mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Toggle navigation menu" class="md:hidden p-2 rounded-lg border border-hairline bg-graphite/80 text-alabaster hover:border-silver/50 hw-transition">
+        <svg id="mobile-icon-open" class="w-5 h-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <svg id="mobile-icon-close" class="w-5 h-5 hidden" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Mobile Navigation Panel -->
+    <nav id="mobile-nav" aria-label="Mobile navigation" class="hidden md:hidden bg-graphite border-b border-hairline px-4 py-4">
+      <div class="flex flex-col gap-3 ui-text font-medium text-silver">
+        <a href="#workbench" class="py-1.5 hover:text-alabaster hw-transition">Workbench</a>
+        <a href="#cab-visualizer" class="py-1.5 hover:text-alabaster hw-transition">Cab visualizer</a>
+        <a href="#capabilities" class="py-1.5 hover:text-alabaster hw-transition">Capabilities</a>
+        <a href="#downloads" class="py-1.5 hover:text-alabaster hw-transition">Downloads</a>
+        <a href="https://github.com/GalangKangin/OpenGP150" target="_blank" rel="noopener noreferrer" class="pt-3 mt-1 border-t border-hairline text-alabaster hover:text-vermilionHover hw-transition">GitHub repository</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section + Wide Interactive Signal-Chain Workbench -->
+    <section class="hero-illumination pt-28 sm:pt-36 pb-20 sm:pb-28 px-4 sm:px-6 lg:px-8 border-b border-hairline">
+      <div class="max-w-6xl mx-auto">
+        <!-- Centered Monumental Headline -->
+        <div class="max-w-4xl mx-auto text-center">
+          <h1 class="hero-title text-alabaster">Open firmware for GP-150 hardware</h1>
+          <p class="mt-6 mx-auto text-base sm:text-lg text-silver max-w-2xl leading-relaxed">
+            Bare-metal Rust DSP, NAM A2-Lite modeling, studio cabinet physics, full MIDI control, and cross-platform editing under GPLv3.
+          </p>
+          <div class="mt-8 flex flex-col items-center gap-3">
+            <a href="https://github.com/GalangKangin/OpenGP150/releases" target="_blank" rel="noopener noreferrer" class="inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-xl bg-vermilion hover:bg-vermilionHover text-white font-medium text-base hw-transition">
+              <svg class="w-4 h-4 shrink-0" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M10 3v10m0 0l-4-4m4 4l4-4M4 16h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Download latest release</span>
+            </a>
+            <p id="release-status-text" class="ui-text text-silver tabular">
+              Latest release: v0.2.0-alpha, open-source GPLv3
+            </p>
+          </div>
+        </div>
+
+        <!-- Wide Interactive OpenGP150 Signal-Chain Workbench -->
+        <div id="workbench" class="mt-14 sm:mt-16 max-w-[1120px] mx-auto rounded-2xl border border-hairline bg-graphite overflow-hidden scroll-mt-24">
+          <!-- Machined Top Status Rail -->
+          <div class="px-4 sm:px-6 py-3.5 border-b border-hairline bg-obsidian/70 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-4 min-w-0">
+              <span id="preset-title" class="font-display font-semibold text-base text-alabaster tabular truncate">P001 Studio Rig</span>
+              <button id="wb-reset-btn" type="button" class="ui-text text-silver hover:text-alabaster hw-transition hidden">Reset edits</button>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-1 ui-text text-silver tabular">
+              <span>48 kHz / 64-sample block</span>
+              <span id="wb-cpu-readout">DSP load: 42.4%</span>
+              <span id="wb-out-readout">Output: -14.2 dBFS</span>
+            </div>
+          </div>
+
+          <!-- Horizontal Interactive Signal Rail -->
+          <div class="px-4 sm:px-6 py-5 border-b border-hairline overflow-x-auto">
+            <div id="signal-rail" role="tablist" aria-label="Signal chain blocks" class="flex items-center min-w-[680px] gap-0">
+              <!-- Populated by JavaScript -->
+            </div>
+          </div>
+
+          <!-- Inspector + Live Harmonic Waveform Monitor (Split by Hairline, No Nested Boxes) -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
+            <!-- Left: Parameter Deck -->
+            <div class="lg:col-span-7 p-5 sm:p-6">
+              <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-hairline">
+                <div>
+                  <h3 id="inspector-block-name" class="font-display font-semibold text-lg text-alabaster">NAM A2-Lite</h3>
+                  <p id="inspector-block-desc" class="ui-text text-silver mt-0.5">Real-time neural amp capture with audio-taper gain</p>
+                </div>
+                <button id="inspector-bypass-btn" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-hairline bg-obsidian hover:border-silver/40 ui-text font-medium text-alabaster hw-transition">
+                  <span id="inspector-bypass-led" class="w-2.5 h-2.5 rounded-full bg-vermilion hw-transition"></span>
+                  <span id="inspector-bypass-label">Active</span>
+                </button>
+              </div>
+
+              <!-- Dynamic Controls Container -->
+              <div id="inspector-controls" class="mt-5 space-y-4">
+                <!-- Populated by JavaScript -->
+              </div>
+            </div>
+
+            <!-- Right: Live Harmonic Waveform & Saturation Monitor -->
+            <div class="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between bg-obsidian/40">
+              <div class="flex items-center justify-between gap-2 pb-3 border-b border-hairline">
+                <span class="font-display font-medium text-base text-alabaster">Harmonic waveform monitor</span>
+                <span id="wave-stage-label" class="ui-text text-silver tabular">Post-chain stereo</span>
+              </div>
+              <div class="relative w-full h-52 sm:h-56 my-4">
+                <canvas id="waveform-canvas" class="hw-canvas" aria-label="Real-time harmonic waveform display reacting to signal chain settings"></canvas>
+              </div>
+              <div class="pt-3 border-t border-hairline grid grid-cols-3 gap-3 ui-text tabular">
+                <div>
+                  <div class="text-silver">Harmonic drive</div>
+                  <div id="wave-thd-val" class="text-alabaster font-medium mt-0.5">18.4%</div>
+                </div>
+                <div>
+                  <div class="text-silver">Headroom peak</div>
+                  <div id="wave-peak-val" class="text-alabaster font-medium mt-0.5">-6.1 dB</div>
+                </div>
+                <div>
+                  <div class="text-silver">Gain reduction</div>
+                  <div id="wave-gr-val" class="text-alabaster font-medium mt-0.5">-2.8 dB</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Studio Cabinet & Microphone Visualizer Section -->
+    <section id="cab-visualizer" class="py-20 sm:py-28 px-4 sm:px-6 lg:px-8 border-b border-hairline scroll-mt-20">
+      <div class="max-w-6xl mx-auto">
+        <h2 class="section-heading">Shape cabinet tone directly on the speaker cone</h2>
+        <p class="body-text mt-4">
+          Drag the microphone across the 12-inch cone to visualize 4th-order mechanical speaker roll-off, cone-breakup notches, proximity bass physics, and off-axis softening in real time.
+        </p>
+
+        <div class="mt-10 rounded-2xl border border-hairline bg-graphite overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
+          <!-- Left: Interactive 12-Inch Speaker Cone Stage -->
+          <div class="lg:col-span-6 p-5 sm:p-7 flex flex-col justify-between bg-obsidian/50">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-hairline">
+              <span id="cab-stage-title" class="font-display font-semibold text-base text-alabaster">Brit 4x12 V with Dyn Cardioid</span>
+              <span class="ui-text text-silver">Drag mic horizontally or vertically</span>
+            </div>
+
+            <div class="relative w-full aspect-square max-h-[380px] mx-auto my-5">
+              <canvas id="speaker-canvas" class="hw-canvas cursor-grab active:cursor-grabbing" aria-label="Interactive 12-inch speaker cone with draggable microphone"></canvas>
+            </div>
+
+            <!-- Live Tabular Readouts -->
+            <div class="pt-4 border-t border-hairline grid grid-cols-2 sm:grid-cols-4 gap-3 ui-text tabular">
+              <div>
+                <div class="text-silver">Position</div>
+                <div id="cab-readout-pos" class="text-alabaster font-medium mt-0.5">28.0%</div>
+              </div>
+              <div>
+                <div class="text-silver">Distance</div>
+                <div id="cab-readout-dist" class="text-alabaster font-medium mt-0.5">15.0%</div>
+              </div>
+              <div>
+                <div class="text-silver">4th-order cutoff</div>
+                <div id="cab-readout-cut" class="text-alabaster font-medium mt-0.5">4.86 kHz</div>
+              </div>
+              <div>
+                <div class="text-silver">Axis</div>
+                <div id="cab-readout-axis" class="text-alabaster font-medium mt-0.5">On-Axis 0 deg</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Connected Segmented Controls + Live 20 Hz to 20 kHz Spectral Curve -->
+          <div class="lg:col-span-6 p-5 sm:p-7 flex flex-col justify-between gap-6">
+            <div class="space-y-5">
+              <!-- Cab Voicing Segmented Control -->
+              <div>
+                <div class="ui-text font-medium text-alabaster mb-2">Cabinet voicing</div>
+                <div id="cab-voicing-group" role="group" aria-label="Cabinet voicing" class="segmented-group flex-wrap w-full sm:w-auto">
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-cab="brit412v" aria-pressed="true">Brit 4x12 V</button>
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-cab="brit412g" aria-pressed="false">Brit 4x12 G</button>
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-cab="us212" aria-pressed="false">US 2x12 Open</button>
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-cab="bass410" aria-pressed="false">Bass 4x10</button>
+                </div>
+              </div>
+
+              <!-- Mic Type Segmented Control -->
+              <div>
+                <div class="ui-text font-medium text-alabaster mb-2">Microphone type</div>
+                <div id="mic-type-group" role="group" aria-label="Microphone type" class="segmented-group flex-wrap w-full sm:w-auto">
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-mic="dyn" aria-pressed="true">Dyn Cardioid</button>
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-mic="ribbon" aria-pressed="false">Studio Ribbon</button>
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-mic="condenser" aria-pressed="false">LD Condenser</button>
+                  <button type="button" class="segmented-btn flex-1 sm:flex-none" data-mic="broad" aria-pressed="false">Broad Dyn</button>
+                </div>
+              </div>
+
+              <!-- Mic Axis Segmented Control -->
+              <div>
+                <div class="ui-text font-medium text-alabaster mb-2">Microphone axis</div>
+                <div id="mic-axis-group" role="group" aria-label="Microphone axis" class="segmented-group">
+                  <button type="button" class="segmented-btn" data-axis="on" aria-pressed="true">On-Axis 0 deg</button>
+                  <button type="button" class="segmented-btn" data-axis="off" aria-pressed="false">Off-Axis 45 deg</button>
+                </div>
+              </div>
+
+              <!-- Precision 0.1-Stepped Sliders Synced With Cone Canvas -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                <div>
+                  <div class="flex items-center justify-between ui-text mb-1.5">
+                    <label for="cab-pos-slider" class="text-silver">Mic position (cap to edge)</label>
+                    <span id="cab-pos-val" class="text-alabaster font-medium tabular">28.0%</span>
+                  </div>
+                  <input id="cab-pos-slider" type="range" min="0" max="100" step="0.1" value="28.0" class="hw-slider">
+                </div>
+                <div>
+                  <div class="flex items-center justify-between ui-text mb-1.5">
+                    <label for="cab-dist-slider" class="text-silver">Mic distance (grill to far)</label>
+                    <span id="cab-dist-val" class="text-alabaster font-medium tabular">15.0%</span>
+                  </div>
+                  <input id="cab-dist-slider" type="range" min="0" max="100" step="0.1" value="15.0" class="hw-slider">
+                </div>
+              </div>
+            </div>
+
+            <!-- Live 20 Hz to 20 kHz Spectral Response Curve -->
+            <div class="pt-5 border-t border-hairline">
+              <div class="flex items-center justify-between ui-text mb-2.5">
+                <span class="font-medium text-alabaster">Frequency response (20 Hz to 20 kHz)</span>
+                <span id="cab-atten-readout" class="text-silver tabular">10 kHz attenuation: -22.4 dB</span>
+              </div>
+              <div class="relative w-full h-44 sm:h-48">
+                <canvas id="spectrum-canvas" class="hw-canvas" aria-label="Real-time cabinet frequency response curve from 20 Hz to 20 kHz"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Architecture & Capabilities Section -->
+    <section id="capabilities" class="py-20 sm:py-28 px-4 sm:px-6 lg:px-8 border-b border-hairline scroll-mt-20">
+      <div class="max-w-6xl mx-auto">
+        <h2 class="section-heading">Built for real rigs and studio desks</h2>
+
+        <div class="mt-12 border-t border-hairline">
+          <!-- Row 1: Asymmetric 5 / 7 Editorial Split -->
+          <div class="grid grid-cols-1 md:grid-cols-12 border-b border-hairline divide-y md:divide-y-0 md:divide-x divide-hairline">
+            <div class="md:col-span-5 py-8 md:pr-10">
+              <h3 class="font-display font-semibold text-xl text-alabaster">Authentic amp modeling and captures</h3>
+              <p class="body-text mt-3">
+                Load 10 NAM A2-Lite neural captures with real audio-taper gain and calibrated input headroom, pair them with 10 user WAV IR slots, run parallel dual-amp stereo rigs, or dial schematic-driven tube amps with power-amp transformer modeling.
+              </p>
+            </div>
+            <div class="md:col-span-7 py-8 md:pl-10">
+              <h3 class="font-display font-semibold text-xl text-alabaster">Complete MIDI and stomp control</h3>
+              <p class="body-text mt-3">
+                Control every rig parameter uniformly over USB-MIDI, Bluetooth BLE MIDI, and 6.35 mm TRS MIDI. Switch cleanly into stomp mode for multi-block toggling, bind external expression pedals to pitch bend or mix, and map continuous controllers with one-tap MIDI Learn.
+              </p>
+            </div>
+          </div>
+
+          <!-- Row 2: Asymmetric 7 / 5 Editorial Split -->
+          <div class="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-hairline">
+            <div class="md:col-span-7 py-8 md:pr-10">
+              <h3 class="font-display font-semibold text-xl text-alabaster">Clean DAW recording and monitoring</h3>
+              <p class="body-text mt-3">
+                Stream 48 kHz stereo audio over USB-C UAC2 with a dedicated direct monitor mute toggle so DAW monitoring never creates phased double sound. Adjust USB playback and USB record levels independently, and shape your room response with a global 4-band parametric EQ.
+              </p>
+            </div>
+            <div class="md:col-span-5 py-8 md:pl-10">
+              <h3 class="font-display font-semibold text-xl text-alabaster">Zero-heap bare-metal reliability</h3>
+              <p class="body-text mt-3">
+                Compiled in no_std Rust for the 600 MHz ARM Cortex-M7F on NXP i.MX RT1062. Every effect slot runs with isolated state buffers, strict non-cacheable DMA and DTCM memory bounds under 16 KiB, and mandatory pre-flash hardware safety checks.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Multi-Platform Suite & Downloads Section -->
+    <section id="downloads" class="py-20 sm:py-28 px-4 sm:px-6 lg:px-8 border-b border-hairline scroll-mt-20">
+      <div class="max-w-6xl mx-auto">
+        <h2 class="section-heading">Edit from any desk or pedalboard</h2>
+        <p class="body-text mt-4">
+          One synchronized release pipeline builds the bare-metal firmware image alongside native companion suites for macOS, Windows, and Android.
+        </p>
+
+        <!-- Connected Segmented Target Selector -->
+        <div class="mt-9">
+          <div id="platform-tabs" role="tablist" aria-label="Download platforms" class="segmented-group flex-wrap w-full sm:w-auto">
+            <button type="button" role="tab" data-platform="firmware" aria-selected="true" class="segmented-btn flex-1 sm:flex-none">GP-150 Firmware</button>
+            <button type="button" role="tab" data-platform="macos" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">macOS Suite</button>
+            <button type="button" role="tab" data-platform="windows" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">Windows Suite</button>
+            <button type="button" role="tab" data-platform="android" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">Android Suite</button>
+          </div>
+        </div>
+
+        <!-- Focused Detail Panel -->
+        <div id="platform-panel" role="tabpanel" class="mt-8 border-t border-b border-hairline py-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <div class="lg:col-span-7">
+            <h3 id="plat-title" class="font-display font-semibold text-2xl text-alabaster">GP-150 Bare-Metal Firmware</h3>
+            <p id="plat-summary" class="body-text mt-3">
+              Zero-heap Rust audio engine compiled for NXP i.MX RT1062 Cortex-M7F. Ships with verified hardware safety boundaries, full NAM A2-Lite support, 4th-order cab simulation, USB-C UAC2 stereo audio, and unified MIDI.
+            </p>
+            <ul id="plat-bullets" class="mt-6 space-y-2.5 text-base text-silver list-disc pl-5 max-w-[65ch]">
+              <!-- Populated by JavaScript -->
+            </ul>
+          </div>
+
+          <div class="lg:col-span-5 lg:pl-8 lg:border-l border-hairline space-y-6">
+            <div class="space-y-4">
+              <div class="pb-4 border-b border-hairline">
+                <div class="ui-text text-silver">Supported transport</div>
+                <div id="plat-transport" class="text-base font-medium text-alabaster mt-1">USB-C flashing, USB-MIDI, Bluetooth BLE, TRS MIDI</div>
+              </div>
+              <div class="pb-4 border-b border-hairline">
+                <div class="ui-text text-silver">Release artifact</div>
+                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.2.0-alpha.bin</div>
+              </div>
+              <div>
+                <div class="ui-text text-silver">Verification and install</div>
+                <div id="plat-install" class="text-base text-silver mt-1">Verify SHA256SUMS.txt and run opengp150 --verify-fw before flashing over USB-C or OTA.</div>
+              </div>
+            </div>
+
+            <div class="pt-2">
+              <a href="https://github.com/GalangKangin/OpenGP150/releases" target="_blank" rel="noopener noreferrer" class="inline-flex items-center justify-center gap-2.5 w-full sm:w-auto px-6 py-3.5 rounded-xl bg-vermilion hover:bg-vermilionHover text-white font-medium text-base hw-transition">
+                <span>Download from GitHub Releases</span>
+                <svg class="w-4 h-4 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M5 11L11 5M11 5H6M11 5V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Hardware Safety Notice -->
+    <section class="py-16 sm:py-20 px-4 sm:px-6 lg:px-8 border-b border-hairline bg-graphite/40">
+      <div class="max-w-6xl mx-auto">
+        <h2 class="section-heading">Hardware safety and alpha status</h2>
+        <div class="mt-6 grid grid-cols-1 md:grid-cols-2 gap-8">
+          <p class="body-text">
+            OpenGP150 is experimental alpha firmware built by an independent open-source community under the GNU General Public License v3.0. Every firmware binary must pass the built-in --verify-fw hardware safety check before flashing, enforcing zero SPI NOR status-register writes and strict DMA and DTCM memory ceilings.
+          </p>
+          <p class="body-text">
+            Flashing custom firmware never touches the factory recovery bootloader, so GP-150 units can be reverted to stock firmware using the manufacturer's official desktop updater. OpenGP150 is not affiliated with, endorsed by, or sponsored by any hardware manufacturer.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Clean Single-Row Footer -->
+  <footer class="py-10 px-4 sm:px-6 lg:px-8 bg-obsidian">
+    <div class="max-w-6xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ui-text text-silver">
+      <div class="font-display font-semibold text-alabaster">OpenGP150, GPLv3 Open-Source Project</div>
+      <div class="flex flex-wrap items-center gap-6">
+        <a href="https://github.com/GalangKangin/OpenGP150" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">GitHub Repository</a>
+        <a href="https://github.com/GalangKangin/OpenGP150/releases" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">Releases</a>
+        <a href="https://github.com/GalangKangin/OpenGP150/issues" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">Issues</a>
+        <a href="https://github.com/GalangKangin/OpenGP150/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">GPLv3 License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      /* ---------------------------------------------------------------
+         1. Header Scroll State & Mobile Navigation
+      --------------------------------------------------------------- */
+      const header = document.getElementById('site-header');
+      const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+      const mobileNav = document.getElementById('mobile-nav');
+      const iconOpen = document.getElementById('mobile-icon-open');
+      const iconClose = document.getElementById('mobile-icon-close');
+
+      function updateHeaderScroll() {
+        if (window.scrollY > 12) {
+          header.classList.add('is-scrolled');
+        } else {
+          header.classList.remove('is-scrolled');
+        }
+      }
+      window.addEventListener('scroll', updateHeaderScroll, { passive: true });
+      updateHeaderScroll();
+
+      mobileMenuBtn.addEventListener('click', function () {
+        const isExpanded = mobileMenuBtn.getAttribute('aria-expanded') === 'true';
+        mobileMenuBtn.setAttribute('aria-expanded', String(!isExpanded));
+        mobileNav.classList.toggle('hidden', isExpanded);
+        iconOpen.classList.toggle('hidden', !isExpanded);
+        iconClose.classList.toggle('hidden', isExpanded);
+      });
+
+      mobileNav.querySelectorAll('a').forEach(function (link) {
+        link.addEventListener('click', function () {
+          mobileMenuBtn.setAttribute('aria-expanded', 'false');
+          mobileNav.classList.add('hidden');
+          iconOpen.classList.remove('hidden');
+          iconClose.classList.add('hidden');
+        });
+      });
+
+      /* ---------------------------------------------------------------
+         2. Dynamic GitHub Releases Version Fetch (Includes Pre-Releases)
+      --------------------------------------------------------------- */
+      const releaseStatusText = document.getElementById('release-status-text');
+      let latestTag = 'v0.2.0-alpha';
+
+      async function fetchLatestRelease() {
+        try {
+          const resp = await fetch('https://api.github.com/repos/GalangKangin/OpenGP150/releases?per_page=10', {
+            headers: { 'Accept': 'application/vnd.github+json' }
+          });
+          if (!resp.ok) return;
+          const releases = await resp.json();
+          if (!Array.isArray(releases)) return;
+          const valid = releases.find(function (r) {
+            return r && !r.draft && typeof r.tag_name === 'string';
+          });
+          if (valid && valid.tag_name) {
+            latestTag = valid.tag_name;
+            const kind = valid.prerelease ? 'pre-release' : 'release';
+            releaseStatusText.textContent = 'Latest ' + kind + ': ' + latestTag + ', open-source GPLv3';
+            updatePlatformPanel(activePlatform);
+          }
+        } catch (_err) {
+          /* Keep clean default v0.2.0-alpha text when offline or rate-limited */
+        }
+      }
+      fetchLatestRelease();
+
+      /* ---------------------------------------------------------------
+         3. Interactive Signal-Chain Workbench
+      --------------------------------------------------------------- */
+      function cloneDefaults() {
+        return {
+          comp: {
+            id: 'comp',
+            name: 'Comp',
+            title: 'Studio FET Compressor',
+            desc: 'Fast optical and FET dynamics with edit-screen gain reduction metering',
+            active: true,
+            cpu: 4.1,
+            threshold: -18.0,
+            ratio: 4.0,
+            attack: 6.5,
+            release: 120.0
+          },
+          drive: {
+            id: 'drive',
+            name: 'Drive',
+            title: 'Obsidian Overdrive',
+            desc: 'Asymmetric clipping front-end boost with crisp harmonic articulation',
+            active: false,
+            cpu: 3.6,
+            gain: 4.2,
+            tone: 6.4,
+            level: 5.5,
+            mode: 'HP'
+          },
+          nam: {
+            id: 'nam',
+            name: 'NAM A2-Lite',
+            title: 'NAM A2-Lite Amp Capture',
+            desc: 'Calibrated neural amp engine with authentic real-amp audio-taper gain',
+            active: true,
+            cpu: 21.8,
+            slot: 'Slot 1: High-Gain Lead A2',
+            gain: 5.0,
+            output: 0.0,
+            inputCal: 12.2,
+            powerAmp: 'Off'
+          },
+          cab: {
+            id: 'cab',
+            name: 'Cab Sim',
+            title: 'Studio Cabinet and IR Loader',
+            desc: 'Per-instance procedural speaker physics or 10 user WAV IR slots',
+            active: true,
+            cpu: 6.4,
+            mode: 'Built-in Cab',
+            irSlot: 'IR 1: Studio 4x12 Balanced.wav',
+            position: 28.0,
+            distance: 15.0,
+            lowCut: 80.0,
+            highCut: 11.5
+          },
+          eq: {
+            id: 'eq',
+            name: '7-Band EQ',
+            title: 'Sculpt 7G Graphic EQ',
+            desc: 'Seven dedicated guitar frequency bands with 0.1 dB resolution',
+            active: true,
+            cpu: 2.3,
+            b100: -1.5,
+            b200: 0.0,
+            b400: -2.0,
+            b800: 1.5,
+            b1600: 2.2,
+            b3200: 1.0,
+            b6400: -0.8
+          },
+          pitch: {
+            id: 'pitch',
+            name: 'Pitch Bend',
+            title: 'Modulation Pitch Bender',
+            desc: 'Real-time expression-controllable pitch shifting from -3 Oct to +2 Oct',
+            active: false,
+            cpu: 5.8,
+            interval: '+2 Oct',
+            pedal: 0.0,
+            mix: 100.0
+          },
+          reverb: {
+            id: 'reverb',
+            name: 'FDN Reverb',
+            title: 'Modulated FDN Reverb',
+            desc: 'Isolated feedback delay network with physical time and damping units',
+            active: true,
+            cpu: 7.8,
+            decay: 2.4,
+            predelay: 24.0,
+            damping: 5.8,
+            mix: 26.0
+          }
+        };
+      }
+
+      let wbState = cloneDefaults();
+      let wbSelected = 'nam';
+      let wbDirty = false;
+
+      const blockOrder = ['comp', 'drive', 'nam', 'cab', 'eq', 'pitch', 'reverb'];
+      const signalRailEl = document.getElementById('signal-rail');
+      const presetTitleEl = document.getElementById('preset-title');
+      const wbResetBtn = document.getElementById('wb-reset-btn');
+      const wbCpuReadout = document.getElementById('wb-cpu-readout');
+      const wbOutReadout = document.getElementById('wb-out-readout');
+      const inspectorName = document.getElementById('inspector-block-name');
+      const inspectorDesc = document.getElementById('inspector-block-desc');
+      const inspectorBypassBtn = document.getElementById('inspector-bypass-btn');
+      const inspectorBypassLed = document.getElementById('inspector-bypass-led');
+      const inspectorBypassLabel = document.getElementById('inspector-bypass-label');
+      const inspectorControls = document.getElementById('inspector-controls');
+      const waveThdVal = document.getElementById('wave-thd-val');
+      const wavePeakVal = document.getElementById('wave-peak-val');
+      const waveGrVal = document.getElementById('wave-gr-val');
+      const waveCanvas = document.getElementById('waveform-canvas');
+
+      function namGainToLinear(gainKnob) {
+        const g = Math.max(0, Math.min(10, gainKnob));
+        if (g <= 0.001) return 0;
+        if (g <= 5.0) {
+          const u = g * 0.2;
+          return u * u;
+        }
+        const boostDb = (g - 5.0) * 3.0;
+        return Math.pow(10, boostDb * 0.05);
+      }
+
+      function namGainToDbLabel(gainKnob) {
+        const g = Math.max(0, Math.min(10, gainKnob));
+        if (g <= 0.001) return 'Mute (-inf dB)';
+        if (Math.abs(g - 5.0) < 0.05) return '0.0 dB (Unity)';
+        const lin = namGainToLinear(g);
+        const db = 20 * Math.log10(lin);
+        return (db > 0 ? '+' : '') + db.toFixed(1) + ' dB';
+      }
+
+      function markDirty() {
+        wbDirty = true;
+        presetTitleEl.textContent = 'P001* Studio Rig';
+        wbResetBtn.classList.remove('hidden');
+      }
+
+      wbResetBtn.addEventListener('click', function () {
+        wbState = cloneDefaults();
+        wbDirty = false;
+        presetTitleEl.textContent = 'P001 Studio Rig';
+        wbResetBtn.classList.add('hidden');
+        renderSignalRail();
+        renderInspector();
+        updateWorkbenchStats();
+        if (prefersReducedMotion) drawWaveform(0);
+      });
+
+      function renderSignalRail() {
+        signalRailEl.innerHTML = '';
+        blockOrder.forEach(function (id, idx) {
+          const blk = wbState[id];
+          const isSelected = id === wbSelected;
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('role', 'tab');
+          btn.setAttribute('aria-selected', String(isSelected));
+          btn.className =
+            'relative flex-1 min-w-[88px] px-3 py-3 rounded-xl border text-left hw-transition ' +
+            (isSelected
+              ? 'bg-chassis border-vermilion text-alabaster'
+              : 'bg-obsidian/80 border-hairline text-silver hover:border-silver/40 hover:text-alabaster');
+
+          const topRow = document.createElement('div');
+          topRow.className = 'flex items-center justify-between gap-2';
+
+          const led = document.createElement('span');
+          led.className =
+            'w-2.5 h-2.5 rounded-full hw-transition ' +
+            (blk.active ? 'bg-vermilion' : 'bg-hairline');
+          led.setAttribute('title', blk.active ? 'Active' : 'Bypassed');
+
+          const stateLabel = document.createElement('span');
+          stateLabel.className = 'ui-text text-silver';
+          stateLabel.textContent = blk.active ? 'On' : 'Off';
+
+          topRow.appendChild(led);
+          topRow.appendChild(stateLabel);
+
+          const nameEl = document.createElement('div');
+          nameEl.className = 'font-display font-semibold text-sm mt-2 truncate ' + (blk.active ? 'text-alabaster' : 'text-silver');
+          nameEl.textContent = blk.name;
+
+          btn.appendChild(topRow);
+          btn.appendChild(nameEl);
+
+          btn.addEventListener('click', function () {
+            wbSelected = id;
+            renderSignalRail();
+            renderInspector();
+          });
+
+          signalRailEl.appendChild(btn);
+
+          if (idx < blockOrder.length - 1) {
+            const wire = document.createElement('div');
+            wire.className = 'w-4 sm:w-5 h-px bg-hairline shrink-0';
+            wire.setAttribute('aria-hidden', 'true');
+            signalRailEl.appendChild(wire);
+          }
+        });
+      }
+
+      function createSliderControl(opts) {
+        const wrap = document.createElement('div');
+        if (opts.disabled) {
+          wrap.className = 'opacity-45';
+        }
+
+        const top = document.createElement('div');
+        top.className = 'flex items-center justify-between ui-text mb-1.5 gap-2';
+
+        const label = document.createElement('label');
+        label.htmlFor = opts.id;
+        label.className = 'text-silver';
+        label.textContent = opts.label;
+
+        const valSpan = document.createElement('span');
+        valSpan.className = 'text-alabaster font-medium tabular';
+        valSpan.textContent = opts.format(opts.value);
+
+        top.appendChild(label);
+        top.appendChild(valSpan);
+
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.id = opts.id;
+        input.min = String(opts.min);
+        input.max = String(opts.max);
+        input.step = String(opts.step);
+        input.value = String(opts.value);
+        input.disabled = Boolean(opts.disabled);
+        input.className = 'hw-slider';
+
+        input.addEventListener('input', function () {
+          const v = parseFloat(input.value);
+          valSpan.textContent = opts.format(v);
+          opts.onChange(v);
+          markDirty();
+          updateWorkbenchStats();
+          if (prefersReducedMotion) drawWaveform(0);
+        });
+
+        wrap.appendChild(top);
+        wrap.appendChild(input);
+        return wrap;
+      }
+
+      function createSegmentedRow(labelText, options, current, onSelect) {
+        const wrap = document.createElement('div');
+        const label = document.createElement('div');
+        label.className = 'ui-text text-silver mb-2';
+        label.textContent = labelText;
+
+        const group = document.createElement('div');
+        group.className = 'segmented-group flex-wrap';
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', labelText);
+
+        options.forEach(function (opt) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'segmented-btn';
+          b.textContent = opt;
+          b.setAttribute('aria-pressed', String(opt === current));
+          b.addEventListener('click', function () {
+            onSelect(opt);
+            markDirty();
+            renderInspector();
+            updateWorkbenchStats();
+            if (prefersReducedMotion) drawWaveform(0);
+          });
+          group.appendChild(b);
+        });
+
+        wrap.appendChild(label);
+        wrap.appendChild(group);
+        return wrap;
+      }
+
+      let liveGrBarFill = null;
+      let liveGrReadoutEl = null;
+
+      function renderInspector() {
+        const blk = wbState[wbSelected];
+        inspectorName.textContent = blk.title;
+        inspectorDesc.textContent = blk.desc;
+        inspectorBypassLed.className =
+          'w-2.5 h-2.5 rounded-full hw-transition ' +
+          (blk.active ? 'bg-vermilion' : 'bg-hairline');
+        inspectorBypassLabel.textContent = blk.active ? 'Active' : 'Bypassed';
+
+        inspectorControls.innerHTML = '';
+        liveGrBarFill = null;
+        liveGrReadoutEl = null;
+
+        if (wbSelected === 'comp') {
+          /* Live Gain Reduction Meter Bar (Active only on Comp edit screen) */
+          const grWrap = document.createElement('div');
+          grWrap.className = 'pb-4 border-b border-hairline';
+          const grHeader = document.createElement('div');
+          grHeader.className = 'flex items-center justify-between ui-text mb-2';
+          const grTitle = document.createElement('span');
+          grTitle.className = 'text-alabaster font-medium';
+          grTitle.textContent = 'Live gain reduction';
+          liveGrReadoutEl = document.createElement('span');
+          liveGrReadoutEl.className = 'text-vermilion font-medium tabular';
+          liveGrReadoutEl.textContent = '-2.8 dB';
+          grHeader.appendChild(grTitle);
+          grHeader.appendChild(liveGrReadoutEl);
+
+          const track = document.createElement('div');
+          track.className = 'w-full h-2.5 rounded-full bg-obsidian border border-hairline overflow-hidden flex justify-end';
+          liveGrBarFill = document.createElement('div');
+          liveGrBarFill.className = 'h-full bg-vermilion rounded-full';
+          liveGrBarFill.style.width = '18%';
+          track.appendChild(liveGrBarFill);
+
+          grWrap.appendChild(grHeader);
+          grWrap.appendChild(track);
+          inspectorControls.appendChild(grWrap);
+
+          inspectorControls.appendChild(createSliderControl({
+            id: 'comp-thresh', label: 'Threshold', min: -40, max: 0, step: 0.1, value: blk.threshold,
+            format: function (v) { return v.toFixed(1) + ' dB'; },
+            onChange: function (v) { blk.threshold = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'comp-ratio', label: 'Ratio', min: 1, max: 20, step: 0.1, value: blk.ratio,
+            format: function (v) { return v.toFixed(1) + ':1'; },
+            onChange: function (v) { blk.ratio = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'comp-attack', label: 'Attack', min: 0.5, max: 50, step: 0.1, value: blk.attack,
+            format: function (v) { return v.toFixed(1) + ' ms'; },
+            onChange: function (v) { blk.attack = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'comp-release', label: 'Release', min: 20, max: 500, step: 1, value: blk.release,
+            format: function (v) { return v.toFixed(0) + ' ms'; },
+            onChange: function (v) { blk.release = v; }
+          }));
+        } else if (wbSelected === 'drive') {
+          inspectorControls.appendChild(createSegmentedRow(
+            'Clipping voice',
+            ['LP', 'HP'],
+            blk.mode,
+            function (val) { blk.mode = val; }
+          ));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'drv-gain', label: 'Drive', min: 0, max: 10, step: 0.1, value: blk.gain,
+            format: function (v) { return v.toFixed(1); },
+            onChange: function (v) { blk.gain = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'drv-tone', label: 'Tone', min: 0, max: 10, step: 0.1, value: blk.tone,
+            format: function (v) { return v.toFixed(1); },
+            onChange: function (v) { blk.tone = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'drv-level', label: 'Level', min: 0, max: 10, step: 0.1, value: blk.level,
+            format: function (v) { return v.toFixed(1); },
+            onChange: function (v) { blk.level = v; }
+          }));
+        } else if (wbSelected === 'nam') {
+          inspectorControls.appendChild(createSliderControl({
+            id: 'nam-gain', label: 'Gain (real-amp audio taper)', min: 0, max: 10, step: 0.1, value: blk.gain,
+            format: function (v) { return v.toFixed(1) + '  (' + namGainToDbLabel(v) + ')'; },
+            onChange: function (v) { blk.gain = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'nam-out', label: 'Output level', min: -24, max: 12, step: 0.1, value: blk.output,
+            format: function (v) { return (v <= -23.95 ? 'Mute (-inf dB)' : (v > 0 ? '+' : '') + v.toFixed(1) + ' dB'); },
+            onChange: function (v) { blk.output = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'nam-cal', label: 'Input calibration', min: 0, max: 20, step: 0.1, value: blk.inputCal,
+            format: function (v) { return '+' + v.toFixed(1) + ' dBu'; },
+            onChange: function (v) { blk.inputCal = v; }
+          }));
+          inspectorControls.appendChild(createSegmentedRow(
+            'Optional power amp and transformer',
+            ['Off', '6L6', 'EL34', 'EL84'],
+            blk.powerAmp,
+            function (val) { blk.powerAmp = val; }
+          ));
+        } else if (wbSelected === 'cab') {
+          const isIrMode = blk.mode === 'User IR';
+          inspectorControls.appendChild(createSegmentedRow(
+            'Cabinet engine mode (per-instance IR grey-out)',
+            ['Built-in Cab', 'User IR'],
+            blk.mode,
+            function (val) { blk.mode = val; }
+          ));
+
+          if (isIrMode) {
+            const irNote = document.createElement('div');
+            irNote.className = 'ui-text text-silver py-2 border-b border-hairline';
+            irNote.textContent = 'Loaded IR: ' + blk.irSlot + '. Built-in mic controls are disabled on this slot.';
+            inspectorControls.appendChild(irNote);
+          }
+
+          inspectorControls.appendChild(createSliderControl({
+            id: 'wb-cab-pos', label: 'Mic position (built-in cab)', min: 0, max: 100, step: 0.1, value: blk.position,
+            disabled: isIrMode,
+            format: function (v) { return v.toFixed(1) + '%'; },
+            onChange: function (v) { blk.position = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'wb-cab-dist', label: 'Mic distance (built-in cab)', min: 0, max: 100, step: 0.1, value: blk.distance,
+            disabled: isIrMode,
+            format: function (v) { return v.toFixed(1) + '%'; },
+            onChange: function (v) { blk.distance = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'wb-cab-lcut', label: 'Low cut', min: 20, max: 300, step: 1, value: blk.lowCut,
+            format: function (v) { return v.toFixed(0) + ' Hz'; },
+            onChange: function (v) { blk.lowCut = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'wb-cab-hcut', label: 'High cut', min: 3.0, max: 16.0, step: 0.1, value: blk.highCut,
+            format: function (v) { return v.toFixed(1) + ' kHz'; },
+            onChange: function (v) { blk.highCut = v; }
+          }));
+        } else if (wbSelected === 'eq') {
+          const bands = [
+            { key: 'b100', label: '100 Hz' },
+            { key: 'b200', label: '200 Hz' },
+            { key: 'b400', label: '400 Hz' },
+            { key: 'b800', label: '800 Hz' },
+            { key: 'b1600', label: '1.6 kHz' },
+            { key: 'b3200', label: '3.2 kHz' },
+            { key: 'b6400', label: '6.4 kHz shelf' }
+          ];
+          const grid = document.createElement('div');
+          grid.className = 'grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-3';
+          bands.forEach(function (band) {
+            grid.appendChild(createSliderControl({
+              id: 'eq-' + band.key,
+              label: band.label,
+              min: -15,
+              max: 15,
+              step: 0.1,
+              value: blk[band.key],
+              format: function (v) { return (v > 0 ? '+' : '') + v.toFixed(1) + ' dB'; },
+              onChange: function (v) { blk[band.key] = v; }
+            }));
+          });
+          inspectorControls.appendChild(grid);
+        } else if (wbSelected === 'pitch') {
+          inspectorControls.appendChild(createSegmentedRow(
+            'Bend interval',
+            ['+2 Oct', '+1 Oct', '+5th', '-1 Oct', 'Dive -3 Oct'],
+            blk.interval,
+            function (val) { blk.interval = val; }
+          ));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'pitch-pedal', label: 'Expression pedal position', min: 0, max: 100, step: 0.1, value: blk.pedal,
+            format: function (v) { return v.toFixed(1) + '%'; },
+            onChange: function (v) { blk.pedal = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'pitch-mix', label: 'Wet mix', min: 0, max: 100, step: 0.1, value: blk.mix,
+            format: function (v) { return v.toFixed(1) + '%'; },
+            onChange: function (v) { blk.mix = v; }
+          }));
+        } else if (wbSelected === 'reverb') {
+          inspectorControls.appendChild(createSliderControl({
+            id: 'rev-decay', label: 'Decay time', min: 0.4, max: 12.0, step: 0.1, value: blk.decay,
+            format: function (v) { return v.toFixed(1) + ' s'; },
+            onChange: function (v) { blk.decay = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'rev-pre', label: 'Pre-delay', min: 0, max: 120, step: 0.5, value: blk.predelay,
+            format: function (v) { return v.toFixed(1) + ' ms'; },
+            onChange: function (v) { blk.predelay = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'rev-damp', label: 'High damping', min: 1.0, max: 14.0, step: 0.1, value: blk.damping,
+            format: function (v) { return v.toFixed(1) + ' kHz'; },
+            onChange: function (v) { blk.damping = v; }
+          }));
+          inspectorControls.appendChild(createSliderControl({
+            id: 'rev-mix', label: 'Wet mix', min: 0, max: 100, step: 0.1, value: blk.mix,
+            format: function (v) { return v.toFixed(1) + '%'; },
+            onChange: function (v) { blk.mix = v; }
+          }));
+        }
+      }
+
+      inspectorBypassBtn.addEventListener('click', function () {
+        wbState[wbSelected].active = !wbState[wbSelected].active;
+        markDirty();
+        renderSignalRail();
+        renderInspector();
+        updateWorkbenchStats();
+        if (prefersReducedMotion) drawWaveform(0);
+      });
+
+      function computeChainMetrics(timeSec) {
+        let cpu = 6.2; /* Base system + SAI1/DMA overhead */
+        blockOrder.forEach(function (id) {
+          if (wbState[id].active) cpu += wbState[id].cpu;
+        });
+
+        /* Calculate Gain Reduction */
+        let grDb = 0.0;
+        if (wbState.comp.active) {
+          const envMod = 0.72 + 0.28 * Math.sin(timeSec * 3.4);
+          const overDb = Math.max(0, (-10.0 * envMod) - wbState.comp.threshold);
+          grDb = -overDb * (1 - 1 / Math.max(1.01, wbState.comp.ratio));
+          grDb = Math.max(-24.0, Math.min(0.0, grDb));
+        }
+
+        /* NAM linear drive and output */
+        let totalDrive = 1.0;
+        let outScale = 1.0;
+        let muted = false;
+
+        if (wbState.drive.active) {
+          totalDrive *= (1.0 + wbState.drive.gain * (wbState.drive.mode === 'HP' ? 0.42 : 0.25));
+        }
+        if (wbState.nam.active) {
+          const namLin = namGainToLinear(wbState.nam.gain);
+          if (namLin <= 0.0001 || wbState.nam.output <= -23.95) {
+            muted = true;
+          } else {
+            totalDrive *= (namLin * 1.45);
+            outScale *= Math.pow(10, wbState.nam.output * 0.05);
+          }
+        }
+
+        const thdPct = muted ? 0.0 : Math.min(68.0, (1 - 1 / (1 + Math.pow(totalDrive * 0.42, 1.45))) * 74.0);
+        const peakDb = muted ? -96.0 : Math.min(-0.3, -14.5 + Math.log10(Math.max(0.05, totalDrive * outScale)) * 9.5 + (wbState.eq.active ? (wbState.eq.b1600 * 0.25) : 0));
+
+        return { cpu: cpu, grDb: grDb, totalDrive: totalDrive, outScale: outScale, muted: muted, thdPct: thdPct, peakDb: peakDb };
+      }
+
+      function updateWorkbenchStats() {
+        const m = computeChainMetrics(0.4);
+        wbCpuReadout.textContent = 'DSP load: ' + m.cpu.toFixed(1) + '%';
+        wbOutReadout.textContent = 'Output: ' + (m.muted ? '-inf dBFS' : (m.peakDb - 5.2).toFixed(1) + ' dBFS');
+        waveThdVal.textContent = m.thdPct.toFixed(1) + '%';
+        wavePeakVal.textContent = m.muted ? '-inf dB' : m.peakDb.toFixed(1) + ' dB';
+        waveGrVal.textContent = m.grDb.toFixed(1) + ' dB';
+      }
+
+      /* Waveform Canvas Sizing & Rendering */
+      let waveW = 400;
+      let waveH = 220;
+
+      function resizeCanvas(canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(100, Math.round(rect.width));
+        const h = Math.max(100, Math.round(rect.height));
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { ctx: ctx, w: w, h: h };
+      }
+
+      function drawWaveform(timeSec) {
+        const rect = waveCanvas.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        if (Math.abs(waveW - rect.width) > 1 || Math.abs(waveH - rect.height) > 1) {
+          waveW = rect.width;
+          waveH = rect.height;
+          waveCanvas.width = Math.round(waveW * dpr);
+          waveCanvas.height = Math.round(waveH * dpr);
+        }
+        const ctx = waveCanvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const m = computeChainMetrics(timeSec);
+
+        /* Update live GR bar when Comp block is open */
+        if (liveGrBarFill && liveGrReadoutEl) {
+          const pct = Math.min(100, Math.abs(m.grDb) / 24 * 100);
+          liveGrBarFill.style.width = pct.toFixed(1) + '%';
+          liveGrReadoutEl.textContent = m.grDb.toFixed(1) + ' dB';
+        }
+        waveGrVal.textContent = m.grDb.toFixed(1) + ' dB';
+
+        /* Background grid */
+        ctx.clearRect(0, 0, waveW, waveH);
+        ctx.strokeStyle = '#1E232C';
+        ctx.lineWidth = 1;
+        for (let i = 1; i < 4; i++) {
+          const y = (waveH / 4) * i;
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(waveW, y);
+          ctx.stroke();
+        }
+        for (let i = 1; i < 6; i++) {
+          const x = (waveW / 6) * i;
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, waveH);
+          ctx.stroke();
+        }
+
+        /* Center zero axis */
+        const midY = waveH * 0.5;
+        ctx.strokeStyle = '#2B3240';
+        ctx.beginPath();
+        ctx.moveTo(0, midY);
+        ctx.lineTo(waveW, midY);
+        ctx.stroke();
+
+        /* Pitch multiplier */
+        let pitchMult = 1.0;
+        if (wbState.pitch.active) {
+          const pFrac = wbState.pitch.pedal / 100.0;
+          const map = { '+2 Oct': 3.0, '+1 Oct': 1.0, '+5th': 0.5, '-1 Oct': -0.5, 'Dive -3 Oct': -0.78 };
+          pitchMult = 1.0 + (map[wbState.pitch.interval] || 0) * pFrac;
+        }
+
+        /* Brightness factor from Cab + EQ */
+        let bright = 1.0;
+        if (wbState.cab.active) {
+          bright *= wbState.cab.mode === 'User IR' ? 0.72 : (0.95 - (wbState.cab.position / 100) * 0.42);
+        }
+        if (wbState.eq.active) {
+          bright *= (1.0 + (wbState.eq.b3200 + wbState.eq.b6400) * 0.015);
+        }
+
+        const revGlow = wbState.reverb.active ? (wbState.reverb.mix / 100) * 0.45 : 0;
+
+        /* Subtle Reverb Tail Ghost Trace */
+        if (revGlow > 0.02 && !m.muted) {
+          ctx.beginPath();
+          for (let px = 0; px <= waveW; px += 2) {
+            const normX = px / waveW;
+            const phase = (normX * 4.5 * Math.PI * pitchMult) - timeSec * 4.2 - 0.65;
+            let raw = Math.sin(phase) * 0.7 + Math.sin(phase * 2.02) * 0.25 * bright;
+            const amp = Math.tanh(raw * m.totalDrive * 0.65) * Math.min(1.15, m.outScale);
+            const env = Math.sin(normX * Math.PI);
+            const y = midY - amp * env * (waveH * 0.34);
+            if (px === 0) ctx.moveTo(px, y); else ctx.lineTo(px, y);
+          }
+          ctx.strokeStyle = 'rgba(240, 90, 40, ' + (revGlow * 0.42).toFixed(2) + ')';
+          ctx.lineWidth = 3.5;
+          ctx.stroke();
+        }
+
+        /* Main Active Signal Trace */
+        ctx.beginPath();
+        for (let px = 0; px <= waveW; px += 2) {
+          const normX = px / waveW;
+          let y = midY;
+          if (!m.muted) {
+            const phase = (normX * 4.5 * Math.PI * pitchMult) - timeSec * 5.0;
+            let sig =
+              Math.sin(phase) * 0.72 +
+              Math.sin(phase * 2.0) * 0.24 * bright +
+              Math.sin(phase * 3.0) * 0.14 * bright +
+              Math.sin(phase * 5.0) * 0.06 * bright;
+
+            /* Comp tightening */
+            if (wbState.comp.active) {
+              const compGain = Math.pow(10, m.grDb * 0.025);
+              sig *= (0.75 + 0.25 * compGain);
+            }
+
+            /* Tube/NAM nonlinear shaping */
+            let shaped = Math.tanh(sig * m.totalDrive * 0.78);
+            if (wbState.nam.active && wbState.nam.powerAmp !== 'Off') {
+              shaped = Math.tanh(shaped * 1.18 + 0.08 * shaped * shaped);
+            }
+
+            /* Soft ceiling clamp */
+            shaped = Math.max(-0.96, Math.min(0.96, shaped * Math.min(1.2, m.outScale)));
+            const env = Math.pow(Math.sin(normX * Math.PI), 0.75);
+            y = midY - shaped * env * (waveH * 0.40);
+          }
+          if (px === 0) ctx.moveTo(px, y); else ctx.lineTo(px, y);
+        }
+
+        ctx.strokeStyle = m.muted ? '#4B5563' : '#F05A28';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+
+      /* ---------------------------------------------------------------
+         4. Interactive Studio Cabinet & Microphone Visualizer
+      --------------------------------------------------------------- */
+      const speakerCanvas = document.getElementById('speaker-canvas');
+      const spectrumCanvas = document.getElementById('spectrum-canvas');
+      const cabStageTitle = document.getElementById('cab-stage-title');
+      const cabReadoutPos = document.getElementById('cab-readout-pos');
+      const cabReadoutDist = document.getElementById('cab-readout-dist');
+      const cabReadoutCut = document.getElementById('cab-readout-cut');
+      const cabReadoutAxis = document.getElementById('cab-readout-axis');
+      const cabPosSlider = document.getElementById('cab-pos-slider');
+      const cabDistSlider = document.getElementById('cab-dist-slider');
+      const cabPosVal = document.getElementById('cab-pos-val');
+      const cabDistVal = document.getElementById('cab-dist-val');
+      const cabAttenReadout = document.getElementById('cab-atten-readout');
+
+      const cabModels = {
+        brit412v: { name: 'Brit 4x12 V', hpf: 80, resFreq: 105, resGain: 2.8, dipFreq: 360, dipGain: -3.0, midFreq: 2300, midGain: 2.5, notchFreq: 4100, notchGain: -4.5, lpfBase: 4900 },
+        brit412g: { name: 'Brit 4x12 G', hpf: 76, resFreq: 95, resGain: 3.0, dipFreq: 420, dipGain: -1.8, midFreq: 1800, midGain: 2.0, notchFreq: 3600, notchGain: -4.2, lpfBase: 4400 },
+        us212:    { name: 'US 2x12 Open', hpf: 68, resFreq: 88, resGain: 1.8, dipFreq: 450, dipGain: -3.2, midFreq: 2600, midGain: 2.2, notchFreq: 4450, notchGain: -3.5, lpfBase: 5250 },
+        bass410:  { name: 'Bass 4x10', hpf: 42, resFreq: 75, resGain: 3.4, dipFreq: 320, dipGain: -2.0, midFreq: 2100, midGain: 1.6, notchFreq: 4800, notchGain: -2.8, lpfBase: 5600 }
+      };
+
+      const micModels = {
+        dyn:       { name: 'Dyn Cardioid', hpfBoost: 15, biteFreq: 3100, biteGain: 2.6, topShift: 0, warmGain: 0 },
+        ribbon:    { name: 'Studio Ribbon', hpfBoost: -8, biteFreq: 2600, biteGain: -2.4, topShift: -650, warmGain: 2.6 },
+        condenser: { name: 'LD Condenser', hpfBoost: -12, biteFreq: 4200, biteGain: 1.4, topShift: 350, warmGain: 0.8 },
+        broad:     { name: 'Broad Dyn', hpfBoost: 5, biteFreq: 2400, biteGain: 1.2, topShift: -250, warmGain: 1.8 }
+      };
+
+      const cabState = {
+        voicing: 'brit412v',
+        mic: 'dyn',
+        axis: 'on',
+        pos: 28.0,
+        dist: 15.0,
+        dragging: false
+      };
+
+      function getEffectiveCutoff() {
+        const c = cabModels[cabState.voicing];
+        const m = micModels[cabState.mic];
+        /* Sweeping cap (0%) to cone edge (100%) shifts cutoff smoothly downward */
+        const posShift = 650 - (cabState.pos / 100) * 1850;
+        const axisShift = cabState.axis === 'off' ? -450 : 0;
+        return Math.max(2900, Math.min(6400, c.lpfBase + m.topShift + posShift + axisShift));
+      }
+
+      function bellDb(freq, center, q, gainDb) {
+        const ratio = Math.log2(freq / center);
+        const bw = 1.0 / Math.max(0.3, q);
+        return gainDb * Math.exp(-0.5 * Math.pow(ratio / (bw * 0.55), 2));
+      }
+
+      function cabResponseDb(freq) {
+        const c = cabModels[cabState.voicing];
+        const m = micModels[cabState.mic];
+        let db = 0;
+
+        /* 2nd-order Enclosure HPF */
+        const hpfCut = Math.max(32, c.hpf + m.hpfBoost);
+        const hRatio = hpfCut / freq;
+        db -= 10 * Math.log10(1 + Math.pow(hRatio, 4));
+
+        /* Closed/open back resonance */
+        db += bellDb(freq, c.resFreq, 2.2, c.resGain);
+
+        /* Proximity bass shelf (strong at close 0%, flattens toward 100%) */
+        const proxStrength = Math.pow(1 - cabState.dist / 100, 1.55);
+        const proxBoost = (4.6 + m.warmGain * 0.5) * proxStrength;
+        db += proxBoost / (1 + Math.pow(freq / 145, 2.2));
+
+        /* Enclosure woody dip + upper-mid focus (softens slightly near cone edge) */
+        db += bellDb(freq, c.dipFreq, 1.6, c.dipGain);
+        const edgeSoft = 1.0 - (cabState.pos / 100) * 0.55;
+        db += bellDb(freq, c.midFreq, 1.5, c.midGain * edgeSoft);
+
+        /* Mic coloration */
+        db += bellDb(freq, m.biteFreq, 1.8, m.biteGain * (0.65 + 0.35 * edgeSoft));
+
+        /* Cone-breakup notch eliminating fizzy harshness */
+        db += bellDb(freq, c.notchFreq, 3.2, c.notchGain);
+
+        /* Off-axis 45 deg upper-mid/treble softening */
+        if (cabState.axis === 'off') {
+          db += bellDb(freq, 4200, 1.2, -3.8);
+        }
+
+        /* Steep 4th-order (24 dB/oct) mechanical speaker cone roll-off */
+        const lpfCut = getEffectiveCutoff();
+        const lRatio = freq / lpfCut;
+        db -= 10 * Math.log10(1 + Math.pow(lRatio, 8));
+
+        return Math.max(-34, Math.min(10, db));
+      }
+
+      function drawSpeakerCone() {
+        const sized = resizeCanvas(speakerCanvas);
+        const ctx = sized.ctx;
+        const w = sized.w;
+        const h = sized.h;
+
+        ctx.clearRect(0, 0, w, h);
+
+        const cx = w * 0.5;
+        const cy = h * 0.5;
+        const outerR = Math.min(w, h) * 0.43;
+
+        /* Baffle Frame */
+        ctx.fillStyle = '#0D1015';
+        ctx.strokeStyle = '#232832';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(cx - outerR - 14, cy - outerR - 14, (outerR + 14) * 2, (outerR + 14) * 2, 18);
+        ctx.fill();
+        ctx.stroke();
+
+        /* 4 Corner Mounting Screws */
+        const screwOffset = outerR - 2;
+        [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(function (pair) {
+          const sx = cx + pair[0] * screwOffset;
+          const sy = cy + pair[1] * screwOffset;
+          ctx.fillStyle = '#1D222B';
+          ctx.strokeStyle = '#343B49';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(sx - 3, sy);
+          ctx.lineTo(sx + 3, sy);
+          ctx.stroke();
+        });
+
+        /* Speaker Basket & Ribbed Surround */
+        const coneGrad = ctx.createRadialGradient(cx, cy, outerR * 0.15, cx, cy, outerR);
+        coneGrad.addColorStop(0, '#1B2029');
+        coneGrad.addColorStop(0.55, '#141820');
+        coneGrad.addColorStop(0.86, '#0E1117');
+        coneGrad.addColorStop(1, '#1C222B');
+
+        ctx.fillStyle = coneGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#2D3442';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        /* Concentric Paper Cone Ribs */
+        for (let i = 1; i <= 6; i++) {
+          const r = outerR * (0.30 + i * 0.105);
+          ctx.strokeStyle = i === 6 ? '#2B3240' : 'rgba(156, 163, 175, 0.11)';
+          ctx.lineWidth = i === 6 ? 2.5 : 1;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        /* Center Woven Dust Cap */
+        const capR = outerR * 0.27;
+        const capGrad = ctx.createRadialGradient(cx - capR * 0.25, cy - capR * 0.25, capR * 0.1, cx, cy, capR);
+        capGrad.addColorStop(0, '#262C37');
+        capGrad.addColorStop(1, '#12151B');
+        ctx.fillStyle = capGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, capR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#323947';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        /* Horizontal Mic Position Axis Guide Line */
+        const railEndX = cx + outerR * 0.88;
+        ctx.strokeStyle = 'rgba(240, 90, 40, 0.35)';
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(railEndX, cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        /* Mic Target Coordinate on Cone */
+        const micX = cx + (cabState.pos / 100) * (outerR * 0.85);
+        const distOffsetY = (cabState.dist / 100) * (outerR * 0.52);
+        const micY = cy + distOffsetY;
+
+        /* Reticle Target on Cone Face */
+        ctx.strokeStyle = '#F05A28';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(micX, cy, 7, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = '#F05A28';
+        ctx.beginPath();
+        ctx.arc(micX, cy, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        /* Depth Projection Line from Cone to Mic */
+        if (distOffsetY > 4) {
+          ctx.strokeStyle = 'rgba(240, 90, 40, 0.45)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(micX, cy + 7);
+          ctx.lineTo(micX, micY - 12);
+          ctx.stroke();
+        }
+
+        /* Microphone Silhouette (Matches Mic Type & Off-Axis 45 deg Tilt) */
+        ctx.save();
+        ctx.translate(micX, micY);
+        const scale = 1.0 - (cabState.dist / 100) * 0.16;
+        ctx.scale(scale, scale);
+        if (cabState.axis === 'off') {
+          ctx.rotate(-Math.PI * 0.24);
+        }
+
+        ctx.fillStyle = '#181C24';
+        ctx.strokeStyle = '#F3F4F6';
+        ctx.lineWidth = 1.8;
+
+        if (cabState.mic === 'dyn') {
+          /* Tapered Dynamic Cardioid Silhouette */
+          ctx.beginPath();
+          ctx.roundRect(-9, -12, 18, 15, 3);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#F05A28';
+          ctx.fillRect(-8, -11, 16, 4);
+          ctx.fillStyle = '#232832';
+          ctx.beginPath();
+          ctx.roundRect(-6, 3, 12, 26, 3);
+          ctx.fill();
+          ctx.stroke();
+        } else if (cabState.mic === 'ribbon') {
+          /* Classic Figure-8 Studio Ribbon Silhouette */
+          ctx.beginPath();
+          ctx.roundRect(-10, -14, 20, 34, 9);
+          ctx.fill();
+          ctx.stroke();
+          ctx.strokeStyle = '#F05A28';
+          ctx.lineWidth = 1.4;
+          for (let gy = -6; gy <= 8; gy += 4) {
+            ctx.beginPath();
+            ctx.moveTo(-6, gy);
+            ctx.lineTo(6, gy);
+            ctx.stroke();
+          }
+        } else if (cabState.mic === 'condenser') {
+          /* Large-Diaphragm Condenser Silhouette */
+          ctx.beginPath();
+          ctx.roundRect(-13, -15, 26, 22, 6);
+          ctx.fill();
+          ctx.stroke();
+          ctx.strokeStyle = '#F05A28';
+          ctx.beginPath();
+          ctx.arc(0, -4, 6, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = '#232832';
+          ctx.strokeStyle = '#F3F4F6';
+          ctx.beginPath();
+          ctx.roundRect(-9, 7, 18, 22, 4);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          /* Broadcast Dynamic Silhouette */
+          ctx.beginPath();
+          ctx.roundRect(-12, -13, 24, 38, 7);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#F05A28';
+          ctx.fillRect(-10, -11, 20, 7);
+        }
+
+        ctx.restore();
+      }
+
+      function drawSpectrumCurve() {
+        const sized = resizeCanvas(spectrumCanvas);
+        const ctx = sized.ctx;
+        const w = sized.w;
+        const h = sized.h;
+
+        ctx.clearRect(0, 0, w, h);
+
+        const padL = 38;
+        const padR = 12;
+        const padT = 12;
+        const padB = 26;
+        const plotW = w - padL - padR;
+        const plotH = h - padT - padB;
+
+        const fMin = 20;
+        const fMax = 20000;
+        const dbMax = 10;
+        const dbMin = -30;
+
+        function freqToX(f) {
+          return padL + (Math.log10(f / fMin) / Math.log10(fMax / fMin)) * plotW;
+        }
+        function dbToY(db) {
+          const t = (db - dbMax) / (dbMin - dbMax);
+          return padT + Math.max(0, Math.min(1, t)) * plotH;
+        }
+
+        /* Vertical Frequency Grid */
+        const gridFreqs = [
+          { f: 50, lbl: '50' },
+          { f: 100, lbl: '100' },
+          { f: 500, lbl: '500' },
+          { f: 1000, lbl: '1k' },
+          { f: 2000, lbl: '2k' },
+          { f: 5000, lbl: '5k' },
+          { f: 10000, lbl: '10k' },
+          { f: 20000, lbl: '20k' }
+        ];
+
+        ctx.font = '500 11px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        gridFreqs.forEach(function (g) {
+          const x = freqToX(g.f);
+          ctx.strokeStyle = '#1E232C';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, padT);
+          ctx.lineTo(x, padT + plotH);
+          ctx.stroke();
+
+          ctx.fillStyle = '#9CA3AF';
+          ctx.fillText(g.lbl, x, h - 8);
+        });
+
+        /* Horizontal dB Grid */
+        const gridDbs = [6, 0, -6, -12, -24];
+        ctx.textAlign = 'right';
+        gridDbs.forEach(function (db) {
+          const y = dbToY(db);
+          ctx.strokeStyle = db === 0 ? '#2F3747' : '#1E232C';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + plotW, y);
+          ctx.stroke();
+
+          ctx.fillStyle = '#9CA3AF';
+          ctx.fillText((db > 0 ? '+' : '') + db, padL - 6, y + 4);
+        });
+
+        /* Compute & Plot Spectral Curve */
+        const points = [];
+        const steps = 140;
+        for (let i = 0; i <= steps; i++) {
+          const frac = i / steps;
+          const freq = fMin * Math.pow(fMax / fMin, frac);
+          const db = cabResponseDb(freq);
+          points.push({ x: freqToX(freq), y: dbToY(db) });
+        }
+
+        /* Subtle Gradient Fill Under Curve */
+        const fillGrad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+        fillGrad.addColorStop(0, 'rgba(240, 90, 40, 0.24)');
+        fillGrad.addColorStop(1, 'rgba(240, 90, 40, 0.01)');
+
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, padT + plotH);
+        points.forEach(function (pt) {
+          ctx.lineTo(pt.x, pt.y);
+        });
+        ctx.lineTo(points[points.length - 1].x, padT + plotH);
+        ctx.closePath();
+        ctx.fillStyle = fillGrad;
+        ctx.fill();
+
+        /* Crisp Signal-Vermilion Response Stroke */
+        ctx.beginPath();
+        points.forEach(function (pt, idx) {
+          if (idx === 0) ctx.moveTo(pt.x, pt.y); else ctx.lineTo(pt.x, pt.y);
+        });
+        ctx.strokeStyle = '#F05A28';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+
+      function syncCabUI() {
+        const c = cabModels[cabState.voicing];
+        const m = micModels[cabState.mic];
+        const cutHz = getEffectiveCutoff();
+        const atten10k = cabResponseDb(10000) - cabResponseDb(1000);
+
+        cabStageTitle.textContent = c.name + ' with ' + m.name;
+        cabReadoutPos.textContent = cabState.pos.toFixed(1) + '%';
+        cabReadoutDist.textContent = cabState.dist.toFixed(1) + '%';
+        cabReadoutCut.textContent = (cutHz / 1000).toFixed(2) + ' kHz';
+        cabReadoutAxis.textContent = cabState.axis === 'on' ? 'On-Axis 0 deg' : 'Off-Axis 45 deg';
+
+        cabPosSlider.value = cabState.pos.toFixed(1);
+        cabDistSlider.value = cabState.dist.toFixed(1);
+        cabPosVal.textContent = cabState.pos.toFixed(1) + '%';
+        cabDistVal.textContent = cabState.dist.toFixed(1) + '%';
+        cabAttenReadout.textContent = '10 kHz attenuation: ' + atten10k.toFixed(1) + ' dB';
+
+        drawSpeakerCone();
+        drawSpectrumCurve();
+      }
+
+      function updateMicFromPointer(evt) {
+        const rect = speakerCanvas.getBoundingClientRect();
+        const cx = rect.width * 0.5;
+        const cy = rect.height * 0.5;
+        const outerR = Math.min(rect.width, rect.height) * 0.43;
+
+        const px = evt.clientX - rect.left;
+        const py = evt.clientY - rect.top;
+
+        /* Allow dragging radially left or right from cone center */
+        const radialX = Math.abs(px - cx);
+        const rawPos = (radialX / (outerR * 0.85)) * 100;
+        const rawDist = ((py - cy) / (outerR * 0.52)) * 100;
+
+        cabState.pos = Math.round(Math.max(0, Math.min(100, rawPos)) * 10) / 10;
+        cabState.dist = Math.round(Math.max(0, Math.min(100, rawDist)) * 10) / 10;
+        syncCabUI();
+      }
+
+      speakerCanvas.addEventListener('pointerdown', function (evt) {
+        cabState.dragging = true;
+        speakerCanvas.setPointerCapture(evt.pointerId);
+        updateMicFromPointer(evt);
+      });
+
+      speakerCanvas.addEventListener('pointermove', function (evt) {
+        if (!cabState.dragging) return;
+        updateMicFromPointer(evt);
+      });
+
+      speakerCanvas.addEventListener('pointerup', function (evt) {
+        cabState.dragging = false;
+        if (speakerCanvas.hasPointerCapture(evt.pointerId)) {
+          speakerCanvas.releasePointerCapture(evt.pointerId);
+        }
+      });
+
+      speakerCanvas.addEventListener('pointercancel', function () {
+        cabState.dragging = false;
+      });
+
+      cabPosSlider.addEventListener('input', function () {
+        cabState.pos = parseFloat(cabPosSlider.value);
+        syncCabUI();
+      });
+
+      cabDistSlider.addEventListener('input', function () {
+        cabState.dist = parseFloat(cabDistSlider.value);
+        syncCabUI();
+      });
+
+      document.querySelectorAll('#cab-voicing-group .segmented-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          cabState.voicing = btn.getAttribute('data-cab');
+          document.querySelectorAll('#cab-voicing-group .segmented-btn').forEach(function (b) {
+            b.setAttribute('aria-pressed', String(b === btn));
+          });
+          syncCabUI();
+        });
+      });
+
+      document.querySelectorAll('#mic-type-group .segmented-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          cabState.mic = btn.getAttribute('data-mic');
+          document.querySelectorAll('#mic-type-group .segmented-btn').forEach(function (b) {
+            b.setAttribute('aria-pressed', String(b === btn));
+          });
+          syncCabUI();
+        });
+      });
+
+      document.querySelectorAll('#mic-axis-group .segmented-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          cabState.axis = btn.getAttribute('data-axis');
+          document.querySelectorAll('#mic-axis-group .segmented-btn').forEach(function (b) {
+            b.setAttribute('aria-pressed', String(b === btn));
+          });
+          syncCabUI();
+        });
+      });
+
+      /* ---------------------------------------------------------------
+         5. Multi-Platform Suite & Downloads Segmented Selector
+      --------------------------------------------------------------- */
+      const platTitle = document.getElementById('plat-title');
+      const platSummary = document.getElementById('plat-summary');
+      const platBullets = document.getElementById('plat-bullets');
+      const platTransport = document.getElementById('plat-transport');
+      const platArtifact = document.getElementById('plat-artifact');
+      const platInstall = document.getElementById('plat-install');
+      let activePlatform = 'firmware';
+
+      function getPlatformData(ver) {
+        const cleanVer = ver.replace(/^v/, '');
+        return {
+          firmware: {
+            title: 'GP-150 Bare-Metal Firmware',
+            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F hardware. Runs 48 kHz audio with isolated effect slots, NAM A2-Lite captures, 4th-order cab physics, and unified MIDI.',
+            bullets: [
+              '10 NAM A2-Lite slots with audio-taper gain and 10 user WAV IR slots',
+              'USB-C UAC2 stereo audio with direct monitor mute and independent USB volumes',
+              'Staged OTA update validation with battery protection and zero SPI status writes',
+              'Hardware LCD speaker-cone visualizer, live GR meter, and 0.1-step knob control'
+            ],
+            transport: 'USB-C flashing, USB-MIDI, Bluetooth BLE, 6.35 mm TRS MIDI',
+            artifact: 'OpenGP150-FW-' + cleanVer + '.bin',
+            install: 'Check SHA256SUMS.txt and verify SAFE FOR PHYSICAL GP-150 HARDWARE via opengp150 --verify-fw before flashing.'
+          },
+          macos: {
+            title: 'OpenGP150 Suite for macOS',
+            summary: 'Native Apple Silicon desktop editor built in Rust with instant USB-C and low-latency Bluetooth BLE editing, responsive Retina UI scaling, and integrated OTA firmware checks.',
+            bullets: [
+              'Automatic batched preset, NAM, and IR name scanning immediately on connect',
+              'Interactive speaker-cone cabinet visualizer and live 4-band global parametric EQ',
+              'Clean cooperative shutdown and self-contained vector icons at 80% to 150% zoom',
+              'Built-in OTA checker comparing installed firmware against GitHub Releases'
+            ],
+            transport: 'USB-C native control and Bluetooth BLE',
+            artifact: 'OpenGP150-Suite-' + cleanVer + '-macos-arm64.zip',
+            install: 'Unzip GP-150 Custom Suite.app, verify checksums, and connect your GP-150 over USB-C or Bluetooth BLE.'
+          },
+          windows: {
+            title: 'OpenGP150 Suite for Windows',
+            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, resilient graphics initialization, zero external DLL dependencies, and built-in startup diagnostics.',
+            bullets: [
+              'Plug-and-play USB control plus fallible background Bluetooth BLE support',
+              'Full signal-chain editor, NAM/IR vault uploads, and interactive cab visualizer',
+              'Staged OTA firmware updater with automatic pre-flight safety verification',
+              'Includes debug log launcher and crash diagnostics in LocalAppData'
+            ],
+            transport: 'USB-C WinUSB/HID and Windows Bluetooth BLE',
+            artifact: 'OpenGP150-Suite-' + cleanVer + '-windows-x64.zip',
+            install: 'Extract the release archive, run gp150-suite.exe, and connect your GP-150 via USB-C or BLE.'
+          },
+          android: {
+            title: 'OpenGP150 Suite for Android',
+            summary: 'Touch-first Jetpack Compose mobile controller with serialized high-MTU Bluetooth BLE transport and USB-C OTG support for pedalboard editing without a laptop.',
+            bullets: [
+              'Bidirectional hardware preset sync, top-bar Save/Rename, and unsaved indicator',
+              'Touch-draggable speaker cone mic visualizer and 0.1-stepped parameter sliders',
+              'Windowed ACKed BLE transfers with offset resume for NAM, IR, and OTA uploads',
+              'Adaptive phone and tablet layouts with full system-bar inset handling'
+            ],
+            transport: 'Bluetooth BLE (high-MTU serialized GATT) and USB-C OTG',
+            artifact: 'OpenGP150-Suite-' + cleanVer + '-android.apk',
+            install: 'Download the signed APK from GitHub Releases, grant Bluetooth or USB-OTG permission, and pair with GP-150.'
+          }
+        };
+      }
+
+      function updatePlatformPanel(key) {
+        activePlatform = key;
+        const data = getPlatformData(latestTag)[key];
+        platTitle.textContent = data.title;
+        platSummary.textContent = data.summary;
+        platTransport.textContent = data.transport;
+        platArtifact.textContent = data.artifact;
+        platInstall.textContent = data.install;
+
+        platBullets.innerHTML = '';
+        data.bullets.forEach(function (item) {
+          const li = document.createElement('li');
+          li.textContent = item;
+          platBullets.appendChild(li);
+        });
+      }
+
+      document.querySelectorAll('#platform-tabs [role="tab"]').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const key = tab.getAttribute('data-platform');
+          document.querySelectorAll('#platform-tabs [role="tab"]').forEach(function (t) {
+            t.setAttribute('aria-selected', String(t === tab));
+          });
+          updatePlatformPanel(key);
+        });
+      });
+
+      /* ---------------------------------------------------------------
+         6. Initialize All Views, Resize Handling & Animation Loop
+      --------------------------------------------------------------- */
+      renderSignalRail();
+      renderInspector();
+      updateWorkbenchStats();
+      syncCabUI();
+      updatePlatformPanel('firmware');
+
+      let resizeTimer = null;
+      window.addEventListener('resize', function () {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(function () {
+          syncCabUI();
+          drawWaveform(0);
+        }, 60);
+      });
+
+      if (prefersReducedMotion) {
+        drawWaveform(0.5);
+      } else {
+        let startTs = null;
+        function animateLoop(ts) {
+          if (startTs === null) startTs = ts;
+          const elapsed = (ts - startTs) * 0.001;
+          drawWaveform(elapsed);
+          window.requestAnimationFrame(animateLoop);
+        }
+        window.requestAnimationFrame(animateLoop);
+      }
+    })();
+  </script>
+</body>
+</html>
