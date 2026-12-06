@@ -1097,6 +1097,23 @@ mod bare_metal {
                 if next_sec < total_sectors {
                     node.bulk.advance_flash_progress(next_sec, total_sectors);
                 } else {
+                    let hdr_ok = {
+                        let stage = node.ota_stage_slice();
+                        let hdr_len = stage.len().min(40);
+                        hdr_len >= 40
+                            && unsafe {
+                                flexspi::verify_span_ip(
+                                    flexspi::FLASH_OTA_APP_BASE,
+                                    &stage[..hdr_len],
+                                )
+                            }
+                    };
+                    if !hdr_ok {
+                        node.bulk.fail_flash(BulkError::FlashVerifyFailed);
+                        node.bulk_commit_pending = false;
+                        unsafe { emit_bulk_status_both(node, bt) };
+                        return true;
+                    }
                     node.bulk.finish_flash();
                     node.bulk_commit_pending = false;
                     *ota_reboot_due_ms = Some(now_ms.wrapping_add(450));
@@ -1650,6 +1667,7 @@ mod bare_metal {
             midi_cfg,
             preset_dirty,
             gr_db_x10,
+            ota_pct,
         ) = unsafe {
             with_irq_off(|| {
                 let mut nm = [0u8; 16];
@@ -1761,6 +1779,15 @@ mod bare_metal {
                     } else {
                         0
                     },
+                    if node.bulk.target == opengp150_core::BulkTarget::OtaApp
+                        && (node.bulk.is_active()
+                            || node.bulk_commit_pending
+                            || node.bulk.state == opengp150_core::BulkState::ReadyToReboot)
+                    {
+                        Some(node.bulk.progress_pct.min(100))
+                    } else {
+                        None
+                    },
                 )
             })
         };
@@ -1817,6 +1844,7 @@ mod bare_metal {
             midi_learn_active,
             clock_bpm,
             midi_cfg: &midi_cfg,
+            ota_pct,
         };
         unsafe { lpspi::lcd_render_status(&ui, full_clear) };
     }
@@ -2101,26 +2129,22 @@ mod bare_metal {
     pub unsafe extern "C" fn firmware_main() -> ! {
         unsafe {
             early_hardware_init();
+            clocks::clear_sticky_boot_flags();
             edma::init();
 
             hal::init_audio_and_spi_peripherals();
             lpspi::init_lpspi1_slave();
-            lpspi::init_backlight_pwm(75);
             lpspi::init_st7789v_display();
             LCD_READY.store(true, core::sync::atomic::Ordering::Release);
-            lpspi::lcd_draw_rect(0, 0, lpspi::LCD_WIDTH, 28, 0x03DF);
-            lpspi::lcd_draw_bytes(12, 6, b"OPENGP150 BOOT...", 0xFFFF, 0x03DF, 2);
-            let boot_step = |label: &[u8]| {
-                lpspi::lcd_draw_rect(0, 32, lpspi::LCD_WIDTH, 26, 0x0000);
-                lpspi::lcd_draw_bytes(12, 37, label, 0xFFE0, 0x0000, 2);
-            };
-            boot_step(b"STEP 1: ADC");
+            lpspi::init_backlight_pwm(75);
+            lpspi::lcd_draw_boot_splash_init(opengp150_core::FW_VERSION_STR.as_bytes());
+            lpspi::lcd_draw_boot_progress(12);
             let _ = controls_uart::init_adc_and_etc();
-            boot_step(b"STEP 2: ENC");
+            lpspi::lcd_draw_boot_progress(25);
             controls_uart::init_encoders();
-            boot_step(b"STEP 3: UART");
+            lpspi::lcd_draw_boot_progress(38);
             let _ = controls_uart::init_uarts();
-            boot_step(b"STEP 4: PIT");
+            lpspi::lcd_draw_boot_progress(48);
             clocks::pit_init(24_000); // 1 kHz tick (PERCLK_CLK_SEL=1 -> 24 MHz osc_clk / 1, stock 0x1ee6c)
 
             let node = FW_NODE.borrow_mut();
@@ -2128,28 +2152,24 @@ mod bare_metal {
             let ble_rx = BLE_SYSEX_RX.borrow_mut();
             let bt = BT_LINK.borrow_mut();
             let sysex_buf = SYSEX_FRAME_BUF.borrow_mut();
-            let flash_step_label: &[u8] = match FLASH_QE_STATE.load(core::sync::atomic::Ordering::Relaxed) {
-                1 => b"STEP 5: FLASH QE=1",
-                0 => b"STEP 5: FLASH QE=0",
-                _ => b"STEP 5: FLASH QE=?",
-            };
-            boot_step(flash_step_label);
+            let _ = FLASH_QE_STATE.load(core::sync::atomic::Ordering::Relaxed);
+            lpspi::lcd_draw_boot_progress(60);
             node.init_defaults();
             node.attach_ota_stage_buf(OTA_STAGE_BUF.borrow_mut());
             node.hw_deferred_bulk_flash = true;
             node.defer_nam_prewarm = true;
             bt.init_defaults();
             let target_slot = restore_from_nor_flash(node);
+            lpspi::lcd_draw_boot_progress(75);
             node.switch_preset(target_slot);
             if node.dsp.nam.loaded && !node.dsp.nam.prewarmed {
                 let (d, l) = node.active_nam_knobs();
                 node.dsp.nam.begin_async_prewarm(d, l);
                 while !node.dsp.nam.step_async_prewarm(256) {}
             }
+            lpspi::lcd_draw_boot_progress(86);
             node.flash_diag = flexspi::flash_diag_bytes();
             apply_global_hw_pins(&node.global);
-
-            boot_step(b"STEP 6: AUDIO");
             const HW_SAMPLE_RATE: u32 = 48_000;
             const HW_MCLK_HZ: u32 = 24_576_000;
             node.dsp.set_sample_rate(HW_SAMPLE_RATE);
@@ -2192,12 +2212,12 @@ mod bare_metal {
             );
             // Priority 2 for SAI1 1.33 ms audio block ISR so USB_OTG1 (priority 1) can service 125 us ISO uframes.
             hal::nvic_enable_irq(10, 2, 0);
-            boot_step(b"STEP 7: USB");
+            lpspi::lcd_draw_boot_progress(92);
             usb1::init();
-            boot_step(b"STEP 8: IRQ");
+            lpspi::lcd_draw_boot_progress(96);
             // Valeton's USB bootloader jumps into firmware with PRIMASK=1; enable IRQs so PIT/USB/UART run.
             core::arch::asm!("cpsie i", options(nomem, nostack));
-            boot_step(b"STEP 9: UI");
+            lpspi::lcd_draw_boot_progress(100);
             clocks::configure_wfi_run_mode();
             clocks::tempmon_init();
             clocks::gate_unused_peripherals();
@@ -2349,11 +2369,28 @@ mod bare_metal {
                     || ota_reboot_due_ms
                         .is_some_and(|due| now_loop_ms.wrapping_sub(due) < 0x8000_0000)
                 {
-                    flush_tx_links(bt);
-                    usb1::flush_midi_tx(400_000);
-                    lpspi::delay_ms(40);
+                    render_ui(
+                        node,
+                        usb1::is_configured(),
+                        false,
+                        false,
+                        exp_smoothed,
+                        exp2_smoothed,
+                        0,
+                        false,
+                        &panel,
+                    );
+                    let drain_start = TICK_MS.load(Ordering::Relaxed);
+                    while TICK_MS.load(Ordering::Relaxed).wrapping_sub(drain_start) < 180 {
+                        flush_tx_links(bt);
+                        core::hint::spin_loop();
+                    }
                     usb1::detach_bus();
-                    lpspi::delay_ms(120);
+                    let detach_start = TICK_MS.load(Ordering::Relaxed);
+                    while TICK_MS.load(Ordering::Relaxed).wrapping_sub(detach_start) < 60 {
+                        flush_tx_links(bt);
+                        core::hint::spin_loop();
+                    }
                     clocks::system_reset_into_app();
                 }
 
@@ -2552,6 +2589,7 @@ mod bare_metal {
                     let step_ms = TICK_MS.load(Ordering::Relaxed);
                     if step_yielded_bulk_flash(node, bt, step_ms, &mut ota_reboot_due_ms) {
                         did_work = true;
+                        ui_dirty = true;
                         flush_tx_links(bt);
                     }
                 }

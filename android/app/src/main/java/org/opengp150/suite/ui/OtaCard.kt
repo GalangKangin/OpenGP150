@@ -8,7 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -41,6 +42,7 @@ import org.opengp150.suite.protocol.OtaCheckState
 import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.transport.TransportKind
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OtaCard(vm: MainViewModel) {
     val context = LocalContext.current
@@ -163,7 +165,10 @@ fun OtaCard(vm: MainViewModel) {
                             Text(rel.body.trim(), color = StudioColors.Muted)
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         if (OtaUpdater.shouldShowOtaUpdateButton(st)) {
                             Button(
                                 enabled = !busy && rel.firmware != null,
@@ -194,7 +199,7 @@ fun OtaCard(vm: MainViewModel) {
                                         dlRes.onSuccess { savedFile ->
                                             val bytes = withContext(Dispatchers.IO) { savedFile.readBytes() }
                                             downloadMessage = ""
-                                            vm.startOtaFlash(context, bytes)
+                                            vm.startOtaFlash(context, bytes, expectedVersion = rel.version)
                                         }.onFailure { err ->
                                             downloadMessage = "OTA download failed: ${err.message}"
                                         }

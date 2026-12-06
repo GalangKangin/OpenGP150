@@ -3334,3 +3334,28 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
     true
 }
+
+/// Normalized `0..=1024` 7-point coordinates for the OpenGP150 audio-pulse logo.
+pub const SPLASH_PULSE_NORM: [(u16, u16); 7] = [
+    (230, 512),
+    (352, 512),
+    (424, 316),
+    (516, 708),
+    (606, 432),
+    (664, 512),
+    (794, 512),
+];
+
+/// Scales [`SPLASH_PULSE_NORM`] cleanly into an LCD bounding box `(box_x, box_y, box_w, box_h)`.
+pub const fn scale_splash_pulse(box_x: u16, box_y: u16, box_w: u16, box_h: u16) -> [(u16, u16); 7] {
+    let mut out = [(0u16, 0u16); 7];
+    let mut i = 0usize;
+    while i < 7 {
+        let (nx, ny) = SPLASH_PULSE_NORM[i];
+        let x = box_x as u32 + ((nx as u32 * box_w as u32) + 512) / 1024;
+        let y = box_y as u32 + ((ny as u32 * box_h as u32) + 512) / 1024;
+        out[i] = (x as u16, y as u16);
+        i += 1;
+    }
+    out
+}

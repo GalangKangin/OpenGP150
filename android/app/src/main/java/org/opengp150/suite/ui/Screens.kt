@@ -13,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -94,15 +96,18 @@ fun LearnBanner(vm: MainViewModel) {
             ) {
                 Row(
                     modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         "MIDI LEARN ARMED: Stomp #${lrn.slot + 1} — Press CC/Note switch",
                         color = StudioColors.Amber,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(onClick = { vm.cancelLearn() }) { Text("Cancel") }
+                    OutlinedButton(onClick = { vm.cancelLearn() }) { Text("Cancel", maxLines = 1) }
                 }
             }
         }
@@ -114,15 +119,18 @@ fun LearnBanner(vm: MainViewModel) {
             ) {
                 Row(
                     modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         "MIDI LEARN ARMED: Map #${lrn.mapIdx + 1} — Move MIDI knob!",
                         color = StudioColors.Amber,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(onClick = { vm.cancelLearn() }) { Text("Cancel") }
+                    OutlinedButton(onClick = { vm.cancelLearn() }) { Text("Cancel", maxLines = 1) }
                 }
             }
         }
@@ -134,7 +142,7 @@ fun LearnBanner(vm: MainViewModel) {
             ) {
                 Row(
                     modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val tag = if (lrn.isNote) "Note" else "CC"
@@ -142,14 +150,18 @@ fun LearnBanner(vm: MainViewModel) {
                         "Captured Ch ${lrn.ch} $tag #${lrn.num}",
                         color = StudioColors.Green,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(onClick = { vm.cancelLearn() }) { Text("OK") }
+                    OutlinedButton(onClick = { vm.cancelLearn() }) { Text("OK", maxLines = 1) }
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RigScreen(vm: MainViewModel) {
     val preset = vm.preset
@@ -235,10 +247,10 @@ fun RigScreen(vm: MainViewModel) {
             }
         }
         Spacer(Modifier.height(6.dp))
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Button(
                 onClick = { vm.saveCurrentPreset(preset.slot, preset.name) },
@@ -259,6 +271,8 @@ fun RigScreen(vm: MainViewModel) {
                         else -> "Save"
                     },
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             OutlinedButton(
@@ -266,7 +280,7 @@ fun RigScreen(vm: MainViewModel) {
                 enabled = !vm.isSaving,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             ) {
-                Text("Save As / Rename")
+                Text("Save As / Rename", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -309,6 +323,8 @@ fun RigScreen(vm: MainViewModel) {
                             fontWeight = FontWeight.Bold,
                             color = if (on) StudioColors.Text else StudioColors.Muted,
                             style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -761,32 +777,33 @@ private fun SavePresetDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun StompDeckScreen(vm: MainViewModel) {
     val stomps = vm.stomps
     val activeMask = vm.midiDiag.stompActiveMask
     Column(modifier = Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = vm.global.footswitchMode == 0,
-                    onClick = { vm.setFootswitchMode(0) },
-                    label = { Text("Patch Mode") },
-                )
-                FilterChip(
-                    selected = vm.global.footswitchMode == 1,
-                    onClick = { vm.setFootswitchMode(1) },
-                    label = { Text("Stomp Mode") },
-                )
-            }
+            FilterChip(
+                selected = vm.global.footswitchMode == 0,
+                onClick = { vm.setFootswitchMode(0) },
+                label = { Text("Patch Mode", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            )
+            FilterChip(
+                selected = vm.global.footswitchMode == 1,
+                onClick = { vm.setFootswitchMode(1) },
+                label = { Text("Stomp Mode", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            )
             Text(
                 if (vm.midiDiag.clockLocked) "CLK ${vm.midiDiag.clockBpm} BPM" else "CLK Idle",
                 color = if (vm.midiDiag.clockLocked) StudioColors.Green else StudioColors.Muted,
                 style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                modifier = Modifier.align(Alignment.CenterVertically),
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -1170,21 +1187,21 @@ fun SettingsTunerScreen(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("Connect BLE", maxLines = 1, fontWeight = FontWeight.Bold)
+                        Text("Connect BLE", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
                         onClick = { vm.tryConnectUsb(context) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("USB-C OTG", maxLines = 1)
+                        Text("USB-C OTG", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = { vm.switchToDemo() },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier.weight(0.75f),
                     ) {
-                        Text("Demo", maxLines = 1)
+                        Text("Demo", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

@@ -23,6 +23,7 @@ import org.opengp150.suite.protocol.HtfwValidator
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
 import org.opengp150.suite.protocol.MidiLearnState
+import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.protocol.PresetMidiConfig
 import org.opengp150.suite.protocol.PresetSnapshot
 import org.opengp150.suite.protocol.StompAssign
@@ -750,7 +751,7 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun startOtaFlash(context: Context, binBytes: ByteArray) {
+    fun startOtaFlash(context: Context, binBytes: ByteArray, expectedVersion: String? = null) {
         if (otaFlashing || uploadProgress != null) return
         if (connectionKind == TransportKind.DEMO) {
             otaFlashError = "Connect GP-150 via BLE or USB-C OTG before flashing."
@@ -785,16 +786,16 @@ class MainViewModel : ViewModel() {
                     return@launch
                 }
 
-                // Expected reboot disconnect: do NOT treat as failure; wait & reconnect automatically
+                // Expected reboot disconnect: wait up to 30s for normal app mode + verified live version
                 otaFlashProgress = 0.99f
-                otaFlashMessage = "Installing & rebooting GP-150..."
+                otaFlashMessage = "Flashing verified firmware & rebooting GP-150..."
                 statusText = otaFlashMessage
                 transport.close()
                 installedFwVersion = null
                 connectionGeneration += 1
 
                 delay(3500L)
-                val deadline = System.currentTimeMillis() + 20_000L
+                val deadline = System.currentTimeMillis() + 30_000L
                 var reconnected = false
                 while (System.currentTimeMillis() < deadline) {
                     if (wasBle) {
@@ -830,18 +831,37 @@ class MainViewModel : ViewModel() {
                 if (reconnected) {
                     lastObservedBlocksMask = -1
                     connectionGeneration += 1
-                    val newVer = transport.getCustomInfo()?.displayVersion ?: "?"
-                    installedFwVersion = newVer
-                    refreshPresetAndMidi()
-                    otaCompleteVersion = newVer
-                    otaFlashMessage = "OTA Update Complete: v$newVer"
-                    statusText = otaFlashMessage
+                    val info = transport.getCustomInfo()
+                    if (info == null) {
+                        otaCompleteVersion = null
+                        otaFlashError = "Device did not boot into new firmware — recover via USB-C --flash-fw"
+                        otaFlashMessage = otaFlashError!!
+                        statusText = otaFlashError!!
+                    } else {
+                        val liveVer = info.displayVersion
+                        val verOk = expectedVersion == null || OtaUpdater.compareSemver(liveVer, expectedVersion) >= 0
+                        installedFwVersion = liveVer
+                        refreshPresetAndMidi()
+                        if (verOk) {
+                            otaFlashError = null
+                            otaCompleteVersion = liveVer
+                            otaFlashMessage = "OTA Update Succeeded — Now running v$liveVer"
+                            statusText = otaFlashMessage
+                        } else {
+                            otaCompleteVersion = null
+                            otaFlashError = "Device did not boot into new firmware (running v$liveVer, expected v$expectedVersion) — recover via USB-C --flash-fw"
+                            otaFlashMessage = otaFlashError!!
+                            statusText = otaFlashError!!
+                        }
+                    }
                 } else {
                     connectionKind = TransportKind.DEMO
                     transport = DemoTransport()
                     connectionLabel = transport.label
-                    otaFlashMessage = "GP-150 updated & rebooted — tap Connect to verify new version."
-                    statusText = otaFlashMessage
+                    otaCompleteVersion = null
+                    otaFlashError = "Device did not boot into new firmware — recover via USB-C --flash-fw"
+                    otaFlashMessage = otaFlashError!!
+                    statusText = otaFlashError!!
                 }
             } finally {
                 otaFlashing = false

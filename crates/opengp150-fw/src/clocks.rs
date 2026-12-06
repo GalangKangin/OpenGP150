@@ -8,7 +8,7 @@ use crate::hal::{
     dsb, isb, mmio_modify32, mmio_read16, mmio_read32, mmio_write16, mmio_write32, nvic_enable_irq,
     spin_wait_mask32, Reg32, CCM_ANALOG_BASE, CCM_ANALOG_PLL_AUDIO, CCM_ANALOG_PLL_AUDIO_DENOM,
     CCM_ANALOG_PLL_AUDIO_NUM, CCM_BASE, MPU_CTRL, SCB_AIRCR, SCB_CCR, SCB_CCSIDR, SCB_CSSELR,
-    SCB_ICIALLU, SCB_SHCSR,
+    SCB_ICIALLU, SCB_SHCSR, WDOG1_WCR, WDOG1_WMCR,
 };
 
 static CURRENT_CPU_HZ: AtomicU32 = AtomicU32::new(600_000_000);
@@ -75,8 +75,10 @@ const PIT_IRQ: u8 = 122;
 // GPT1
 pub const GPT1_BASE: usize = 0x401E_C000;
 
-// SNVS GPR0 & Cache clean+invalidate
+// SNVS GPR0, SNVS_LPGPR & Cache clean+invalidate
 pub const IOMUXC_SNVS_GPR0: Reg32<0x400A_4000> = Reg32;
+pub const SNVS_LPGPR: Reg32<0x400D_4068> = Reg32;
+const NVIC_ICER_BASE: usize = 0xE000_E180;
 const SCB_DCCISW: usize = 0xE000_EF74;
 
 /// Packed `(ccm_descriptor, value)` table reproducing GP-150 clock mux/divider setup (`FUN_00004aec`).
@@ -587,13 +589,38 @@ pub unsafe fn gpt_init_free_run(base: usize) {
     }
 }
 
-/// Disables MPU (`0xE000_ED94`), cleans & invalidates L1 D/I-caches, writes `0x5A5A_5A5A`
-/// to `IOMUXC_SNVS_GPR0` (`0x400A_4000`), waits 500 ms, and asserts `SCB_AIRCR.SYSRESETREQ`
-/// (matching stock V1.1.1 `FUN_0002a1fc`).
+/// Explicitly clears sticky boot/updater flags in `IOMUXC_SNVS_GPR0` and `SNVS_LPGPR`
+/// so subsequent warm/cold reboots always launch normal application firmware.
 #[unsafe(link_section = ".text.itcm")]
-unsafe fn prepare_and_reset_with_snvs_gpr0(gpr0_val: u32, wait_us: u32) -> ! {
+pub unsafe fn clear_sticky_boot_flags() {
+    unsafe {
+        mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
+        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
+        dsb();
+        isb();
+        IOMUXC_SNVS_GPR0.write(0);
+        SNVS_LPGPR.write(0);
+        dsb();
+        isb();
+    }
+}
+
+/// Disables NVIC IRQs, MPU (`0xE000_ED94`), cleans & invalidates L1 D/I-caches, updates
+/// `IOMUXC_SNVS_GPR0` / `SNVS_LPGPR`, resets FlexSPI1 cleanly, waits `wait_us`, and performs either
+/// a `WDOG1` SoC hardware reset (with `SCB_AIRCR` fallback) or `SCB_AIRCR.SYSRESETREQ`.
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn prepare_and_reset_with_snvs_gpr0(
+    gpr0_val: u32,
+    wait_us: u32,
+    use_wdog_reset: bool,
+) -> ! {
     unsafe {
         core::arch::asm!("cpsid if", options(nomem, nostack));
+        dsb();
+        isb();
+        for i in 0..8 {
+            mmio_write32(NVIC_ICER_BASE + i * 4, 0xFFFF_FFFF);
+        }
         dsb();
         isb();
 
@@ -634,11 +661,25 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(gpr0_val: u32, wait_us: u32) -> ! {
         dsb();
         isb();
 
-        IOMUXC_SNVS_GPR0.write(gpr0_val);
+        mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
+        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
         dsb();
+        IOMUXC_SNVS_GPR0.write(gpr0_val);
+        if gpr0_val == 0 {
+            SNVS_LPGPR.write(0);
+            dsb();
+            if IOMUXC_SNVS_GPR0.read() != 0 || SNVS_LPGPR.read() != 0 {
+                IOMUXC_SNVS_GPR0.write(0);
+                SNVS_LPGPR.write(0);
+            }
+        }
+        dsb();
+        isb();
 
+        crate::flexspi::prepare_for_soc_reset();
+
+        gpt_init_free_run(GPT1_BASE);
         if wait_us > 0 {
-            gpt_init_free_run(GPT1_BASE);
             let start = mmio_read32(GPT1_BASE + 0x24);
             let mut guard = 0u32;
             while mmio_read32(GPT1_BASE + 0x24).wrapping_sub(start) < wait_us && guard < 30_000_000 {
@@ -648,6 +689,22 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(gpr0_val: u32, wait_us: u32) -> ! {
         }
         dsb();
         isb();
+
+        if use_wdog_reset {
+            mmio_modify32(CCM_CCGR3, |v| v | (3 << 16)); // WDOG1 clock gate CG8
+            dsb();
+            WDOG1_WMCR.modify(|v| v & !1);
+            // WDE=1 (bit 2), SRS=0 (bit 4) -> immediate internal WDOG_RESET_B SoC reset.
+            WDOG1_WCR.write(0x0004);
+            dsb();
+            let w_start = mmio_read32(GPT1_BASE + 0x24);
+            let mut w_guard = 0u32;
+            while mmio_read32(GPT1_BASE + 0x24).wrapping_sub(w_start) < 50_000 && w_guard < 3_000_000
+            {
+                core::hint::spin_loop();
+                w_guard += 1;
+            }
+        }
 
         let prigroup = SCB_AIRCR.read() & 0x0700;
         SCB_AIRCR.write(prigroup | 0x05FA_0004);
@@ -659,10 +716,10 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(gpr0_val: u32, wait_us: u32) -> ! {
 }
 
 pub unsafe fn reboot_to_bootloader() -> ! {
-    unsafe { prepare_and_reset_with_snvs_gpr0(0x5A5A_5A5A, 500_000) }
+    unsafe { prepare_and_reset_with_snvs_gpr0(0x5A5A_5A5A, 500_000, false) }
 }
 
 /// Resets cleanly into the newly programmed application in SPI NOR (`0x0003_8000`).
 pub unsafe fn system_reset_into_app() -> ! {
-    unsafe { prepare_and_reset_with_snvs_gpr0(0, 100_000) }
+    unsafe { prepare_and_reset_with_snvs_gpr0(0, 100_000, true) }
 }

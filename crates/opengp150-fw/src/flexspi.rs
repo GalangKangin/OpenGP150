@@ -671,8 +671,29 @@ const SAVE_MAGIC_PRESET: [u8; 4] = *b"OGP1";
 const SAVE_MAGIC_CAB: [u8; 4] = *b"OGC1";
 const SAVE_MAGIC_NAM: [u8; 4] = *b"OGN1";
 
+/// Idles and resets FlexSPI1 cleanly into standard AHB read mode (ITCM-resident) before SoC reset.
 #[unsafe(link_section = ".text.itcm")]
-unsafe fn verify_span_ip(flash_offset: u32, expected: &[u8]) -> bool {
+pub unsafe fn prepare_for_soc_reset() {
+    unsafe {
+        let _ = wait_bus_idle();
+        mmio_write32(INTR, 0xFFFF_FFFF);
+        mmio_write32(IPRXFCR, 1);
+        mmio_write32(IPTXFCR, 1);
+        let a1_seq = if check_quad_enabled_sr2() == Some(true) {
+            LutSeq::FastReadQuadIo as u32
+        } else {
+            LutSeq::FastReadSingle as u32
+        };
+        mmio_write32(FLSHA1CR2, a1_seq);
+        mmio_modify32(MCR0, |v| (v & !(1 << 1)) | (1 << 0)); // Clear MDIS, trigger SWRESET
+        let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
+        mmio_modify32(MCR0, |v| v & !(1 << 1));
+        let _ = wait_bus_idle();
+    }
+}
+
+#[unsafe(link_section = ".text.itcm")]
+pub(crate) unsafe fn verify_span_ip(flash_offset: u32, expected: &[u8]) -> bool {
     let mut buf = [0u8; 128];
     for (idx, chunk) in expected.chunks(128).enumerate() {
         let addr = flash_offset + (idx as u32) * 128;

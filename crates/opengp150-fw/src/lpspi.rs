@@ -533,7 +533,7 @@ pub unsafe fn init_st7789v_display() {
         lcd_cmd_data(0x35, &[0x00]); // TEON
         lcd_cmd_data(0x44, &[0x00, 0x00]); // TESCAN
 
-        lcd_fill_solid(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, 0x0000);
+        lcd_fill_solid(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, rgb565(11, 13, 16));
         delay_ms(50);
         lcd_cmd(0x29); // DISPON
     }
@@ -784,6 +784,88 @@ pub unsafe fn lcd_draw_bytes(mut x: u16, y: u16, bytes: &[u8], fg: u16, bg: u16,
     }
 }
 
+const SPLASH_OBSIDIAN_BG: u16 = rgb565(11, 13, 16);
+const SPLASH_ORANGE_PULSE: u16 = rgb565(242, 84, 27);
+const SPLASH_ORANGE_DIM: u16 = rgb565(74, 29, 14);
+const SPLASH_WORDMARK_FG: u16 = rgb565(243, 245, 247);
+const SPLASH_SLATE_VER: u16 = rgb565(124, 133, 145);
+const SPLASH_TRACK_BG: u16 = rgb565(28, 33, 40);
+
+unsafe fn lcd_fill_circle(cx: i32, cy: i32, r: i32, color: u16) {
+    let r2 = r * r;
+    let mut dy = -r;
+    while dy <= r {
+        let py = cy + dy;
+        if py >= 0 && py < LCD_HEIGHT as i32 {
+            let mut dx = 0i32;
+            while (dx + 1) * (dx + 1) + dy * dy <= r2 {
+                dx += 1;
+            }
+            let x0 = (cx - dx).max(0) as u16;
+            let x1 = (cx + dx).min(LCD_WIDTH as i32 - 1) as u16;
+            if x0 <= x1 {
+                unsafe { lcd_fill_solid(x0, py as u16, x1, py as u16, color) };
+            }
+        }
+        dy += 1;
+    }
+}
+
+unsafe fn lcd_draw_thick_segment(
+    x0: u16,
+    y0: u16,
+    x1: u16,
+    y1: u16,
+    radius: i32,
+    core_col: u16,
+    aa_col: u16,
+) {
+    let dx = x1 as i32 - x0 as i32;
+    let dy = y1 as i32 - y0 as i32;
+    let steps = dx.abs().max(dy.abs()).max(1);
+    // Subtle anti-aliased halo pass before crisp core stroke
+    for i in 0..=steps {
+        let px = x0 as i32 + (dx * i + steps / 2) / steps;
+        let py = y0 as i32 + (dy * i + steps / 2) / steps;
+        unsafe { lcd_fill_circle(px, py, radius + 1, aa_col) };
+    }
+    for i in 0..=steps {
+        let px = x0 as i32 + (dx * i + steps / 2) / steps;
+        let py = y0 as i32 + (dy * i + steps / 2) / steps;
+        unsafe { lcd_fill_circle(px, py, radius, core_col) };
+    }
+}
+
+/// Draws the matte-obsidian + orange pulse `OpenGP150` splash with brisk ~280 ms pulse trace.
+pub unsafe fn lcd_draw_boot_splash_init(ver_str: &[u8]) {
+    let pts = opengp150_core::scale_splash_pulse(18, 56, 104, 104);
+    unsafe {
+        // Subtle 2 px dim trace rail across pulse span before animation
+        lcd_draw_rect(pts[0].0, pts[0].1.saturating_sub(1), pts[6].0 - pts[0].0, 2, SPLASH_ORANGE_DIM);
+        for seg in 0..6 {
+            let (ax, ay) = pts[seg];
+            let (bx, by) = pts[seg + 1];
+            lcd_draw_thick_segment(ax, ay, bx, by, 2, SPLASH_ORANGE_PULSE, SPLASH_ORANGE_DIM);
+            delay_ms(45);
+        }
+        // Horizontal bold OpenGP150 lockup (two-pass crisp 3x bitmap weight + highlight)
+        lcd_draw_bytes(112, 97, b"OpenGP150", SPLASH_WORDMARK_FG, SPLASH_OBSIDIAN_BG, 3);
+
+        // Centered version string near bottom + 2 px dark track
+        let total_chars = (ver_str.len() + 1).min(24) as u16;
+        let vx = (LCD_WIDTH.saturating_sub(total_chars * 6)) / 2;
+        lcd_draw_char(vx, 192, b'v', SPLASH_SLATE_VER, SPLASH_OBSIDIAN_BG, 1);
+        lcd_draw_bytes(vx + 6, 192, ver_str, SPLASH_SLATE_VER, SPLASH_OBSIDIAN_BG, 1);
+        lcd_draw_rect(60, 212, 200, 2, SPLASH_TRACK_BG);
+    }
+}
+
+/// Advances the bottom 2 px orange boot progress hairline cleanly without redrawing logo.
+pub unsafe fn lcd_draw_boot_progress(pct: u8) {
+    let fill_w = (((pct.min(100) as u32) * 200) / 100).max(2) as u16;
+    unsafe { lcd_draw_rect(60, 212, fill_w, 2, SPLASH_ORANGE_PULSE) };
+}
+
 /// Active on-device LCD page.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum UiPage {
@@ -856,6 +938,8 @@ pub struct LcdUiState<'a> {
     pub midi_learn_active: bool,
     pub clock_bpm: u16,
     pub midi_cfg: &'a opengp150_core::midi::PresetMidiConfig,
+    /// Active OTA firmware update progress (`0..=100`, where `100` means verified & rebooting).
+    pub ota_pct: Option<u8>,
 }
 
 /// Dims an RGB565 color to ~37% brightness for bypassed block styling.
@@ -1066,6 +1150,7 @@ struct CachedUiState {
     midi_learn_active: bool,
     clock_bpm: u16,
     stomp_cfg_hash: u16,
+    ota_pct: Option<u8>,
 }
 
 fn stomp_cfg_digest(cfg: &opengp150_core::midi::PresetMidiConfig) -> u16 {
@@ -1465,6 +1550,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         midi_learn_active: state.midi_learn_active,
         clock_bpm: state.clock_bpm,
         stomp_cfg_hash: stomp_cfg_digest(state.midi_cfg),
+        ota_pct: state.ota_pct,
     };
 
     unsafe {
@@ -1475,16 +1561,25 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 state.page == UiPage::ExpMenu && ((p.exp_cal_step == 0) != (state.exp_cal_step == 0))
             })
             .unwrap_or(false);
+        let ota_mode_changed = prev_opt
+            .map(|p| p.ota_pct.is_some() != state.ota_pct.is_some())
+            .unwrap_or(false);
         let redraw_all = full_clear
             || prev_opt.is_none()
             || page_changed
             || cal_mode_changed
+            || ota_mode_changed
             || prev_opt.map(|p| p.bootloader_mode != state.bootloader_mode).unwrap_or(false);
 
         let prev = prev_opt.unwrap_or(cur_snap);
 
         if redraw_all {
-            if full_clear || prev_opt.is_none() || page_changed || prev.bootloader_mode != state.bootloader_mode {
+            if full_clear
+                || prev_opt.is_none()
+                || page_changed
+                || ota_mode_changed
+                || prev.bootloader_mode != state.bootloader_mode
+            {
                 lcd_draw_rect(0, 0, LCD_WIDTH, LCD_HEIGHT, BG);
                 lcd_draw_rect(0, 0, LCD_WIDTH, 26, TOP_BG);
                 lcd_draw_rect(0, 26, LCD_WIDTH, 1, BORDER);
@@ -1632,6 +1727,40 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 lcd_draw_rect(0, 27, LCD_WIDTH, LCD_HEIGHT - 27, BG);
                 lcd_draw_rect(8, 84, 304, 72, CARD_BG);
                 lcd_draw_bytes(28, 112, b"BOOTLOADER / DFU...", AMBER, CARD_BG, 2);
+            }
+            PREV_UI = Some(cur_snap);
+            return;
+        }
+
+        if let Some(ota_pct_raw) = state.ota_pct {
+            let pct = ota_pct_raw.min(100);
+            if redraw_all {
+                lcd_draw_rect(0, 27, LCD_WIDTH, LCD_HEIGHT - 27, BG);
+                lcd_draw_rect(8, 68, 304, 104, CARD_BG);
+                draw_box_outline(8, 68, 304, 104, 1, CYAN);
+            }
+            if redraw_all || prev.ota_pct != Some(ota_pct_raw) {
+                lcd_draw_rect(14, 86, 292, 24, CARD_BG);
+                if pct >= 100 {
+                    lcd_draw_bytes(24, 90, b"VERIFIED! REBOOTING...", GREEN, CARD_BG, 2);
+                } else {
+                    let mut title = *b"OTA UPDATE   0%     ";
+                    let mut nbuf = [b' '; 3];
+                    format_i32_right(pct as i32, &mut nbuf);
+                    title[11..14].copy_from_slice(&nbuf);
+                    lcd_draw_bytes(36, 90, &title[..15], AMBER, CARD_BG, 2);
+                }
+                draw_box_outline(24, 128, 272, 18, 1, BORDER);
+                let fill_w = ((pct as u16) * 268) / 100;
+                draw_h_bar(
+                    26,
+                    130,
+                    268,
+                    14,
+                    fill_w,
+                    if pct >= 100 { GREEN } else { CYAN },
+                    BG,
+                );
             }
             PREV_UI = Some(cur_snap);
             return;

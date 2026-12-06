@@ -9937,13 +9937,13 @@ fn bulk_xfer_dropped_out_of_order_and_resume_completes_100pct() {
 }
 
 fn build_synthetic_valid_app_0x62() -> Vec<u8> {
-    let mut img = vec![0u8; 0x28 + 2048];
+    let mut img = vec![0u8; 0x28 + 1024 + 4096];
     img[0..8].fill(0xFF);
     img[8..12].copy_from_slice(b"V040");
     let s1_off = 0x0003_8028u32;
     let s1_len = 1024u32;
     let s2_off = s1_off + s1_len;
-    let s2_len = 1024u32;
+    let s2_len = 4096u32;
     img[0x10..0x14].copy_from_slice(&s1_off.to_le_bytes());
     img[0x14..0x18].copy_from_slice(&s1_len.to_le_bytes());
     img[0x18..0x1C].copy_from_slice(&0x0000_0000u32.to_le_bytes());
@@ -10076,4 +10076,140 @@ fn bulk_xfer_dropped_final_ack_recovers_via_status_poll() {
     let polled = eng.status();
     assert_eq!(polled.state, BulkState::Done);
     assert_eq!(polled.progress_pct, 100);
+}
+
+#[test]
+fn ble_ota_matches_usb_flash_fw_layout_and_crc() {
+    use opengp150::firmware::FirmwarePackage;
+    use opengp150::link::VirtualFirmware;
+    use opengp150::protocol::crc16_modbus;
+    use opengp150_core::{
+        BULK_OP_CHUNK, BULK_OP_COMMIT, BULK_OP_REBOOT, BULK_OP_START, BulkState, BulkStatus,
+        BulkTarget, CMD_CUSTOM_BULK_XFER, crc32_ieee,
+    };
+
+    let app = build_synthetic_valid_app_0x62();
+    let htfw = FirmwarePackage::pack_htfw("GP-150", [0, 4, 1], &[(0x62, 0x0003_8000, &app)])
+        .expect("pack valid HTFW");
+    let pkg = FirmwarePackage::parse(&htfw).expect("parse HTFW");
+    let pre = pkg.preflight();
+    assert!(pre.hardware_flash_allowed);
+
+    // USB Mode 2 `--flash-fw` writes region 0x62 to flash offset 0x0003_8000 with this exact payload & CRC16.
+    let usb_region = pkg
+        .regions
+        .iter()
+        .find(|r| r.kind == 0x62 && r.load_addr == 0x0003_8000)
+        .expect("region 0x62 @ 0x0003_8000");
+    assert_eq!(usb_region.data, app);
+
+    // Stream exact same app region through BLE OTA bulk transfer engine on VirtualFirmware.
+    let mut vf = VirtualFirmware::default();
+    let total_crc32 = crc32_ieee(&app);
+    let mut start = [0u8; 12];
+    start[0] = BULK_OP_START;
+    start[1] = BulkTarget::OtaApp as u8;
+    start[4..8].copy_from_slice(&(app.len() as u32).to_le_bytes());
+    start[8..12].copy_from_slice(&total_crc32.to_le_bytes());
+    let st0 = BulkStatus::decode(
+        &vf.command(3, CMD_CUSTOM_BULK_XFER, &start, true)
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(st0.state, BulkState::Receiving);
+
+    let mut off = 0usize;
+    while off < app.len() {
+        let end = (off + 96).min(app.len());
+        let mut pkt = vec![BULK_OP_CHUNK, u8::from(end == app.len())];
+        pkt.extend_from_slice(&(off as u32).to_le_bytes());
+        pkt.extend_from_slice(&app[off..end]);
+        let _ = vf
+            .command(3, CMD_CUSTOM_BULK_XFER, &pkt, end == app.len())
+            .unwrap();
+        off = end;
+    }
+
+    let st_commit = BulkStatus::decode(
+        &vf.command(3, CMD_CUSTOM_BULK_XFER, &[BULK_OP_COMMIT], true)
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(st_commit.state, BulkState::ReadyToReboot);
+    assert_eq!(st_commit.progress_pct, 100);
+    assert_eq!(&vf.node.ota_stage_slice()[..app.len()], usb_region.data.as_slice());
+    assert_eq!(
+        crc16_modbus(&vf.node.ota_stage_slice()[..app.len()]),
+        usb_region.crc16_expected
+    );
+
+    let st_reboot = BulkStatus::decode(
+        &vf.command(3, CMD_CUSTOM_BULK_XFER, &[BULK_OP_REBOOT], true)
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(st_reboot.state, BulkState::ReadyToReboot);
+    assert!(vf.node.bulk_reboot_requested);
+}
+
+#[test]
+fn ui_top_bar_and_param_grid_never_overlap_or_clip() {
+    use opengp150::ui::{
+        clamp_ui_scale, compute_param_grid_layout, compute_signal_chain_step_w,
+        compute_top_bar_layout,
+    };
+
+    for &win_w in &[960.0_f32, 1024.0, 1280.0, 1440.0, 1920.0] {
+        for &scale in &[0.80_f32, 1.0, 1.25, 1.50] {
+            assert_eq!(clamp_ui_scale(scale), scale);
+            let top = compute_top_bar_layout(win_w, scale);
+            let r1_bot = top.row1_rect[1] + top.row1_rect[3];
+            let r2_top = top.row2_rect[1];
+            assert!(
+                r1_bot <= r2_top,
+                "Row 1 bottom ({r1_bot}) overlapped Row 2 top ({r2_top}) at {win_w}x{scale}"
+            );
+            assert!(top.row1_rect[2] <= win_w);
+            assert!(top.row2_rect[2] <= win_w);
+        }
+
+        // Simulate CentralPanel width (after optional 236px sidebar + margins)
+        let panel_w = (win_w - 270.0).max(320.0);
+        let (cols, card_w) = compute_param_grid_layout(panel_w);
+        assert!(cols >= 1);
+        let used_w = (cols as f32) * card_w + ((cols - 1) as f32) * 8.0;
+        assert!(
+            used_w <= panel_w + 0.01,
+            "Param grid overflow at panel_w={panel_w}: cols={cols} card_w={card_w} used={used_w}"
+        );
+
+        let (step_w, content_w) = compute_signal_chain_step_w(panel_w, 13.4);
+        assert!(step_w >= 76.0 && step_w <= 96.0);
+        assert!(content_w >= panel_w);
+    }
+}
+
+#[test]
+fn splash_pulse_geometry_fits_strictly_inside_320x240_lcd() {
+    use opengp150_core::{SPLASH_PULSE_NORM, scale_splash_pulse};
+
+    let pts = scale_splash_pulse(18, 56, 104, 104);
+    assert_eq!(SPLASH_PULSE_NORM.len(), 7);
+    let mut prev_x = 0u16;
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        assert!(x < 320 && y < 240, "splash vertex {i} ({x},{y}) out of LCD bounds");
+        if i > 0 {
+            assert!(x > prev_x, "splash polyline X must be strictly monotonic left-to-right");
+        }
+        prev_x = x;
+    }
+    // Margins for thick stroke radius (radius + aa halo = 3 px)
+    assert!(pts[0].0 >= 3 && pts[6].0 < 317);
+    assert!(pts[2].1 >= 3 && pts[3].1 < 237);
 }

@@ -2,7 +2,7 @@
 // Build script for embedding Windows application metadata/resources on Windows targets.
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/AppIcon.ico");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         #[cfg(target_os = "windows")]
@@ -27,8 +27,8 @@ fn main() {
   </asmv3:application>
 </assembly>"#,
             );
-            if std::path::Path::new("assets/AppIcon.ico").exists() {
-                res.set_icon("assets/AppIcon.ico");
+            if std::path::Path::new("assets/icon.ico").exists() {
+                res.set_icon("assets/icon.ico");
             }
             if let Err(err) = res.compile() {
                 println!("cargo:warning=winresource skipped: {err}");

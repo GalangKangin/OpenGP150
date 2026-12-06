@@ -183,6 +183,54 @@ enum SystemTab {
     SysExLog,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopBarLayout {
+    /// `[x, y, w, h]` for Row 1 (Transport, Preset, Live Meters & Connection).
+    pub row1_rect: [f32; 4],
+    /// `[x, y, w, h]` for Row 2 (Workspace Navigation Tabs).
+    pub row2_rect: [f32; 4],
+    pub total_height: f32,
+}
+
+/// Computes strictly disjoint Row 1 (Transport & Connection) and Row 2 (Navigation Tabs) strips
+/// so header controls never collide or paint over navigation tabs at any window width or DPI scale.
+pub fn compute_top_bar_layout(avail_w: f32, ui_scale: f32) -> TopBarLayout {
+    let w = avail_w.max(320.0);
+    let _s = clamp_ui_scale(ui_scale);
+    let row1_h = 34.0_f32;
+    let gap = 4.0_f32;
+    let row2_y = row1_h + gap;
+    let row2_h = 30.0_f32;
+    TopBarLayout {
+        row1_rect: [0.0, 0.0, w, row1_h],
+        row2_rect: [0.0, row2_y, w, row2_h],
+        total_height: row2_y + row2_h,
+    }
+}
+
+/// Computes `(cols, card_w)` for Parameter Deck grids so `cols * card_w + (cols - 1) * 8.0 <= avail_w`.
+pub fn compute_param_grid_layout(avail_w: f32) -> (usize, f32) {
+    let min_card_w = 136.0_f32;
+    let gap = 8.0_f32;
+    let usable = avail_w.max(min_card_w);
+    let cols = if usable < min_card_w * 2.0 + gap {
+        1
+    } else {
+        (((usable + gap) / (min_card_w + gap)).floor() as usize).clamp(2, 6)
+    };
+    let card_w = ((usable - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    (cols, card_w.max(min_card_w))
+}
+
+/// Computes `(step_w, content_w)` for the Signal Path canvas so all blocks scale cleanly down
+/// to `76 px` minimum tile width, or scroll smoothly without cutting blocks mid-wire.
+pub fn compute_signal_chain_step_w(avail_w: f32, extra_cols: f32) -> (f32, f32) {
+    let cols = extra_cols.max(1.0);
+    let step_w = ((avail_w - 44.0) / cols).clamp(76.0, 96.0);
+    let content_w = (cols * step_w + 44.0).max(avail_w);
+    (step_w, content_w)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainLayout {
     pub pre_slots: Vec<usize>,
@@ -353,6 +401,8 @@ pub struct OpenGp150App {
     ota_progress: f32,
     ota_msg: String,
     ota_auto_flash: bool,
+    ota_expected_version: Option<String>,
+    ota_flash_error: Option<String>,
     bt_enabled: bool,
     bt_audio_connected: bool,
     ble_connected: bool,
@@ -472,6 +522,8 @@ impl Default for OpenGp150App {
             ota_progress: 0.0,
             ota_msg: String::new(),
             ota_auto_flash: false,
+            ota_expected_version: None,
+            ota_flash_error: None,
             bt_enabled: false,
             bt_audio_connected: false,
             ble_connected: false,
@@ -1758,562 +1810,608 @@ impl eframe::App for OpenGp150App {
 
 impl OpenGp150App {
     fn render_top_bar(&mut self, ui: &mut Ui, pal: Palette) {
-        ui.horizontal_wrapped(|ui| {
-            // 1. Left: Sidebar toggle + OpenGP150 Suite Badge + Preset Badge + Editable Name + Save + Undo/Redo
-            if icon_button(
-                ui,
-                UiIcon::Sidebar,
-                Vec2::new(28.0, 26.0),
-                if self.show_sidebar { pal.accent } else { pal.text },
-                if self.show_sidebar { pal.card_alt } else { pal.card },
-                true,
-                "Toggle Preset & Model Sidebar",
-            )
-            .clicked()
-            {
-                self.show_sidebar = !self.show_sidebar;
-            }
-
-            Frame::new()
-                .fill(pal.card_alt)
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(8, 4))
-                .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.55)))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(
-                            RichText::new("OPENGP150")
-                                .strong()
-                                .size(11.5)
-                                .color(pal.accent),
-                        );
-                        ui.label(
-                            RichText::new("SUITE")
-                                .strong()
-                                .size(10.5)
-                                .color(pal.warn),
-                        );
-                    });
-                });
-
-            let cur_slot = normalize_preset_slot(self.preset.slot);
-            Frame::new()
-                .fill(pal.card)
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(8, 4))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if self.preset_dirty { pal.warn } else { pal.border },
-                ))
-                .show(ui, |ui| {
-                    let badge = if self.preset_dirty {
-                        format!("P{cur_slot:03}*")
-                    } else {
-                        format!("P{cur_slot:03}")
-                    };
-                    ui.label(
-                        RichText::new(badge)
-                            .monospace()
-                            .strong()
-                            .size(13.0)
-                            .color(pal.warn),
-                    );
-                });
-
-            let name_edit = ui.add(
-                egui::TextEdit::singleline(&mut self.name_draft)
-                    .desired_width(136.0)
-                    .char_limit(16),
-            );
-            if name_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let slot = cur_slot;
-                let nm = self.name_draft.clone();
-                if let Some(link) = self.link.as_mut() {
-                    if let Ok(()) = link.rename_preset(slot, &nm) {
-                        self.preset.name = nm;
-                        self.cache_current_preset_name();
-                        self.status_msg = format!("Renamed P{slot:03}.");
+        let _top_layout = compute_top_bar_layout(ui.available_width(), self.ui_scale);
+        // Row 1: Transport, Preset, Save, Undo/Redo, BPM/Tap, Live Meters & Connection Menu
+        egui::ScrollArea::horizontal()
+            .id_salt("top_bar_row1_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // 1. Left: Sidebar toggle + OpenGP150 Suite Badge + Preset Badge + Editable Name + Save + Undo/Redo
+                    if icon_button(
+                        ui,
+                        UiIcon::Sidebar,
+                        Vec2::new(28.0, 26.0),
+                        if self.show_sidebar { pal.accent } else { pal.text },
+                        if self.show_sidebar { pal.card_alt } else { pal.card },
+                        true,
+                        "Toggle Preset & Model Sidebar",
+                    )
+                    .clicked()
+                    {
+                        self.show_sidebar = !self.show_sidebar;
                     }
-                } else {
-                    self.preset.name = nm;
-                    self.cache_current_preset_name();
-                    self.preset_dirty = true;
-                }
-            }
 
-            if icon_text_button(
-                ui,
-                UiIcon::Save,
-                if self.preset_dirty { "Save*" } else { "Save" },
-                if self.preset_dirty { pal.warn } else { pal.text },
-                pal.card_alt,
-                "Save to active slot (Cmd/Ctrl+S)",
-            )
-            .clicked()
-            {
-                self.save_current_preset(Some(cur_slot));
-            }
+                    Frame::new()
+                        .fill(pal.card_alt)
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.55)))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (p_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(18.0, 14.0), Sense::hover());
+                                let orange = Color32::from_rgb(242, 84, 27);
+                                let pts: [(f32, f32); 7] = [
+                                    (230.0, 512.0),
+                                    (352.0, 512.0),
+                                    (424.0, 316.0),
+                                    (516.0, 708.0),
+                                    (606.0, 432.0),
+                                    (664.0, 512.0),
+                                    (794.0, 512.0),
+                                ];
+                                let mapped: Vec<Pos2> = pts
+                                    .iter()
+                                    .map(|&(nx, ny)| {
+                                        Pos2::new(
+                                            p_rect.left() + p_rect.width() * ((nx - 210.0) / 604.0),
+                                            p_rect.top() + p_rect.height() * ((ny - 260.0) / 504.0),
+                                        )
+                                    })
+                                    .collect();
+                                ui.painter().add(egui::Shape::line(
+                                    mapped,
+                                    Stroke::new(1.9_f32, orange),
+                                ));
+                                ui.label(
+                                    RichText::new("OPENGP150")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(pal.accent),
+                                );
+                                ui.label(
+                                    RichText::new("SUITE")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(pal.warn),
+                                );
+                            });
+                        });
 
-            if icon_button(
-                ui,
-                UiIcon::Undo,
-                Vec2::new(26.0, 24.0),
-                if !self.undo_stack.is_empty() { pal.text } else { pal.muted },
-                pal.card_alt,
-                !self.undo_stack.is_empty(),
-                "Undo (Cmd/Ctrl+Z)",
-            )
-            .clicked()
-            {
-                self.undo();
-            }
-            if icon_button(
-                ui,
-                UiIcon::Redo,
-                Vec2::new(26.0, 24.0),
-                if !self.redo_stack.is_empty() { pal.text } else { pal.muted },
-                pal.card_alt,
-                !self.redo_stack.is_empty(),
-                "Redo (Cmd/Ctrl+Shift+Z)",
-            )
-            .clicked()
-            {
-                self.redo();
-            }
+                    let cur_slot = normalize_preset_slot(self.preset.slot);
+                    Frame::new()
+                        .fill(pal.card)
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.preset_dirty { pal.warn } else { pal.border },
+                        ))
+                        .show(ui, |ui| {
+                            let badge = if self.preset_dirty {
+                                format!("P{cur_slot:03}*")
+                            } else {
+                                format!("P{cur_slot:03}")
+                            };
+                            ui.label(
+                                RichText::new(badge)
+                                    .monospace()
+                                    .strong()
+                                    .size(13.0)
+                                    .color(pal.warn),
+                            );
+                        });
 
-            ui.separator();
+                    let name_edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.name_draft)
+                            .desired_width(136.0)
+                            .char_limit(16),
+                    );
+                    if name_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let slot = cur_slot;
+                        let nm = self.name_draft.clone();
+                        if let Some(link) = self.link.as_mut() {
+                            if let Ok(()) = link.rename_preset(slot, &nm) {
+                                self.preset.name = nm;
+                                self.cache_current_preset_name();
+                                self.status_msg = format!("Renamed P{slot:03}.");
+                            }
+                        } else {
+                            self.preset.name = nm;
+                            self.cache_current_preset_name();
+                            self.preset_dirty = true;
+                        }
+                    }
 
-            // 2. BPM + Tap Tempo
-            ui.label(RichText::new("BPM").small().color(pal.muted));
-            let bpm_resp = ui.add(egui::DragValue::new(&mut self.drum.bpm).range(40..=250));
-            if widget_committed(&bpm_resp) {
-                self.sync_drum();
-            }
-            if ui.small_button("Tap").on_hover_text("Tap tempo to update BPM").clicked() {
-                let now = std::time::Instant::now();
-                if self
-                    .tap_times
-                    .last()
-                    .is_some_and(|t| now.duration_since(*t).as_secs_f32() > 2.0)
-                {
-                    self.tap_times.clear();
-                }
-                self.tap_times.push(now);
-                if self.tap_times.len() > 5 {
-                    self.tap_times.remove(0);
-                }
-                if self.tap_times.len() >= 2 {
-                    let sum: f32 = self
-                        .tap_times
-                        .windows(2)
-                        .map(|w| w[1].duration_since(w[0]).as_secs_f32())
-                        .sum();
-                    let avg = sum / (self.tap_times.len() - 1) as f32;
-                    if avg > 0.1 {
-                        self.drum.bpm = (60.0 / avg).round().clamp(40.0, 250.0) as u16;
+                    if icon_text_button(
+                        ui,
+                        UiIcon::Save,
+                        if self.preset_dirty { "Save*" } else { "Save" },
+                        if self.preset_dirty { pal.warn } else { pal.text },
+                        pal.card_alt,
+                        "Save to active slot (Cmd/Ctrl+S)",
+                    )
+                    .clicked()
+                    {
+                        self.save_current_preset(Some(cur_slot));
+                    }
+
+                    if icon_button(
+                        ui,
+                        UiIcon::Undo,
+                        Vec2::new(26.0, 24.0),
+                        if !self.undo_stack.is_empty() { pal.text } else { pal.muted },
+                        pal.card_alt,
+                        !self.undo_stack.is_empty(),
+                        "Undo (Cmd/Ctrl+Z)",
+                    )
+                    .clicked()
+                    {
+                        self.undo();
+                    }
+                    if icon_button(
+                        ui,
+                        UiIcon::Redo,
+                        Vec2::new(26.0, 24.0),
+                        if !self.redo_stack.is_empty() { pal.text } else { pal.muted },
+                        pal.card_alt,
+                        !self.redo_stack.is_empty(),
+                        "Redo (Cmd/Ctrl+Shift+Z)",
+                    )
+                    .clicked()
+                    {
+                        self.redo();
+                    }
+
+                    ui.separator();
+
+                    // 2. BPM + Tap Tempo
+                    ui.label(RichText::new("BPM").small().color(pal.muted));
+                    let bpm_resp = ui.add(egui::DragValue::new(&mut self.drum.bpm).range(40..=250));
+                    if widget_committed(&bpm_resp) {
                         self.sync_drum();
                     }
-                }
-            }
+                    if ui.small_button("Tap").on_hover_text("Tap tempo to update BPM").clicked() {
+                        let now = std::time::Instant::now();
+                        if self
+                            .tap_times
+                            .last()
+                            .is_some_and(|t| now.duration_since(*t).as_secs_f32() > 2.0)
+                        {
+                            self.tap_times.clear();
+                        }
+                        self.tap_times.push(now);
+                        if self.tap_times.len() > 5 {
+                            self.tap_times.remove(0);
+                        }
+                        if self.tap_times.len() >= 2 {
+                            let sum: f32 = self
+                                .tap_times
+                                .windows(2)
+                                .map(|w| w[1].duration_since(w[0]).as_secs_f32())
+                                .sum();
+                            let avg = sum / (self.tap_times.len() - 1) as f32;
+                            if avg > 0.1 {
+                                self.drum.bpm = (60.0 / avg).round().clamp(40.0, 250.0) as u16;
+                                self.sync_drum();
+                            }
+                        }
+                    }
 
-            // 3. Slim Stereo I/O Peak Meters & Live CPU Load Bar
-            if let Some(tel) = self.custom_telemetry {
-                let (m_rect, _) = ui.allocate_exact_size(Vec2::new(72.0, 14.0), Sense::hover());
-                let mp = ui.painter_at(m_rect);
-                mp.rect_filled(m_rect, 3.0, pal.canvas);
-                mp.rect_stroke(m_rect, 3.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-                let draw_lane = |y: f32, val: f32| {
-                    let clean = opengp150_core::dsp::sanitize_meter_peak(val);
-                    let norm = (clean / 0.995).clamp(0.0, 1.0).powf(0.5);
-                    let w = (m_rect.width() - 4.0) * norm;
-                    let col = if clean >= 0.995 {
-                        pal.danger
-                    } else if norm > 0.78 {
-                        pal.warn
-                    } else {
-                        pal.ok
-                    };
-                    if w > 0.5 {
-                        mp.rect_filled(
-                            Rect::from_min_size(Pos2::new(m_rect.left() + 2.0, y), Vec2::new(w, 4.0)),
-                            1.5,
-                            col,
+                    // 3. Slim Stereo I/O Peak Meters & Live CPU Load Bar
+                    if let Some(tel) = self.custom_telemetry {
+                        let (m_rect, _) = ui.allocate_exact_size(Vec2::new(72.0, 14.0), Sense::hover());
+                        let mp = ui.painter_at(m_rect);
+                        mp.rect_filled(m_rect, 3.0, pal.canvas);
+                        mp.rect_stroke(m_rect, 3.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                        let draw_lane = |y: f32, val: f32| {
+                            let clean = opengp150_core::dsp::sanitize_meter_peak(val);
+                            let norm = (clean / 0.995).clamp(0.0, 1.0).powf(0.5);
+                            let w = (m_rect.width() - 4.0) * norm;
+                            let col = if clean >= 0.995 {
+                                pal.danger
+                            } else if norm > 0.78 {
+                                pal.warn
+                            } else {
+                                pal.ok
+                            };
+                            if w > 0.5 {
+                                mp.rect_filled(
+                                    Rect::from_min_size(Pos2::new(m_rect.left() + 2.0, y), Vec2::new(w, 4.0)),
+                                    1.5,
+                                    col,
+                                );
+                            }
+                        };
+                        draw_lane(m_rect.top() + 2.0, tel.input_peak);
+                        draw_lane(m_rect.top() + 8.0, tel.output_peak);
+                        if self
+                            .meter_clip_until
+                            .is_some_and(|until| std::time::Instant::now() < until)
+                        {
+                            ui.colored_label(pal.danger, RichText::new("CLIP").strong().size(10.5));
+                        }
+
+                        let cpu_pct = tel.dsp_load_pct.clamp(0.0, 100.0);
+                        let cpu_col = if cpu_pct >= 85.0 {
+                            pal.danger
+                        } else if cpu_pct >= 65.0 {
+                            pal.warn
+                        } else {
+                            pal.ok
+                        };
+                        let (c_rect, c_resp) = ui.allocate_exact_size(Vec2::new(66.0, 18.0), Sense::hover());
+                        let cp = ui.painter_at(c_rect);
+                        cp.rect_filled(c_rect, 4.0, pal.canvas);
+                        cp.rect_stroke(c_rect, 4.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                        let cw = ((c_rect.width() - 4.0) * (cpu_pct / 100.0)).max(0.0);
+                        if cw > 0.5 {
+                            cp.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(c_rect.left() + 2.0, c_rect.top() + 2.0),
+                                    Vec2::new(cw, c_rect.height() - 4.0),
+                                ),
+                                2.5,
+                                cpu_col.gamma_multiply(0.45),
+                            );
+                        }
+                        cp.text(
+                            c_rect.center(),
+                            Align2::CENTER_CENTER,
+                            if cpu_pct >= 88.0 {
+                                format!("OVR {:.0}%", cpu_pct)
+                            } else {
+                                format!("CPU {:.0}%", cpu_pct)
+                            },
+                            egui::FontId::proportional(10.5),
+                            if cpu_pct >= 85.0 { pal.danger } else { pal.text },
                         );
-                    }
-                };
-                draw_lane(m_rect.top() + 2.0, tel.input_peak);
-                draw_lane(m_rect.top() + 8.0, tel.output_peak);
-                if self
-                    .meter_clip_until
-                    .is_some_and(|until| std::time::Instant::now() < until)
-                {
-                    ui.colored_label(pal.danger, RichText::new("CLIP").strong().size(10.5));
-                }
+                        c_resp.on_hover_text(format!("Live ARM Cortex-M7F DSP Load: {cpu_pct:.1}%"));
 
-                let cpu_pct = tel.dsp_load_pct.clamp(0.0, 100.0);
-                let cpu_col = if cpu_pct >= 85.0 {
-                    pal.danger
-                } else if cpu_pct >= 65.0 {
-                    pal.warn
-                } else {
-                    pal.ok
-                };
-                let (c_rect, c_resp) = ui.allocate_exact_size(Vec2::new(66.0, 18.0), Sense::hover());
-                let cp = ui.painter_at(c_rect);
-                cp.rect_filled(c_rect, 4.0, pal.canvas);
-                cp.rect_stroke(c_rect, 4.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-                let cw = ((c_rect.width() - 4.0) * (cpu_pct / 100.0)).max(0.0);
-                if cw > 0.5 {
-                    cp.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(c_rect.left() + 2.0, c_rect.top() + 2.0),
-                            Vec2::new(cw, c_rect.height() - 4.0),
-                        ),
-                        2.5,
-                        cpu_col.gamma_multiply(0.45),
-                    );
-                }
-                cp.text(
-                    c_rect.center(),
-                    Align2::CENTER_CENTER,
-                    if cpu_pct >= 88.0 {
-                        format!("OVR {:.0}%", cpu_pct)
-                    } else {
-                        format!("CPU {:.0}%", cpu_pct)
-                    },
-                    egui::FontId::proportional(10.5),
-                    if cpu_pct >= 85.0 { pal.danger } else { pal.text },
-                );
-                c_resp.on_hover_text(format!("Live ARM Cortex-M7F DSP Load: {cpu_pct:.1}%"));
-
-                if tel.battery_pct <= 100 {
-                    let bat_col = if tel.battery_charging {
-                        pal.accent
-                    } else if tel.battery_pct <= 20 {
-                        pal.danger
-                    } else if tel.battery_pct <= 50 {
-                        pal.warn
-                    } else {
-                        pal.ok
-                    };
-                    let label = if tel.battery_charging {
-                        format!("{}%+", tel.battery_pct)
-                    } else {
-                        format!("{}%", tel.battery_pct)
-                    };
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(64.0, 18.0), Sense::hover());
-                    let p = ui.painter_at(rect);
-                    p.rect_filled(rect, 4.0, pal.canvas);
-                    p.rect_stroke(
-                        rect,
-                        4.0,
-                        Stroke::new(1.0_f32, bat_col.gamma_multiply(0.55)),
-                        egui::StrokeKind::Inside,
-                    );
-                    let body = Rect::from_min_size(
-                        Pos2::new(rect.left() + 5.0, rect.center().y - 4.5),
-                        Vec2::new(13.0, 9.0),
-                    );
-                    p.rect_stroke(body, 1.5, Stroke::new(1.1_f32, bat_col), egui::StrokeKind::Inside);
-                    p.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(body.right(), rect.center().y - 2.0),
-                            Vec2::new(2.0, 4.0),
-                        ),
-                        0.5,
-                        bat_col,
-                    );
-                    let fill_w = (9.0 * (tel.battery_pct as f32 / 100.0)).clamp(1.0, 9.0);
-                    p.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(body.left() + 2.0, body.top() + 2.0),
-                            Vec2::new(fill_w, 5.0),
-                        ),
-                        0.5,
-                        bat_col,
-                    );
-                    p.text(
-                        Pos2::new(rect.left() + 23.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &label,
-                        egui::FontId::proportional(10.5),
-                        bat_col,
-                    );
-                    resp.on_hover_text(format!(
-                        "GP-150 Battery: {}%{}",
-                        tel.battery_pct,
-                        if tel.battery_charging { " (Charging)" } else { "" }
-                    ));
-                }
-            }
-
-            // 4. Compact BT pill + Connection menu
-            if self.custom_info.is_some() {
-                let bt_btn = egui::Button::new(
-                    RichText::new("BT")
-                        .small()
-                        .strong()
-                        .color(if self.bt_enabled { pal.canvas } else { pal.muted }),
-                )
-                .fill(if self.bt_enabled { pal.accent } else { pal.card_alt });
-                if ui.add(bt_btn).on_hover_text("Toggle Bluetooth").clicked() {
-                    let next = !self.bt_enabled;
-                    if let Some(link) = self.link.as_mut()
-                        && let Ok(bt) = link.set_bt_enabled(next)
-                    {
-                        self.apply_bt_diag(&bt);
-                    }
-                }
-            }
-
-            let busy_ble = self.ble_connect_rx.is_some()
-                || self.ble_scan_rx.is_some()
-                || self.fw_flash_rx.is_some();
-            match &self.link {
-                None => {
-                    let ble_lbl = if self.ble_connect_rx.is_some() || self.ble_scan_rx.is_some() {
-                        "BLE..."
-                    } else {
-                        "Connect BLE"
-                    };
-                    let ble_btn = egui::Button::new(RichText::new(ble_lbl).small().strong().color(pal.accent))
-                        .fill(pal.card_alt)
-                        .stroke(Stroke::new(1.0_f32, pal.accent));
-                    if ui
-                        .add_enabled(!busy_ble, ble_btn)
-                        .on_hover_text("Scan and connect wirelessly via Bluetooth LE MIDI (GP-150 BLE)")
-                        .clicked()
-                    {
-                        self.connect_ble_hardware();
-                    }
-                    let usb_btn = egui::Button::new(RichText::new("USB").small().strong())
-                        .fill(pal.card_alt);
-                    if ui
-                        .add_enabled(!busy_ble, usb_btn)
-                        .on_hover_text("Connect via USB-MIDI cable")
-                        .clicked()
-                    {
-                        self.connect_hardware();
-                    }
-                }
-                Some(TargetLink::Hardware(l)) if !l.is_ble() => {
-                    let ble_lbl = if self.ble_connect_rx.is_some() || self.ble_scan_rx.is_some() {
-                        "BLE..."
-                    } else {
-                        "BLE"
-                    };
-                    let ble_btn = egui::Button::new(RichText::new(ble_lbl).small().strong().color(pal.accent))
-                        .fill(pal.card_alt)
-                        .stroke(Stroke::new(1.0_f32, pal.accent));
-                    if ui
-                        .add_enabled(!busy_ble, ble_btn)
-                        .on_hover_text("Switch connection to Bluetooth LE MIDI (GP-150 BLE)")
-                        .clicked()
-                    {
-                        self.connect_ble_hardware();
-                    }
-                }
-                Some(TargetLink::Hardware(l)) if l.is_ble() => {
-                    let disc_btn = egui::Button::new(RichText::new("Disconnect").small())
-                        .fill(pal.card_alt);
-                    if ui
-                        .add_enabled(!busy_ble, disc_btn)
-                        .on_hover_text("Disconnect BLE MIDI session")
-                        .clicked()
-                    {
-                        self.disconnect_hardware();
-                    }
-                }
-                _ => {}
-            }
-
-            let (conn_txt, conn_col, conn_live) = match &self.link {
-                Some(TargetLink::Hardware(l)) if l.is_ble() => {
-                    ("BLE", Color32::from_rgb(56, 189, 248), true)
-                }
-                Some(TargetLink::Hardware(_)) if self.custom_info.is_some() => ("GP-150", pal.ok, true),
-                Some(TargetLink::Hardware(l)) if l.session_mode == Some(0) => ("DFU", pal.warn, true),
-                Some(TargetLink::Hardware(_)) => ("USB", pal.ok, true),
-                Some(TargetLink::Virtual(_)) => ("Virtual", pal.accent, true),
-                None => ("Offline", pal.muted, false),
-            };
-            if conn_live {
-                let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
-                draw_ui_icon(ui.painter(), dot_r, UiIcon::Dot, conn_col);
-            }
-            ui.menu_button(RichText::new(conn_txt).strong().color(conn_col), |ui| {
-                ui.set_min_width(270.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("UI Scale").small().strong().color(pal.muted));
-                    for &(sc, lbl) in &[
-                        (0.80_f32, "80%"),
-                        (0.90, "90%"),
-                        (1.00, "100%"),
-                        (1.10, "110%"),
-                        (1.25, "125%"),
-                        (1.50, "150%"),
-                    ] {
-                        let sel = (self.ui_scale - sc).abs() < 0.03;
-                        if ui.selectable_label(sel, RichText::new(lbl).small()).clicked() {
-                            self.ui_scale = sc;
-                            save_ui_scale(sc);
-                        }
-                    }
-                });
-                ui.separator();
-                ui.label(RichText::new("USB-MIDI").small().strong().color(pal.muted));
-                let port_label = self.selected_port.as_deref().unwrap_or("No USB-MIDI port");
-                egui::ComboBox::from_id_salt("midi_port_combo")
-                    .selected_text(port_label)
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for p in &self.ports {
-                            ui.selectable_value(
-                                &mut self.selected_port,
-                                Some(p.display_name.clone()),
-                                &p.display_name,
+                        if tel.battery_pct <= 100 {
+                            let bat_col = if tel.battery_charging {
+                                pal.accent
+                            } else if tel.battery_pct <= 20 {
+                                pal.danger
+                            } else if tel.battery_pct <= 50 {
+                                pal.warn
+                            } else {
+                                pal.ok
+                            };
+                            let label = if tel.battery_charging {
+                                format!("{}%+", tel.battery_pct)
+                            } else {
+                                format!("{}%", tel.battery_pct)
+                            };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(64.0, 18.0), Sense::hover());
+                            let p = ui.painter_at(rect);
+                            p.rect_filled(rect, 4.0, pal.canvas);
+                            p.rect_stroke(
+                                rect,
+                                4.0,
+                                Stroke::new(1.0_f32, bat_col.gamma_multiply(0.55)),
+                                egui::StrokeKind::Inside,
                             );
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    let busy = self.fw_flash_rx.is_some() || self.ble_connect_rx.is_some();
-                    if ui.add_enabled(!busy, egui::Button::new("Scan USB")).clicked() {
-                        self.refresh_ports();
-                    }
-                    if self.link.is_none() {
-                        if ui.add_enabled(!busy, egui::Button::new("Connect USB")).clicked() {
-                            self.connect_hardware();
-                        }
-                        if ui.add_enabled(!busy, egui::Button::new("Virtual")).clicked() {
-                            self.connect_virtual_fw();
-                        }
-                    } else if ui.add_enabled(!busy, egui::Button::new("Disconnect")).clicked() {
-                        self.disconnect_hardware();
-                    }
-                });
-
-                ui.separator();
-                ui.label(
-                    RichText::new("Bluetooth LE (Wireless Tone, MIDI, NAM & IR Upload)")
-                        .small()
-                        .strong()
-                        .color(pal.muted),
-                );
-                let ble_label = self
-                    .selected_ble
-                    .as_deref()
-                    .unwrap_or("GP-150 BLE (auto-find)");
-                egui::ComboBox::from_id_salt("ble_port_combo")
-                    .selected_text(ble_label)
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for d in &self.ble_devices {
-                            ui.selectable_value(
-                                &mut self.selected_ble,
-                                Some(d.name.clone()),
-                                if d.is_gp150 {
-                                    format!("{} (GP-150)", d.name)
-                                } else {
-                                    d.name.clone()
-                                },
+                            let body = Rect::from_min_size(
+                                Pos2::new(rect.left() + 5.0, rect.center().y - 4.5),
+                                Vec2::new(13.0, 9.0),
                             );
+                            p.rect_stroke(body, 1.5, Stroke::new(1.1_f32, bat_col), egui::StrokeKind::Inside);
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(body.right(), rect.center().y - 2.0),
+                                    Vec2::new(2.0, 4.0),
+                                ),
+                                0.5,
+                                bat_col,
+                            );
+                            let fill_w = (9.0 * (tel.battery_pct as f32 / 100.0)).clamp(1.0, 9.0);
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(body.left() + 2.0, body.top() + 2.0),
+                                    Vec2::new(fill_w, 5.0),
+                                ),
+                                0.5,
+                                bat_col,
+                            );
+                            p.text(
+                                Pos2::new(rect.left() + 23.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                egui::FontId::proportional(10.5),
+                                bat_col,
+                            );
+                            resp.on_hover_text(format!(
+                                "GP-150 Battery: {}%{}",
+                                tel.battery_pct,
+                                if tel.battery_charging { " (Charging)" } else { "" }
+                            ));
                         }
-                    });
-                ui.horizontal(|ui| {
-                    let scanning = self.ble_scan_rx.is_some();
-                    let connecting = self.ble_connect_rx.is_some();
-                    let flashing = self.fw_flash_rx.is_some();
-                    if ui
-                        .add_enabled(
-                            !scanning && !connecting && !flashing,
-                            egui::Button::new(if scanning { "Scanning..." } else { "Scan BLE" }),
+                    }
+
+                    ui.separator();
+
+                    // 4. Compact BT pill + Connection menu
+                    if self.custom_info.is_some() {
+                        let bt_btn = egui::Button::new(
+                            RichText::new("BT")
+                                .small()
+                                .strong()
+                                .color(if self.bt_enabled { pal.canvas } else { pal.muted }),
                         )
-                        .clicked()
-                    {
-                        self.start_ble_scan();
+                        .fill(if self.bt_enabled { pal.accent } else { pal.card_alt });
+                        if ui.add(bt_btn).on_hover_text("Toggle Bluetooth").clicked() {
+                            let next = !self.bt_enabled;
+                            if let Some(link) = self.link.as_mut()
+                                && let Ok(bt) = link.set_bt_enabled(next)
+                            {
+                                self.apply_bt_diag(&bt);
+                            }
+                        }
                     }
-                    if self.link.is_none()
-                        && ui
-                            .add_enabled(
-                                !scanning && !connecting && !flashing,
-                                egui::Button::new(if connecting {
-                                    "Connecting..."
-                                } else {
-                                    "Connect BLE"
-                                }),
-                            )
-                            .clicked()
-                    {
-                        self.connect_ble_hardware();
+
+                    let busy_ble = self.ble_connect_rx.is_some()
+                        || self.ble_scan_rx.is_some()
+                        || self.fw_flash_rx.is_some();
+                    match &self.link {
+                        None => {
+                            let ble_lbl = if self.ble_connect_rx.is_some() || self.ble_scan_rx.is_some() {
+                                "BLE..."
+                            } else {
+                                "Connect BLE"
+                            };
+                            let ble_btn = egui::Button::new(RichText::new(ble_lbl).small().strong().color(pal.accent))
+                                .fill(pal.card_alt)
+                                .stroke(Stroke::new(1.0_f32, pal.accent));
+                            if ui
+                                .add_enabled(!busy_ble, ble_btn)
+                                .on_hover_text("Scan and connect wirelessly via Bluetooth LE MIDI (GP-150 BLE)")
+                                .clicked()
+                            {
+                                self.connect_ble_hardware();
+                            }
+                            let usb_btn = egui::Button::new(RichText::new("USB").small().strong())
+                                .fill(pal.card_alt);
+                            if ui
+                                .add_enabled(!busy_ble, usb_btn)
+                                .on_hover_text("Connect via USB-MIDI cable")
+                                .clicked()
+                            {
+                                self.connect_hardware();
+                            }
+                        }
+                        Some(TargetLink::Hardware(l)) if !l.is_ble() => {
+                            let ble_lbl = if self.ble_connect_rx.is_some() || self.ble_scan_rx.is_some() {
+                                "BLE..."
+                            } else {
+                                "BLE"
+                            };
+                            let ble_btn = egui::Button::new(RichText::new(ble_lbl).small().strong().color(pal.accent))
+                                .fill(pal.card_alt)
+                                .stroke(Stroke::new(1.0_f32, pal.accent));
+                            if ui
+                                .add_enabled(!busy_ble, ble_btn)
+                                .on_hover_text("Switch connection to Bluetooth LE MIDI (GP-150 BLE)")
+                                .clicked()
+                            {
+                                self.connect_ble_hardware();
+                            }
+                        }
+                        Some(TargetLink::Hardware(l)) if l.is_ble() => {
+                            let disc_btn = egui::Button::new(RichText::new("Disconnect").small())
+                                .fill(pal.card_alt);
+                            if ui
+                                .add_enabled(!busy_ble, disc_btn)
+                                .on_hover_text("Disconnect BLE MIDI session")
+                                .clicked()
+                            {
+                                self.disconnect_hardware();
+                            }
+                        }
+                        _ => {}
                     }
-                });
-                ui.separator();
-                let is_44k = self.preset.cab_precision_is_44k();
-                if ui
-                    .button(if is_44k {
-                        "IR Precision: 44.1 kHz"
-                    } else {
-                        "IR Precision: 48.0 kHz"
-                    })
-                    .clicked()
-                {
-                    let new_code = if is_44k { 0.0 } else { 3.0 };
-                    self.send_fx_param(6, 7, new_code);
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Theme:");
-                    egui::ComboBox::from_id_salt("theme_combo")
-                        .selected_text(match self.theme {
-                            ThemeKind::DarkStudio => "Studio Obsidian",
-                            ThemeKind::WarmAmber => "Warm Amber",
-                            ThemeKind::OledMono => "OLED Pure",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.theme, ThemeKind::DarkStudio, "Studio Obsidian");
-                            ui.selectable_value(&mut self.theme, ThemeKind::WarmAmber, "Warm Amber");
-                            ui.selectable_value(&mut self.theme, ThemeKind::OledMono, "OLED Pure");
+
+                    let (conn_txt, conn_col, conn_live) = match &self.link {
+                        Some(TargetLink::Hardware(l)) if l.is_ble() => {
+                            ("BLE", Color32::from_rgb(56, 189, 248), true)
+                        }
+                        Some(TargetLink::Hardware(_)) if self.custom_info.is_some() => ("GP-150", pal.ok, true),
+                        Some(TargetLink::Hardware(l)) if l.session_mode == Some(0) => ("DFU", pal.warn, true),
+                        Some(TargetLink::Hardware(_)) => ("USB", pal.ok, true),
+                        Some(TargetLink::Virtual(_)) => ("Virtual", pal.accent, true),
+                        None => ("Offline", pal.muted, false),
+                    };
+                    if conn_live {
+                        let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+                        draw_ui_icon(ui.painter(), dot_r, UiIcon::Dot, conn_col);
+                    }
+                    ui.menu_button(RichText::new(conn_txt).strong().color(conn_col), |ui| {
+                        ui.set_min_width(270.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("UI Scale").small().strong().color(pal.muted));
+                            for &(sc, lbl) in &[
+                                (0.80_f32, "80%"),
+                                (0.90, "90%"),
+                                (1.00, "100%"),
+                                (1.10, "110%"),
+                                (1.25, "125%"),
+                                (1.50, "150%"),
+                            ] {
+                                let sel = (self.ui_scale - sc).abs() < 0.03;
+                                if ui.selectable_label(sel, RichText::new(lbl).small()).clicked() {
+                                    self.ui_scale = sc;
+                                    save_ui_scale(sc);
+                                }
+                            }
                         });
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Zoom:");
-                    if ui.small_button("-").clicked() {
-                        self.ui_scale = (self.ui_scale - 0.1).clamp(0.75, 2.0);
-                    }
-                    if ui.small_button(format!("{:.0}%", self.ui_scale * 100.0)).clicked() {
-                        self.ui_scale = 1.0;
-                    }
-                    if ui.small_button("+").clicked() {
-                        self.ui_scale = (self.ui_scale + 0.1).clamp(0.75, 2.0);
-                    }
+                        ui.separator();
+                        ui.label(RichText::new("USB-MIDI").small().strong().color(pal.muted));
+                        let port_label = self.selected_port.as_deref().unwrap_or("No USB-MIDI port");
+                        egui::ComboBox::from_id_salt("midi_port_combo")
+                            .selected_text(port_label)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                for p in &self.ports {
+                                    ui.selectable_value(
+                                        &mut self.selected_port,
+                                        Some(p.display_name.clone()),
+                                        &p.display_name,
+                                    );
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            let busy = self.fw_flash_rx.is_some() || self.ble_connect_rx.is_some();
+                            if ui.add_enabled(!busy, egui::Button::new("Scan USB")).clicked() {
+                                self.refresh_ports();
+                            }
+                            if self.link.is_none() {
+                                if ui.add_enabled(!busy, egui::Button::new("Connect USB")).clicked() {
+                                    self.connect_hardware();
+                                }
+                                if ui.add_enabled(!busy, egui::Button::new("Virtual")).clicked() {
+                                    self.connect_virtual_fw();
+                                }
+                            } else if ui.add_enabled(!busy, egui::Button::new("Disconnect")).clicked() {
+                                self.disconnect_hardware();
+                            }
+                        });
+
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Bluetooth LE (Wireless Tone, MIDI, NAM & IR Upload)")
+                                .small()
+                                .strong()
+                                .color(pal.muted),
+                        );
+                        let ble_label = self
+                            .selected_ble
+                            .as_deref()
+                            .unwrap_or("GP-150 BLE (auto-find)");
+                        egui::ComboBox::from_id_salt("ble_port_combo")
+                            .selected_text(ble_label)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                for d in &self.ble_devices {
+                                    ui.selectable_value(
+                                        &mut self.selected_ble,
+                                        Some(d.name.clone()),
+                                        if d.is_gp150 {
+                                            format!("{} (GP-150)", d.name)
+                                        } else {
+                                            d.name.clone()
+                                        },
+                                    );
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            let scanning = self.ble_scan_rx.is_some();
+                            let connecting = self.ble_connect_rx.is_some();
+                            let flashing = self.fw_flash_rx.is_some();
+                            if ui
+                                .add_enabled(
+                                    !scanning && !connecting && !flashing,
+                                    egui::Button::new(if scanning { "Scanning..." } else { "Scan BLE" }),
+                                )
+                                .clicked()
+                            {
+                                self.start_ble_scan();
+                            }
+                            if self.link.is_none()
+                                && ui
+                                    .add_enabled(
+                                        !scanning && !connecting && !flashing,
+                                        egui::Button::new(if connecting {
+                                            "Connecting..."
+                                        } else {
+                                            "Connect BLE"
+                                        }),
+                                    )
+                                    .clicked()
+                            {
+                                self.connect_ble_hardware();
+                            }
+                        });
+                        ui.separator();
+                        let is_44k = self.preset.cab_precision_is_44k();
+                        if ui
+                            .button(if is_44k {
+                                "IR Precision: 44.1 kHz"
+                            } else {
+                                "IR Precision: 48.0 kHz"
+                            })
+                            .clicked()
+                        {
+                            let new_code = if is_44k { 0.0 } else { 3.0 };
+                            self.send_fx_param(6, 7, new_code);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Theme:");
+                            egui::ComboBox::from_id_salt("theme_combo")
+                                .selected_text(match self.theme {
+                                    ThemeKind::DarkStudio => "Studio Obsidian",
+                                    ThemeKind::WarmAmber => "Warm Amber",
+                                    ThemeKind::OledMono => "OLED Pure",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.theme, ThemeKind::DarkStudio, "Studio Obsidian");
+                                    ui.selectable_value(&mut self.theme, ThemeKind::WarmAmber, "Warm Amber");
+                                    ui.selectable_value(&mut self.theme, ThemeKind::OledMono, "OLED Pure");
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Zoom:");
+                            if ui.small_button("-").clicked() {
+                                self.ui_scale = clamp_ui_scale(self.ui_scale - 0.1);
+                                save_ui_scale(self.ui_scale);
+                            }
+                            if ui.small_button(format!("{:.0}%", self.ui_scale * 100.0)).clicked() {
+                                self.ui_scale = 1.0;
+                                save_ui_scale(self.ui_scale);
+                            }
+                            if ui.small_button("+").clicked() {
+                                self.ui_scale = clamp_ui_scale(self.ui_scale + 0.1);
+                                save_ui_scale(self.ui_scale);
+                            }
+                        });
+                    });
                 });
             });
 
-            // 5. Far Right: Workspace View Switcher
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (view, lbl) in [
-                    (WorkspaceView::System, "System"),
-                    (WorkspaceView::Inspector, "Circuit Inspector"),
-                    (WorkspaceView::MidiMap, "MIDI Mapper"),
-                    (WorkspaceView::Stomps, "Stomp Deck"),
-                    (WorkspaceView::Vault, "NAM / IR Vault"),
-                    (WorkspaceView::Rig, "Rig"),
-                ] {
-                    let active = self.workspace_view == view;
-                    let btn = egui::Button::new(
-                        RichText::new(lbl)
-                            .strong()
-                            .color(if active { pal.canvas } else { pal.text }),
-                    )
-                    .fill(if active { pal.accent } else { pal.card_alt })
-                    .corner_radius(CornerRadius::same(5));
-                    if ui.add(btn).clicked() {
-                        self.workspace_view = view;
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(3.0);
+
+        // Row 2: Dedicated Navigation Tab Strip (never overlaps Row 1 at any width or DPI scale)
+        egui::ScrollArea::horizontal()
+            .id_salt("top_bar_tabs_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (view, lbl) in [
+                        (WorkspaceView::Rig, "Rig"),
+                        (WorkspaceView::Vault, "NAM / IR Vault"),
+                        (WorkspaceView::Stomps, "Stomp Deck"),
+                        (WorkspaceView::MidiMap, "MIDI Mapper"),
+                        (WorkspaceView::Inspector, "Circuit Inspector"),
+                        (WorkspaceView::System, "System"),
+                    ] {
+                        let active = self.workspace_view == view;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .strong()
+                                .color(if active { pal.canvas } else { pal.text }),
+                        )
+                        .fill(if active { pal.accent } else { pal.card_alt })
+                        .corner_radius(CornerRadius::same(5));
+                        if ui.add(btn).clicked() {
+                            self.workspace_view = view;
+                        }
                     }
-                }
+                });
             });
-        });
     }
 
     fn render_left_sidebar(&mut self, ui: &mut Ui, pal: Palette) {
@@ -2583,7 +2681,7 @@ impl OpenGp150App {
             .show(ui, |ui| {
                 // Subtle canvas header strip
                 let mut header_swap: Option<(usize, usize)> = None;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("SIGNAL PATH")
                             .strong()
@@ -2605,36 +2703,34 @@ impl OpenGp150App {
                                 );
                             });
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let sel_slot = self.selected_slot_idx.min(11);
-                        let sel_pos = self
-                            .preset
-                            .order
-                            .iter()
-                            .position(|&s| (s as usize).min(11) == sel_slot);
-                        if let Some(pos) = sel_pos {
-                            ui.add_enabled_ui(pos + 1 < 12, |ui| {
-                                if ui.small_button("Move >").clicked() {
-                                    header_swap = Some((pos, pos + 1));
-                                }
-                            });
-                            ui.add_enabled_ui(pos > 0, |ui| {
-                                if ui.small_button("< Move").clicked() {
-                                    header_swap = Some((pos, pos - 1));
-                                }
-                            });
-                        }
-                        if let Some(tel) = self.custom_telemetry {
-                            ui.colored_label(
-                                pal.muted,
-                                RichText::new(format!(
-                                    "Live CPU {:.0}% · IR {}t",
-                                    tel.dsp_load_pct, tel.ir_taps
-                                ))
-                                .small(),
-                            );
-                        }
-                    });
+                    if let Some(tel) = self.custom_telemetry {
+                        ui.colored_label(
+                            pal.muted,
+                            RichText::new(format!(
+                                "Live CPU {:.0}% · IR {}t",
+                                tel.dsp_load_pct, tel.ir_taps
+                            ))
+                            .small(),
+                        );
+                    }
+                    let sel_slot = self.selected_slot_idx.min(11);
+                    let sel_pos = self
+                        .preset
+                        .order
+                        .iter()
+                        .position(|&s| (s as usize).min(11) == sel_slot);
+                    if let Some(pos) = sel_pos {
+                        ui.add_enabled_ui(pos > 0, |ui| {
+                            if ui.small_button("< Move").clicked() {
+                                header_swap = Some((pos, pos - 1));
+                            }
+                        });
+                        ui.add_enabled_ui(pos + 1 < 12, |ui| {
+                            if ui.small_button("Move >").clicked() {
+                                header_swap = Some((pos, pos + 1));
+                            }
+                        });
+                    }
                 });
                 if let Some((a, b)) = header_swap {
                     self.push_undo();
@@ -2645,7 +2741,6 @@ impl OpenGp150App {
 
                 // Geometry calculation for pure-black signal chain canvas
                 let canvas_h = if is_dual { 188.0 } else { 118.0 };
-                let step_w = 78.0_f32;
                 let lane_len = if is_dual {
                     layout.lane_a_slots.len().max(2)
                 } else {
@@ -2659,7 +2754,7 @@ impl OpenGp150App {
                 } else {
                     1.4 + pre_n as f32
                 };
-                let content_w = (extra_cols * step_w + 44.0).max(ui.available_width());
+                let (step_w, content_w) = compute_signal_chain_step_w(ui.available_width(), extra_cols);
 
                 let mut toggle_power: Option<(usize, bool)> = None;
                 let mut select_slot: Option<(usize, bool)> = None;
@@ -2672,6 +2767,7 @@ impl OpenGp150App {
 
                 egui::ScrollArea::horizontal()
                     .id_salt("hx_signal_chain_scroll")
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let (canvas_rect, _) = ui.allocate_exact_size(
                             Vec2::new(content_w, canvas_h),
@@ -3297,33 +3393,31 @@ impl OpenGp150App {
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !is_empty && (cat == 3 || cat == 6) {
-                            let label = if cat == 6 { "Import IR (.wav)..." } else { "Import NAM (.nam)..." };
-                            if ui.button(label).clicked() {
-                                self.import_block_asset(slot_idx, cat);
-                            }
-                        } else if !is_empty && cat == 4 {
-                            if ui
-                                .button(RichText::new("Inspect Circuit >").color(pal.accent).strong())
-                                .clicked()
-                            {
-                                self.whitebox_inspect_choice = if self.whitebox.enabled {
-                                    BUILTIN_AMP_COUNT
-                                } else {
-                                    effect_model_from_id(mod_state.effect_id, slot_idx)
-                                        .min(BUILTIN_AMP_COUNT - 1)
-                                };
-                                self.workspace_view = WorkspaceView::Inspector;
-                            }
+                    if let Some(fx) = &current_fx {
+                        ui.colored_label(
+                            pal.muted,
+                            RichText::new(format!("Est. {:.0}% DSP", fx.weight)).small(),
+                        );
+                    }
+                    if !is_empty && (cat == 3 || cat == 6) {
+                        let label = if cat == 6 { "Import IR (.wav)..." } else { "Import NAM (.nam)..." };
+                        if ui.button(label).clicked() {
+                            self.import_block_asset(slot_idx, cat);
                         }
-                        if let Some(fx) = &current_fx {
-                            ui.colored_label(
-                                pal.muted,
-                                RichText::new(format!("Est. {:.0}% DSP", fx.weight)).small(),
-                            );
+                    } else if !is_empty && cat == 4 {
+                        if ui
+                            .button(RichText::new("Inspect Circuit >").color(pal.accent).strong())
+                            .clicked()
+                        {
+                            self.whitebox_inspect_choice = if self.whitebox.enabled {
+                                BUILTIN_AMP_COUNT
+                            } else {
+                                effect_model_from_id(mod_state.effect_id, slot_idx)
+                                    .min(BUILTIN_AMP_COUNT - 1)
+                            };
+                            self.workspace_view = WorkspaceView::Inspector;
                         }
-                    });
+                    }
                 });
 
                 if clear_requested {
@@ -3400,11 +3494,7 @@ impl OpenGp150App {
                                     }
                                 });
                             }
-                            let avail = ui.available_width();
-                            let cols = ((avail / 122.0).floor() as usize).max(1);
-                            let card_w = ((avail - ((cols.saturating_sub(1)) as f32 * 8.0) - 8.0)
-                                / cols as f32)
-                                .clamp(104.0, 152.0);
+                            let (cols, card_w) = compute_param_grid_layout(ui.available_width());
                             let model_idx = opengp150_core::effect_model_from_id(mod_state.effect_id, slot_idx);
                             let nam_names: Vec<String> =
                                 (0..=NAM_BANK).map(|i| self.nam_display_name(i)).collect();
@@ -3510,49 +3600,54 @@ impl OpenGp150App {
                                             }
                                         });
                                         ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            for p in fx.params.iter().take(8) {
-                                                let idx = p.index as usize;
-                                                let prev_val = mod_params[idx];
-                                                ui.vertical(|ui| {
-                                                    ui.set_width(54.0);
-                                                    ui.label(
-                                                        RichText::new(&p.name)
-                                                            .small()
-                                                            .strong()
-                                                            .color(pal.muted),
-                                                    );
-                                                    let vref = &mut mod_params[idx];
-                                                    let resp = ui.add(
-                                                        egui::Slider::new(vref, -15.0..=15.0)
-                                                            .vertical()
-                                                            .step_by(0.5)
-                                                            .show_value(false),
-                                                    );
-                                                    let nv = *vref;
-                                                    if (nv - prev_val).abs() > 1e-4 {
-                                                        any_param_changed = true;
-                                                        if !resp.dragged() {
-                                                            pending_updates.push((p.index, nv));
-                                                        } else {
-                                                            live_drag_updates.push((p.index, nv));
-                                                        }
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt(("eq_sliders_scroll", slot_idx))
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    for p in fx.params.iter().take(8) {
+                                                        let idx = p.index as usize;
+                                                        let prev_val = mod_params[idx];
+                                                        ui.vertical(|ui| {
+                                                            ui.set_width(54.0);
+                                                            ui.label(
+                                                                RichText::new(&p.name)
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(pal.muted),
+                                                            );
+                                                            let vref = &mut mod_params[idx];
+                                                            let resp = ui.add(
+                                                                egui::Slider::new(vref, -15.0..=15.0)
+                                                                    .vertical()
+                                                                    .step_by(0.5)
+                                                                    .show_value(false),
+                                                            );
+                                                            let nv = *vref;
+                                                            if (nv - prev_val).abs() > 1e-4 {
+                                                                any_param_changed = true;
+                                                                if !resp.dragged() {
+                                                                    pending_updates.push((p.index, nv));
+                                                                } else {
+                                                                    live_drag_updates.push((p.index, nv));
+                                                                }
+                                                            }
+                                                            if resp.drag_stopped() {
+                                                                pending_updates.push((p.index, nv));
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!("{nv:+.1}"))
+                                                                    .small()
+                                                                    .color(if idx == 7 {
+                                                                        pal.accent
+                                                                    } else {
+                                                                        slot_col
+                                                                    }),
+                                                            );
+                                                        });
                                                     }
-                                                    if resp.drag_stopped() {
-                                                        pending_updates.push((p.index, nv));
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(format!("{nv:+.1}"))
-                                                            .small()
-                                                            .color(if idx == 7 {
-                                                                pal.accent
-                                                            } else {
-                                                                slot_col
-                                                            }),
-                                                    );
                                                 });
-                                            }
-                                        });
+                                            });
                                     });
                                 ui.add_space(8.0);
                             } else if cat == 8 && model_idx == 7 {
@@ -3632,74 +3727,79 @@ impl OpenGp150App {
                                 );
                                 let param_disabled = disabled_for_ir || disabled_for_nam_pwr;
                                 ui.add_enabled_ui(!param_disabled, |ui| {
-                                    ui.vertical(|ui| {
-                                        let val_ref = &mut mod_params[idx];
-                                        let committed = render_param_control(
-                                            ui,
-                                            p_eff,
-                                            val_ref,
-                                            slot_col,
-                                            pal,
-                                            card_w,
-                                            self.global.fine_param_step,
-                                        );
-                                        if disabled_for_ir {
-                                            ui.label(
-                                                RichText::new("N/A (User IR)")
-                                                    .size(9.5)
-                                                    .color(pal.muted),
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(card_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Center),
+                                        |ui| {
+                                            let val_ref = &mut mod_params[idx];
+                                            let committed = render_param_control(
+                                                ui,
+                                                p_eff,
+                                                val_ref,
+                                                slot_col,
+                                                pal,
+                                                card_w,
+                                                self.global.fine_param_step,
                                             );
-                                        } else if disabled_for_nam_pwr {
-                                            ui.label(
-                                                RichText::new("N/A (Power Off)")
-                                                    .size(9.5)
-                                                    .color(pal.muted),
-                                            );
-                                        }
-                                        let new_val = *val_ref;
-                                        if !param_disabled && (new_val - prev_val).abs() > 1e-4 {
-                                            any_param_changed = true;
-                                            if cat == 8 && model_idx == 7 && idx == 2 {
-                                                let m = (new_val.clamp(0.0, 15.0) + 0.5) as usize;
-                                                let auto_mix = if m >= 10 { 50.0 } else { 100.0 };
-                                                mod_params[0] = auto_mix;
-                                                pending_updates.push((0, auto_mix));
+                                            if disabled_for_ir {
+                                                ui.label(
+                                                    RichText::new("N/A (User IR)")
+                                                        .size(9.5)
+                                                        .color(pal.muted),
+                                                );
+                                            } else if disabled_for_nam_pwr {
+                                                ui.label(
+                                                    RichText::new("N/A (Power Off)")
+                                                        .size(9.5)
+                                                        .color(pal.muted),
+                                                );
                                             }
-                                            if !committed {
-                                                live_drag_updates.push((p.index, new_val));
+                                            let new_val = *val_ref;
+                                            if !param_disabled && (new_val - prev_val).abs() > 1e-4 {
+                                                any_param_changed = true;
+                                                if cat == 8 && model_idx == 7 && idx == 2 {
+                                                    let m = (new_val.clamp(0.0, 15.0) + 0.5) as usize;
+                                                    let auto_mix = if m >= 10 { 50.0 } else { 100.0 };
+                                                    mod_params[0] = auto_mix;
+                                                    pending_updates.push((0, auto_mix));
+                                                }
+                                                if !committed {
+                                                    live_drag_updates.push((p.index, new_val));
+                                                }
                                             }
-                                        }
-                                        if !param_disabled && committed {
-                                            pending_updates.push((p.index, new_val));
-                                        }
-                                        let lrn_lbl = if is_learning {
-                                            "Learning...".to_string()
-                                        } else if let Some(cc) = bound_cc {
-                                            format!("MIDI CC#{cc}")
-                                        } else {
-                                            "MIDI Learn".to_string()
-                                        };
-                                        let lrn_btn = egui::Button::new(
-                                            RichText::new(lrn_lbl).small().color(if is_learning {
-                                                pal.canvas
-                                            } else if bound_cc.is_some() {
-                                                pal.accent
+                                            if !param_disabled && committed {
+                                                pending_updates.push((p.index, new_val));
+                                            }
+                                            let lrn_lbl = if is_learning {
+                                                "Learning...".to_string()
+                                            } else if let Some(cc) = bound_cc {
+                                                format!("MIDI CC#{cc}")
                                             } else {
-                                                pal.muted
-                                            }),
-                                        )
-                                        .fill(if is_learning { pal.warn } else { pal.card_alt })
-                                        .corner_radius(CornerRadius::same(4));
-                                        if ui.add_sized([card_w + 16.0, 18.0], lrn_btn).clicked() {
-                                            learn_req = Some(p.index);
-                                        }
-                                    });
+                                                "MIDI Learn".to_string()
+                                            };
+                                            let lrn_btn = egui::Button::new(
+                                                RichText::new(lrn_lbl).small().color(if is_learning {
+                                                    pal.canvas
+                                                } else if bound_cc.is_some() {
+                                                    pal.accent
+                                                } else {
+                                                    pal.muted
+                                                }),
+                                            )
+                                            .fill(if is_learning { pal.warn } else { pal.card_alt })
+                                            .corner_radius(CornerRadius::same(4));
+                                            if ui.add_sized([card_w, 18.0], lrn_btn).clicked() {
+                                                learn_req = Some(p.index);
+                                            }
+                                        },
+                                    );
                                 });
                             };
 
                             if cat == 7 && (model_idx == 5 || model_idx == 6) {
                                 if let Some(model_p) = fx.params.iter().find(|p| p.index == 14) {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         emit_param_card(ui, model_p);
                                     });
                                 }
@@ -3716,6 +3816,7 @@ impl OpenGp150App {
                                     .collect();
                                 for row in main_params.chunks(cols) {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         for p in row {
                                             emit_param_card(ui, p);
                                         }
@@ -3736,6 +3837,7 @@ impl OpenGp150App {
                                         );
                                         ui.add_space(6.0);
                                         ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
                                             for p in &cal_params {
                                                 emit_param_card(ui, p);
                                             }
@@ -3744,6 +3846,7 @@ impl OpenGp150App {
                             } else {
                                 for row in fx.params.chunks(cols) {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         for p in row {
                                             emit_param_card(ui, p);
                                         }
@@ -5610,6 +5713,8 @@ impl OpenGp150App {
         self.ota_progress = 0.0;
         self.ota_msg.clear();
         self.ota_auto_flash = false;
+        self.ota_expected_version = None;
+        self.ota_flash_error = None;
         self.ota_state = match self.installed_fw_version() {
             Some(ver) => crate::ota::OtaCheckState::Idle {
                 installed_version: ver,
@@ -5666,6 +5771,8 @@ impl OpenGp150App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.ota_rx = Some(rx);
         self.ota_auto_flash = true;
+        self.ota_expected_version = Some(release.version.clone());
+        self.ota_flash_error = None;
         self.ota_progress = 0.0;
         self.ota_msg = format!("Downloading v{}...", release.version);
         std::thread::spawn(move || {
@@ -5913,11 +6020,28 @@ impl OpenGp150App {
     fn render_firmware_tab(&mut self, ui: &mut Ui, pal: Palette) {
         self.render_ota_card(ui, pal);
 
-        if !self.fw_stage_msg.is_empty() || self.fw_status.is_some() {
+        if !self.fw_stage_msg.is_empty() || self.fw_status.is_some() || self.ota_flash_error.is_some() {
             ui.add_space(4.0);
-            ui.add(egui::ProgressBar::new(self.fw_progress).text(&self.fw_stage_msg));
+            if self.fw_flash_rx.is_some() || self.ota_reconnect_rx.is_some() {
+                ui.add(egui::ProgressBar::new(self.fw_progress).text(&self.fw_stage_msg));
+            } else if let Some(err) = &self.ota_flash_error {
+                ui.colored_label(pal.danger, RichText::new(err).strong());
+            } else if !self.fw_stage_msg.is_empty() {
+                let col = if self.fw_stage_msg.starts_with("OTA Update Succeeded") {
+                    pal.ok
+                } else {
+                    pal.text
+                };
+                ui.colored_label(col, &self.fw_stage_msg);
+            }
             if let Some(st) = &self.fw_status {
-                let col = if st.ok { pal.ok } else { pal.warn };
+                let col = if self.ota_flash_error.is_some() {
+                    pal.danger
+                } else if st.ok {
+                    pal.ok
+                } else {
+                    pal.warn
+                };
                 ui.colored_label(
                     col,
                     format!(
@@ -6323,10 +6447,10 @@ impl OpenGp150App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.ota_reconnect_rx = Some(rx);
         std::thread::spawn(move || {
-            // Wait for GP-150 bootloader/system reset & re-enumeration
+            // Wait for GP-150 WDOG1/bootloader reset & normal-mode re-enumeration
             std::thread::sleep(std::time::Duration::from_millis(3200));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            let mut last_err = "GP-150 did not re-advertise within 20 s".to_string();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut last_err = "GP-150 did not return in normal firmware mode within 30 s".to_string();
             while std::time::Instant::now() < deadline {
                 if crate::ble::is_shutting_down() {
                     return;
@@ -6343,11 +6467,11 @@ impl OpenGp150App {
                     }
                     Ok(link) => {
                         drop(link);
-                        last_err = "GP-150 still in bootloader".to_string();
+                        last_err = "GP-150 rebooted into Firmware Update/bootloader mode instead of normal firmware".to_string();
                     }
                     Err(e) => last_err = e,
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1100));
+                std::thread::sleep(std::time::Duration::from_millis(1200));
             }
             let _ = tx.send(Err(last_err));
         });
@@ -6360,17 +6484,47 @@ impl OpenGp150App {
         match rx.try_recv() {
             Ok(Ok(link)) => {
                 self.ota_reconnect_rx = None;
+                let expected = self.ota_expected_version.take();
                 self.activate_link(TargetLink::Hardware(link));
-                let ver_label = self
-                    .installed_fw_version()
-                    .unwrap_or_else(|| opengp150_core::FW_VERSION_STR.to_string());
-                self.fw_stage_msg = format!("OTA Update Complete: v{ver_label}");
-                self.status_msg = format!("OTA Update Complete: v{ver_label}");
+                match self.installed_fw_version() {
+                    Some(live_ver) => {
+                        let ver_ok = expected.as_ref().is_none_or(|exp| {
+                            crate::ota::compare_semver(&live_ver, exp)
+                                != std::cmp::Ordering::Less
+                        });
+                        if ver_ok {
+                            self.ota_flash_error = None;
+                            self.fw_progress = 1.0;
+                            self.fw_stage_msg =
+                                format!("OTA Update Succeeded — Now running v{live_ver}");
+                            self.status_msg = self.fw_stage_msg.clone();
+                        } else {
+                            let exp_lbl = expected.as_deref().unwrap_or("?");
+                            let msg = format!(
+                                "Device did not boot into new firmware (running v{live_ver}, expected v{exp_lbl}) — recover via USB-C --flash-fw"
+                            );
+                            self.ota_flash_error = Some(msg.clone());
+                            self.fw_stage_msg = msg.clone();
+                            self.status_msg = msg;
+                        }
+                    }
+                    None => {
+                        let msg = "Device did not boot into new OpenGP150 firmware (updater/legacy response) — recover via USB-C --flash-fw".to_string();
+                        self.ota_flash_error = Some(msg.clone());
+                        self.fw_stage_msg = msg.clone();
+                        self.status_msg = msg;
+                    }
+                }
             }
             Ok(Err(e)) => {
                 self.ota_reconnect_rx = None;
-                self.fw_stage_msg = format!("Rebooted — reconnect manually ({e})");
-                self.status_msg = format!("GP-150 rebooted; auto-reconnect timed out ({e}).");
+                self.ota_expected_version = None;
+                let msg = format!(
+                    "Device did not boot into new firmware — recover via USB-C --flash-fw ({e})"
+                );
+                self.ota_flash_error = Some(msg.clone());
+                self.fw_stage_msg = msg.clone();
+                self.status_msg = msg;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -6416,6 +6570,7 @@ impl OpenGp150App {
                         );
                     } else {
                         // Physical GP-150 resets automatically into the newly flashed firmware.
+                        let saved_exp = self.ota_expected_version.take();
                         drop(link);
                         self.link = None;
                         self.custom_info = None;
@@ -6423,15 +6578,18 @@ impl OpenGp150App {
                         self.custom_dsp_report = None;
                         self.demo_mode = true;
                         self.reset_ota_state();
+                        self.ota_expected_version = saved_exp;
+                        self.fw_progress = 0.99;
                         self.fw_stage_msg =
-                            "Installing & rebooting GP-150 — waiting to reconnect...".to_string();
+                            "Flashing verified firmware & rebooting GP-150...".to_string();
                         self.status_msg =
-                            "Installing & rebooting GP-150 — reconnecting automatically..."
-                                .to_string();
+                            "Flashing verified firmware & rebooting GP-150...".to_string();
                         self.start_ota_reconnect(was_ble, ble_filter);
                     }
                 }
                 Err(e) => {
+                    self.ota_expected_version = None;
+                    self.ota_flash_error = Some(format!("Firmware update failed: {e}"));
                     self.link = Some(*link);
                     self.fw_stage_msg = format!("Failed: {e}");
                     self.status_msg = format!("Firmware update failed: {e}");
@@ -6476,6 +6634,7 @@ impl OpenGp150App {
             self.custom_telemetry = None;
             self.custom_dsp_report = None;
         }
+        self.ota_flash_error = None;
         self.fw_progress = 0.005;
         self.fw_stage_msg = "Starting firmware update...".to_string();
         self.fw_status = None;
@@ -8437,7 +8596,8 @@ fn render_param_control(
         .inner_margin(Margin::same(8))
         .stroke(Stroke::new(1.0_f32, pal.border))
         .show(ui, |ui| {
-            ui.set_width(card_w);
+            let inner_w = (card_w - 16.0).max(88.0);
+            ui.set_width(inner_w);
             ui.set_min_height(98.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -8485,7 +8645,7 @@ fn render_param_control(
                     let cur_lbl = param.labels.get(idx).map(|s| s.as_str()).unwrap_or("?");
                     egui::ComboBox::from_id_salt(("param_lbl", param.index, &param.name))
                         .selected_text(truncate_label(cur_lbl, 12))
-                        .width((card_w - 14.0).max(80.0))
+                        .width((inner_w - 4.0).max(76.0))
                         .show_ui(ui, |ui| {
                             for (i, lbl) in param.labels.iter().enumerate() {
                                 let v = param.low + (i as f32) * param.step;
@@ -8498,6 +8658,7 @@ fn render_param_control(
                 } else if is_bool_switch {
                     let on = *value >= 0.5;
                     ui.add_space(6.0);
+                    let sw_w = ((inner_w - 14.0) * 0.5).clamp(32.0, 44.0);
                     Frame::new()
                         .fill(pal.canvas)
                         .corner_radius(CornerRadius::same(5))
@@ -8519,7 +8680,7 @@ fn render_param_control(
                                         Color32::TRANSPARENT
                                     })
                                     .frame(active);
-                                    if ui.add_sized([42.0, 26.0], btn).clicked() && !active {
+                                    if ui.add_sized([sw_w, 26.0], btn).clicked() && !active {
                                         *value = if target_on { 1.0 } else { 0.0 };
                                         changed = true;
                                     }
@@ -8940,8 +9101,8 @@ fn save_ui_scale(scale: f32) {
 }
 
 fn load_app_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(&include_bytes!("../assets/AppIcon.png")[..])
-        .expect("embedded OpenGP150 AppIcon.png must be valid PNG")
+    eframe::icon_data::from_png_bytes(&include_bytes!("../assets/icon-window-256.png")[..])
+        .expect("embedded OpenGP150 icon-window-256.png must be valid PNG")
 }
 
 /// Launches the desktop OpenGP150 Suite GUI window.
@@ -8957,7 +9118,7 @@ pub fn launch_suite_gui() -> Result<(), String> {
     let make_opts = || eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([640.0, 460.0])
+            .with_min_inner_size([960.0, 640.0])
             .with_icon(load_app_icon())
             .with_title(title.clone()),
         ..Default::default()

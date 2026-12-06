@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,6 +32,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -59,14 +66,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import org.opengp150.suite.transport.TransportKind
@@ -101,6 +111,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         vm.tryConnectUsb(this)
         setContent {
+            val baseDensity = LocalDensity.current
+            val boundedDensity = Density(
+                density = baseDensity.density,
+                fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.25f),
+            )
+            CompositionLocalProvider(LocalDensity provides boundedDensity) {
             OpenGp150Theme {
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 val blePermLauncher = rememberLauncherForActivityResult(
@@ -130,29 +146,58 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     topBar = {
                         TopAppBar(
+                            modifier = Modifier.statusBarsPadding().displayCutoutPadding(),
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = StudioColors.SurfaceDark,
                             ),
                             title = {
-                                Column {
-                                    Text(
-                                        "OpenGP150 Suite",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = StudioColors.Text,
-                                        maxLines = 1,
-                                    )
-                                    Text(
-                                        vm.connectionKind.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = when (vm.connectionKind) {
-                                            TransportKind.BLE_MIDI -> StudioColors.Accent
-                                            TransportKind.USB_OTG -> StudioColors.Green
-                                            TransportKind.DEMO -> StudioColors.Muted
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Canvas(modifier = Modifier.size(width = 22.dp, height = 16.dp)) {
+                                        val pts = listOf(
+                                            230f to 512f, 352f to 512f, 424f to 316f,
+                                            516f to 708f, 606f to 432f, 664f to 512f, 794f to 512f,
+                                        )
+                                        val path = Path().apply {
+                                            pts.forEachIndexed { idx, (nx, ny) ->
+                                                val x = size.width * ((nx - 210f) / 604f)
+                                                val y = size.height * ((ny - 260f) / 504f)
+                                                if (idx == 0) moveTo(x, y) else lineTo(x, y)
+                                            }
+                                        }
+                                        drawPath(
+                                            path = path,
+                                            color = Color(0xFFF2541B),
+                                            style = Stroke(
+                                                width = 2.2.dp.toPx(),
+                                                cap = StrokeCap.Round,
+                                                join = StrokeJoin.Round,
+                                            ),
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            "OpenGP150 Suite",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = StudioColors.Text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            vm.connectionKind.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when (vm.connectionKind) {
+                                                TransportKind.BLE_MIDI -> StudioColors.Accent
+                                                TransportKind.USB_OTG -> StudioColors.Green
+                                                TransportKind.DEMO -> StudioColors.Muted
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             },
                             actions = {
@@ -193,7 +238,7 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     bottomBar = {
-                        NavigationBar {
+                        NavigationBar(modifier = Modifier.navigationBarsPadding().displayCutoutPadding()) {
                             tabs.forEachIndexed { idx, (label, icon) ->
                                 NavigationBarItem(
                                     selected = tab == idx,
@@ -202,7 +247,7 @@ class MainActivity : ComponentActivity() {
                                         vm.activeTab = idx
                                     },
                                     icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label) },
+                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 )
                             }
                         }
@@ -212,8 +257,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(padding)
-                            .statusBarsPadding()
-                            .navigationBarsPadding()
+                            .displayCutoutPadding()
                             .imePadding(),
                     ) {
                         Column(Modifier.fillMaxSize()) {
@@ -240,6 +284,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+            }
             }
         }
     }
