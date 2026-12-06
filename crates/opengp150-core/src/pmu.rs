@@ -38,53 +38,87 @@ pub const LIION_OCV_LUT: [(u16, u8); 21] = [
     (4200, 100),
 ];
 
+/// 12-point loaded 1S Li-ion (`4.20 V`, `3000 mAh`) discharge terminal-voltage LUT under GP-150 load.
+pub const LIION_LOADED_LUT: [(u16, u8); 12] = [
+    (3250, 0),
+    (3420, 5),
+    (3540, 10),
+    (3630, 20),
+    (3690, 30),
+    (3740, 40),
+    (3790, 50),
+    (3850, 60),
+    (3920, 70),
+    (4000, 80),
+    (4080, 90),
+    (4160, 100),
+];
+
 /// Typical internal resistance of the GP-150 1S 3000 mAh Li-ion pack (milliohms).
 pub const DEFAULT_PACK_R_INT_MOHM: i32 = 110;
 
 /// Sentinel for `chg_ma` wire telemetry when hardware has no current-sense readout (CH641 is PD-only).
 pub const CHG_MA_UNAVAILABLE: i16 = i16::MIN;
 
-/// Linearly interpolates resting open-circuit voltage `ocv_mv` into `0..=100%` SoC.
-pub fn ocv_mv_to_soc_pct(ocv_mv: u16) -> u8 {
-    if ocv_mv <= LIION_OCV_LUT[0].0 {
+fn interp_lut_mv_to_pct(lut: &[(u16, u8)], mv: u16) -> u8 {
+    if mv <= lut[0].0 {
         return 0;
     }
-    let last = LIION_OCV_LUT[LIION_OCV_LUT.len() - 1];
-    if ocv_mv >= last.0 {
+    let last = lut[lut.len() - 1];
+    if mv >= last.0 {
         return 100;
     }
-    for w in LIION_OCV_LUT.windows(2) {
+    for w in lut.windows(2) {
         let (v0, p0) = w[0];
         let (v1, p1) = w[1];
-        if ocv_mv >= v0 && ocv_mv <= v1 {
+        if mv >= v0 && mv <= v1 {
             let dv = (v1 - v0) as u32;
             let dp = (p1 - p0) as u32;
-            let frac = ((ocv_mv - v0) as u32 * dp + dv / 2) / dv;
+            let frac = ((mv - v0) as u32 * dp + dv / 2) / dv;
             return p0 + frac as u8;
         }
     }
     100
 }
 
-/// Inverse lookup: returns the resting `V_ocv` (mV) corresponding to `soc_pct` (`0..=100`).
-pub fn ocv_mv_for_soc_pct(soc_pct: u8) -> u16 {
-    if soc_pct == 0 {
-        return LIION_OCV_LUT[0].0;
+fn interp_lut_pct_to_mv(lut: &[(u16, u8)], pct: u8) -> u16 {
+    if pct == 0 {
+        return lut[0].0;
     }
-    if soc_pct >= 100 {
-        return LIION_OCV_LUT[LIION_OCV_LUT.len() - 1].0;
+    if pct >= 100 {
+        return lut[lut.len() - 1].0;
     }
-    for w in LIION_OCV_LUT.windows(2) {
+    for w in lut.windows(2) {
         let (v0, p0) = w[0];
         let (v1, p1) = w[1];
-        if soc_pct >= p0 && soc_pct <= p1 {
+        if pct >= p0 && pct <= p1 {
             let dp = (p1 - p0) as u32;
             let dv = (v1 - v0) as u32;
-            let off = ((soc_pct - p0) as u32 * dv + dp / 2) / dp;
+            let off = ((pct - p0) as u32 * dv + dp / 2) / dp;
             return v0 + off as u16;
         }
     }
-    LIION_OCV_LUT[LIION_OCV_LUT.len() - 1].0
+    lut[lut.len() - 1].0
+}
+
+/// Linearly interpolates resting open-circuit voltage `ocv_mv` into `0..=100%` SoC.
+pub fn ocv_mv_to_soc_pct(ocv_mv: u16) -> u8 {
+    interp_lut_mv_to_pct(&LIION_OCV_LUT, ocv_mv)
+}
+
+/// Inverse lookup: returns the resting `V_ocv` (mV) corresponding to `soc_pct` (`0..=100`).
+pub fn ocv_mv_for_soc_pct(soc_pct: u8) -> u16 {
+    interp_lut_pct_to_mv(&LIION_OCV_LUT, soc_pct)
+}
+
+/// Linearly interpolates loaded terminal battery voltage `mv` into `0..=100%` SoC.
+pub fn loaded_mv_to_soc_pct(mv: u16) -> u8 {
+    interp_lut_mv_to_pct(&LIION_LOADED_LUT, mv)
+}
+
+/// Inverse lookup: returns the loaded terminal voltage (mV) for `soc_pct` (`0..=100`).
+pub fn loaded_mv_for_soc_pct(soc_pct: u8) -> u16 {
+    interp_lut_pct_to_mv(&LIION_LOADED_LUT, soc_pct)
 }
 
 /// Compensates measured terminal voltage for battery IR drop (`I * R_int`) or charge/discharge state offsets.
@@ -127,6 +161,8 @@ pub enum PmuChargeState {
     ExternalIdle = 3,
     /// Reverse OTG 5 V sourcing from internal battery.
     ReverseOtg = 4,
+    /// Boot ADC / PMU initial settling window (`1500 ms`, displays `--%`).
+    Calibrating = 5,
 }
 
 impl PmuChargeState {
@@ -136,6 +172,7 @@ impl PmuChargeState {
             2 => Self::ChargeDone,
             3 => Self::ExternalIdle,
             4 => Self::ReverseOtg,
+            5 => Self::Calibrating,
             _ => Self::Discharging,
         }
     }
@@ -147,6 +184,7 @@ impl PmuChargeState {
             Self::ChargeDone => "ChargeDone",
             Self::ExternalIdle => "ExternalIdle",
             Self::ReverseOtg => "ReverseOTG",
+            Self::Calibrating => "Calibrating",
         }
     }
 
@@ -156,12 +194,13 @@ impl PmuChargeState {
     }
 }
 
-/// Real-time IR-compensated, EMA-filtered (`tau = 20 s`), monotonic battery SoC estimator.
+/// Real-time trimmed-mean + EMA (`tau = 4 s`) battery fuel gauge with dynamic plug-in IR-offset anchoring.
 ///
 /// Enforces physical Li-ion constraints:
-/// - `99%` CV cap while `ChargingCcCv` (`100%` only on `ChargeDone`),
-/// - Never rises while discharging; never drops while charging,
-/// - At most `+1%` per `30 s` while charging AND strictly gated on filtered `V_ocv` crossing the next `%` threshold.
+/// - `255` (`Calibrating`) during the initial `1500 ms` boot settling window (never fake `100%`),
+/// - Plug-in IR-offset anchoring (`clamp(80..=260 mV)`) so plugging in an 80% pack stays anchored near `80%`,
+/// - `99%` hard cap while `ChargingCcCv` (`100%` ONLY on sustained `ChargeDone`),
+/// - Upward slew capped at `+1%` per `25 s` while charging; `3 s` unplug settling + smooth downward convergence.
 #[derive(Debug, Clone, Copy)]
 pub struct BatterySocTracker {
     pub seeded: bool,
@@ -176,6 +215,15 @@ pub struct BatterySocTracker {
     pub chg_pin_debounced: bool,
     pub full_latched: bool,
     pub chg_state: PmuChargeState,
+    was_ext_pwr: bool,
+    was_actively_charging: bool,
+    pre_plug_mv: f32,
+    chg_ir_offset_mv: f32,
+    plug_settle_ms: u32,
+    unplug_settle_ms: u32,
+    chg_done_hold_ms: u32,
+    high_v_hold_ms: u32,
+    sample_count: u8,
 }
 
 impl Default for BatterySocTracker {
@@ -192,13 +240,22 @@ impl BatterySocTracker {
             v_filt_mv: 3840.0,
             last_ocv_mv: 3840,
             raw_soc_pct: 50,
-            display_pct: 100,
+            display_pct: 255,
             last_step_ms: 0,
             chg_pin_debounce: 0,
             chg_pin_seeded: false,
             chg_pin_debounced: false,
             full_latched: false,
-            chg_state: PmuChargeState::Discharging,
+            chg_state: PmuChargeState::Calibrating,
+            was_ext_pwr: false,
+            was_actively_charging: false,
+            pre_plug_mv: 3840.0,
+            chg_ir_offset_mv: 140.0,
+            plug_settle_ms: 0,
+            unplug_settle_ms: 0,
+            chg_done_hold_ms: 0,
+            high_v_hold_ms: 0,
+            sample_count: 0,
         }
     }
 
@@ -217,6 +274,7 @@ impl BatterySocTracker {
         dt_ms: u32,
         now_ms: u32,
     ) -> u8 {
+        let dt_clamped = dt_ms.clamp(1, 5_000);
         // Debounce open-drain CHRG# pin over 4 ticks so brief switching spikes never flap state.
         if !self.chg_pin_seeded {
             self.chg_pin_seeded = true;
@@ -234,94 +292,174 @@ impl BatterySocTracker {
             }
         }
 
-        // Latch ChargeDone once full termination is confirmed so periodic V_rechg maintenance top-off
-        // pulses (~4.12 V) do not flap between 100% and 100%+ while plugged into external power.
-        if !chg_path_en || rev_pwr || (!vbus && !dc9v) || meas_mv < 4050 {
+        let ext_pwr = (vbus || dc9v) && !rev_pwr;
+        let active_chg_pin = ext_pwr && (self.chg_pin_debounced || chg_path_en) && self.chg_pin_debounced;
+
+        // Track plug-in and unplug transitions AFTER initial calibration.
+        if self.seeded {
+            if ext_pwr && !self.was_ext_pwr {
+                // Anchors IR jump across plug-in without bumping displayed percentage.
+                self.plug_settle_ms = 0;
+                self.unplug_settle_ms = 0;
+                self.was_actively_charging = active_chg_pin;
+                self.chg_done_hold_ms = 0;
+                self.high_v_hold_ms = 0;
+                self.chg_ir_offset_mv = ((meas_mv as f32) - self.pre_plug_mv).clamp(80.0, 260.0);
+                self.last_step_ms = now_ms;
+            } else if !ext_pwr && self.was_ext_pwr {
+                self.full_latched = false;
+                self.was_actively_charging = false;
+                self.chg_done_hold_ms = 0;
+                self.high_v_hold_ms = 0;
+                self.unplug_settle_ms = 3_000;
+                self.last_step_ms = now_ms;
+            }
+        }
+        self.was_ext_pwr = ext_pwr;
+
+        if !ext_pwr || meas_mv < 4090 {
             self.full_latched = false;
-        } else if !self.chg_pin_debounced && meas_mv >= 4110 {
-            self.full_latched = true;
+            self.chg_done_hold_ms = 0;
+            self.high_v_hold_ms = 0;
+        } else if !self.full_latched {
+            if active_chg_pin {
+                self.was_actively_charging = true;
+                self.chg_done_hold_ms = 0;
+                self.high_v_hold_ms = 0;
+            } else if chg_path_en || self.was_actively_charging {
+                if self.was_actively_charging && meas_mv >= 4150 {
+                    self.chg_done_hold_ms = self.chg_done_hold_ms.saturating_add(dt_clamped);
+                    if self.chg_done_hold_ms >= 5_000 {
+                        self.full_latched = true;
+                    }
+                } else {
+                    self.chg_done_hold_ms = 0;
+                }
+                if meas_mv >= 4185 {
+                    self.high_v_hold_ms = self.high_v_hold_ms.saturating_add(dt_clamped);
+                    if self.high_v_hold_ms >= 180_000 {
+                        self.full_latched = true;
+                    }
+                } else {
+                    self.high_v_hold_ms = 0;
+                }
+            }
+        }
+
+        // Fast-settle EMA during the first 1.5 s boot calibration & 3.0 s unplug window; `tau = 4 s` steady-state.
+        let tau_ms = if !self.seeded {
+            600.0f32
+        } else if !ext_pwr && self.unplug_settle_ms > 0 {
+            1_000.0f32
+        } else {
+            4_000.0f32
+        };
+        if self.sample_count == 0 {
+            self.v_filt_mv = (meas_mv as f32).clamp(3000.0, 4250.0);
+            self.sample_count = 1;
+        } else {
+            let alpha = (dt_clamped as f32) / (tau_ms + (dt_clamped as f32));
+            self.v_filt_mv += alpha * (((meas_mv as f32).clamp(3000.0, 4250.0)) - self.v_filt_mv);
+        }
+
+        if ext_pwr && self.plug_settle_ms < 3_000 && self.seeded {
+            self.plug_settle_ms = self.plug_settle_ms.saturating_add(dt_clamped);
+            self.chg_ir_offset_mv = (self.v_filt_mv - self.pre_plug_mv).clamp(80.0, 260.0);
+        } else if !ext_pwr {
+            self.pre_plug_mv = self.v_filt_mv;
         }
 
         // Separate VBUS_PRESENT, CHARGING_ACTIVE, and CHARGE_DONE cleanly.
-        let chg_state = if rev_pwr {
+        let candidate_state = if rev_pwr {
             PmuChargeState::ReverseOtg
-        } else if self.full_latched {
+        } else if self.full_latched && ext_pwr {
             PmuChargeState::ChargeDone
-        } else if chg_path_en && self.chg_pin_debounced {
+        } else if active_chg_pin {
             PmuChargeState::ChargingCcCv
-        } else if chg_path_en && !self.chg_pin_debounced && meas_mv >= 4110 {
-            PmuChargeState::ChargeDone
-        } else if vbus || dc9v {
+        } else if ext_pwr {
             PmuChargeState::ExternalIdle
         } else {
             PmuChargeState::Discharging
         };
-        self.chg_state = chg_state;
 
-        let chg_active = chg_state == PmuChargeState::ChargingCcCv;
-        let chg_done = chg_state == PmuChargeState::ChargeDone;
-        // In USB No-Power mode (VBUS present, charge path disabled, no 9V DC), the battery still supplies load (+55 mV).
-        let ext_no_load = chg_state == PmuChargeState::ExternalIdle && (chg_path_en || dc9v);
-        let ocv_mv = if ext_no_load && chg_ma.is_none() {
-            meas_mv.clamp(3000, 4250)
-        } else {
-            compensate_ocv_mv(meas_mv, chg_ma, chg_active, chg_done, DEFAULT_PACK_R_INT_MOHM)
-        };
-        self.last_ocv_mv = ocv_mv;
-        self.raw_soc_pct = ocv_mv_to_soc_pct(ocv_mv);
+        let chg_active = candidate_state == PmuChargeState::ChargingCcCv;
+        let chg_done = candidate_state == PmuChargeState::ChargeDone;
 
-        // Wait up to 450 ms at boot for the first CH641 0x0F ACK before latching initial display_pct.
-        if !self.seeded {
-            self.boot_wait_ms = self.boot_wait_ms.saturating_add(dt_ms);
-            self.v_filt_mv = ocv_mv as f32;
-            let initial_pct = if chg_active {
-                self.raw_soc_pct.min(99)
-            } else if chg_done {
-                100
+        let comp_mv = if let Some(i_ma) = chg_ma {
+            (self.v_filt_mv - ((i_ma as f32) * (DEFAULT_PACK_R_INT_MOHM as f32)) * 0.001).clamp(3000.0, 4250.0)
+        } else if chg_active {
+            let taper = if meas_mv >= 4160 {
+                ((4205.0 - (meas_mv as f32)) / 45.0).clamp(0.10, 1.0)
             } else {
-                self.raw_soc_pct
+                1.0
             };
-            self.display_pct = initial_pct;
-            if pmu_has_ack || self.boot_wait_ms >= 450 {
+            (self.v_filt_mv - self.chg_ir_offset_mv * taper).clamp(3000.0, 4200.0)
+        } else {
+            self.v_filt_mv.clamp(3000.0, 4250.0)
+        };
+        let comp_mv_u16 = (comp_mv + 0.5) as u16;
+        self.last_ocv_mv = comp_mv_u16;
+        self.raw_soc_pct = loaded_mv_to_soc_pct(comp_mv_u16);
+
+        // Hold Calibrating (255) for the first 1500 ms so initial ADC & PMU settle before showing %.
+        if !self.seeded {
+            self.boot_wait_ms = self.boot_wait_ms.saturating_add(dt_clamped);
+            if self.boot_wait_ms >= 1_500 && (pmu_has_ack || self.boot_wait_ms >= 1_800) {
                 self.seeded = true;
+                self.pre_plug_mv = comp_mv;
+                self.was_ext_pwr = ext_pwr;
+                self.was_actively_charging = active_chg_pin;
+                self.chg_state = candidate_state;
+                self.display_pct = if chg_active {
+                    self.raw_soc_pct.min(99)
+                } else if chg_done {
+                    100
+                } else {
+                    self.raw_soc_pct
+                };
                 self.last_step_ms = now_ms;
+            } else {
+                self.chg_state = PmuChargeState::Calibrating;
+                self.display_pct = 255;
             }
             return self.display_pct;
         }
 
-        // First-order EMA on IR-compensated OCV (`tau = 20 s`).
-        let dt_f = (dt_ms.clamp(1, 5_000)) as f32;
-        let alpha = dt_f / (20_000.0 + dt_f);
-        self.v_filt_mv += alpha * ((ocv_mv as f32) - self.v_filt_mv);
-        let filt_mv_u16 = (self.v_filt_mv + 0.5).clamp(3000.0, 4250.0) as u16;
-        let filt_soc = ocv_mv_to_soc_pct(filt_mv_u16);
+        self.chg_state = candidate_state;
+        let filt_soc = loaded_mv_to_soc_pct(comp_mv_u16);
 
-        match chg_state {
+        match candidate_state {
             PmuChargeState::ChargingCcCv => {
-                // Never drop while actively charging; cap at 99% until hardware asserts CHARGE_DONE;
-                // increment at most +1% per 30 s AND only when filtered V_ocv genuinely crosses the next % threshold + 6 mV hysteresis.
+                // Never drop while actively charging; hard cap at 99% until ChargeDone;
+                // increment at most +1% per 25 s when compensated voltage crosses next % + 6 mV hysteresis.
                 self.display_pct = self.display_pct.min(99);
-                if self.display_pct < 99 && now_ms.wrapping_sub(self.last_step_ms) >= 30_000 {
+                if self.display_pct < 99 && now_ms.wrapping_sub(self.last_step_ms) >= 25_000 {
                     let next_pct = self.display_pct + 1;
-                    let next_mv = ocv_mv_for_soc_pct(next_pct) as f32;
-                    if filt_soc.min(99) >= next_pct && self.v_filt_mv >= next_mv + 6.0 {
+                    let next_mv = loaded_mv_for_soc_pct(next_pct) as f32;
+                    if filt_soc.min(99) >= next_pct && comp_mv >= next_mv + 6.0 {
                         self.display_pct = next_pct;
                         self.last_step_ms = now_ms;
                     }
                 }
             }
             PmuChargeState::ChargeDone => {
-                // Charger IC terminated at 4.20 V CV (debounced CHRG# deasserted + V_bat >= 4.11 V) -> pack is full (100%).
                 self.display_pct = 100;
                 self.last_step_ms = now_ms;
             }
-            PmuChargeState::Discharging | PmuChargeState::ReverseOtg | PmuChargeState::ExternalIdle => {
-                // Never rise while discharging/idle; decrement at most -1% per 15 s when filtered OCV drops 10 mV below threshold.
-                if self.display_pct > 0 && now_ms.wrapping_sub(self.last_step_ms) >= 15_000 {
-                    let hyst_mv = (self.v_filt_mv - 10.0).clamp(3000.0, 4250.0) as u16;
-                    if ocv_mv_to_soc_pct(hyst_mv) < self.display_pct {
-                        self.display_pct -= 1;
-                        self.last_step_ms = now_ms;
+            PmuChargeState::Discharging | PmuChargeState::ReverseOtg | PmuChargeState::ExternalIdle | PmuChargeState::Calibrating => {
+                if self.unplug_settle_ms > 0 {
+                    self.unplug_settle_ms = self.unplug_settle_ms.saturating_sub(dt_clamped);
+                    return self.display_pct;
+                }
+                if self.display_pct > 0 {
+                    let gap = self.display_pct.saturating_sub(filt_soc);
+                    let interval_ms = if gap > 2 { 2_000 } else { 15_000 };
+                    if now_ms.wrapping_sub(self.last_step_ms) >= interval_ms {
+                        let hyst_mv = (comp_mv - 6.0).clamp(3000.0, 4250.0) as u16;
+                        if loaded_mv_to_soc_pct(hyst_mv) < self.display_pct {
+                            self.display_pct -= 1;
+                            self.last_step_ms = now_ms;
+                        }
                     }
                 }
             }

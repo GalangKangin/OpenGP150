@@ -85,7 +85,9 @@ import org.opengp150.suite.ui.OpenGp150Theme
 import org.opengp150.suite.ui.RigScreen
 import org.opengp150.suite.ui.SettingsTunerScreen
 import org.opengp150.suite.ui.StompDeckScreen
+import org.opengp150.suite.ui.StudioBottomNav
 import org.opengp150.suite.ui.StudioColors
+import org.opengp150.suite.ui.StudioTopBar
 import org.opengp150.suite.ui.VaultScreen
 
 class MainActivity : ComponentActivity() {
@@ -145,112 +147,22 @@ class MainActivity : ComponentActivity() {
                 )
                 Scaffold(
                     topBar = {
-                        TopAppBar(
-                            modifier = Modifier.statusBarsPadding().displayCutoutPadding(),
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = StudioColors.SurfaceDark,
-                            ),
-                            title = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Canvas(modifier = Modifier.size(width = 22.dp, height = 16.dp)) {
-                                        val pts = listOf(
-                                            230f to 512f, 352f to 512f, 424f to 316f,
-                                            516f to 708f, 606f to 432f, 664f to 512f, 794f to 512f,
-                                        )
-                                        val path = Path().apply {
-                                            pts.forEachIndexed { idx, (nx, ny) ->
-                                                val x = size.width * ((nx - 210f) / 604f)
-                                                val y = size.height * ((ny - 260f) / 504f)
-                                                if (idx == 0) moveTo(x, y) else lineTo(x, y)
-                                            }
-                                        }
-                                        drawPath(
-                                            path = path,
-                                            color = Color(0xFFF2541B),
-                                            style = Stroke(
-                                                width = 2.2.dp.toPx(),
-                                                cap = StrokeCap.Round,
-                                                join = StrokeJoin.Round,
-                                            ),
-                                        )
-                                    }
-                                    Column {
-                                        Text(
-                                            "OpenGP150 Suite",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = StudioColors.Text,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            vm.connectionKind.label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = when (vm.connectionKind) {
-                                                TransportKind.BLE_MIDI -> StudioColors.Accent
-                                                TransportKind.USB_OTG -> StudioColors.Green
-                                                TransportKind.DEMO -> StudioColors.Muted
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            },
-                            actions = {
-                                val isBle = vm.connectionKind == TransportKind.BLE_MIDI
-                                OutlinedButton(
-                                    onClick = requestBleConnect,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isBle) StudioColors.Green else StudioColors.Accent,
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    modifier = Modifier.padding(end = 8.dp),
-                                ) {
-                                    Icon(
-                                        if (isBle) Icons.Default.BluetoothConnected else Icons.Default.Bluetooth,
-                                        contentDescription = "Connect Bluetooth LE",
-                                        tint = if (isBle) StudioColors.Green else StudioColors.Accent,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        "BLE",
-                                        color = if (isBle) StudioColors.Green else StudioColors.Accent,
-                                        fontWeight = FontWeight.Bold,
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                    if (isBle) {
-                                        Spacer(Modifier.width(5.dp))
-                                        Box(
-                                            Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(StudioColors.Green)
-                                        )
-                                    }
-                                }
-                            },
+                        StudioTopBar(
+                            connectionKind = vm.connectionKind,
+                            batteryPct = vm.batteryPct,
+                            batteryCharging = vm.batteryCharging,
+                            onBleClick = requestBleConnect,
                         )
                     },
                     bottomBar = {
-                        NavigationBar(modifier = Modifier.navigationBarsPadding().displayCutoutPadding()) {
-                            tabs.forEachIndexed { idx, (label, icon) ->
-                                NavigationBarItem(
-                                    selected = tab == idx,
-                                    onClick = {
-                                        tab = idx
-                                        vm.activeTab = idx
-                                    },
-                                    icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                )
-                            }
-                        }
+                        StudioBottomNav(
+                            tabs = tabs,
+                            selectedIndex = tab,
+                            onSelect = { idx ->
+                                tab = idx
+                                vm.activeTab = idx
+                            },
+                        )
                     },
                 ) { padding ->
                     Box(

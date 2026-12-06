@@ -234,7 +234,7 @@ fn command_builders_match_wire_layout() {
 #[test]
 fn effects_db_and_preset_binary_roundtrip() {
     let db = effects_db();
-    assert_eq!(db.groups.len(), 12);
+    assert_eq!(db.groups.len(), opengp150_core::CATEGORY_COUNT);
 
     let mut demo = Preset::demo_default(db);
     demo.slot = 42;
@@ -5415,7 +5415,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V6);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V7);
         assert!((node.dsp.slots[0].params[0] - (-30.4)).abs() < 0.1);
         assert!((node.dsp.slots[5].params[0] - (-44.4)).abs() < 0.1);
         assert!((node.dsp.slots[9].params[2] - 413.0).abs() < 0.1);
@@ -5556,15 +5556,15 @@ fn upols_fft_cab_ir_matches_direct_fir_and_dynamic_tap_governor() {
     eng.set_ir_taps(2048);
     assert_eq!(eng.ir_dyn_taps, 2048);
 
-    // Sustained overload > 80% (640k cycles) steps 2048 -> 1024 -> 512, and > 700k steps -> 256
-    for _ in 0..4 { eng.update_dynamic_ir_budget(650_000); }
+    // Sustained overload > 85% (680k cycles) steps 2048 -> 1024 -> 512, and > 90% (720k) steps -> 256
+    for _ in 0..4 { eng.update_dynamic_ir_budget(690_000); }
     assert_eq!(eng.ir_dyn_taps, 1024);
-    for _ in 0..4 { eng.update_dynamic_ir_budget(650_000); }
+    for _ in 0..4 { eng.update_dynamic_ir_budget(690_000); }
     assert_eq!(eng.ir_dyn_taps, 512);
-    for _ in 0..4 { eng.update_dynamic_ir_budget(710_000); }
+    for _ in 0..4 { eng.update_dynamic_ir_budget(730_000); }
     assert_eq!(eng.ir_dyn_taps, 256);
 
-    // 4. Clock-aware Dynamic IR Tap Governor scaling (528 MHz / 720 MHz / 792 MHz budgets)
+    // 4. Clock-aware Dynamic IR Tap Governor scaling (600 MHz / 720 MHz budgets)
     let mut dvfs_eng = Box::new(DspEngine::zeroed());
     dvfs_eng.reset_defaults();
     for s in 0..BLOCK_COUNT {
@@ -5572,20 +5572,20 @@ fn upols_fft_cab_ir_matches_direct_fir_and_dynamic_tap_governor() {
     }
     dvfs_eng.load_cab_ir_i16(&ir_taps_i16);
     dvfs_eng.set_ir_taps(1024);
-    // 650k cycles is > 80% of 800k (600 MHz), so 600 MHz drops to 512 taps:
+    // 690k cycles is > 85% of 800k (600 MHz), so 600 MHz drops to 512 taps:
     for _ in 0..4 {
-        dvfs_eng.update_dynamic_ir_budget_for(650_000, 800_000);
+        dvfs_eng.update_dynamic_ir_budget_for(690_000, 800_000);
     }
     assert_eq!(dvfs_eng.ir_dyn_taps, 512);
-    // Same 650k cycles is only 67.7% of 960k (720 MHz), below 80%, so 1024 taps holds steady:
+    // Same 690k cycles is only 71.9% of 960k (720 MHz), below 85%, so 1024 taps holds steady:
     dvfs_eng.set_ir_taps(1024);
     for _ in 0..4 {
-        dvfs_eng.update_dynamic_ir_budget_for(650_000, 960_000);
+        dvfs_eng.update_dynamic_ir_budget_for(690_000, 960_000);
     }
     assert_eq!(dvfs_eng.ir_dyn_taps, 1024);
-    // At 528 MHz (704k budget), 575k cycles (>80% = 563.2k) drops 1024 -> 512 taps:
+    // At 528 MHz (704k budget), 605k cycles (>85% = 598.4k) drops 1024 -> 512 taps:
     for _ in 0..4 {
-        dvfs_eng.update_dynamic_ir_budget_for(575_000, 704_000);
+        dvfs_eng.update_dynamic_ir_budget_for(605_000, 704_000);
     }
     assert_eq!(dvfs_eng.ir_dyn_taps, 512);
 
@@ -5870,7 +5870,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V6);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V7);
     }
 }
 
@@ -6405,7 +6405,7 @@ fn standardized_minus18_dbfs_gain_structure_across_amps_nam_fx() {
 #[test]
 fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
     use opengp150_core::{
-        default_params_for_effect, dsp::DspEngine, effect_id_for_model,
+        CAT_AMP_MIX, default_params_for_effect, dsp::DspEngine, effect_id_for_model,
     };
 
     fn make_engine_with_amp_mix() -> Box<DspEngine> {
@@ -6413,17 +6413,11 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
         for s in &mut dsp.slots {
             s.enabled = false;
         }
-        // Amp A = Cali Double Clean (slot 4, model 0)
-        dsp.slots[4].effect_id = effect_id_for_model(4, 0);
-        dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
+        // Dedicated AMP MIX category in slot 4
+        let mix_id = effect_id_for_model(CAT_AMP_MIX, 0);
+        dsp.slots[4].effect_id = mix_id;
+        dsp.slots[4].params = default_params_for_effect(mix_id, 4);
         dsp.slots[4].enabled = true;
-        // Cab A = built-in (slot 6)
-        dsp.slots[6].enabled = true;
-        // Amp Mix = slot 7, EQ model 4
-        let mix_id = effect_id_for_model(7, 4);
-        dsp.slots[7].effect_id = mix_id;
-        dsp.slots[7].params = default_params_for_effect(mix_id, 7);
-        dsp.slots[7].enabled = true;
         dsp
     }
 
@@ -6453,60 +6447,50 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
         (v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / v.len().max(1) as f64).sqrt() as f32
     };
 
-    // 1. Identical Path A & B: Blend=50% with Phase Normal vs Phase Invert cancels cleanly
+    // 1. Identical Src A & B: Mix=50% with Phase B Normal vs Phase B Invert (bit 0) cancels cleanly
     let mut dsp_norm = make_engine_with_amp_mix();
-    dsp_norm.slots[6].enabled = false; // disable Cab A
-    dsp_norm.slots[7].params[0] = 0.0; // Amp B = Cali Double Clean (identical to Amp A)
-    dsp_norm.slots[7].params[1] = 50.0; // Match Gain 50
-    dsp_norm.slots[7].params[7] = 0.0; // Cab B Off
-    dsp_norm.slots[7].params[8] = 50.0; // 50/50 blend
-    dsp_norm.slots[7].params[9] = 0.0; // Centered
-    dsp_norm.slots[7].params[10] = 0.0; // Phase Normal
+    dsp_norm.slots[4].params[0] = 0.0; // Src A = Cali Double
+    dsp_norm.slots[4].params[6] = 0.0; // Src B = Cali Double
+    dsp_norm.slots[4].params[7] = 50.0; // Match Gain B = 50
+    dsp_norm.slots[4].params[12] = 50.0; // 50/50 Mix
+    dsp_norm.slots[4].params[14] = 0.0; // Phase Normal, Mono Sum
     let (norm_l, _) = run_block_tone(&mut dsp_norm, 20);
 
     let mut dsp_inv = make_engine_with_amp_mix();
-    dsp_inv.slots[6].enabled = false;
-    dsp_inv.slots[7].params[0] = 0.0;
-    dsp_inv.slots[7].params[1] = 50.0;
-    dsp_inv.slots[7].params[7] = 0.0;
-    dsp_inv.slots[7].params[8] = 50.0;
-    dsp_inv.slots[7].params[9] = 0.0;
-    dsp_inv.slots[7].params[10] = 1.0; // Phase Invert
+    dsp_inv.slots[4].params[0] = 0.0;
+    dsp_inv.slots[4].params[6] = 0.0;
+    dsp_inv.slots[4].params[7] = 50.0;
+    dsp_inv.slots[4].params[12] = 50.0;
+    dsp_inv.slots[4].params[14] = 1.0; // Phase B Invert (bit 0)
     let (inv_l, _) = run_block_tone(&mut dsp_inv, 20);
     assert!(
-        rms_of(&inv_l) < rms_of(&norm_l) * 0.25,
-        "Amp Mix Phase Invert failed to cancel identical Path A & B: norm={:.4}, inv={:.4}",
+        rms_of(&inv_l) < rms_of(&norm_l) * 0.20,
+        "Amp Mix Phase Invert failed to cancel identical Src A & B: norm={:.4}, inv={:.4}",
         rms_of(&norm_l),
         rms_of(&inv_l)
     );
 
-    // 2. Spread = 100% sends Path A Left and Path B Right independently
+    // 2. Routing = Stereo Pan A/B (bit 1) sends Branch A Left and Branch B Right independently
     let mut dsp_spread = make_engine_with_amp_mix();
-    dsp_spread.slots[7].params[0] = 7.0; // Amp B = Tread Ch3
-    dsp_spread.slots[7].params[1] = 85.0; // High gain on Right only
-    dsp_spread.slots[7].params[8] = 50.0;
-    dsp_spread.slots[7].params[9] = 100.0; // Full A=L, B=R separation
+    dsp_spread.slots[4].params[0] = 0.0; // Src A = Cali Double
+    dsp_spread.slots[4].params[6] = 7.0; // Src B = Tread Ch3
+    dsp_spread.slots[4].params[7] = 85.0; // High gain on Right only
+    dsp_spread.slots[4].params[12] = 50.0;
+    dsp_spread.slots[4].params[14] = 2.0; // Stereo Pan A/B (bit 1)
     let (sp_l, sp_r) = run_block_tone(&mut dsp_spread, 24);
     let diff_vec: Vec<f32> = sp_l.iter().zip(&sp_r).map(|(a, b)| a - b).collect();
     let sep = rms_of(&diff_vec) / rms_of(&sp_l).max(rms_of(&sp_r)).max(1e-6);
     assert!(
         sep > 0.25,
-        "Amp Mix Spread=100% did not separate Path A (DblCal) & Path B (Tread): sep={sep:.4}"
+        "Amp Mix Stereo Pan A/B did not separate A & B: sep={sep:.4}"
     );
 
-    // 3. Time Align = 2.0 ms shifts Path B impulse by ~96 samples @ 48 kHz
-    let mut dsp_align = Box::new(DspEngine::new());
-    for s in &mut dsp_align.slots {
-        s.enabled = false;
-    }
-    let mix_id = effect_id_for_model(7, 4);
-    dsp_align.slots[7].effect_id = mix_id;
-    dsp_align.slots[7].params = default_params_for_effect(mix_id, 7);
-    dsp_align.slots[7].params[0] = 0.0; // Cali Double
-    dsp_align.slots[7].params[7] = 0.0; // Cab B off
-    dsp_align.slots[7].params[8] = 100.0; // 100% Path B
-    dsp_align.slots[7].params[11] = 2.0; // 2.0 ms = 96 samples @ 48 kHz
-    dsp_align.slots[7].enabled = true;
+    // 3. Time Align = 2.0 ms shifts Branch B impulse by ~96 samples @ 48 kHz
+    let mut dsp_align = make_engine_with_amp_mix();
+    dsp_align.slots[4].params[0] = 0.0;
+    dsp_align.slots[4].params[6] = 0.0;
+    dsp_align.slots[4].params[12] = 100.0; // 100% Branch B
+    dsp_align.slots[4].params[13] = 2.0;   // Align B = 2.0 ms (~96 samples @ 48 kHz)
     let mut impulse_out = Vec::new();
     for b in 0..4 {
         let mut l = [0.0f32; 64];
@@ -6527,16 +6511,16 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
     let lag = pk_idx as i32 - 10;
     assert!(
         (92..=104).contains(&lag),
-        "Amp Mix Align=2.0 ms expected ~96 sample delay (+2x OS group delay), got lag={lag} (pk_idx={pk_idx})"
+        "Amp Mix Align=2.0 ms expected ~96 sample delay (+OS group delay), got lag={lag} (pk_idx={pk_idx})"
     );
 
-    // 4. Smart CPU Budget Guard when primary NAM slot AND Amp Mix Amp B = NAM are both active
-    let mut dsp_guard = make_engine_with_amp_mix();
-    dsp_guard.slots[3].enabled = true; // Primary NAM ON
-    dsp_guard.slots[7].params[0] = 8.0; // Amp B tries NAM 1
-    let (gl, gr) = run_block_tone(&mut dsp_guard, 12);
-    assert!(dsp_guard.amp_mix_nam_guarded, "double-NAM guard should activate");
-    assert!(rms_of(&gl) > 0.01 && rms_of(&gr) > 0.01 && gl.iter().all(|v| v.is_finite()));
+    // 4. Simultaneous Dual NAM A2-Lite runs without fallback guard (`amp_mix_nam_guarded == false`)
+    let mut dsp_dual_nam = make_engine_with_amp_mix();
+    dsp_dual_nam.slots[4].params[0] = 8.0; // Src A = NAM 1
+    dsp_dual_nam.slots[4].params[6] = 9.0; // Src B = NAM 2
+    let (dl, dr) = run_block_tone(&mut dsp_dual_nam, 16);
+    assert!(!dsp_dual_nam.amp_mix_nam_guarded, "Dual-NAM must run both A & B simultaneously without fallback");
+    assert!(rms_of(&dl) > 0.01 && rms_of(&dr) > 0.01 && dl.iter().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -6718,8 +6702,8 @@ fn glitch_free_preset_fade_and_menu_clamp() {
 
     // 2. Menu clamping when switching between 15-param Tread3, 7-param FX, and Empty
     let tread3 = effect_id_for_model(4, 7);
-    let amp_mix = effect_id_for_model(7, 4);
-    let mix_descs = effect_param_descs(amp_mix, 7);
+    let amp_mix = effect_id_for_model(opengp150_core::CAT_AMP_MIX, 0);
+    let mix_descs = effect_param_descs(amp_mix, opengp150_core::CAT_AMP_MIX);
     assert!(mix_descs.len() >= 10);
     let tread_descs = effect_param_descs(tread3, 4);
     let (cur, scr) = clamp_menu_after_effect_change(tread3, 4, true, 14, 10, 5);
@@ -7106,7 +7090,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
 
 #[test]
 fn hx_qc_chain_layout_single_and_amp_mix_dual_path() {
-    use opengp150_core::{EFFECT_ID_EMPTY, clamp_menu_after_effect_change, effect_id_for_model, is_amp_mix_effect};
+    use opengp150_core::{CAT_AMP_MIX, EFFECT_ID_EMPTY, clamp_menu_after_effect_change, effect_id_for_model, is_amp_mix_effect};
     use opengp150::ui::build_chain_layout;
 
     let mut p = Preset::demo_default(effects_db());
@@ -7121,21 +7105,21 @@ fn hx_qc_chain_layout_single_and_amp_mix_dual_path() {
     assert!(single.lane_a_slots.is_empty());
     assert!(single.post_slots.is_empty());
 
-    // Activate Amp Mix (category 7, model 4) in slot 7 while bypassed -> stays single-path
-    let amp_mix_id = effect_id_for_model(7, 4);
-    assert!(is_amp_mix_effect(amp_mix_id, 7));
-    assert!(!is_amp_mix_effect(EFFECT_ID_EMPTY, 7));
-    p.modules[7].effect_id = amp_mix_id;
-    p.modules[7].enabled = false;
+    // Activate dedicated AMP MIX (`CAT_AMP_MIX = 12`) in slot 4 while bypassed -> stays single-path
+    let amp_mix_id = effect_id_for_model(CAT_AMP_MIX, 0);
+    assert!(is_amp_mix_effect(amp_mix_id, 4));
+    assert!(!is_amp_mix_effect(EFFECT_ID_EMPTY, 4));
+    p.modules[4].effect_id = amp_mix_id;
+    p.modules[4].enabled = false;
     assert_eq!(build_chain_layout(&p).amp_mix_slot, None);
 
-    // Enable Amp Mix -> splits before NAM(3)/AMP(4) through slot 7 into Path A + Path B -> post
-    p.modules[7].enabled = true;
+    // Enable AMP MIX -> splits cleanly at slot 4 into parallel Amp A / Amp B -> post
+    p.modules[4].enabled = true;
     let dual = build_chain_layout(&p);
-    assert_eq!(dual.amp_mix_slot, Some(7));
-    assert_eq!(dual.pre_slots, vec![0, 1, 2]);
-    assert_eq!(dual.lane_a_slots, vec![3, 4, 5, 6]);
-    assert_eq!(dual.post_slots, vec![8, 9, 10, 11]);
+    assert_eq!(dual.amp_mix_slot, Some(4));
+    assert_eq!(dual.pre_slots, vec![0, 1, 2, 3]);
+    assert!(dual.lane_a_slots.is_empty());
+    assert_eq!(dual.post_slots, vec![5, 6, 7, 8, 9, 10, 11]);
 
     // Menu cursor/scroll clamping when switching from long Amp Mix (15 params) -> VOL (3 params: Level/Min/Taper) -> Empty (0)
     let (cur_v, scr_v) = clamp_menu_after_effect_change(default_effect_id_for_category(11), 11, false, 14, 10, 5);
@@ -7166,13 +7150,16 @@ fn priority1_pmu_real_battery_soc_no_1pct_per_sec_creep() {
     assert!(ocv_chg < 4050, "charging IR comp must subtract I*R: {ocv_chg}");
     assert!(ocv_dis > 3800, "discharge IR comp must add I*R: {ocv_dis}");
 
-    // 3) Flat 4050 mV while actively charging for 120 seconds MUST NEVER climb +1%/s
+    // 3) First 1500ms is Calibrating (255), then flat 4050 mV while actively charging MUST NEVER climb +1%/s
     let mut tr = BatterySocTracker::new();
-    let initial = tr.update(4050, None, true, true, false, true, false, true, 1000, 1000);
+    let cal = tr.update(4050, None, true, true, false, true, false, true, 1000, 1000);
+    assert_eq!(cal, 255);
+    assert_eq!(tr.chg_state, PmuChargeState::Calibrating);
+    let initial = tr.update(4050, None, true, true, false, true, false, true, 1000, 2000);
     assert_eq!(tr.chg_state, PmuChargeState::ChargingCcCv);
     assert!(tr.is_actively_charging());
     let mut last = initial;
-    for sec in 2..=120u32 {
+    for sec in 3..=120u32 {
         last = tr.update(4050, None, true, true, false, true, false, true, 1000, sec * 1000);
     }
     assert!(
@@ -7271,11 +7258,8 @@ fn priority3_whitebox_reactive_cab_load_and_adaa_clean_dynamics() {
         let mut p = default_params_for_effect(eng.slots[4].effect_id, 4);
         p[0] = 55.0; // Gain
         p[1] = 75.0; // Master
-        for d in opengp150_core::effect_param_descs(eng.slots[4].effect_id, 4) {
-            if d.unit == opengp150_core::ParamUnit::AmpCabLoad {
-                p[d.param_idx as usize] = cab_load as u8 as f32;
-            }
-        }
+        let match_idx = opengp150_core::amp_cab_match_param_idx(amp_idx);
+        p[match_idx] = if cab_load == ReactiveCabLoad::FlatResistive { 0.0 } else { 1.0 };
         eng.slots[4].params = p;
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;
@@ -7341,7 +7325,6 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                 | ParamUnit::SlotIndex
                 | ParamUnit::ModelIndex
                 | ParamUnit::AmpMixModel
-                | ParamUnit::AmpMixCabSlot
                 | ParamUnit::SyncDiv
         )
     };
@@ -7351,9 +7334,10 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
         for s in 0..12 {
             eng.slots[s].enabled = false;
         }
-        eng.slots[cat].enabled = true;
-        eng.slots[cat].effect_id = effect_id_for_model(cat, model);
-        eng.slots[cat].params = params;
+        let s_idx = cat.min(11);
+        eng.slots[s_idx].enabled = true;
+        eng.slots[s_idx].effect_id = effect_id_for_model(cat, model);
+        eng.slots[s_idx].params = params;
         if cat == 3 {
             eng.nam.output_gain = 1.6;
         }
@@ -7403,9 +7387,6 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
     let mut tested_switches = 0usize;
     for (cat, models) in MODELS.iter().enumerate() {
         for (model_idx, &(short_name, _)) in models.iter().enumerate() {
-            if cat == 7 && model_idx == 4 {
-                continue;
-            }
             let eid = effect_id_for_model(cat, model_idx);
             let descs = effect_param_descs(eid, cat);
             let base_p = default_params_for_effect(eid, cat);
@@ -7456,8 +7437,8 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                     p_a[0] = 45.0;
                 }
                 let mut p_b = p_a;
-                p_b[p_idx] = if d.unit == ParamUnit::AmpCabLoad {
-                    d.max // Compare Matched (0) against FlatResistive (5)
+                p_b[p_idx] = if cat == 4 && p_idx == opengp150_core::amp_cab_match_param_idx(model_idx) {
+                    d.max
                 } else {
                     step_param_value(d, d.min, 1)
                 };
@@ -7739,7 +7720,7 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V6);
+    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V7);
     let migrated: Vec<f32> = (0..13)
         .map(|i| {
             let o = s_off + 8 + i * 4;
@@ -8295,7 +8276,7 @@ fn midi_start_stop_controls_drum_machine_when_clock_sync_enabled() {
 fn whitebox_matched_cab_mics_axis_distance_and_room_mic_simulation() {
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::whitebox::{BuiltinAmpId, ReactiveCabLoad};
-    use opengp150_core::{CabMicModel, CabRoomType, WhiteboxCabId, default_params_for_effect, effect_id_for_model};
+    use opengp150_core::{CabMicModel, WhiteboxCabId, default_params_for_effect, effect_id_for_model};
 
     // 1. Matched Cab resolution for all 8 built-in amps + explicit Cab Load overrides
     assert_eq!(
@@ -8338,13 +8319,14 @@ fn whitebox_matched_cab_mics_axis_distance_and_room_mic_simulation() {
         p[0] = 65.0; // Level
         p[1] = 20.0; // Lo Cut wide open
         p[2] = 18_000.0; // Hi Cut wide open
+        p[4] = 100.0; // Mic A Vol
+        p[5] = 0.0;   // Mic B Muted (isolate Mic A)
         p[6] = cab as u8 as f32;
         p[7] = mic as u8 as f32;
         p[8] = axis;
         p[9] = dist;
-        p[10] = room_mix;
-        p[11] = 55.0;
-        p[12] = CabRoomType::LiveRoom as u8 as f32;
+        p[13] = 0.0;
+        p[14] = room_mix;
         dsp.slots[6].params = p;
 
         let mut ph = 0.0f32;
@@ -8385,19 +8367,19 @@ fn whitebox_matched_cab_mics_axis_distance_and_room_mic_simulation() {
     let (tp_85, _, _) = run_cab_sine(WhiteboxCabId::TweedPine1x12, CabMicModel::Dyn57, 20.0, 20.0, 0.0, 85.0);
     assert!(os_85 > tp_85 * 1.35, "4x12 Oversized 85 Hz punch ({os_85}) should beat 1x12 Tweed Pine ({tp_85})");
 
-    // 3. Mic character & Mic Axis: Dyn 57 / Cond 87 retain brighter 3.8 kHz presence than Ribbon 121;
-    // moving Mic Axis 0% -> 100% rolls off 4 kHz upper fizz cleanly.
+    // 3. Mic character & Mic Axis: Dyn 57 / Cond 87 retain brighter 3.8 kHz presence than Rib 121;
+    // moving Mic A Pos 0% -> 100% rolls off 4 kHz upper fizz cleanly.
     let (d57_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Dyn57, 0.0, 15.0, 0.0, 3800.0);
-    let (r121_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Ribbon121, 0.0, 15.0, 0.0, 3800.0);
-    assert!(d57_hi > r121_hi * 1.45, "Dyn 57 ({d57_hi}) should be brighter at 3.8 kHz than Ribbon 121 ({r121_hi})");
+    let (r121_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Rib121, 0.0, 15.0, 0.0, 3800.0);
+    assert!(d57_hi > r121_hi * 1.45, "Dyn 57 ({d57_hi}) should be brighter at 3.8 kHz than Rib 121 ({r121_hi})");
 
     let (ax0_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Cond87, 0.0, 15.0, 0.0, 4200.0);
     let (ax100_hi, _, _) = run_cab_sine(WhiteboxCabId::BritVCone4x12, CabMicModel::Cond87, 100.0, 15.0, 0.0, 4200.0);
-    assert!(ax100_hi < ax0_hi * 0.72, "Off-axis 100% ({ax100_hi}) must attenuate 4.2 kHz beaming vs 0% ({ax0_hi})");
+    assert!(ax100_hi < ax0_hi * 0.72, "Edge position 100% ({ax100_hi}) must attenuate 4.2 kHz beaming vs 0% ({ax0_hi})");
 
-    // 4. Mic Distance proximity effect: Ribbon 121 up close (0%) has significantly more 110 Hz body than 100% far
-    let (prox_near, _, _) = run_cab_sine(WhiteboxCabId::GreenCone4x12, CabMicModel::Ribbon121, 25.0, 0.0, 0.0, 110.0);
-    let (prox_far, _, _) = run_cab_sine(WhiteboxCabId::GreenCone4x12, CabMicModel::Ribbon121, 25.0, 100.0, 0.0, 110.0);
+    // 4. Mic Distance proximity effect: Rib 121 up close (0%) has significantly more 110 Hz body than 100% far
+    let (prox_near, _, _) = run_cab_sine(WhiteboxCabId::GreenCone4x12, CabMicModel::Rib121, 25.0, 0.0, 0.0, 110.0);
+    let (prox_far, _, _) = run_cab_sine(WhiteboxCabId::GreenCone4x12, CabMicModel::Rib121, 25.0, 100.0, 0.0, 110.0);
     assert!(prox_near > prox_far * 1.40, "Close mic proximity 110 Hz ({prox_near}) should boost vs far ({prox_far})");
 
     // 5. Studio Room Mic depth: creates audible stereo decorrelated decay tail when Room Mix > 0 and silent tail at 0%
@@ -8565,15 +8547,13 @@ fn collect_golden_cases() -> Vec<(&'static str, f32, Vec<f32>)> {
         dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
         dsp.slots[6].params[3] = 1.0;
 
-        dsp.slots[7].effect_id = effect_id_for_model(7, 4); // Amp Mix
-        dsp.slots[7].params = default_params_for_effect(dsp.slots[7].effect_id, 7);
-        dsp.slots[7].params[0] = 7.0; // Dual Tread Ch3
-        dsp.slots[7].params[1] = 65.0;
-        dsp.slots[7].params[5] = 58.0;
-        dsp.slots[7].params[6] = 2.0; // Modern
-        dsp.slots[7].params[7] = 1.0; // Cab B IR ON
-        dsp.slots[7].params[8] = 50.0; // Blend 50%
-        dsp.slots[7].params[9] = 100.0; // 100% Stereo Spread
+        dsp.slots[7].effect_id = effect_id_for_model(opengp150_core::CAT_AMP_MIX, 0); // Dedicated AMP MIX
+        dsp.slots[7].params = default_params_for_effect(dsp.slots[7].effect_id, opengp150_core::CAT_AMP_MIX);
+        dsp.slots[7].params[6] = 7.0; // Src B = Dual Tread Ch3
+        dsp.slots[7].params[7] = 65.0;
+        dsp.slots[7].params[8] = 58.0;
+        dsp.slots[7].params[12] = 50.0; // Blend 50%
+        dsp.slots[7].params[14] = 2.0;  // Stereo Pan A/B (bit 1)
         let out = golden_run_case(&mut dsp, 24);
         cases.push(("dual_rig_amp_mix_ir", 1e-4, out));
     }
@@ -8629,10 +8609,10 @@ fn collect_golden_cases() -> Vec<(&'static str, f32, Vec<f32>)> {
         dsp.slots[6].effect_id = effect_id_for_model(6, 0);
         dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
         dsp.slots[6].params[6] = 0.0; // Matched
-        dsp.slots[6].params[7] = 2.0; // Ribbon 121
-        dsp.slots[6].params[8] = 35.0; // Axis
-        dsp.slots[6].params[9] = 25.0; // Dist
-        dsp.slots[6].params[10] = 40.0; // Room Mix
+        dsp.slots[6].params[7] = 1.0; // Rib 121
+        dsp.slots[6].params[8] = 35.0; // Pos A
+        dsp.slots[6].params[9] = 25.0; // Dist A
+        dsp.slots[6].params[14] = 40.0; // Room Mix
         let out = golden_run_case(&mut dsp, 24);
         cases.push(("wb_matched_cab_room_mic", 1e-4, out));
     }
@@ -9307,16 +9287,16 @@ fn pass2_fine_01_knob_resolution_and_formatting() {
 fn pass2_per_instance_ir_cab_greyout() {
     use opengp150_core::is_cab_param_disabled_for_ir;
 
-    // Cab A has User IR Slot 2 loaded -> procedural speaker/mic/room params (6..=12) disabled
-    for p in 6..=12u8 {
+    // Cab A has User IR Slot 2 loaded -> Dual-Mic & Cab params (4..=14) disabled
+    for p in 4..=14u8 {
         assert!(is_cab_param_disabled_for_ir(6, p, 2.0), "param {p} must be greyed out when IR loaded");
     }
-    // IR-relevant params (Level=0, LoCut=1, HiCut=2, IRSlot=3, Phase=4, Delay=5) stay enabled!
-    for p in 0..=5u8 {
+    // IR-relevant params (Level=0, LoCut=1, HiCut=2, IRSlot=3) stay enabled!
+    for p in 0..=3u8 {
         assert!(!is_cab_param_disabled_for_ir(6, p, 2.0), "param {p} must stay enabled with User IR");
     }
     // Cab B uses Built-In Cab (IR Slot = 0) -> ALL params stay enabled (strictly per-instance!)
-    for p in 0..=12u8 {
+    for p in 0..=14u8 {
         assert!(!is_cab_param_disabled_for_ir(6, p, 0.0), "built-in Cab instance must keep param {p} enabled");
     }
 }
@@ -10213,3 +10193,508 @@ fn splash_pulse_geometry_fits_strictly_inside_320x240_lcd() {
     assert!(pts[0].0 >= 3 && pts[6].0 < 317);
     assert!(pts[2].1 >= 3 && pts[3].1 < 237);
 }
+
+#[test]
+fn ui_param_grid_zero_staircase_and_stomp_exp_bounds() {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    use opengp150::ui::{
+        compute_exp_mode_grid_layout, compute_param_grid_layout, compute_param_row_rects,
+        compute_stomp_grid_layout,
+    };
+
+    for &avail_w in &[360.0_f32, 480.0, 640.0, 820.0, 1180.0] {
+        let (cols, card_w) = compute_param_grid_layout(avail_w);
+        let row_rect = Rect::from_min_size(Pos2::new(16.0, 40.0), Vec2::new(avail_w, 138.0));
+        let rects = compute_param_row_rects(row_rect, cols, cols, card_w, 8.0);
+        assert_eq!(rects.len(), cols);
+        for (i, r) in rects.iter().enumerate() {
+            assert_eq!(r.top(), row_rect.top(), "staircase y drift at col {i}");
+            assert_eq!(r.height(), row_rect.height());
+            assert!(r.right() <= row_rect.right() + 0.5, "right clip at col {i}");
+            if i > 0 {
+                assert!(rects[i - 1].right() < r.left(), "overlap at col {i}");
+            }
+        }
+
+        let (stomp_cols, stomp_w) = compute_stomp_grid_layout(avail_w);
+        assert!(stomp_cols >= 2 && stomp_cols <= 4);
+        assert!((stomp_cols as f32) * stomp_w + ((stomp_cols - 1) as f32) * 10.0 <= avail_w + 1.0);
+
+        let (exp_cols, exp_w) = compute_exp_mode_grid_layout(avail_w);
+        assert!(exp_cols >= 1 && exp_cols <= 3);
+        assert!((exp_cols as f32) * exp_w + ((exp_cols - 1) as f32) * 8.0 <= avail_w + 1.0);
+    }
+    assert_eq!(compute_stomp_grid_layout(700.0).0, 4);
+    assert_eq!(compute_stomp_grid_layout(520.0).0, 3);
+    assert_eq!(compute_stomp_grid_layout(400.0).0, 2);
+}
+
+#[test]
+fn peq_block_curve_matches_dsp_boost_cut_and_cuts() {
+    use opengp150_core::dsp::{eval_global_eq_mag_db, peq_block_as_global_eq};
+
+    let mut params = [0.0f32; 15];
+    params[0] = 120.0;   // Lo Cut 120 Hz
+    params[1] = 0.0;
+    params[2] = 120.0;
+    params[3] = 6.0;     // M1 +6 dB @ 800 Hz
+    params[4] = 800.0;
+    params[5] = 1.4;
+    params[6] = 0.0;
+    params[7] = 2200.0;
+    params[8] = 1.4;
+    params[9] = 0.0;
+    params[10] = 6000.0;
+    params[11] = 4000.0; // Hi Cut 4000 Hz
+    let g = peq_block_as_global_eq(3, &params).expect("4-Band Parametric EQ");
+    assert!(eval_global_eq_mag_db(&g, 40.0, 48_000.0) < -6.0, "Low Cut must attenuate 40 Hz");
+    assert!(eval_global_eq_mag_db(&g, 800.0, 48_000.0) > 4.5, "M1 +6 dB must boost 800 Hz");
+    assert!(eval_global_eq_mag_db(&g, 12_000.0, 48_000.0) < -6.0, "High Cut must attenuate 12 kHz");
+
+    // 3-Band EQ (model 0): Bass boosted, Mid scooped, Treble boosted
+    let mut b3 = [50.0f32; 15];
+    b3[0] = 80.0; // Bass boost
+    b3[1] = 20.0; // Mid cut
+    b3[2] = 80.0; // Treble boost
+    b3[3] = 0.0;  // Wide voicing
+    let g3 = peq_block_as_global_eq(0, &b3).expect("3-Band EQ");
+    assert!(eval_global_eq_mag_db(&g3, 80.0, 48_000.0) > 3.0);
+    assert!(eval_global_eq_mag_db(&g3, 900.0, 48_000.0) < -3.0);
+    assert!(eval_global_eq_mag_db(&g3, 8000.0, 48_000.0) > 3.0);
+}
+
+#[test]
+fn drag_reorder_move_block_preserves_params_and_selection() {
+    use opengp150::protocol::build_chain_order;
+    use opengp150_core::{BLOCK_COUNT, move_block_in_order};
+
+    let mut order: [u8; BLOCK_COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    assert!(!move_block_in_order(&mut order, 3, 3));
+    assert!(!move_block_in_order(&mut order, 12, 0));
+
+    // Move slot 2 forward to pos 6 -> [0, 1, 3, 4, 5, 6, 2, 7, 8, 9, 10, 11]
+    assert!(move_block_in_order(&mut order, 2, 6));
+    assert_eq!(order, [0, 1, 3, 4, 5, 6, 2, 7, 8, 9, 10, 11]);
+    assert!(build_chain_order(&order).is_ok());
+
+    // Move slot 2 backward from pos 6 to pos 1 -> [0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert!(move_block_in_order(&mut order, 6, 1));
+    assert_eq!(order, [0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    let payload = build_chain_order(&order).expect("valid 12-slot permutation");
+    assert_eq!(&payload[4..16], &order);
+}
+
+#[test]
+fn amp_mix_dedicated_category_dual_nam_and_phase_coherence() {
+    use opengp150_core::{
+        CAT_AMP_MIX, CATEGORY_COUNT, MODELS, PRESET_LEN, PRESET_SCHEMA_OFFSET,
+        effect_category_from_id, effect_id_for_model,
+        fw_node::FwNode, migrate_legacy_preset_bytes, nam::{NamA2LiteEngine, OPNM_WIRE_LEN},
+    };
+
+    assert_eq!(CATEGORY_COUNT, 13);
+    assert_eq!(MODELS[7].len(), 6, "AMPMIX must be removed from EQ category");
+    let mix_eid = effect_id_for_model(CAT_AMP_MIX, 0);
+    assert_eq!(effect_category_from_id(mix_eid, 2), CAT_AMP_MIX);
+
+    // 1. Legacy Schema V6 EQ->AMPMIX migration upgrades slot cleanly into CAT_AMP_MIX
+    let mut legacy = [0u8; PRESET_LEN];
+    legacy[0..2].copy_from_slice(&0x3011u16.to_le_bytes());
+    legacy[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2].copy_from_slice(&6u16.to_le_bytes());
+    let base7 = 0x84 + 7 * 0x44;
+    legacy[base7 + 4..base7 + 8].copy_from_slice(&effect_id_for_model(7, 4).to_le_bytes());
+    let mut old_p = [0.0f32; 15];
+    old_p[0] = 3.0; // Old Amp B = Citrus
+    old_p[8] = 65.0; // Old Blend
+    old_p[10] = 1.0; // Old Phase B inversion
+    old_p[11] = 1.25; // Old Align
+    for (pi, &v) in old_p.iter().enumerate() {
+        legacy[base7 + 8 + pi * 4..base7 + 12 + pi * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    assert!(migrate_legacy_preset_bytes(&mut legacy));
+    let new_eid = u32::from_le_bytes(legacy[base7 + 4..base7 + 8].try_into().unwrap());
+    assert_eq!(effect_category_from_id(new_eid, 7), CAT_AMP_MIX);
+    let new_p = |pi: usize| {
+        f32::from_le_bytes(legacy[base7 + 8 + pi * 4..base7 + 12 + pi * 4].try_into().unwrap())
+    };
+    assert_eq!(new_p(6), 3.0, "Migrated Src B must keep Citrus");
+    assert_eq!(new_p(12), 65.0, "Migrated Mix must keep 65%");
+    assert_eq!(new_p(13), 1.25, "Migrated Align B must keep 1.25 ms");
+    assert_eq!(new_p(14), 1.0, "Migrated Phase B bit must preserve 180 deg");
+
+    // 2. Simultaneous Dual NAM A2-Lite captures on FwNode (`nam` + SDRAM `nam_b`)
+    let mut eng_a = Box::new(NamA2LiteEngine::zeroed());
+    eng_a.load_clean_tube_default();
+    eng_a.input_level_dbu = 10.0;
+    eng_a.output_level_dbu = -6.0;
+    let mut opnm_a = [0u8; OPNM_WIRE_LEN];
+    eng_a.encode_opnm(&mut opnm_a);
+
+    let mut eng_b = Box::new(NamA2LiteEngine::zeroed());
+    eng_b.load_clean_tube_default();
+    eng_b.head_scale = 2.4;
+    let mut opnm_b = [0u8; OPNM_WIRE_LEN];
+    eng_b.encode_opnm(&mut opnm_b);
+
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    node.restore_nam_bank_slot(0, b"CleanCapt1\0\0\0\0\0\0", &opnm_a);
+    node.restore_nam_bank_slot(1, b"HotCapt2\0\0\0\0\0\0\0\0", &opnm_b);
+    for s in 0..12 {
+        node.set_slot_power(s, false);
+    }
+    node.set_slot_effect_id(4, mix_eid);
+    node.set_slot_power(4, true);
+    node.set_slot_param(4, 0, 8.0); // Src A = NAM #1
+    node.set_slot_param(4, 6, 9.0); // Src B = NAM #2
+    node.set_slot_param(4, 14, 2.0); // Stereo Pan A=L / B=R
+
+    let run_node_tone = |nd: &mut FwNode| -> (f32, f32) {
+        let mut sq_l = 0.0f64;
+        let mut sq_r = 0.0f64;
+        let mut ph = 0usize;
+        for b in 0..16 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let s = 0.08 * (std::f32::consts::TAU * 330.0 * ph as f32 / 48_000.0).sin();
+                l[i] = s;
+                r[i] = s;
+                ph += 1;
+            }
+            nd.dsp.process_stereo_block(&mut l, &mut r);
+            if b >= 8 {
+                sq_l += l.iter().map(|&v| (v * v) as f64).sum::<f64>();
+                sq_r += r.iter().map(|&v| (v * v) as f64).sum::<f64>();
+            }
+        }
+        ((sq_l / 512.0).sqrt() as f32, (sq_r / 512.0).sqrt() as f32)
+    };
+    let (rms_a, rms_b) = run_node_tone(&mut node);
+    assert!(rms_b > rms_a * 1.4, "Distinct NAM captures on A ({rms_a}) & B ({rms_b}) must stay independent");
+
+    // 3. Automatic oversampling group-delay alignment prevents comb cancellation between NAM (0 lat) + Whitebox OS4
+    node.set_slot_param(4, 0, 8.0); // NAM (0 delay)
+    node.set_slot_param(4, 6, 2.0); // Whitebox Brit Stack 800 (os4 ~2.69 samples)
+    node.set_slot_param(4, 12, 50.0); // 50/50 sum
+    node.set_slot_param(4, 14, 0.0);  // In-phase Mono Sum
+    let (sum_in_phase, _) = run_node_tone(&mut node);
+    node.set_slot_param(4, 14, 1.0);  // Invert Phase B -> subtractive
+    let (sum_out_phase, _) = run_node_tone(&mut node);
+    assert!(
+        sum_in_phase > sum_out_phase * 1.25,
+        "Auto group-delay alignment must ensure constructive sum ({sum_in_phase}) > inverted ({sum_out_phase})"
+    );
+}
+
+#[test]
+fn amp_cab_match_toggle_syncs_builtin_cab_preserves_user_ir() {
+    use opengp150_core::{
+        CAB_IR_SLOT_PARAM_IDX, ParamUnit, amp_cab_match_param_idx, effect_id_for_model,
+        effect_param_descs, fw_node::FwNode,
+    };
+
+    // 1. All 8 amps have Cab Match toggle (0..1) and zero AmpCabLoad/cab dropdowns
+    for m in 0..8usize {
+        let eid = effect_id_for_model(4, m);
+        let descs = effect_param_descs(eid, 4);
+        assert!(descs.iter().all(|d| !d.name.contains("Load")));
+        let cm = descs.iter().find(|d| d.param_idx as usize == amp_cab_match_param_idx(m)).unwrap();
+        assert_eq!(cm.name, "Cab Match");
+        assert_eq!(cm.unit, ParamUnit::Toggle);
+        assert_eq!(cm.max, 1.0);
+    }
+
+    // 2. Switching Whitebox Amp with Cab Match On syncs Built-In CAB p[6]
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    node.set_slot_effect_id(6, effect_id_for_model(6, 0));
+    node.set_slot_param(6, CAB_IR_SLOT_PARAM_IDX, 0.0); // Built-in CAB
+    node.set_slot_effect_id(4, effect_id_for_model(4, 2)); // Brit Stack 800 -> GreenCone4x12 (2)
+    assert_eq!(node.dsp.slots[6].params[6], 2.0);
+    node.set_slot_effect_id(4, effect_id_for_model(4, 6)); // Dual Tread Ch2 -> Oversized4x12 (3)
+    assert_eq!(node.dsp.slots[6].params[6], 3.0);
+
+    // 3. Loaded User IR (IR Slot >= 1) must NEVER be overwritten by Amp Cab Match sync
+    node.set_slot_param(6, CAB_IR_SLOT_PARAM_IDX, 2.0);
+    node.set_slot_param(6, 6, 7.0); // Sentinel
+    node.set_slot_effect_id(4, effect_id_for_model(4, 0)); // Cali Double Clean
+    assert_eq!(node.dsp.slots[6].params[6], 7.0, "User IR CAB slot must remain untouched");
+}
+
+#[test]
+fn dual_mic_cab_blending_isolation_mute_phase_and_trademarks() {
+    use opengp150_core::{
+        cab_sim::{CabMicModel, DualMicCabConfig, WhiteboxCabId, eval_dual_mic_cab_mag_db},
+        default_params_for_effect, dsp::DspEngine, effect_id_for_model,
+    };
+
+    let run_dual_cab = |p_edit: &dyn Fn(&mut [f32; 15]), freq_hz: f32| -> f32 {
+        let mut dsp = Box::new(DspEngine::new());
+        for s in &mut dsp.slots {
+            s.enabled = false;
+        }
+        let eid = effect_id_for_model(6, 0);
+        dsp.slots[6].effect_id = eid;
+        dsp.slots[6].params = default_params_for_effect(eid, 6);
+        dsp.slots[6].params[0] = 65.0; // Level
+        dsp.slots[6].params[1] = 20.0; // Lo Cut wide open
+        dsp.slots[6].params[2] = 18_000.0; // Hi Cut wide open
+        dsp.slots[6].params[14] = 0.0; // Room Off
+        p_edit(&mut dsp.slots[6].params);
+        dsp.slots[6].enabled = true;
+        let mut ph = 0.0f32;
+        let dph = std::f32::consts::TAU * freq_hz / 48_000.0;
+        let mut sq = 0.0f64;
+        for blk in 0..24 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let s = 0.25 * ph.sin();
+                l[i] = s;
+                r[i] = s;
+                ph += dph;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if blk >= 12 {
+                sq += l.iter().map(|&v| (v * v) as f64).sum::<f64>();
+            }
+        }
+        (sq / (12.0 * 64.0)).sqrt() as f32
+    };
+
+    // 1. Vol A = 0% + Vol B = 0% produces mathematical silence
+    let rms_muted = run_dual_cab(&|p| { p[4] = 0.0; p[5] = 0.0; }, 1000.0);
+    assert_eq!(rms_muted, 0.0, "Both mics at 0% must produce exact 0.0 silence");
+
+    // 2. Phase B 180 deg cancels identical Mic A & Mic B completely
+    let rms_in_ph = run_dual_cab(&|p| {
+        p[4] = 80.0; p[7] = 0.0; p[8] = 25.0; p[9] = 20.0;
+        p[5] = 80.0; p[10] = 0.0; p[11] = 25.0; p[12] = 20.0;
+        p[13] = 0.0;
+    }, 1000.0);
+    let rms_out_ph = run_dual_cab(&|p| {
+        p[4] = 80.0; p[7] = 0.0; p[8] = 25.0; p[9] = 20.0;
+        p[5] = 80.0; p[10] = 0.0; p[11] = 25.0; p[12] = 20.0;
+        p[13] = 4.0; // bit 2 = Phase B 180°
+    }, 1000.0);
+    assert!(rms_in_ph > 0.05 && rms_out_ph < 1e-5, "Identical opposing mics must cancel cleanly (in={rms_in_ph}, out={rms_out_ph})");
+
+    // 3. Mic A solo + 45° off-axis rolls off upper treble vs 0° on-axis
+    let on_axis = run_dual_cab(&|p| { p[4] = 100.0; p[5] = 0.0; p[13] = 0.0; }, 4200.0);
+    let off_axis = run_dual_cab(&|p| { p[4] = 100.0; p[5] = 0.0; p[13] = 1.0; }, 4200.0);
+    assert!(off_axis < on_axis * 0.85, "45 deg Off-Axis ({off_axis}) must roll off 4.2 kHz vs On-Axis ({on_axis})");
+
+    // 4. Magnitude curve helper sanity
+    let cfg = DualMicCabConfig {
+        cab: WhiteboxCabId::BritVCone4x12,
+        mic_a: CabMicModel::Dyn57,
+        vol_a: 0.8,
+        pos_a: 0.25,
+        dist_a: 0.20,
+        off_axis_a: false,
+        mic_b: CabMicModel::Rib121,
+        vol_b: 0.5,
+        pos_b: 0.55,
+        dist_b: 0.30,
+        off_axis_b: false,
+        phase_b_inv: false,
+    };
+    let (sum_1k, a_1k, b_1k) = eval_dual_mic_cab_mag_db(&cfg, 80.0, 16000.0, 1000.0, 48_000.0);
+    assert!(sum_1k.is_finite() && a_1k.is_finite() && b_1k.is_finite());
+
+    // 5. Generic numbered mic trademark guard across active source trees
+    let labels = [
+        CabMicModel::Dyn57.label(),
+        CabMicModel::Rib121.label(),
+        CabMicModel::Cond87.label(),
+        CabMicModel::Dyn421.label(),
+    ];
+    assert_eq!(labels, ["Dyn 57", "Rib 121", "Cond 87", "Dyn 421"]);
+    let banned = ["SM57", "R-121", "R121", "MD421", "Shure", "Royer", "Neumann", "Sennheiser"];
+    for rel in [
+        "crates/opengp150-core/src/cab_sim.rs",
+        "crates/opengp150-core/src/lib.rs",
+        "src/model.rs",
+        "src/ui.rs",
+        "android/app/src/main/java/org/opengp150/suite/protocol/BlockCatalog.kt",
+    ] {
+        let src = std::fs::read_to_string(rel).expect(rel);
+        let lower = src.to_ascii_lowercase();
+        for term in banned {
+            assert!(!lower.contains(&term.to_ascii_lowercase()), "Banned mic trademark `{term}` found in {rel}");
+        }
+    }
+}
+
+#[test]
+fn battery_fuel_gauge_no_plugin_jump_99pct_cap_and_unplug_convergence() {
+    use opengp150_core::pmu::{BatterySocTracker, PmuChargeState, loaded_mv_to_soc_pct};
+
+    // Loaded LUT sanity: 4000mV == 80%, 3790mV == 50%, 4160mV == 100%
+    assert_eq!(loaded_mv_to_soc_pct(4000), 80);
+    assert_eq!(loaded_mv_to_soc_pct(3790), 50);
+    assert_eq!(loaded_mv_to_soc_pct(4160), 100);
+
+    // 1. First 1500ms after boot must report Unknown/Calibrating (255), never fake 100%
+    let mut tr = BatterySocTracker::new();
+    let mut now = 0u32;
+    for _ in 0..4 {
+        now += 250;
+        let pct = tr.update(4000, None, false, false, false, false, false, false, 250, now);
+        assert_eq!(pct, 255);
+        assert_eq!(tr.chg_state, PmuChargeState::Calibrating);
+    }
+    now += 600;
+    let boot_pct = tr.update(4000, None, true, false, false, false, false, false, 600, now);
+    assert_eq!(boot_pct, 80);
+    assert_eq!(tr.chg_state, PmuChargeState::Discharging);
+
+    // 2. Plugging in charger on an 80% pack with +180mV IR jump (4000 -> 4180mV) must stay ~80%, NEVER jump 80->100%
+    for step in 0..20 {
+        now += 250;
+        let pct = tr.update(4180, None, true, true, false, true, false, true, 250, now);
+        assert!(pct <= 81, "Plug-in IR spike jumped SoC to {pct}%");
+        if step >= 4 {
+            assert_eq!(tr.chg_state, PmuChargeState::ChargingCcCv);
+        }
+    }
+
+    // 3. Even 190s at 4200mV with CHRG# still asserted caps strictly at 99% and slews <= +1%/25s
+    for _ in 0..190 {
+        now += 1000;
+        let pct = tr.update(4200, None, true, true, false, true, false, true, 1000, now);
+        assert!(pct <= 99, "Active charging must stay capped at 99%, got {pct}%");
+    }
+
+    // 4. Genuine termination (>= 4185mV, CHRG# deasserted) reaches 100% ONLY on ChargeDone
+    for _ in 0..10 {
+        now += 1000;
+        let _ = tr.update(4190, None, true, true, false, true, false, false, 1000, now);
+    }
+    assert_eq!(tr.chg_state, PmuChargeState::ChargeDone);
+    assert_eq!(tr.display_pct, 100);
+
+    // 5. Unplugging onto an 80% loaded pack settles for 3s, then converges downward (never sticks at 100%!)
+    for _ in 0..12 {
+        now += 250;
+        let pct = tr.update(4000, None, true, false, false, false, false, false, 250, now);
+        assert_eq!(tr.chg_state, PmuChargeState::Discharging);
+        assert!(pct >= 98, "Expected 3s unplug settle hold before convergence, got {pct}%");
+    }
+    for _ in 0..45 {
+        now += 1000;
+        let _ = tr.update(4000, None, true, false, false, false, false, false, 1000, now);
+    }
+    assert!(
+        tr.display_pct <= 82,
+        "Battery stuck near 100% after unplug onto 80% pack: {}%",
+        tr.display_pct
+    );
+}
+
+#[test]
+fn upols_1024_and_2048_exact_parity_vs_direct_fir() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    let mut ir = vec![0i16; 2048];
+    for (i, dst) in ir.iter_mut().enumerate() {
+        let t = i as f32;
+        let val = if i == 0 { 0.65 } else { 0.45 * (-t * 0.0022).exp() * (t * 0.21).cos() };
+        *dst = (val * 22_000.0).clamp(-32_767.0, 32_767.0) as i16;
+    }
+
+    for taps in [1024u16, 2048u16] {
+        let mut fft = Box::new(DspEngine::zeroed());
+        let mut direct = Box::new(DspEngine::zeroed());
+        for eng in [&mut fft, &mut direct] {
+            eng.reset_defaults();
+            for s in 0..BLOCK_COUNT {
+                eng.slots[s].enabled = s == 6;
+                eng.routes[s] = 0;
+            }
+            eng.slots[6].effect_id = effect_id_for_model(6, 0);
+            eng.slots[6].params = default_params_for_effect(eng.slots[6].effect_id, 6);
+            eng.slots[6].params[0] = 20.0;
+            eng.slots[6].params[1] = 80.0;
+            eng.slots[6].params[2] = 18_000.0;
+            eng.load_cab_ir_i16(&ir);
+            eng.set_ir_taps(taps);
+        }
+
+        let mut max_err = 0.0f32;
+        for b in 0..48usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let s = (b * 64 + i) as f32;
+                let v = 0.3 * (s * 0.09).sin() + 0.15 * (s * 0.31).cos();
+                l[i] = v;
+                r[i] = v;
+            }
+            let mut dl = l;
+            let mut dr = r;
+            fft.process_stereo_block(&mut l, &mut r);
+            direct.process_stereo_block(&mut dl[..32], &mut dr[..32]);
+            direct.process_stereo_block(&mut dl[32..], &mut dr[32..]);
+            for i in 0..64 {
+                max_err = max_err.max((l[i] - dl[i]).abs()).max((r[i] - dr[i]).abs());
+            }
+        }
+        assert!(max_err <= 1e-5, "UPOLS {taps}-tap max error {max_err} exceeded 1e-5");
+    }
+}
+
+#[test]
+fn mono_before_stereo_chain_exact_equivalence() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, effect_id_for_model};
+
+    // Chain: Comp(0) -> Drive(2) -> Amp(4) -> Eq(7) -> Cab(6) -> Delay(9) -> Reverb(10)
+    // Run identical mono input vs infinitesimal L/R offset forcing explicit dual-channel mode.
+    let mut eng_mono = Box::new(DspEngine::zeroed());
+    let mut eng_dual = Box::new(DspEngine::zeroed());
+    for eng in [&mut eng_mono, &mut eng_dual] {
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = matches!(s, 0 | 2 | 4 | 6 | 7 | 9 | 10);
+            eng.routes[s] = 0;
+        }
+        eng.slots[4].effect_id = effect_id_for_model(4, 2); // Brit Stack 800
+        eng.slots[7].effect_id = effect_id_for_model(7, 3); // 4-band PEQ
+        eng.slots[7].params[3] = 3.5; // M1 +3.5 dB
+    }
+
+    let mut max_diff = 0.0f32;
+    for b in 0..24usize {
+        let mut ml = [0.0f32; 64];
+        let mut mr = [0.0f32; 64];
+        let mut dl = [0.0f32; 64];
+        let mut dr = [0.0f32; 64];
+        for i in 0..64 {
+            let ph = (b * 64 + i) as f32;
+            let s = if i == 0 {
+                0.0
+            } else {
+                0.07 * (ph * 0.08).sin() + 0.02 * (ph * 0.23).cos()
+            };
+            ml[i] = s;
+            mr[i] = s;
+            dl[i] = s;
+            dr[i] = if i == 0 { 1.0e-12 } else { s }; // breaks L == R equality to force explicit dual-channel execution
+        }
+        eng_mono.process_stereo_block(&mut ml, &mut mr);
+        eng_dual.process_stereo_block(&mut dl, &mut dr);
+        for i in 0..64 {
+            max_diff = max_diff.max((ml[i] - dl[i]).abs()).max((mr[i] - dr[i]).abs());
+        }
+    }
+    assert!(
+        max_diff <= 1e-6,
+        "Mono-before-stereo optimization differed from dual-channel by {max_diff}"
+    );
+    assert!(eng_mono.eq_cycles == 0 || eng_mono.blocks_processed > 0);
+}
+
+

@@ -1276,6 +1276,23 @@ impl TargetLink {
             .ok_or_else(|| "invalid CustomTelemetry reply".to_string())
     }
 
+    /// Single-shot bounded-timeout telemetry poll so USB-C unplug never blocks the UI thread.
+    pub fn custom_telemetry_with_gr_timeout(
+        &mut self,
+        gr_slot: Option<usize>,
+        timeout: Duration,
+    ) -> Result<CustomTelemetry, String> {
+        let req = match gr_slot {
+            Some(s) if s < opengp150_core::BLOCK_COUNT => [1u8, s as u8],
+            _ => [1u8, 0xFFu8],
+        };
+        let pkt = self
+            .command_with_timeout(3, CMD_CUSTOM_TELEMETRY, &req, true, false, timeout)?
+            .ok_or_else(|| "missing custom telemetry reply".to_string())?;
+        CustomTelemetry::decode(&pkt.body)
+            .ok_or_else(|| "invalid CustomTelemetry reply".to_string())
+    }
+
     /// Fetches up to `16` preset slot names starting at `start_slot` (1-based) in a single batched frame.
     pub fn read_preset_names_batch(
         &mut self,

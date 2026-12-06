@@ -39,6 +39,7 @@ interface Gp150Transport {
     suspend fun setBlockPower(slot: Int, enabled: Boolean)
     suspend fun setBlockEffect(slot: Int, effectId: Long)
     suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float)
+    suspend fun setChainOrder(order: IntArray)
     suspend fun getGlobal(): GlobalSettings?
     suspend fun setGlobal(g: GlobalSettings): GlobalSettings?
     suspend fun getTuner(): TunerState?
@@ -87,6 +88,7 @@ class DemoTransport : Gp150Transport {
     private var learn: MidiLearnState = MidiLearnState.Idle
     private var stompMask = 0b0000_0000_0101
     private var activeSlot = 1
+    private var chainOrder = IntArray(12) { it }
     private val presetNamesMap = MutableList(100) { idx ->
         if (idx == 1) "OpenGP150 Clean" else "Preset %03d".format(idx)
     }
@@ -121,7 +123,7 @@ class DemoTransport : Gp150Transport {
         return PresetSnapshot(
             slot = activeSlot,
             name = presetNamesMap.getOrElse(activeSlot) { "Preset $activeSlot" },
-            order = IntArray(12) { it },
+            order = chainOrder.clone(),
             routes = IntArray(12) { 0 },
             modules = modules.map { it.copy(params = it.params.clone()) },
         )
@@ -149,6 +151,12 @@ class DemoTransport : Gp150Transport {
     override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {
         val m = modules.getOrNull(slot) ?: return
         m.params[paramIdx.coerceIn(0, 14)] = value
+    }
+
+    override suspend fun setChainOrder(order: IntArray) {
+        if (order.size == 12) {
+            chainOrder = order.clone()
+        }
     }
 
     override suspend fun getGlobal(): GlobalSettings = global

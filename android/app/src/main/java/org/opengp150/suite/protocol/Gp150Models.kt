@@ -725,4 +725,19 @@ object CmdBuilders {
         out[13] = paramIdx.toByte()
         return out
     }
+
+    /** Matches `src/protocol.rs::build_chain_order` (`0x00103034` LE, 12 slot permutation at 4..16). */
+    fun chainOrder(order: IntArray): ByteArray {
+        require(order.size == 12) { "chainOrder expects 12 slots" }
+        val seen = BooleanArray(12)
+        val out = ByteArray(16)
+        out[0] = 0x34; out[1] = 0x30; out[2] = 0x10; out[3] = 0x00
+        for (i in 0 until 12) {
+            val s = order[i]
+            require(s in 0..11 && !seen[s]) { "invalid chain permutation slot $s" }
+            seen[s] = true
+            out[4 + i] = s.toByte()
+        }
+        return out
+    }
 }

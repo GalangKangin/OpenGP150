@@ -21,6 +21,10 @@ pub const SLOT_SHORT_NAMES: [&str; 12] = [
     "PRE", "WAH", "DST", "NAM", "AMP", "NR", "CAB", "EQ", "MOD", "DLY", "RVB", "VOL",
 ];
 
+pub const CATEGORY_SHORT_NAMES: [&str; opengp150_core::CATEGORY_COUNT] = [
+    "PRE", "WAH", "DST", "NAM", "AMP", "NR", "CAB", "EQ", "MOD", "DLY", "RVB", "VOL", "AMIX",
+];
+
 fn default_unit() -> ParamUnit {
     ParamUnit::Plain
 }
@@ -67,11 +71,11 @@ static EFFECTS_DB: OnceLock<EffectsDb> = OnceLock::new();
 /// the desktop app offers is a model the firmware DSP really implements (`0xE4CC_VVVV` IDs).
 fn build_effects_db() -> EffectsDb {
     use opengp150_core::{
-        BLOCK_COUNT, CAB_IR_BANK, MODEL_PARAM_IDX, MODELS, NAM_BANK, ParamUnit,
-        effect_id_for_model, effect_param_descs,
+        CAB_IR_BANK, CATEGORY_COUNT, MODELS, NAM_BANK, ParamUnit, effect_id_for_model,
+        effect_param_descs,
     };
-    const WEIGHTS: [f32; 12] = [3.0, 3.0, 3.0, 8.0, 6.0, 2.0, 10.0, 2.5, 4.5, 4.0, 5.5, 1.0];
-    let groups = (0..BLOCK_COUNT)
+    const WEIGHTS: [f32; CATEGORY_COUNT] = [3.0, 3.0, 3.0, 8.0, 6.0, 2.0, 10.0, 2.5, 4.5, 4.0, 5.5, 1.0, 7.5];
+    let groups = (0..CATEGORY_COUNT)
         .map(|cat| {
             MODELS[cat]
                 .iter()
@@ -80,7 +84,7 @@ fn build_effects_db() -> EffectsDb {
                     let fx_id = effect_id_for_model(cat, m);
                     let params: Vec<ParamDef> = effect_param_descs(fx_id, cat)
                         .iter()
-                        .filter(|d| d.param_idx as usize != MODEL_PARAM_IDX)
+                        .filter(|d| d.unit != ParamUnit::ModelIndex)
                         .map(|d| {
                             let labels: Vec<String> = match d.unit {
                                 ParamUnit::SlotIndex if cat == 6 => std::iter::once("Built-in".to_string())
@@ -160,17 +164,6 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::AmpCabLoad => [
-                                    "Matched Cab",
-                                    "4x12 Brit V-Cone",
-                                    "4x12 Green Cone",
-                                    "4x12 Oversized",
-                                    "2x12 Open-Back",
-                                    "Flat Resistive",
-                                ]
-                                .into_iter()
-                                .map(str::to_string)
-                                .collect(),
                                 ParamUnit::CabModel => (0..opengp150_core::WhiteboxCabId::COUNT)
                                     .map(|i| opengp150_core::WhiteboxCabId::from_u8(i as u8).label().to_string())
                                     .collect(),
@@ -184,11 +177,6 @@ fn build_effects_db() -> EffectsDb {
                                     .iter()
                                     .map(|(_, name)| (*name).to_string())
                                     .chain((1..=NAM_BANK).map(|i| format!("User NAM {i}")))
-                                    .collect(),
-                                ParamUnit::AmpMixCabSlot => ["Off", "Built-in Cab"]
-                                    .into_iter()
-                                    .map(str::to_string)
-                                    .chain((1..=CAB_IR_BANK).map(|i| format!("User IR {i}")))
                                     .collect(),
                                 ParamUnit::PhaseInv => ["Normal", "Invert Ø"]
                                     .into_iter()
@@ -522,7 +510,7 @@ impl Preset {
         out[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         out[12..14].copy_from_slice(&self.device_id.to_le_bytes());
         out[opengp150_core::PRESET_SCHEMA_OFFSET..opengp150_core::PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V6.to_le_bytes());
+            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V7.to_le_bytes());
 
         let mut name_buf = [0u8; 16];
         let bytes = self.name.as_bytes();

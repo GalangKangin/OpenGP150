@@ -1175,9 +1175,7 @@ mod bare_metal {
         match cat {
             3 => p_idx == opengp150_core::NAM_SLOT_PARAM_IDX || p_idx == opengp150_core::MODEL_PARAM_IDX,
             6 => p_idx == opengp150_core::CAB_IR_SLOT_PARAM_IDX,
-            7 if opengp150_core::is_amp_mix_effect(eid, slot) => {
-                p_idx == 0 || p_idx == 7 || p_idx == opengp150_core::MODEL_PARAM_IDX
-            }
+            12 => p_idx == 0 || p_idx == 6,
             _ => false,
         }
     }
@@ -1715,12 +1713,28 @@ mod bare_metal {
                             + 0.5) as usize;
                         node.cab_slot_display_name(cab_idx)
                     } else if opengp150_core::is_amp_mix_effect(sel_eid, sel) {
-                        let ab = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
-                        if ab >= 8 {
-                            node.nam_slot_display_name(ab - 7)
+                        let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
+                        let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, 17.0) + 0.5) as usize;
+                        let name_a = if a_idx >= 8 {
+                            node.nam_slot_display_name(a_idx - 7)
                         } else {
-                            opengp150_core::model_name(4, ab).1
+                            opengp150_core::model_name(4, a_idx).1
+                        };
+                        let name_b = if b_idx >= 8 {
+                            node.nam_slot_display_name(b_idx - 7)
+                        } else {
+                            opengp150_core::model_name(4, b_idx).1
+                        };
+                        let sa = name_a.as_bytes();
+                        let sb = name_b.as_bytes();
+                        let ta = sa.len().min(10);
+                        model_lbl[..ta].copy_from_slice(&sa[..ta]);
+                        if ta + 2 < model_lbl.len() {
+                            model_lbl[ta] = b'+';
+                            let tb = sb.len().min(model_lbl.len() - ta - 1);
+                            model_lbl[ta + 1..ta + 1 + tb].copy_from_slice(&sb[..tb]);
                         }
+                        ""
                     } else {
                         let mi = opengp150_core::effect_model_from_id(sel_eid, sel);
                         opengp150_core::model_name(sel_c, mi).1
@@ -1750,8 +1764,10 @@ mod bare_metal {
                     model_lbl,
                     {
                         let mut bp = node.dsp.slots[sel].params;
-                        bp[opengp150_core::MODEL_PARAM_IDX] =
-                            opengp150_core::effect_model_from_id(sel_eid, sel) as f32;
+                        if opengp150_core::model_count(sel_c) > 1 {
+                            bp[opengp150_core::MODEL_PARAM_IDX] =
+                                opengp150_core::effect_model_from_id(sel_eid, sel) as f32;
+                        }
                         bp
                     },
                     node.global,
@@ -2228,8 +2244,8 @@ mod bare_metal {
             let _ = controls_uart::pmu_service_10ms(1);
             let init_chg_pin = controls_uart::read_charger_ic_active();
             let init_adc = controls_uart::read_adc_etc_channels();
-            let mut bat_adc_x32: u32 = (init_adc[6] as u32) << 5;
-            let mut bat_smoothed = init_adc[6];
+            let mut bat_trim = controls_uart::BatAdcTrimFilter::new(init_adc[6]);
+            let mut bat_smoothed = init_adc[6].min(4095);
             let mut bat_tracker = opengp150_core::pmu::BatterySocTracker::new();
             let init_pmu = controls_uart::pmu_ext_diag();
             let init_mv = controls_uart::battery_mv_from_adc(bat_smoothed);
@@ -2824,8 +2840,7 @@ mod bare_metal {
 
                     // MASTER volume knob (`adc[0]`: ADC1 ch 12, stock `0x29e8d`) + EXP1 (`adc[1]`: ADC1 ch 10, stock `0x29e25`)
                     let adc = controls_uart::read_adc_etc_channels();
-                    bat_adc_x32 = bat_adc_x32 - (bat_adc_x32 >> 5) + (adc[6] as u32);
-                    bat_smoothed = ((bat_adc_x32 + 16) >> 5) as u16;
+                    bat_smoothed = bat_trim.push(adc[6]);
                     let chg_pin_raw = controls_uart::read_charger_ic_active();
                     let _ = controls_uart::pmu_service_10ms(now_ms);
                     bt.tick_10ms(now_ms);
@@ -2980,7 +2995,7 @@ mod bare_metal {
                                 if panel.param_editing {
                                     let was_model = descs
                                         .get(panel.param_cursor as usize)
-                                        .is_some_and(|d| d.param_idx as usize == opengp150_core::MODEL_PARAM_IDX);
+                                        .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
                                     let needs_muted = param_needs_muted_switch(
                                         eid,
                                         sel,
@@ -3142,9 +3157,14 @@ mod bare_metal {
                                 let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
                                 let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                                 let descs = effect_param_descs(eid, sel);
-                                let is_geq7 = opengp150_core::effect_category_from_id(eid, sel) == 7
-                                    && matches!(opengp150_core::effect_model_from_id(eid, sel), 5 | 6);
-                                let scroll = if is_geq7 {
+                                let sel_cat = opengp150_core::effect_category_from_id(eid, sel);
+                                let sel_m = opengp150_core::effect_model_from_id(eid, sel);
+                                let is_3row = (sel_cat == 7 && matches!(sel_m, 0 | 3 | 4 | 5))
+                                    || (sel_cat == 6
+                                        && with_irq_off(|| {
+                                            node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
+                                        }) < 0.5);
+                                let scroll = if is_3row {
                                     (panel.param_cursor as usize)
                                         .saturating_sub(2)
                                         .min(descs.len().saturating_sub(3))
@@ -3155,7 +3175,7 @@ mod bare_metal {
                                 for (k, &dk) in knob_deltas.iter().enumerate() {
                                     if dk != 0
                                         && descs.get(scroll + k).is_some_and(|d| {
-                                            d.param_idx as usize == opengp150_core::MODEL_PARAM_IDX
+                                            d.unit == opengp150_core::ParamUnit::ModelIndex
                                         })
                                     {
                                         was_model = true;
@@ -3196,7 +3216,7 @@ mod bare_metal {
                                         let cur_state = if opengp150_core::is_effect_empty(
                                             node.dsp.slots[sel].effect_id,
                                         ) {
-                                            BLOCK_COUNT as i16
+                                            opengp150_core::CATEGORY_COUNT as i16
                                         } else {
                                             effect_category_from_id(
                                                 node.dsp.slots[sel].effect_id,
@@ -3204,9 +3224,9 @@ mod bare_metal {
                                             ) as i16
                                         };
                                         let next_state = (cur_state + d_k2 as i16)
-                                            .rem_euclid((BLOCK_COUNT + 1) as i16)
+                                            .rem_euclid((opengp150_core::CATEGORY_COUNT + 1) as i16)
                                             as usize;
-                                        if next_state >= BLOCK_COUNT {
+                                        if next_state >= opengp150_core::CATEGORY_COUNT {
                                             node.set_slot_effect_id(
                                                 sel,
                                                 opengp150_core::EFFECT_ID_EMPTY,

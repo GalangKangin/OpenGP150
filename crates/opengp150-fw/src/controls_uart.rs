@@ -319,6 +319,55 @@ unsafe fn write_lpuart5_bytes(bytes: &[u8]) {
     }
 }
 
+/// 16-sample ring buffer trimmed-mean filter (drops 2 lowest + 2 highest outliers, averages middle 12)
+/// so switching charger/ADC glitches cannot spike battery voltage or SoC readings.
+#[derive(Clone, Copy)]
+pub struct BatAdcTrimFilter {
+    buf: [u16; 16],
+    idx: u8,
+    len: u8,
+}
+
+impl BatAdcTrimFilter {
+    pub const fn new(init: u16) -> Self {
+        Self {
+            buf: [init; 16],
+            idx: 1,
+            len: 1,
+        }
+    }
+
+    pub fn push(&mut self, sample: u16) -> u16 {
+        let clamped = sample.min(4095);
+        let pos = (self.idx as usize) & 15;
+        self.buf[pos] = clamped;
+        self.idx = ((pos + 1) & 15) as u8;
+        if self.len < 16 {
+            self.len += 1;
+        }
+        let n = self.len as usize;
+        let mut sorted = [0u16; 16];
+        sorted[..n].copy_from_slice(&self.buf[..n]);
+        for i in 1..n {
+            let key = sorted[i];
+            let mut j = i;
+            while j > 0 && sorted[j - 1] > key {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = key;
+        }
+        let trim = if n >= 16 { 2 } else { 0 };
+        let mut sum: u32 = 0;
+        let mut cnt: u32 = 0;
+        for &v in &sorted[trim..n - trim] {
+            sum += v as u32;
+            cnt += 1;
+        }
+        ((sum + cnt / 2) / cnt.max(1)) as u16
+    }
+}
+
 /// Converts 12-bit `ADC_ETC` channel 6 (`ADC1 ch 14`) sample + charging state into battery voltage in millivolts.
 #[inline]
 pub fn battery_mv_from_adc(adc_raw_ch6: u16) -> u16 {

@@ -1610,6 +1610,7 @@ fn a2lite_head_k16(hw: &[f32], hbias: f32, hbuf: &[f32], out: &mut [f32]) {
 }
 
 /// General dilated 16-tap 3-to-1 causal Conv1d head for A2-Lite models with `head_dilation > 1`.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
 #[inline(never)]
 fn a2lite_head_k16_dilated(hw: &[f32], hbias: f32, hbuf: &[f32], hd: usize, out: &mut [f32]) {
     let nf = out.len();

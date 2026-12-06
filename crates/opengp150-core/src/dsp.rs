@@ -451,6 +451,7 @@ impl BiquadState {
 const RING_CACHE_STAGGER: usize = 64;
 
 const CAB_DELAY_LEN: usize = 1024; // ~21.3 ms @ 48 kHz for Cab Phase/Delay alignment
+#[allow(dead_code)]
 const CAB_DELAY_MASK: usize = CAB_DELAY_LEN - 1;
 
 #[derive(Clone, Copy)]
@@ -657,6 +658,8 @@ pub struct FxLineMemory {
     pub rvb_shim_r: [[f32; RVB_SHIM_LEN + RING_CACHE_STAGGER]; FX_BANKS],
     pub ir_b_coeffs_rev: [f32; MAX_IR_TAPS],
     pub ir_b_hist: [f32; IR_HIST_LEN],
+    pub nam_b: NamA2LiteEngine,
+    pub amp_mix_align_a_buf: [f32; 256],
     pub amp_mix_align_buf: [f32; 256],
     pub cab_delay_l: [f32; CAB_DELAY_LEN],
     pub cab_delay_r: [f32; CAB_DELAY_LEN],
@@ -680,6 +683,8 @@ impl FxLineMemory {
             rvb_shim_r: [[0.0; RVB_SHIM_LEN + RING_CACHE_STAGGER]; FX_BANKS],
             ir_b_coeffs_rev: [0.0; MAX_IR_TAPS],
             ir_b_hist: [0.0; IR_HIST_LEN],
+            nam_b: NamA2LiteEngine::zeroed(),
+            amp_mix_align_a_buf: [0.0; 256],
             amp_mix_align_buf: [0.0; 256],
             cab_delay_l: [0.0; CAB_DELAY_LEN],
             cab_delay_r: [0.0; CAB_DELAY_LEN],
@@ -706,6 +711,7 @@ impl FxLineMemory {
 
     pub fn clear_amp_mix(&mut self) {
         self.ir_b_hist.fill(0.0);
+        self.amp_mix_align_a_buf.fill(0.0);
         self.amp_mix_align_buf.fill(0.0);
     }
 
@@ -861,6 +867,7 @@ pub struct DspEngine {
     pub reverb_cycles: u32,
     pub delay_cycles: u32,
     pub mod_cycles: u32,
+    pub eq_cycles: u32,
     pub other_fx_cycles: u32,
     pub isr_peak_cycles: u32,
     pub overrun_skips: u16,
@@ -896,6 +903,7 @@ pub struct DspEngine {
     ir_b_fft_ready: bool,
     ir_b_lo: f32,
     ir_b_hi: f32,
+    amp_mix_align_a_idx: usize,
     amp_mix_align_idx: usize,
     amp_mix_blend_smooth: f32,
     amp_mix_eq_lo: f32,
@@ -932,6 +940,7 @@ pub struct DspEngine {
     nam_power_r: PowerAmpTransformer,
     nam_ts_l: [BiquadState; 3],
     nam_ts_r: [BiquadState; 3],
+    amp_mix_a_nam_ts: [BiquadState; 3],
     amp_mix_nam_ts: [BiquadState; 3],
     prev_in_l: [f32; BLOCK_COUNT],
     prev_in_r: [f32; BLOCK_COUNT],
@@ -1023,6 +1032,7 @@ pub struct DspEngine {
     hot_lines: HotFxLinesHandle,
     midi_smooth_active: [[bool; 15]; BLOCK_COUNT],
     midi_smooth_target: [[f32; 15]; BLOCK_COUNT],
+    midi_smooth_any: bool,
 }
 
 impl Default for DspEngine {
@@ -1064,6 +1074,7 @@ impl DspEngine {
             reverb_cycles: 0,
             delay_cycles: 0,
             mod_cycles: 0,
+            eq_cycles: 0,
             other_fx_cycles: 0,
             isr_peak_cycles: 0,
             overrun_skips: 0,
@@ -1097,6 +1108,7 @@ impl DspEngine {
             ir_b_fft_ready: false,
             ir_b_lo: 0.0,
             ir_b_hi: 0.0,
+            amp_mix_align_a_idx: 0,
             amp_mix_align_idx: 0,
             amp_mix_blend_smooth: -1.0,
             amp_mix_eq_lo: 0.0,
@@ -1131,6 +1143,7 @@ impl DspEngine {
             nam_power_r: PowerAmpTransformer::zeroed(),
             nam_ts_l: [BiquadState::zeroed(); 3],
             nam_ts_r: [BiquadState::zeroed(); 3],
+            amp_mix_a_nam_ts: [BiquadState::zeroed(); 3],
             amp_mix_nam_ts: [BiquadState::zeroed(); 3],
             prev_in_l: [0.0; BLOCK_COUNT],
             prev_in_r: [0.0; BLOCK_COUNT],
@@ -1218,6 +1231,7 @@ impl DspEngine {
             hot_lines: HotFxLinesHandle::zeroed(),
             midi_smooth_active: [[false; 15]; BLOCK_COUNT],
             midi_smooth_target: [[0.0; 15]; BLOCK_COUNT],
+            midi_smooth_any: false,
         }
     }
 
@@ -1274,6 +1288,12 @@ impl DspEngine {
         self.load_cab_b_default_ir();
     }
 
+    /// Returns mutable access to the dedicated SDRAM-backed NAM Branch B engine (`AMP MIX`).
+    #[inline]
+    pub fn nam_b_mut(&mut self) -> &mut NamA2LiteEngine {
+        &mut self.fx_lines.get_mut().nam_b
+    }
+
     pub fn set_sample_rate(&mut self, rate: u32) {
         let normalized = if rate < 46_000 { 44_100 } else { 48_000 };
         self.sample_rate = normalized;
@@ -1313,20 +1333,10 @@ impl DspEngine {
         self.switch_fade_pos = 0;
     }
 
-    /// Eagerly pre-builds Cab A / Cab B 128-pt RFFT partitions outside the audio ISR during preset switches.
+    /// Eagerly pre-builds Cab 128-pt RFFT partitions outside the audio ISR during preset switches.
     pub fn ensure_ir_partitions_ready(&mut self) {
         if !self.ir_fft_ready && self.ir_taps > 0 {
             self.rebuild_ir_partitions();
-        }
-        let amp_mix_cab_b = self.slots.iter().enumerate().any(|(i, s)| {
-            !crate::is_effect_empty(s.effect_id)
-                && s.enabled
-                && effect_category_from_id(s.effect_id, i) == 7
-                && effect_model_from_id(s.effect_id, i) == 4
-                && s.params[7] >= 0.5
-        });
-        if amp_mix_cab_b && !self.ir_b_fft_ready {
-            self.load_cab_b_default_ir();
         }
     }
 
@@ -1340,6 +1350,7 @@ impl DspEngine {
         self.nam_ts_r = [BiquadState::zeroed(); 3];
         self.amp_mix_eq_lo = 0.0;
         self.amp_mix_eq_hi = 0.0;
+        self.amp_mix_a_nam_ts = [BiquadState::zeroed(); 3];
         self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
     }
 
@@ -1355,8 +1366,7 @@ impl DspEngine {
                 return false;
             }
             let cat = effect_category_from_id(s.effect_id, i);
-            let model = effect_model_from_id(s.effect_id, i);
-            cat == 3 || (cat == 7 && model == 4 && s.params[0] >= 7.5)
+            cat == 3 || (cat == crate::CAT_AMP_MIX && (s.params[0] >= 7.5 || s.params[6] >= 7.5))
         })
     }
 
@@ -1388,9 +1398,9 @@ impl DspEngine {
             self.ir_dyn_taps = self.ir_taps;
         }
         let budget = block_budget_cycles.max(100_000) as u64;
-        let hi_thresh = ((budget * 80) / 100) as u32;
-        let crit_thresh = ((budget * 875) / 1000) as u32;
-        let lo_thresh = ((budget * 675) / 1000) as u32;
+        let hi_thresh = ((budget * 85) / 100) as u32;
+        let crit_thresh = ((budget * 90) / 100) as u32;
+        let lo_thresh = ((budget * 72) / 100) as u32;
         if isr_cycles > hi_thresh {
             self.ir_dyn_lo_streak = 0;
             self.ir_dyn_hi_streak = self.ir_dyn_hi_streak.saturating_add(1);
@@ -1634,6 +1644,7 @@ impl DspEngine {
     /// Clears transient filter, DC blocker, and delay/reverb tail state when switching presets.
     pub fn clear_fx_states(&mut self) {
         self.midi_smooth_active = [[false; 15]; BLOCK_COUNT];
+        self.midi_smooth_any = false;
         self.comp_env_l.fill(0.0);
         self.comp_env_r.fill(0.0);
         self.comp_gain_smooth = 1.0;
@@ -1663,6 +1674,7 @@ impl DspEngine {
         self.nam_power_r.clear();
         self.nam_ts_l = [BiquadState::zeroed(); 3];
         self.nam_ts_r = [BiquadState::zeroed(); 3];
+        self.amp_mix_a_nam_ts = [BiquadState::zeroed(); 3];
         self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
         self.prev_in_l.fill(0.0);
         self.prev_in_r.fill(0.0);
@@ -1763,6 +1775,7 @@ impl DspEngine {
         self.ir_b_fdl_head = 0;
         self.ir_b_lo = 0.0;
         self.ir_b_hi = 0.0;
+        self.amp_mix_align_a_idx = 0;
         self.amp_mix_align_idx = 0;
         self.amp_mix_blend_smooth = -1.0;
         self.amp_mix_eq_lo = 0.0;
@@ -1854,22 +1867,28 @@ impl DspEngine {
             7 => {
                 self.eq_state[s].l = [BiquadState::zeroed(); 7];
                 self.eq_state[s].r = [BiquadState::zeroed(); 7];
+            }
+            12 => {
                 self.ir_b_prev_in.fill(0.0);
                 self.ir_b_fdl_head = 0;
                 self.ir_b_lo = 0.0;
                 self.ir_b_hi = 0.0;
+                self.amp_mix_align_a_idx = 0;
                 self.amp_mix_align_idx = 0;
                 self.amp_mix_blend_smooth = -1.0;
                 self.amp_mix_eq_lo = 0.0;
                 self.amp_mix_eq_hi = 0.0;
+                self.amp_mix_a_nam_ts = [BiquadState::zeroed(); 3];
                 self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
                 self.amp_mix_nam_guarded = false;
+                self.whitebox.banks[0].clear_state();
                 self.whitebox.banks[2].clear_state();
                 if let Some(hot) = self.hot_lines.try_get_mut() {
                     hot.clear_ir_b_fdl();
                 }
                 if let Some(lines) = self.fx_lines.try_get_mut() {
                     lines.clear_amp_mix();
+                    lines.nam_b.clear_state();
                 }
             }
             8 => {
@@ -1974,23 +1993,21 @@ impl DspEngine {
                     let eff_scale = (self.ir_dyn_taps.max(256).min(self.ir_taps) as f32) / 512.0;
                     1.2 + 0.65 * eff_scale // UPOLS 128-pt RFFT overlap-save in ITCM
                 }
-                7 if model == 3 || model == 5 || model == 6 => 1.6, // Parametric or 7-band Graphic EQ
-                7 if model == 4 => {
-                    let amp_b_sel = (slot.params[0].clamp(0.0, 17.0) + 0.5) as usize;
-                    let amp_b_cost = if amp_b_sel < 8 {
-                        crate::whitebox::builtin_amp_meta(amp_b_sel).est_cpu_pct
-                    } else if self.slots.iter().enumerate().any(|(i, s)| {
-                        !crate::is_effect_empty(s.effect_id)
-                            && s.enabled
-                            && effect_category_from_id(s.effect_id, i) == 3
-                    }) {
-                        crate::whitebox::builtin_amp_meta(2).est_cpu_pct
+                7 => 1.6, // Parametric / 7-band Graphic / 3-band EQ
+                12 => {
+                    let src_a = (slot.params[0].clamp(0.0, 17.0) + 0.5) as usize;
+                    let src_b = (slot.params[6].clamp(0.0, 17.0) + 0.5) as usize;
+                    let cost_a = if src_a < 8 {
+                        crate::whitebox::builtin_amp_meta(src_a).est_cpu_pct
                     } else {
                         self.nam.estimated_cpu_pct()
                     };
-                    let cab_b_on = slot.params[7] >= 0.5;
-                    let cab_b_cost = if cab_b_on { 1.3 } else { 0.0 };
-                    0.5 + amp_b_cost + cab_b_cost
+                    let cost_b = if src_b < 8 {
+                        crate::whitebox::builtin_amp_meta(src_b).est_cpu_pct
+                    } else {
+                        self.nam.estimated_cpu_pct()
+                    };
+                    0.5 + cost_a + cost_b
                 }
                 8 => 1.5,                              // Pro stereo modulation (Tri-Chorus / Rotary / Phaser / TZF)
                 9 => 1.6,                              // Stereo cubic-Hermite delay + feedback EQ/sat
@@ -2043,12 +2060,17 @@ impl DspEngine {
         } else {
             self.midi_smooth_target[s][p] = safe;
             self.midi_smooth_active[s][p] = true;
+            self.midi_smooth_any = true;
         }
     }
 
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(always)]
     fn step_midi_param_smoothers(&mut self) {
+        if !self.midi_smooth_any {
+            return;
+        }
+        let mut any_left = false;
         for s in 0..BLOCK_COUNT {
             for p in 0..15 {
                 if self.midi_smooth_active[s][p] {
@@ -2061,10 +2083,12 @@ impl DspEngine {
                         self.midi_smooth_active[s][p] = false;
                     } else {
                         self.slots[s].params[p] = cur + diff * 0.20;
+                        any_left = true;
                     }
                 }
             }
         }
+        self.midi_smooth_any = any_left;
     }
 
     /// Processes stereo `(left, right)` blocks (`<= 64` samples) through the 12-slot signal chain.
@@ -2123,23 +2147,11 @@ impl DspEngine {
         let mut blk_rvb = 0u32;
         let mut blk_dly = 0u32;
         let mut blk_mod = 0u32;
+        let mut blk_eq = 0u32;
         let mut blk_other = 0u32;
 
         if !self.global_bypass {
-            let mut has_amp_mix = false;
-            let mut primary_nam_on = false;
-            for (i, s) in self.slots.iter().enumerate() {
-                if !s.enabled || crate::is_effect_empty(s.effect_id) {
-                    continue;
-                }
-                let c = effect_category_from_id(s.effect_id, i);
-                if c == 3 {
-                    primary_nam_on = true;
-                } else if c == 7 && effect_model_from_id(s.effect_id, i) == 4 {
-                    has_amp_mix = true;
-                }
-            }
-            self.pre_amp_tap_valid = false;
+            let mut is_stereo = left[..n] != right[..n];
             let mut mod_bank = 0usize;
             let mut amp_bank = 0usize;
             let mut delay_bank = 0usize;
@@ -2159,6 +2171,10 @@ impl DspEngine {
                         delay_bank += 1;
                         if self.delay_tail_energy[b] > 0.0 {
                             if slot.params[10] >= 0.5 && self.delay_tail_energy[b] > 3.16e-5 {
+                                if !is_stereo {
+                                    right[..n].copy_from_slice(&left[..n]);
+                                    is_stereo = true;
+                                }
                                 let t0 = dwt_cyccnt_inline();
                                 self.run_stereo_delay(slot_idx, model, b, left, right, &slot.params, route, true);
                                 blk_dly = blk_dly.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
@@ -2171,6 +2187,10 @@ impl DspEngine {
                         rvb_bank += 1;
                         if self.rvb_tail_energy[b] > 0.0 {
                             if slot.params[9] >= 0.5 && self.rvb_tail_energy[b] > 3.16e-5 {
+                                if !is_stereo {
+                                    right[..n].copy_from_slice(&left[..n]);
+                                    is_stereo = true;
+                                }
                                 let t0 = dwt_cyccnt_inline();
                                 self.run_stereo_reverb(model, b, left, right, &slot.params, route, true);
                                 blk_rvb = blk_rvb.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
@@ -2185,25 +2205,25 @@ impl DspEngine {
                     }
                     continue;
                 }
-                if has_amp_mix && !self.pre_amp_tap_valid && (cat == 3 || cat == 4) {
-                    self.pre_amp_tap_l[..n].copy_from_slice(left);
-                    self.pre_amp_tap_r[..n].copy_from_slice(right);
-                    self.pre_amp_tap_valid = true;
+                if (route != 0 || matches!(cat, 6 | 8 | 9 | 10 | 12)) && !is_stereo {
+                    right[..n].copy_from_slice(&left[..n]);
+                    is_stereo = true;
                 }
+                let eff_route = if !is_stereo && route == 0 { 1 } else { route };
                 match cat {
                     0 if model == 0 => {
                         let t0 = dwt_cyccnt_inline();
-                        self.run_comp_stereo(slot_idx, left, right, &slot.params, route);
+                        self.run_comp_stereo(slot_idx, left, right, &slot.params, eff_route);
                         blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     0 | 1 | 2 => {
                         let t0 = dwt_cyccnt_inline();
-                        self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, route);
+                        self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, eff_route);
                         blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     3 => {
                         let t0 = dwt_cyccnt_inline();
-                        self.run_nam_block(slot_idx, left, right, &slot.params, route);
+                        self.run_nam_block(slot_idx, left, right, &slot.params, eff_route);
                         blk_nam = blk_nam.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     4 => {
@@ -2211,9 +2231,9 @@ impl DspEngine {
                         let b = amp_bank.min(FX_BANKS - 1);
                         amp_bank += 1;
                         if self.whitebox.spec.enabled {
-                            self.whitebox.process_stereo_routed(left, right, &slot.params, route);
+                            self.whitebox.process_stereo_routed(left, right, &slot.params, eff_route);
                         } else {
-                            self.whitebox.process_builtin_stereo_bank(b, model, left, right, &slot.params, route);
+                            self.whitebox.process_builtin_stereo_bank(b, model, left, right, &slot.params, eff_route);
                         }
                         self.amp_in_peak = self.whitebox.last_in_peak;
                         self.amp_stage_peaks = self.whitebox.last_stage_peaks;
@@ -2222,7 +2242,7 @@ impl DspEngine {
                     }
                     5 => {
                         let t0 = dwt_cyccnt_inline();
-                        self.run_gate_stereo(slot_idx, model, left, right, &slot.params, route);
+                        self.run_gate_stereo(slot_idx, model, left, right, &slot.params, eff_route);
                         blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     6 => {
@@ -2232,27 +2252,26 @@ impl DspEngine {
                     }
                     7 if model == 3 => {
                         let t0 = dwt_cyccnt_inline();
-                        self.run_peq_stereo(slot_idx, left, right, &slot.params, route);
-                        blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                        self.run_peq_stereo(slot_idx, left, right, &slot.params, eff_route);
+                        blk_eq = blk_eq.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
-                    7 if model == 5 || model == 6 => {
+                    7 if model == 4 || model == 5 => {
                         let t0 = dwt_cyccnt_inline();
-                        self.run_geq7_stereo(slot_idx, model == 6, left, right, &slot.params, route);
-                        blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                        self.run_geq7_stereo(slot_idx, model == 5, left, right, &slot.params, eff_route);
+                        blk_eq = blk_eq.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
-                    7 if model == 4 => {
+                    7 => {
                         let t0 = dwt_cyccnt_inline();
-                        let (wb_c, irb_c) =
-                            self.run_amp_mix_stereo(left, right, &slot.params, route, primary_nam_on);
+                        self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, eff_route);
+                        blk_eq = blk_eq.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                    }
+                    12 => {
+                        let t0 = dwt_cyccnt_inline();
+                        let (wb_c, irb_c) = self.run_amp_mix_stereo(left, right, &slot.params, route);
                         let tot = dwt_cyccnt_inline().wrapping_sub(t0);
                         blk_wb = blk_wb.saturating_add(wb_c);
                         blk_irb = blk_irb.saturating_add(irb_c);
                         blk_other = blk_other.saturating_add(tot.saturating_sub(wb_c.saturating_add(irb_c)));
-                    }
-                    7 => {
-                        let t0 = dwt_cyccnt_inline();
-                        self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, route);
-                        blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     8 => {
                         let t0 = dwt_cyccnt_inline();
@@ -2277,11 +2296,14 @@ impl DspEngine {
                     }
                     11 => {
                         let t0 = dwt_cyccnt_inline();
-                        run_volume_stereo(left, right, &slot.params, route, &mut self.vol_smooth);
+                        run_volume_stereo(left, right, &slot.params, eff_route, &mut self.vol_smooth);
                         blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     _ => {}
                 }
+            }
+            if !is_stereo {
+                right[..n].copy_from_slice(&left[..n]);
             }
         }
 
@@ -2301,6 +2323,7 @@ impl DspEngine {
         self.reverb_cycles = ema(self.reverb_cycles, blk_rvb);
         self.delay_cycles = ema(self.delay_cycles, blk_dly);
         self.mod_cycles = ema(self.mod_cycles, blk_mod);
+        self.eq_cycles = ema(self.eq_cycles, blk_eq);
         self.other_fx_cycles = ema(self.other_fx_cycles, blk_other);
 
         if self.switch_fade_mode != 0 {
@@ -2420,6 +2443,7 @@ impl DspEngine {
         let st = match ch {
             0 => &mut self.nam_ts_l,
             1 => &mut self.nam_ts_r,
+            2 => &mut self.amp_mix_a_nam_ts,
             _ => &mut self.amp_mix_nam_ts,
         };
         let b_val = if bmt[0].is_finite() { bmt[0].clamp(0.0, 10.0) } else { 5.0 };
@@ -2531,68 +2555,15 @@ impl DspEngine {
             && (self.nam_pre_smooth - 1.0).abs() < 1e-6
             && (self.nam_post_smooth - 1.0).abs() < 1e-6;
 
-        let mut process_mono = |buf: &mut [f32], ts_ch: usize| {
-            if bit_exact_unity {
-                self.nam_pre_smooth = 1.0;
-                self.nam_post_smooth = 1.0;
-                self.nam.process_block_with_scale(buf, in_cal);
-            } else {
-                const SMOOTH: f32 = 0.02;
-                let mut cur_pre = self.nam_pre_smooth;
-                let mut pre_sum = 0.0f32;
-                for s in buf.iter_mut() {
-                    cur_pre += (target_pre - cur_pre) * SMOOTH;
-                    let g = if target_pre == 0.0 && cur_pre < 1e-5 { 0.0 } else { cur_pre };
-                    pre_sum += g;
-                    let x = *s * in_cal * g;
-                    *s = if x.is_finite() { x } else { 0.0 };
-                }
-                if target_pre == 0.0 && cur_pre < 1e-5 {
-                    cur_pre = 0.0;
-                }
-                self.nam_pre_smooth = flush_denorm(cur_pre);
-                self.nam_post_smooth = 1.0;
-                self.nam.process_block_with_scale(buf, 1.0);
-                // When Gain == 0.0 is settled, force true mathematical silence even if neural biases exist.
-                if target_pre == 0.0 && pre_sum == 0.0 {
-                    buf.fill(0.0);
-                }
-            }
-            if eq_on {
-                self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
-            } else if ts_ch == 0 {
-                self.nam_ts_l = [BiquadState::zeroed(); 3];
-            } else {
-                self.nam_ts_r = [BiquadState::zeroed(); 3];
-            }
-            let pwr_stage = if ts_ch == 0 {
-                &mut self.nam_power_l
-            } else {
-                &mut self.nam_power_r
-            };
-            if pwr_voice != PowerTubeVoice::Off && !(target_pre == 0.0 && self.nam_pre_smooth == 0.0) {
-                for s in buf.iter_mut() {
-                    let y = pwr_stage.process_sample(*s, pwr_voice, pres, res, 1.0, sr);
-                    *s = if y.is_finite() { y } else { 0.0 };
-                }
-            } else if pwr_voice == PowerTubeVoice::Off {
-                pwr_stage.clear();
-            }
-            for s in buf.iter_mut() {
-                let y = *s * out_base;
-                *s = if y.is_finite() { y } else { 0.0 };
-            }
-        };
-
         if route == 2 {
             let mut save_l = [0.0f32; 64];
             save_l[..n].copy_from_slice(&left[..n]);
             left[..n].copy_from_slice(&right[..n]);
-            process_mono(&mut left[..n], 1);
+            self.run_nam_mono_ch(&mut left[..n], 1, p, in_cal, target_pre, out_base, bit_exact_unity, eq_on, pwr_voice, pres, res, sr);
             right[..n].copy_from_slice(&left[..n]);
             left[..n].copy_from_slice(&save_l[..n]);
         } else {
-            process_mono(&mut left[..n], 0);
+            self.run_nam_mono_ch(&mut left[..n], 0, p, in_cal, target_pre, out_base, bit_exact_unity, eq_on, pwr_voice, pres, res, sr);
             if route == 0 {
                 right[..n].copy_from_slice(&left[..n]);
             }
@@ -2614,6 +2585,76 @@ impl DspEngine {
         self.amp_in_peak = self.input_peak;
         self.amp_out_peak = self.nam_peak_l.max(self.nam_peak_r);
         self.nam_frames = self.nam_frames.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    fn run_nam_mono_ch(
+        &mut self,
+        buf: &mut [f32],
+        ts_ch: usize,
+        p: &[f32; 15],
+        in_cal: f32,
+        target_pre: f32,
+        out_base: f32,
+        bit_exact_unity: bool,
+        eq_on: bool,
+        pwr_voice: PowerTubeVoice,
+        pres: f32,
+        res: f32,
+        sr: f32,
+    ) {
+        if bit_exact_unity {
+            self.nam_pre_smooth = 1.0;
+            self.nam_post_smooth = 1.0;
+            self.nam.process_block_with_scale(buf, in_cal);
+        } else {
+            const SMOOTH: f32 = 0.02;
+            let mut cur_pre = self.nam_pre_smooth;
+            let mut pre_sum = 0.0f32;
+            for s in buf.iter_mut() {
+                cur_pre += (target_pre - cur_pre) * SMOOTH;
+                let g = if target_pre == 0.0 && cur_pre < 1e-5 { 0.0 } else { cur_pre };
+                pre_sum += g;
+                let x = *s * in_cal * g;
+                *s = if x.is_finite() { x } else { 0.0 };
+            }
+            if target_pre == 0.0 && cur_pre < 1e-5 {
+                cur_pre = 0.0;
+            }
+            self.nam_pre_smooth = flush_denorm(cur_pre);
+            self.nam_post_smooth = 1.0;
+            self.nam.process_block_with_scale(buf, 1.0);
+            // When Gain == 0.0 is settled, force true mathematical silence even if neural biases exist.
+            if target_pre == 0.0 && pre_sum == 0.0 {
+                buf.fill(0.0);
+            }
+        }
+        if eq_on {
+            self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);
+        } else if ts_ch == 0 {
+            self.nam_ts_l = [BiquadState::zeroed(); 3];
+        } else {
+            self.nam_ts_r = [BiquadState::zeroed(); 3];
+        }
+        let pwr_stage = if ts_ch == 0 {
+            &mut self.nam_power_l
+        } else {
+            &mut self.nam_power_r
+        };
+        if pwr_voice != PowerTubeVoice::Off && !(target_pre == 0.0 && self.nam_pre_smooth == 0.0) {
+            for s in buf.iter_mut() {
+                let y = pwr_stage.process_sample(*s, pwr_voice, pres, res, 1.0, sr);
+                *s = if y.is_finite() { y } else { 0.0 };
+            }
+        } else if pwr_voice == PowerTubeVoice::Off {
+            pwr_stage.clear();
+        }
+        for s in buf.iter_mut() {
+            let y = *s * out_base;
+            *s = if y.is_finite() { y } else { 0.0 };
+        }
     }
 
     /// Model-voiced PRE / WAH / DST / AMP / EQ processing (distinct circuits per model).
@@ -3019,6 +3060,7 @@ impl DspEngine {
     }
 
     /// 7-Band Pedal Graphic EQ (`Sculpt 7G`: 100..6.4kHz, `LowSculpt 7B`: 50..10kHz) + Level (`±15 dB`).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     fn run_geq7_stereo(&mut self, slot: usize, is_bass: bool, left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8) {
         const GTR_FREQS: [f32; 7] = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
@@ -3084,7 +3126,8 @@ impl DspEngine {
         }
     }
 
-    /// `Amp Mix`: runs a true parallel Amp B + optional Cab/IR B on the pre-amp tap buffer and blends/pans with Path A.
+    /// Dedicated Dual-Amp Mix (`CAT_AMP_MIX = 12`): runs parallel Source A + Source B (Whitebox Amps
+    /// and/or two simultaneous NAM A2-Lite captures), auto-aligns oversampling group delay, and sums cleanly.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     fn run_amp_mix_stereo(
         &mut self,
@@ -3092,152 +3135,175 @@ impl DspEngine {
         right: &mut [f32],
         p: &[f32; 15],
         route: u8,
-        primary_nam_on: bool,
     ) -> (u32, u32) {
+        #[inline]
+        fn branch_os_delay_samples(sel: usize) -> f32 {
+            if sel >= 8 {
+                0.0
+            } else {
+                match sel {
+                    2 | 4 | 6 | 7 => 2.6916,
+                    _ => 1.7944,
+                }
+            }
+        }
+        #[inline]
+        fn build_wb_params(src: usize, gain: f32, level: f32, bass: f32, mid: f32, treb: f32) -> [f32; 15] {
+            let mut amp_p = crate::default_params_for_effect(crate::effect_id_for_model(4, src), 4);
+            amp_p[0] = gain;
+            amp_p[1] = level;
+            amp_p[2] = bass;
+            amp_p[3] = mid;
+            amp_p[4] = treb;
+            amp_p[crate::amp_cab_match_param_idx(src)] = 1.0;
+            amp_p
+        }
+
         let n = left.len().min(right.len()).min(64);
         if n == 0 {
             return (0, 0);
         }
-        let amp_b_sel = if p[0].is_finite() { (p[0].clamp(0.0, 17.0) + 0.5) as usize } else { 2 };
-        let b_gain = if p[1].is_finite() { p[1].clamp(0.0, 100.0) } else { 55.0 };
-        let b_bass = if p[2].is_finite() { p[2].clamp(0.0, 100.0) } else { 50.0 };
-        let b_mid = if p[3].is_finite() { p[3].clamp(0.0, 100.0) } else { 50.0 };
-        let b_treb = if p[4].is_finite() { p[4].clamp(0.0, 100.0) } else { 50.0 };
-        let b_level = if p[5].is_finite() { p[5].clamp(0.0, 100.0) } else { 50.0 };
-        let b_voice = if p[6].is_finite() { p[6].clamp(0.0, 2.0) } else { 0.0 };
-        let cab_b_sel = if p[7].is_finite() { (p[7].clamp(0.0, 11.0) + 0.5) as usize } else { 1 };
-        let blend_tgt = norm_0_100(p[8]);
-        let spread = norm_0_100(p[9]);
-        let phase_inv = if p[10].is_finite() && p[10] >= 0.5 { -1.0f32 } else { 1.0f32 };
-        let align_ms = if p[11].is_finite() { p[11].clamp(0.0, 5.0) } else { 0.0 };
-        let lo_hz = if p[12].is_finite() { p[12].clamp(20.0, 500.0) } else { 80.0 };
-        let hi_hz = if p[13].is_finite() { p[13].clamp(2000.0, 16000.0) } else { 8500.0 };
+        let clamp_pct = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 100.0) } else { def };
+        let src_a = if p[0].is_finite() { (p[0].clamp(0.0, 17.0) + 0.5) as usize } else { 0 };
+        let a_gain = clamp_pct(p[1], 50.0);
+        let a_level = clamp_pct(p[2], 50.0);
+        let a_bass = clamp_pct(p[3], 50.0);
+        let a_mid = clamp_pct(p[4], 50.0);
+        let a_treb = clamp_pct(p[5], 50.0);
+
+        let src_b = if p[6].is_finite() { (p[6].clamp(0.0, 17.0) + 0.5) as usize } else { 2 };
+        let b_gain = clamp_pct(p[7], 55.0);
+        let b_level = clamp_pct(p[8], 50.0);
+        let b_bass = clamp_pct(p[9], 50.0);
+        let b_mid = clamp_pct(p[10], 50.0);
+        let b_treb = clamp_pct(p[11], 50.0);
+
+        let blend_tgt = norm_0_100(p[12]);
+        let align_ms = if p[13].is_finite() { p[13].clamp(0.0, 5.0) } else { 0.0 };
+        let flags = if p[14].is_finite() { (p[14].clamp(0.0, 3.0) + 0.5) as u8 } else { 0 };
+        let phase_inv = if (flags & 1) != 0 { -1.0f32 } else { 1.0f32 };
+        let stereo_pan = (flags & 2) != 0;
 
         if self.amp_mix_blend_smooth < 0.0 {
             self.amp_mix_blend_smooth = blend_tgt;
         }
+        self.amp_mix_nam_guarded = false;
 
+        let mut path_a = [0.0f32; 64];
         let mut path_b = [0.0f32; 64];
-        if self.pre_amp_tap_valid {
-            for i in 0..n {
-                path_b[i] = 0.5 * (self.pre_amp_tap_l[i] + self.pre_amp_tap_r[i]);
-            }
-        } else {
-            for i in 0..n {
-                path_b[i] = 0.5 * (left[i] + right[i]);
-            }
+        for i in 0..n {
+            let mono = 0.5 * (left[i] + right[i]);
+            path_a[i] = mono;
+            path_b[i] = mono;
         }
 
         let sr = self.sample_rate.max(44_100) as f32;
-        let mut amp_b_params = [50.0f32; 15];
-        amp_b_params[0] = b_gain;
-        amp_b_params[1] = b_level;
-        amp_b_params[2] = b_bass;
-        amp_b_params[3] = b_mid;
-        amp_b_params[4] = b_treb;
-        amp_b_params[5] = 50.0;
-        amp_b_params[6] = b_voice;
-
         let t_wb0 = dwt_cyccnt_inline();
-        if amp_b_sel < 8 {
-            self.amp_mix_nam_guarded = false;
+
+        if src_a < 8 {
+            let amp_a_params = build_wb_params(src_a, a_gain, a_level, a_bass, a_mid, a_treb);
             self.whitebox
-                .process_builtin_channel_block(2, amp_b_sel, 0, &mut path_b[..n], &amp_b_params);
-        } else if !primary_nam_on && self.nam.loaded {
-            self.amp_mix_nam_guarded = false;
-            let in_db = ((b_gain - 50.0) * 0.4).clamp(-20.0, 20.0);
-            let out_db = ((b_level - 50.0) * 0.4).clamp(-40.0, 40.0);
-            self.nam.process_block_desktop(&mut path_b[..n], in_db);
-            self.apply_nam_tonestack_ch(
-                &mut path_b[..n],
-                2,
-                [
-                    (b_bass * 0.1).clamp(0.0, 10.0),
-                    (b_mid * 0.1).clamp(0.0, 10.0),
-                    (b_treb * 0.1).clamp(0.0, 10.0),
-                ],
-            );
-            let g = exp10_db(out_db) * self.nam.output_gain;
-            for s in &mut path_b[..n] {
-                *s *= g;
-            }
+                .process_builtin_channel_block(0, src_a, 0, &mut path_a[..n], &amp_a_params);
         } else {
-            // Smart CPU budget guard: never stack a 2nd full A2-Lite WaveNet if primary NAM is active;
-            // automatically route Path B through Whitebox Brit Stack 800 on isolated bank 2.
-            self.amp_mix_nam_guarded = true;
+            if !self.nam.loaded {
+                self.nam.load_clean_tube_default();
+            }
+            let pre_g = nam_gain_knob_to_linear(a_gain * 0.1);
+            if pre_g <= 0.0 || a_level <= 0.1 {
+                path_a[..n].fill(0.0);
+            } else {
+                let (in_cal, out_cal) = self.nam.calibration_scales(12.0, 0.0, true);
+                self.nam.process_block_with_scale(&mut path_a[..n], in_cal * pre_g);
+                self.apply_nam_tonestack_ch(
+                    &mut path_a[..n],
+                    2,
+                    [
+                        (a_bass * 0.1).clamp(0.0, 10.0),
+                        (a_mid * 0.1).clamp(0.0, 10.0),
+                        (a_treb * 0.1).clamp(0.0, 10.0),
+                    ],
+                );
+                let out_g = exp10_db((a_level - 50.0) * 0.4) * out_cal * self.nam.output_gain;
+                for s in &mut path_a[..n] {
+                    *s *= out_g;
+                }
+            }
+        }
+
+        if src_b < 8 {
+            let amp_b_params = build_wb_params(src_b, b_gain, b_level, b_bass, b_mid, b_treb);
             self.whitebox
-                .process_builtin_channel_block(2, 2, 0, &mut path_b[..n], &amp_b_params);
+                .process_builtin_channel_block(2, src_b, 0, &mut path_b[..n], &amp_b_params);
+        } else {
+            let pre_g = nam_gain_knob_to_linear(b_gain * 0.1);
+            if pre_g <= 0.0 || b_level <= 0.1 {
+                path_b[..n].fill(0.0);
+            } else {
+                let out_g = {
+                    let lines = self.fx_lines.get_mut();
+                    if !lines.nam_b.loaded {
+                        lines.nam_b.load_clean_tube_default();
+                    }
+                    let (in_cal, out_cal) = lines.nam_b.calibration_scales(12.0, 0.0, true);
+                    lines.nam_b.process_block_with_scale(&mut path_b[..n], in_cal * pre_g);
+                    exp10_db((b_level - 50.0) * 0.4) * out_cal * lines.nam_b.output_gain
+                };
+                self.apply_nam_tonestack_ch(
+                    &mut path_b[..n],
+                    3,
+                    [
+                        (b_bass * 0.1).clamp(0.0, 10.0),
+                        (b_mid * 0.1).clamp(0.0, 10.0),
+                        (b_treb * 0.1).clamp(0.0, 10.0),
+                    ],
+                );
+                for s in &mut path_b[..n] {
+                    *s *= out_g;
+                }
+            }
         }
         let wb_cyc = dwt_cyccnt_inline().wrapping_sub(t_wb0);
 
-        let mut irb_cyc = 0u32;
-        if cab_b_sel >= 1 {
-            let t_irb0 = dwt_cyccnt_inline();
-            if !self.ir_b_fft_ready {
-                self.load_cab_b_default_ir();
-            }
-            let max_parts = if primary_nam_on || self.ir_dyn_taps <= 512 {
-                8usize
-            } else {
-                16usize
-            };
-            let active_parts = (self.ir_taps as usize / IR_PART_LEN).clamp(4, max_parts);
-            if n == IR_PART_LEN {
-                let hot = self.hot_lines.get_mut();
-                let _ = upols_convolve_channel(
-                    &mut self.ir_b_prev_in,
-                    &mut hot.ir_b_fdl,
-                    &hot.ir_b_part_fft,
-                    &mut self.ir_b_fdl_head,
-                    active_parts,
-                    None,
-                    &mut path_b[..n],
-                    0.85,
-                );
-            } else {
-                let lines = self.fx_lines.get_mut();
-                convolve_fir_channel(
-                    &mut lines.ir_b_hist,
-                    &lines.ir_b_coeffs_rev,
-                    active_parts * IR_PART_LEN,
-                    &mut path_b[..n],
-                    0.85,
-                );
-            }
-            let lo_w = TAU * lo_hz / sr;
-            let hi_w = TAU * hi_hz / sr;
-            let lo_alpha = (lo_w / (1.0 + lo_w)).clamp(0.001, 0.35);
-            let hi_alpha = (hi_w / (1.0 + hi_w)).clamp(0.15, 0.99);
-            apply_cab_filters(&mut path_b[..n], &mut self.ir_b_lo, &mut self.ir_b_hi, lo_alpha, hi_alpha);
-            irb_cyc = dwt_cyccnt_inline().wrapping_sub(t_irb0);
-        }
+        let lat_a = branch_os_delay_samples(src_a);
+        let lat_b = branch_os_delay_samples(src_b);
+        let max_lat = lat_a.max(lat_b);
+        let delay_a = (max_lat - lat_a).clamp(0.0, 248.0);
+        let delay_b = ((max_lat - lat_b) + align_ms * 0.001 * sr).clamp(0.0, 248.0);
 
-        // Phase B & 0..5.0 ms sub-sample Time Align delay + Spread pan
-        let align_samples = (align_ms * 0.001 * sr).clamp(0.0, 248.0);
         let lines = self.fx_lines.get_mut();
-        let mut a_idx = self.amp_mix_align_idx;
+        let mut a_idx = self.amp_mix_align_a_idx;
+        let mut b_idx = self.amp_mix_align_idx;
         let mut bl = self.amp_mix_blend_smooth;
-        // Energy-preserving Spread: 0% => A+B centered in both L&R; 100% => A=Left, B=Right.
-        let pan_cross = 1.0 - spread;
-        let norm_g = 1.0 + 0.414_213_5 * spread;
 
         for i in 0..n {
             bl = flush_denorm(bl + 0.015 * (blend_tgt - bl));
-            let b_raw = path_b[i] * phase_inv;
-            lines.amp_mix_align_buf[a_idx] = b_raw;
-            let b_delayed = if align_samples < 0.01 {
-                b_raw
+            lines.amp_mix_align_a_buf[a_idx] = path_a[i];
+            let a_aligned = if delay_a < 0.01 {
+                path_a[i]
             } else {
-                read_cubic_hermite_pow2(&lines.amp_mix_align_buf, a_idx, align_samples, 255)
+                read_cubic_hermite_pow2(&lines.amp_mix_align_a_buf, a_idx, delay_a, 255)
             };
             a_idx = (a_idx + 1) & 255;
 
-            let a_wt = 1.0 - bl;
-            let b_wt = bl;
-            let al = left[i];
-            let ar = right[i];
-            let out_l = (al * a_wt + b_delayed * b_wt * pan_cross) * norm_g;
-            let out_r = (ar * a_wt * pan_cross + b_delayed * b_wt) * norm_g;
+            let b_raw = path_b[i] * phase_inv;
+            lines.amp_mix_align_buf[b_idx] = b_raw;
+            let b_delayed = if delay_b < 0.01 {
+                b_raw
+            } else {
+                read_cubic_hermite_pow2(&lines.amp_mix_align_buf, b_idx, delay_b, 255)
+            };
+            b_idx = (b_idx + 1) & 255;
+
+            let (out_l, out_r) = if stereo_pan {
+                let a_pan = (2.0 * (1.0 - bl)).min(1.0);
+                let b_pan = (2.0 * bl).min(1.0);
+                (a_aligned * a_pan, b_delayed * b_pan)
+            } else {
+                let a_wt = 0.5 * ((1.0 - bl) + fast_cos_rad(bl * core::f32::consts::FRAC_PI_2));
+                let b_wt = 0.5 * (bl + fast_sin_rad(bl * core::f32::consts::FRAC_PI_2));
+                let mono_out = a_aligned * a_wt + b_delayed * b_wt;
+                (mono_out, mono_out)
+            };
             if route != 2 {
                 left[i] = out_l;
             }
@@ -3245,9 +3311,10 @@ impl DspEngine {
                 right[i] = out_r;
             }
         }
-        self.amp_mix_align_idx = a_idx;
+        self.amp_mix_align_a_idx = a_idx;
+        self.amp_mix_align_idx = b_idx;
         self.amp_mix_blend_smooth = bl;
-        (wb_cyc, irb_cyc)
+        (wb_cyc, 0)
     }
 
     fn active_amp_cab_load(&self) -> Option<(BuiltinAmpId, ReactiveCabLoad)> {
@@ -3258,31 +3325,20 @@ impl DspEngine {
             if effect_category_from_id(s.effect_id, i) == 4 {
                 let model = effect_model_from_id(s.effect_id, i);
                 let amp = BuiltinAmpId::from_usize(model);
-                let cab_load_idx = match model {
-                    0..=2 | 4 => 9usize,
-                    3 => 8usize,
-                    _ => 10usize,
-                };
-                let raw = s.params[cab_load_idx];
-                let load = if raw.is_finite() {
-                    ReactiveCabLoad::from_u8((raw.clamp(0.0, 5.0) + 0.5) as u8)
-                } else {
-                    ReactiveCabLoad::Matched
-                };
+                let cab_match_idx = crate::amp_cab_match_param_idx(model);
+                let load = crate::whitebox::cab_load_for_match_param(amp, s.params[cab_match_idx]);
                 return Some((amp, load));
             }
         }
         None
     }
 
-    /// Physical Whitebox Cab + Studio Mic + Stereo Room-Mic simulation (built-in `IR Slot = 0`)
-    /// or zero-latency minimum-phase FIR User IR loader (`IR Slot = 1..10`), followed by Lo/Hi Cut,
-    /// Stereo Studio Room Mic depth (`p[10..12]`), Phase (`p[4]`), and Delay (`p[5]` 0..20 ms).
+    /// Physical Whitebox Cab + Dual Studio Mic (`Mic A` + `Mic B`) simulation (built-in `IR Slot = 0`)
+    /// or zero-latency minimum-phase FIR User IR loader (`IR Slot = 1..10`), followed by Lo/Hi Cut
+    /// and Studio Room Mic ambience (`p[14]` in built-in mode).
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     fn run_cab_fir(&mut self, left: &mut [f32], right: &mut [f32], p: &[f32; 15], route: u8) {
-        let phase_sign = if p[4].is_finite() && p[4] >= 0.5 { -1.0f32 } else { 1.0f32 };
-        let level = (p[0].clamp(0.0, 100.0) / 50.0) * 0.85 * phase_sign;
-        let delay_ms = if p[5].is_finite() { p[5].clamp(0.0, 20.0) } else { 0.0 };
+        let level_base = (p[0].clamp(0.0, 100.0) / 50.0) * 0.85;
         let n = left.len().min(right.len()).min(64);
         let active_taps = (self.ir_taps as usize).clamp(64, MAX_IR_TAPS);
         if n == 0 || self.ir_taps == 0 {
@@ -3290,7 +3346,6 @@ impl DspEngine {
         }
         let sr = self.sample_rate.max(44_100) as f32;
         let lo_hz = if p[1].is_finite() { p[1].clamp(20.0, 2000.0) } else { 80.0 };
-        // Guard old v0.1.5 presets where unused params[2] defaulted to 50.0 -> treat < 200 as 16 kHz open.
         let hi_raw = if !p[2].is_finite() || p[2] < 200.0 { 16_000.0 } else { p[2] };
         let hi_hz = hi_raw.clamp(2000.0, 20_000.0);
         let lo_omega = TAU * lo_hz / sr;
@@ -3313,28 +3368,41 @@ impl DspEngine {
         let use_whitebox = !self.cab_has_user_ir && ir_slot == 0;
 
         if use_whitebox {
+            let clamp_unit = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 100.0) * 0.01 } else { def };
             let cab_raw = if p[6].is_finite() && p[6] <= 7.5 {
                 (p[6].max(0.0) + 0.5) as u8
             } else {
                 0
             };
-            let mic_raw = if p[7].is_finite() && p[7] <= 5.5 {
+            let mic_a_raw = if p[7].is_finite() && p[7] <= 3.5 {
                 (p[7].max(0.0) + 0.5) as u8
             } else {
                 0
             };
-            let axis = if p[8].is_finite() { p[8].clamp(0.0, 100.0) * 0.01 } else { 0.25 };
-            let dist = if p[9].is_finite() { p[9].clamp(0.0, 100.0) * 0.01 } else { 0.20 };
+            let mic_b_raw = if p[10].is_finite() && p[10] <= 3.5 {
+                (p[10].max(0.0) + 0.5) as u8
+            } else {
+                1
+            };
+            let flags = if p[13].is_finite() { (p[13].clamp(0.0, 7.0) + 0.5) as u8 } else { 0 };
             let active_amp = self.active_amp_cab_load();
-            let resolved_cab = WhiteboxCabId::from_u8(cab_raw).resolve(active_amp);
-            let mic = CabMicModel::from_u8(mic_raw);
-
-            let deduped = self.cab_sim.process_speaker_and_mic(
-                resolved_cab,
-                mic,
-                axis,
-                dist,
-                level,
+            let cfg = crate::cab_sim::DualMicCabConfig {
+                cab: WhiteboxCabId::from_u8(cab_raw).resolve(active_amp),
+                mic_a: CabMicModel::from_u8(mic_a_raw),
+                vol_a: clamp_unit(p[4], 0.80),
+                pos_a: clamp_unit(p[8], 0.25),
+                dist_a: clamp_unit(p[9], 0.20),
+                off_axis_a: (flags & 1) != 0,
+                mic_b: CabMicModel::from_u8(mic_b_raw),
+                vol_b: clamp_unit(p[5], 0.50),
+                pos_b: clamp_unit(p[11], 0.55),
+                dist_b: clamp_unit(p[12], 0.30),
+                off_axis_b: (flags & 2) != 0,
+                phase_b_inv: (flags & 4) != 0,
+            };
+            let deduped = self.cab_sim.process_dual_mic(
+                &cfg,
+                level_base,
                 sr,
                 &mut left[..n],
                 &mut right[..n],
@@ -3356,8 +3424,26 @@ impl DspEngine {
                     apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
                 }
             }
-        } else {
-            let mut did_upols = false;
+            let room_mix = if p[14].is_finite() { p[14].clamp(0.0, 100.0) * 0.01 } else { 0.15 };
+            let lines = self.fx_lines.get_mut();
+            self.cab_sim.process_room_mic(
+                &mut left[..n],
+                &mut right[..n],
+                &mut lines.cab_room_er_l,
+                &mut lines.cab_room_er_r,
+                &mut lines.cab_room_fdn,
+                room_mix,
+                0.42,
+                CabRoomType::LiveRoom,
+                sr,
+                do_l,
+                do_r,
+            );
+            return;
+        }
+
+        let level = level_base;
+        let mut did_upols = false;
             if n == IR_PART_LEN {
                 did_upols = true;
                 if !self.ir_fft_ready {
@@ -3501,49 +3587,8 @@ impl DspEngine {
                     }
                 }
             }
-        }
 
-        // Studio Room Mic ambience layer (applies to both Whitebox Cab and User IRs)
-        let room_mix = if p[10].is_finite() { p[10].clamp(0.0, 100.0) * 0.01 } else { 0.0 };
-        let room_size = if p[11].is_finite() { p[11].clamp(0.0, 100.0) * 0.01 } else { 0.42 };
-        let room_type_idx = if p[12].is_finite() && p[12] <= 2.5 {
-            (p[12].max(0.0) + 0.5) as u8
-        } else {
-            1
-        };
-        let room_type = CabRoomType::from_u8(room_type_idx);
-        let lines = self.fx_lines.get_mut();
-        self.cab_sim.process_room_mic(
-            &mut left[..n],
-            &mut right[..n],
-            &mut lines.cab_room_er_l,
-            &mut lines.cab_room_er_r,
-            &mut lines.cab_room_fdn,
-            room_mix,
-            room_size,
-            room_type,
-            sr,
-            do_l,
-            do_r,
-        );
-
-        if delay_ms > 0.05 {
-            let d_samp = (delay_ms * 0.001 * sr).clamp(0.0, (CAB_DELAY_LEN - 8) as f32);
-            let lines = self.fx_lines.get_mut();
-            let mut cidx = self.cab_delay_idx;
-            for i in 0..n {
-                lines.cab_delay_l[cidx] = left[i];
-                lines.cab_delay_r[cidx] = right[i];
-                if do_l {
-                    left[i] = read_cubic_hermite_pow2(&lines.cab_delay_l, cidx, d_samp, CAB_DELAY_MASK);
-                }
-                if do_r {
-                    right[i] = read_cubic_hermite_pow2(&lines.cab_delay_r, cidx, d_samp, CAB_DELAY_MASK);
-                }
-                cidx = (cidx + 1) & CAB_DELAY_MASK;
-            }
-            self.cab_delay_idx = cidx;
-        }
+        // Studio Room Mic ambience disabled for User IR mode (parameters 4..=14 disabled)
     }
 
     /// Pro Stereo Modulation Suite: `0=Tri-Chorus`, `1=Detune/Symphonic`, `2=Optical Tremolo`,
@@ -5811,12 +5856,12 @@ fn one_pole_ms_coeff(ms: f32, sr: f32) -> f32 {
 }
 
 #[inline]
-fn fast_sin_rad(rad: f32) -> f32 {
+pub(crate) fn fast_sin_rad(rad: f32) -> f32 {
     fast_sin(rad * 0.159_154_94)
 }
 
 #[inline]
-fn fast_cos_rad(rad: f32) -> f32 {
+pub(crate) fn fast_cos_rad(rad: f32) -> f32 {
     fast_sin(rad * 0.159_154_94 + 0.25)
 }
 
@@ -5937,6 +5982,89 @@ fn biquad_high_shelf_q(hz: f32, gain_db: f32, q: f32, sr: f32) -> [f32; 5] {
     ]
 }
 
+/// Maps an EQ block (`cat == 7`, `model_idx == 3` 4-Band Parametric EQ or `model_idx == 0` 3-Band EQ)
+/// into `GlobalSettings` EQ fields so Desktop, Android, and GP-150 LCD share exact DSP curve math.
+pub fn peq_block_as_global_eq(model_idx: usize, p: &[f32; 15]) -> Option<GlobalSettings> {
+    use crate::GlobalEqBand;
+    let mut g = GlobalSettings::defaults();
+    g.eq_enabled = true;
+    g.eq_band_types = 0; // LowShelf on band 0, Peak on bands 1-2, HighShelf on band 3
+    let finite_or = |v: f32, def: f32| if v.is_finite() { v } else { def };
+    let r_i32 = |v: f32| -> i32 {
+        if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }
+    };
+    match model_idx {
+        3 => {
+            let lo_cut = finite_or(p[0], 20.0).clamp(20.0, 500.0);
+            let lo_gain = finite_or(p[1], 0.0).clamp(-12.0, 12.0);
+            let lo_freq = finite_or(p[2], 120.0).clamp(40.0, 400.0);
+            let m1_gain = finite_or(p[3], 0.0).clamp(-12.0, 12.0);
+            let m1_freq = finite_or(p[4], 500.0).clamp(150.0, 2500.0);
+            let m1_q = finite_or(p[5], 1.4).clamp(0.3, 10.0);
+            let m2_gain = finite_or(p[6], 0.0).clamp(-12.0, 12.0);
+            let m2_freq = finite_or(p[7], 2200.0).clamp(600.0, 8000.0);
+            let m2_q = finite_or(p[8], 1.4).clamp(0.3, 10.0);
+            let hi_gain = finite_or(p[9], 0.0).clamp(-12.0, 12.0);
+            let hi_freq = finite_or(p[10], 6000.0).clamp(2000.0, 16000.0);
+            let hi_cut = finite_or(p[11], 20000.0).clamp(1000.0, 20000.0);
+
+            g.eq_low_cut_hz = if lo_cut > 22.0 { r_i32(lo_cut) as u16 } else { 0 };
+            g.eq_high_cut_hz = if hi_cut < 19_500.0 { r_i32(hi_cut) as u16 } else { 0 };
+            g.eq_bands = [
+                GlobalEqBand {
+                    freq_hz: r_i32(lo_freq) as u16,
+                    gain_db10: r_i32(lo_gain * 10.0) as i16,
+                    q_x10: 7,
+                },
+                GlobalEqBand {
+                    freq_hz: r_i32(m1_freq) as u16,
+                    gain_db10: r_i32(m1_gain * 10.0) as i16,
+                    q_x10: r_i32(m1_q * 10.0) as u8,
+                },
+                GlobalEqBand {
+                    freq_hz: r_i32(m2_freq) as u16,
+                    gain_db10: r_i32(m2_gain * 10.0) as i16,
+                    q_x10: r_i32(m2_q * 10.0) as u8,
+                },
+                GlobalEqBand {
+                    freq_hz: r_i32(hi_freq) as u16,
+                    gain_db10: r_i32(hi_gain * 10.0) as i16,
+                    q_x10: 7,
+                },
+            ];
+            Some(g)
+        }
+        0 => {
+            let tight = finite_or(p[3], 0.0) >= 0.5;
+            let k_lo = finite_or(p[0], 50.0).clamp(0.0, 100.0) * 0.01;
+            let k_mid = finite_or(p[1], 50.0).clamp(0.0, 100.0) * 0.01;
+            let k_hi = finite_or(p[2], 50.0).clamp(0.0, 100.0) * 0.01;
+            g.eq_low_cut_hz = 0;
+            g.eq_high_cut_hz = 0;
+            g.eq_bands = [
+                GlobalEqBand {
+                    freq_hz: if tight { 160 } else { 250 },
+                    gain_db10: r_i32(((k_lo - 0.5) * 240.0).clamp(-120.0, 120.0)) as i16,
+                    q_x10: 7,
+                },
+                GlobalEqBand {
+                    freq_hz: if tight { 720 } else { 900 },
+                    gain_db10: r_i32(((k_mid - 0.5) * 240.0).clamp(-120.0, 120.0)) as i16,
+                    q_x10: 10,
+                },
+                GlobalEqBand { freq_hz: 1600, gain_db10: 0, q_x10: 14 },
+                GlobalEqBand {
+                    freq_hz: if tight { 3200 } else { 2200 },
+                    gain_db10: r_i32(((k_hi - 0.5) * 240.0).clamp(-120.0, 120.0)) as i16,
+                    q_x10: 7,
+                },
+            ];
+            Some(g)
+        }
+        _ => None,
+    }
+}
+
 pub fn global_peq_coeffs(g: &GlobalSettings, sr: f32) -> ([[f32; 5]; 6], u8) {
     const ID: [f32; 5] = [1.0, 0.0, 0.0, 0.0, 0.0];
     let sr = sr.max(44_100.0);
@@ -5959,7 +6087,7 @@ pub fn global_peq_coeffs(g: &GlobalSettings, sr: f32) -> ([[f32; 5]; 6], u8) {
             mask |= 1u8 << (1 + idx);
         }
     }
-    if (2000..=20000).contains(&g.eq_high_cut_hz) {
+    if (1000..=20000).contains(&g.eq_high_cut_hz) {
         coeffs[5] = biquad_butterworth_lpf(g.eq_high_cut_hz as f32, sr);
         mask |= 1u8 << 5;
     }

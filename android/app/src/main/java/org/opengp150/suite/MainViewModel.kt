@@ -504,11 +504,39 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch { transport.setBlockPower(slot, next) }
     }
 
+    private fun syncCabMatchForAmp(ampSlot: Int, modules: List<org.opengp150.suite.protocol.ModuleSnapshot>): List<org.opengp150.suite.protocol.ModuleSnapshot> {
+        val m = modules.getOrNull(ampSlot) ?: return modules
+        if (BlockCatalog.isEmptyEffect(m.effectId) || BlockCatalog.categoryFromId(ampSlot, m.effectId) != 4) {
+            return modules
+        }
+        val model = BlockCatalog.modelFromId(ampSlot, m.effectId)
+        val matchIdx = BlockCatalog.ampCabMatchParamIdx(model)
+        if (m.params.getOrElse(matchIdx) { 1f } < 0.5f) return modules
+        val matched = BlockCatalog.matchedCabForAmp(model).toFloat()
+        return modules.map { cm ->
+            if (!BlockCatalog.isEmptyEffect(cm.effectId) &&
+                BlockCatalog.categoryFromId(cm.slot, cm.effectId) == 6 &&
+                cm.params.getOrElse(3) { 0f } < 0.5f
+            ) {
+                val np = cm.params.copyOf()
+                np[6] = matched
+                cm.copy(params = np)
+            } else {
+                cm
+            }
+        }
+    }
+
     fun setBlockEffect(slot: Int, effectId: Long) {
         if (preset.modules.getOrNull(slot) == null) return
         val enabled = !BlockCatalog.isEmptyEffect(effectId)
-        val updatedMods = preset.modules.map {
+        val updatedRaw = preset.modules.map {
             if (it.slot == slot) it.copy(effectId = effectId, enabled = enabled) else it
+        }
+        val updatedMods = if (enabled && BlockCatalog.categoryFromId(slot, effectId) == 4) {
+            syncCabMatchForAmp(slot, updatedRaw)
+        } else {
+            updatedRaw
         }
         preset = preset.copy(modules = updatedMods)
         presetDirty = true
@@ -572,7 +600,14 @@ class MainViewModel : ViewModel() {
         }
         val nextParams = mod.params.copyOf()
         nextParams[paramIdx] = clean
-        val updatedMods = preset.modules.map { if (it.slot == slot) it.copy(params = nextParams) else it }
+        val updatedRaw = preset.modules.map { if (it.slot == slot) it.copy(params = nextParams) else it }
+        val cat = BlockCatalog.categoryFromId(slot, mod.effectId)
+        val ampModel = BlockCatalog.modelFromId(slot, mod.effectId)
+        val updatedMods = if (cat == 4 && paramIdx == BlockCatalog.ampCabMatchParamIdx(ampModel)) {
+            syncCabMatchForAmp(slot, updatedRaw)
+        } else {
+            updatedRaw
+        }
         preset = preset.copy(modules = updatedMods)
         presetDirty = true
         if (commit) {
@@ -607,6 +642,24 @@ class MainViewModel : ViewModel() {
     fun updateGlobal(next: GlobalSettings) {
         global = next
         viewModelScope.launch { transport.setGlobal(next)?.let { global = it } }
+    }
+
+    /** Moves chain slot from [fromPos] to [toPos] (shifting intervening slots), marking preset dirty and sending CMD_CHAIN_ORDER. */
+    fun reorderChain(fromPos: Int, toPos: Int): Boolean {
+        if (fromPos !in 0..11 || toPos !in 0..11 || fromPos == toPos) return false
+        val next = preset.order.clone()
+        val moved = next[fromPos]
+        if (fromPos < toPos) {
+            for (i in fromPos until toPos) next[i] = next[i + 1]
+        } else {
+            for (i in fromPos downTo toPos + 1) next[i] = next[i - 1]
+        }
+        next[toPos] = moved
+        preset = preset.copy(order = next)
+        presetDirty = true
+        localEditCooldownUntilMs = System.currentTimeMillis() + 800L
+        viewModelScope.launch { transport.setChainOrder(next) }
+        return true
     }
 
     fun updateTuner(next: TunerState) {

@@ -98,31 +98,38 @@ impl WhiteboxCabId {
             Self::TweedPine1x12 => b"1x12TP",
         }
     }
+
+    pub const fn matched_for_amp(amp: BuiltinAmpId) -> Self {
+        match amp {
+            BuiltinAmpId::CaliDoubleClean | BuiltinAmpId::DualTreadCh1 => Self::CaliSilver2x12,
+            BuiltinAmpId::BritChime30 => Self::CobaltBell2x12,
+            BuiltinAmpId::BritStack800 => Self::GreenCone4x12,
+            BuiltinAmpId::CitrusRoar120 => Self::CitrusHeavy4x12,
+            BuiltinAmpId::SoloLead100 => Self::BritVCone4x12,
+            BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => Self::Oversized4x12,
+        }
+    }
 }
 
-/// Studio close-microphone voicings with fictional names modeled after studio guitar mics.
+/// Studio close-microphone voicings with trademark-safe numbered generic names.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CabMicModel {
     Dyn57 = 0,
-    Dyn421 = 1,
-    Ribbon121 = 2,
-    Cond87 = 3,
-    Dyn906 = 4,
-    Ribbon160 = 5,
+    Rib121 = 1,
+    Cond87 = 2,
+    Dyn421 = 3,
 }
 
 impl CabMicModel {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 4;
 
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            1 => Self::Dyn421,
-            2 => Self::Ribbon121,
-            3 => Self::Cond87,
-            4 => Self::Dyn906,
-            5 => Self::Ribbon160,
+            1 => Self::Rib121,
+            2 => Self::Cond87,
+            3 => Self::Dyn421,
             _ => Self::Dyn57,
         }
     }
@@ -130,22 +137,27 @@ impl CabMicModel {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Dyn57 => "Dyn 57",
-            Self::Dyn421 => "Dyn 421",
-            Self::Ribbon121 => "Ribbon 121",
+            Self::Rib121 => "Rib 121",
             Self::Cond87 => "Cond 87",
-            Self::Dyn906 => "Dyn 906",
-            Self::Ribbon160 => "Ribbon 160",
+            Self::Dyn421 => "Dyn 421",
         }
     }
 
     pub const fn short_label(self) -> &'static [u8] {
         match self {
             Self::Dyn57 => b"DYN57",
-            Self::Dyn421 => b"DYN421",
-            Self::Ribbon121 => b"RIB121",
+            Self::Rib121 => b"RIB121",
             Self::Cond87 => b"CND87",
-            Self::Dyn906 => b"DYN906",
-            Self::Ribbon160 => b"RIB160",
+            Self::Dyn421 => b"DYN421",
+        }
+    }
+
+    pub const fn num_tag(self) -> &'static str {
+        match self {
+            Self::Dyn57 => "57",
+            Self::Rib121 => "121",
+            Self::Cond87 => "87",
+            Self::Dyn421 => "421",
         }
     }
 }
@@ -379,18 +391,7 @@ const fn mic_spec(mic: CabMicModel) -> MicAcousticSpec {
             hi_db: -3.6,
             xfmr_warmth: 0.0,
         },
-        CabMicModel::Dyn421 => MicAcousticSpec {
-            base_low_db: 1.1,
-            prox_max_db: 3.4,
-            prox_hz: 115.0,
-            mid_hz: 4250.0,
-            mid_db: 3.8,
-            mid_q: 1.45,
-            hi_hz: 7500.0,
-            hi_db: -1.8,
-            xfmr_warmth: 0.0,
-        },
-        CabMicModel::Ribbon121 => MicAcousticSpec {
+        CabMicModel::Rib121 => MicAcousticSpec {
             base_low_db: 1.4,
             prox_max_db: 5.8,
             prox_hz: 145.0,
@@ -412,28 +413,115 @@ const fn mic_spec(mic: CabMicModel) -> MicAcousticSpec {
             hi_db: 2.4,
             xfmr_warmth: 0.02,
         },
-        CabMicModel::Dyn906 => MicAcousticSpec {
-            base_low_db: -0.4,
-            prox_max_db: 2.5,
-            prox_hz: 130.0,
-            mid_hz: 2450.0,
-            mid_db: 3.0,
-            mid_q: 1.20,
-            hi_hz: 6200.0,
-            hi_db: -2.8,
+        CabMicModel::Dyn421 => MicAcousticSpec {
+            base_low_db: 1.1,
+            prox_max_db: 3.4,
+            prox_hz: 115.0,
+            mid_hz: 4250.0,
+            mid_db: 3.8,
+            mid_q: 1.45,
+            hi_hz: 7500.0,
+            hi_db: -1.8,
             xfmr_warmth: 0.0,
         },
-        CabMicModel::Ribbon160 => MicAcousticSpec {
-            base_low_db: 0.7,
-            prox_max_db: 3.4,
-            prox_hz: 135.0,
-            mid_hz: 1600.0,
-            mid_db: 1.2,
-            mid_q: 0.95,
-            hi_hz: 5400.0,
-            hi_db: -3.4,
-            xfmr_warmth: 0.07,
-        },
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MicBranchFilter {
+    cone_p1: WbBiquad,
+    cone_p2: WbBiquad,
+    cone_lp: WbBiquad,
+    mic_low: WbBiquad,
+    mic_mid: WbBiquad,
+    mic_hi: WbBiquad,
+}
+
+impl MicBranchFilter {
+    const fn zeroed() -> Self {
+        Self {
+            cone_p1: WbBiquad::identity(),
+            cone_p2: WbBiquad::identity(),
+            cone_lp: WbBiquad::identity(),
+            mic_low: WbBiquad::identity(),
+            mic_mid: WbBiquad::identity(),
+            mic_hi: WbBiquad::identity(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cone_p1.clear();
+        self.cone_p2.clear();
+        self.cone_lp.clear();
+        self.mic_low.clear();
+        self.mic_mid.clear();
+        self.mic_hi.clear();
+    }
+
+    fn configure(
+        &mut self,
+        cs: &CabAcousticSpec,
+        mic: CabMicModel,
+        eff_axis: f32,
+        dist: f32,
+        fs: f32,
+    ) {
+        let ms = mic_spec(mic);
+        let ax = eff_axis.clamp(0.0, 1.0);
+        let ds = dist.clamp(0.0, 1.0);
+        let cone_shift = 1.0 - 0.34 * ax;
+        let cone_gain_scale = 1.0 - 0.42 * ax;
+        let lp_fc = (cs.lp_hz * (1.0 - 0.44 * ax)).clamp(1900.0, 6500.0);
+        let one_minus_d = 1.0 - ds;
+        let prox_curve = one_minus_d * fast_sqrt_wb(one_minus_d);
+        let low_db = ms.base_low_db + ms.prox_max_db * prox_curve + 1.5 * ax;
+        let air_atten_db = -2.4 * ds;
+
+        self.cone_p1.set_peaking(
+            cs.cone1_hz * (1.0 - 0.22 * ax),
+            fs,
+            cs.cone1_q,
+            cs.cone1_db * (1.0 - 0.25 * ax),
+        );
+        self.cone_p2
+            .set_peaking(cs.cone2_hz * cone_shift, fs, cs.cone2_q, cs.cone2_db * cone_gain_scale);
+        self.cone_lp.set_low_pass(lp_fc, fs, cs.lp_q);
+        self.mic_low.set_low_shelf(ms.prox_hz, fs, 0.72, low_db);
+        self.mic_mid
+            .set_peaking(ms.mid_hz * (1.0 - 0.16 * ax), fs, ms.mid_q, ms.mid_db * (1.0 - 0.28 * ax));
+        self.mic_hi
+            .set_high_shelf(ms.hi_hz, fs, 0.68, ms.hi_db + air_atten_db - 1.2 * ax);
+    }
+
+    #[inline(always)]
+    fn process(&mut self, x: f32, xfmr_warmth: f32) -> f32 {
+        let c1 = self.cone_p1.process(x);
+        let c2 = self.cone_p2.process(c1);
+        let lp = self.cone_lp.process(c2);
+        let mic_in = if xfmr_warmth > 0.001 {
+            lp + xfmr_warmth * 0.025 * lp * lp.clamp(-1.5, 1.5)
+        } else {
+            lp
+        };
+        let m0 = self.mic_low.process(mic_in);
+        let m1 = self.mic_mid.process(m0);
+        self.mic_hi.process(m1)
+    }
+
+    fn eval_complex(&self, c1: f32, s1: f32, c2: f32, s2: f32) -> (f32, f32) {
+        let mut h = (1.0f32, 0.0f32);
+        for b in [
+            &self.cone_p1,
+            &self.cone_p2,
+            &self.cone_lp,
+            &self.mic_low,
+            &self.mic_mid,
+            &self.mic_hi,
+        ] {
+            let k = b.eval_complex(c1, s1, c2, s2);
+            h = (h.0 * k.0 - h.1 * k.1, h.0 * k.1 + h.1 * k.0);
+        }
+        h
     }
 }
 
@@ -442,12 +530,8 @@ struct CabChannelFilter {
     hp_box: WbBiquad,
     box_res: WbBiquad,
     box_notch: WbBiquad,
-    cone_p1: WbBiquad,
-    cone_p2: WbBiquad,
-    cone_lp: WbBiquad,
-    mic_low: WbBiquad,
-    mic_mid: WbBiquad,
-    mic_hi: WbBiquad,
+    mic_a: MicBranchFilter,
+    mic_b: MicBranchFilter,
     ap_x: f32,
     ap_y: f32,
 }
@@ -458,12 +542,8 @@ impl CabChannelFilter {
             hp_box: WbBiquad::identity(),
             box_res: WbBiquad::identity(),
             box_notch: WbBiquad::identity(),
-            cone_p1: WbBiquad::identity(),
-            cone_p2: WbBiquad::identity(),
-            cone_lp: WbBiquad::identity(),
-            mic_low: WbBiquad::identity(),
-            mic_mid: WbBiquad::identity(),
-            mic_hi: WbBiquad::identity(),
+            mic_a: MicBranchFilter::zeroed(),
+            mic_b: MicBranchFilter::zeroed(),
             ap_x: 0.0,
             ap_y: 0.0,
         }
@@ -473,24 +553,100 @@ impl CabChannelFilter {
         self.hp_box.clear();
         self.box_res.clear();
         self.box_notch.clear();
-        self.cone_p1.clear();
-        self.cone_p2.clear();
-        self.cone_lp.clear();
-        self.mic_low.clear();
-        self.mic_mid.clear();
-        self.mic_hi.clear();
+        self.mic_a.clear();
+        self.mic_b.clear();
         self.ap_x = 0.0;
         self.ap_y = 0.0;
     }
 }
 
-/// Complete physical speaker-cab + studio-mic + room-mic DSP engine (`.ocram_bss`, zero DTCM).
+/// Configuration snapshot for Dual-Mic speaker-cab processing & composite response curve evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualMicCabConfig {
+    pub cab: WhiteboxCabId,
+    pub mic_a: CabMicModel,
+    pub vol_a: f32,
+    pub pos_a: f32,
+    pub dist_a: f32,
+    pub off_axis_a: bool,
+    pub mic_b: CabMicModel,
+    pub vol_b: f32,
+    pub pos_b: f32,
+    pub dist_b: f32,
+    pub off_axis_b: bool,
+    pub phase_b_inv: bool,
+}
+
+/// Evaluates `(composite_db, mic_a_db, mic_b_db)` at `freq_hz` (`20..=20000`) including complex Dual-Mic interference.
+pub fn eval_dual_mic_cab_mag_db(
+    cfg: &DualMicCabConfig,
+    lo_hz: f32,
+    hi_hz: f32,
+    freq_hz: f32,
+    sr: f32,
+) -> (f32, f32, f32) {
+    let fs = sr.max(44_100.0);
+    let cs = cab_spec(cfg.cab);
+    let mut hp_box = WbBiquad::identity();
+    let mut box_res = WbBiquad::identity();
+    let mut box_notch = WbBiquad::identity();
+    hp_box.set_high_pass(cs.hp_hz, fs, cs.hp_q);
+    box_res.set_peaking(cs.res_hz, fs, cs.res_q, cs.res_db);
+    box_notch.set_peaking(cs.notch_hz, fs, cs.notch_q, cs.notch_db);
+
+    let ax_a = (cfg.pos_a.clamp(0.0, 1.0) + if cfg.off_axis_a { 0.36 } else { 0.0 }).clamp(0.0, 1.0);
+    let ax_b = (cfg.pos_b.clamp(0.0, 1.0) + if cfg.off_axis_b { 0.36 } else { 0.0 }).clamp(0.0, 1.0);
+    let mut br_a = MicBranchFilter::zeroed();
+    let mut br_b = MicBranchFilter::zeroed();
+    br_a.configure(&cs, cfg.mic_a, ax_a, cfg.dist_a, fs);
+    br_b.configure(&cs, cfg.mic_b, ax_b, cfg.dist_b, fs);
+
+    let mut cut_hp = WbBiquad::identity();
+    let mut cut_lp = WbBiquad::identity();
+    cut_hp.set_high_pass(lo_hz.clamp(20.0, 2000.0), fs, 0.707);
+    if hi_hz < 19_500.0 {
+        cut_lp.set_low_pass(hi_hz.clamp(2000.0, 20_000.0), fs, 0.707);
+    }
+
+    let w = core::f32::consts::TAU * freq_hz.clamp(10.0, fs * 0.45) / fs;
+    let c1 = crate::dsp::fast_cos_rad(w);
+    let s1 = crate::dsp::fast_sin_rad(w);
+    let c2 = 2.0 * c1 * c1 - 1.0;
+    let s2 = 2.0 * s1 * c1;
+    let cmul = |a: (f32, f32), b: (f32, f32)| -> (f32, f32) {
+        (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+    };
+    let mut h_box = (1.0f32, 0.0f32);
+    for b in [&hp_box, &box_res, &box_notch, &cut_hp, &cut_lp] {
+        h_box = cmul(h_box, b.eval_complex(c1, s1, c2, s2));
+    }
+    let ha = cmul(h_box, br_a.eval_complex(c1, s1, c2, s2));
+    let hb = cmul(h_box, br_b.eval_complex(c1, s1, c2, s2));
+
+    let va = cfg.vol_a.clamp(0.0, 1.0);
+    let vb = cfg.vol_b.clamp(0.0, 1.0);
+    let pb = if cfg.phase_b_inv { -1.0f32 } else { 1.0f32 };
+    let norm = 1.0 / (va + vb).max(1.0);
+    let sum_re = (ha.0 * va + hb.0 * vb * pb) * norm;
+    let sum_im = (ha.1 * va + hb.1 * vb * pb) * norm;
+
+    let mag_db = |mag2: f32| -> f32 {
+        (3.010_3 * crate::dsp::fast_log2(mag2.max(1e-8))).clamp(-36.0, 18.0)
+    };
+    let comp_db = mag_db(sum_re * sum_re + sum_im * sum_im);
+    let a_db = mag_db((ha.0 * ha.0 + ha.1 * ha.1) * (va * va).max(1e-6));
+    let b_db = mag_db((hb.0 * hb.0 + hb.1 * hb.1) * (vb * vb).max(1e-6));
+    (comp_db, a_db, b_db)
+}
+
+/// Complete physical speaker-cab + isolated dual studio-mic + room-mic DSP engine (`.ocram_bss`, zero DTCM).
 #[derive(Debug, Clone, Copy)]
 pub struct WhiteboxCabEngine {
     ch: [CabChannelFilter; 2],
     cached_key: u64,
     cone_drive: f32,
-    xfmr_warmth: f32,
+    xfmr_a: f32,
+    xfmr_b: f32,
     allpass_k: f32,
     room_er_idx_l: usize,
     room_er_idx_r: usize,
@@ -510,7 +666,8 @@ impl WhiteboxCabEngine {
             ch: [CabChannelFilter::zeroed(), CabChannelFilter::zeroed()],
             cached_key: u64::MAX,
             cone_drive: 0.08,
-            xfmr_warmth: 0.0,
+            xfmr_a: 0.0,
+            xfmr_b: 0.0,
             allpass_k: 0.34,
             room_er_idx_l: 0,
             room_er_idx_r: 0,
@@ -537,75 +694,60 @@ impl WhiteboxCabEngine {
     }
 
     #[inline(never)]
-    fn configure(&mut self, cab: WhiteboxCabId, mic: CabMicModel, axis: f32, dist: f32, fs: f32) {
-        let ax = axis.clamp(0.0, 1.0);
-        let ds = dist.clamp(0.0, 1.0);
-        let ax_q = (ax * 64.0 + 0.5) as u64;
-        let ds_q = (ds * 64.0 + 0.5) as u64;
-        let fs_q = if fs < 46_000.0 { 0u64 } else { 1u64 };
-        let key = ((cab as u64) << 24)
-            | ((mic as u64) << 16)
-            | (ax_q << 8)
-            | (ds_q << 1)
-            | fs_q;
-        self.last_resolved_cab = cab as u8;
+    fn configure_dual(&mut self, cfg: &DualMicCabConfig, fs: f32) {
+        let ax_a = (cfg.pos_a.clamp(0.0, 1.0) + if cfg.off_axis_a { 0.36 } else { 0.0 }).clamp(0.0, 1.0);
+        let ds_a = cfg.dist_a.clamp(0.0, 1.0);
+        let ax_b = (cfg.pos_b.clamp(0.0, 1.0) + if cfg.off_axis_b { 0.36 } else { 0.0 }).clamp(0.0, 1.0);
+        let ds_b = cfg.dist_b.clamp(0.0, 1.0);
+        let key = ((cfg.cab as u64) << 56)
+            | ((cfg.mic_a as u64) << 52)
+            | ((cfg.mic_b as u64) << 48)
+            | (((ax_a * 64.0 + 0.5) as u64) << 40)
+            | (((ds_a * 64.0 + 0.5) as u64) << 32)
+            | (((ax_b * 64.0 + 0.5) as u64) << 24)
+            | (((ds_b * 64.0 + 0.5) as u64) << 16)
+            | (if fs < 46_000.0 { 0u64 } else { 1u64 });
+        self.last_resolved_cab = cfg.cab as u8;
         if self.cached_key == key {
             return;
         }
         self.cached_key = key;
 
-        let cs = cab_spec(cab);
-        let ms = mic_spec(mic);
+        let cs = cab_spec(cfg.cab);
         self.cone_drive = cs.cone_drive;
-        self.xfmr_warmth = ms.xfmr_warmth;
+        self.xfmr_a = mic_spec(cfg.mic_a).xfmr_warmth;
+        self.xfmr_b = mic_spec(cfg.mic_b).xfmr_warmth;
         self.allpass_k = cs.allpass_k;
-
-        // Off-axis (`ax`: 0=center cap .. 1=cone edge) lowers beaming & softens harsh upper peaks.
-        let cone_shift = 1.0 - 0.34 * ax;
-        let cone_gain_scale = 1.0 - 0.42 * ax;
-        let lp_fc = (cs.lp_hz * (1.0 - 0.44 * ax)).clamp(1900.0, 6500.0);
-
-        // Proximity effect peaks up close (`ds -> 0`) and decays as ~(1 - dist)^1.6.
-        let one_minus_d = 1.0 - ds;
-        let prox_curve = one_minus_d * fast_sqrt_wb(one_minus_d);
-        let low_db = ms.base_low_db + ms.prox_max_db * prox_curve + 1.5 * ax;
-        let air_atten_db = -2.4 * ds;
 
         for f in &mut self.ch {
             f.hp_box.set_high_pass(cs.hp_hz, fs, cs.hp_q);
             f.box_res.set_peaking(cs.res_hz, fs, cs.res_q, cs.res_db);
             f.box_notch.set_peaking(cs.notch_hz, fs, cs.notch_q, cs.notch_db);
-            f.cone_p1.set_peaking(
-                cs.cone1_hz * (1.0 - 0.22 * ax),
-                fs,
-                cs.cone1_q,
-                cs.cone1_db * (1.0 - 0.25 * ax),
-            );
-            f.cone_p2
-                .set_peaking(cs.cone2_hz * cone_shift, fs, cs.cone2_q, cs.cone2_db * cone_gain_scale);
-            f.cone_lp.set_low_pass(lp_fc, fs, cs.lp_q);
-            f.mic_low.set_low_shelf(ms.prox_hz, fs, 0.72, low_db);
-            f.mic_mid
-                .set_peaking(ms.mid_hz * (1.0 - 0.16 * ax), fs, ms.mid_q, ms.mid_db * (1.0 - 0.28 * ax));
-            f.mic_hi
-                .set_high_shelf(ms.hi_hz, fs, 0.68, ms.hi_db + air_atten_db - 1.2 * ax);
+            f.mic_a.configure(&cs, cfg.mic_a, ax_a, ds_a, fs);
+            f.mic_b.configure(&cs, cfg.mic_b, ax_b, ds_b, fs);
         }
     }
 
     #[inline(always)]
-    fn process_sample_ch(&mut self, ch_idx: usize, x_in: f32) -> f32 {
+    fn process_sample_ch(
+        &mut self,
+        ch_idx: usize,
+        x_in: f32,
+        vol_a: f32,
+        vol_b: f32,
+        phase_b_sign: f32,
+        norm: f32,
+    ) -> f32 {
         let drive = self.cone_drive;
-        let xfmr = self.xfmr_warmth;
+        let xf_a = self.xfmr_a;
+        let xf_b = self.xfmr_b;
         let ap_k = self.allpass_k;
         let f = &mut self.ch[ch_idx];
 
         let x = x_in.clamp(-6.0, 6.0);
-        // Enclosure acoustic filter + Helmholtz baffle resonance + standing-wave dip
         let y0 = f.hp_box.process(x);
         let y1 = f.box_res.process(y0);
         let y2 = f.box_notch.process(y1);
-
-        // Mild paper-cone progressive compliance nonlinearity
         let cone_nl = if drive > 0.001 {
             let d = y2 * (1.0 + drive);
             let sq = d * d;
@@ -613,29 +755,78 @@ impl WhiteboxCabEngine {
         } else {
             y2
         };
-
-        // Speaker cone / dust-cap beaming + 1st-order enclosure diffraction allpass
-        let c1 = f.cone_p1.process(cone_nl);
-        let c2 = f.cone_p2.process(c1);
-        let lp = f.cone_lp.process(c2);
-        let ap = ap_k * (lp - f.ap_y) + f.ap_x;
-        f.ap_x = lp;
+        let ap = ap_k * (cone_nl - f.ap_y) + f.ap_x;
+        f.ap_x = cone_nl;
         f.ap_y = flush_subnormal(ap);
 
-        // Microphone capsule + transformer warmth + proximity low shelf + presence/top
-        let mic_in = if xfmr > 0.001 {
-            ap + xfmr * 0.025 * ap * ap.clamp(-1.5, 1.5)
-        } else {
-            ap
-        };
-        let m0 = f.mic_low.process(mic_in);
-        let m1 = f.mic_mid.process(m0);
-        f.mic_hi.process(m1)
+        if vol_a <= 0.0001 && vol_b <= 0.0001 {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        if vol_a > 0.0001 {
+            sum += f.mic_a.process(ap, xf_a) * vol_a;
+        }
+        if vol_b > 0.0001 {
+            sum += f.mic_b.process(ap, xf_b) * vol_b * phase_b_sign;
+        }
+        sum * norm
     }
 
-    /// Processes stereo speaker + close-mic path in-place. Returns `true` if mono R channel
-    /// was deduplicated verbatim from L.
+    /// Processes stereo speaker-cab + isolated Dual-Mic blending in-place. Returns `true` if R was deduplicated from L.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_dual_mic(
+        &mut self,
+        cfg: &DualMicCabConfig,
+        level_gain: f32,
+        fs: f32,
+        left: &mut [f32],
+        right: &mut [f32],
+        do_l: bool,
+        do_r: bool,
+    ) -> bool {
+        self.configure_dual(cfg, fs);
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return false;
+        }
+        let va = cfg.vol_a.clamp(0.0, 1.0);
+        let vb = cfg.vol_b.clamp(0.0, 1.0);
+        if va <= 0.0001 && vb <= 0.0001 {
+            if do_l {
+                left[..n].fill(0.0);
+            }
+            if do_r {
+                right[..n].fill(0.0);
+            }
+            return do_l && do_r;
+        }
+        let phase_b = if cfg.phase_b_inv { -1.0f32 } else { 1.0f32 };
+        let norm = (1.0 / (va + vb).max(1.0)) * level_gain;
+
+        if do_l && do_r && left[..n] == right[..n] && self.states_match() {
+            for s in &mut left[..n] {
+                *s = self.process_sample_ch(0, *s, va, vb, phase_b, norm);
+            }
+            right[..n].copy_from_slice(&left[..n]);
+            self.sync_r_from_l();
+            return true;
+        }
+        if do_l {
+            for s in &mut left[..n] {
+                *s = self.process_sample_ch(0, *s, va, vb, phase_b, norm);
+            }
+        }
+        if do_r {
+            for s in &mut right[..n] {
+                *s = self.process_sample_ch(1, *s, va, vb, phase_b, norm);
+            }
+        }
+        false
+    }
+
+    /// Back-compat single-mic convenience wrapper (runs Mic A at 100%, Mic B muted).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn process_speaker_and_mic(
@@ -651,30 +842,21 @@ impl WhiteboxCabEngine {
         do_l: bool,
         do_r: bool,
     ) -> bool {
-        self.configure(cab, mic, axis, dist, fs);
-        let n = left.len().min(right.len());
-        if n == 0 {
-            return false;
-        }
-        if do_l && do_r && left[..n] == right[..n] && self.states_match() {
-            for s in &mut left[..n] {
-                *s = self.process_sample_ch(0, *s) * level_gain;
-            }
-            right[..n].copy_from_slice(&left[..n]);
-            self.sync_r_from_l();
-            return true;
-        }
-        if do_l {
-            for s in &mut left[..n] {
-                *s = self.process_sample_ch(0, *s) * level_gain;
-            }
-        }
-        if do_r {
-            for s in &mut right[..n] {
-                *s = self.process_sample_ch(1, *s) * level_gain;
-            }
-        }
-        false
+        let cfg = DualMicCabConfig {
+            cab,
+            mic_a: mic,
+            vol_a: 1.0,
+            pos_a: axis,
+            dist_a: dist,
+            off_axis_a: false,
+            mic_b: CabMicModel::Rib121,
+            vol_b: 0.0,
+            pos_b: 0.55,
+            dist_b: 0.30,
+            off_axis_b: false,
+            phase_b_inv: false,
+        };
+        self.process_dual_mic(&cfg, level_gain, fs, left, right, do_l, do_r)
     }
 
     #[inline]

@@ -24,7 +24,7 @@ use crate::{
     CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB,
     CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
     DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
-    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V6, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V7, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
     CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
@@ -137,8 +137,8 @@ pub struct FwNode {
     nam_bank: [[u8; OPNM_WIRE_LEN]; NAM_BANK],
     nam_bank_ok: [bool; NAM_BANK],
     loaded_cab_slot: Option<usize>,
-    loaded_cab_b_slot: Option<usize>,
     loaded_nam_slot: Option<usize>,
+    loaded_nam_b_slot: Option<usize>,
     pub dirty_cab_mask: u16,
     pub dirty_nam_mask: u16,
     pub dirty_save_slot: Option<u16>,
@@ -238,8 +238,8 @@ impl FwNode {
             nam_bank: [[0u8; OPNM_WIRE_LEN]; NAM_BANK],
             nam_bank_ok: [false; NAM_BANK],
             loaded_cab_slot: None,
-            loaded_cab_b_slot: None,
             loaded_nam_slot: None,
+            loaded_nam_b_slot: None,
             dirty_cab_mask: 0,
             dirty_nam_mask: 0,
             dirty_save_slot: None,
@@ -371,8 +371,8 @@ impl FwNode {
         self.cab_ir_len.fill(0);
         self.nam_bank_ok.fill(false);
         self.loaded_cab_slot = None;
-        self.loaded_cab_b_slot = None;
         self.loaded_nam_slot = None;
+        self.loaded_nam_b_slot = None;
         self.dirty_cab_mask = 0;
         self.dirty_nam_mask = 0;
         self.dirty_save_slot = None;
@@ -404,7 +404,7 @@ impl FwNode {
         self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let n = name.len().min(16);
@@ -512,19 +512,6 @@ impl FwNode {
                 cab_idx = (self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX]
                     .clamp(0.0, CAB_IR_BANK as f32)
                     + 0.5) as usize;
-                // Migrate legacy CAB presets where p[6..=12] were left uninitialized (0.0 or 50.0)
-                let tail = &mut self.dsp.slots[i].params[6..=12];
-                let legacy_zeros = tail.iter().all(|&v| v == 0.0);
-                let legacy_50s = (tail[0] - 50.0).abs() < 0.01 || !tail[0].is_finite() || tail[0] > 7.5;
-                if legacy_zeros || legacy_50s {
-                    tail[0] = 0.0; // Matched Cab
-                    tail[1] = 0.0; // Dyn 57
-                    tail[2] = 25.0; // Mic Axis
-                    tail[3] = 20.0; // Mic Dist
-                    tail[4] = 18.0; // Room Mix
-                    tail[5] = 42.0; // Room Size
-                    tail[6] = 1.0; // Live Room
-                }
             }
         }
         self.select_nam_model(nam_idx);
@@ -682,6 +669,7 @@ impl FwNode {
             mod_cycles: self.dsp.mod_cycles,
             other_fx_cycles: self.dsp.other_fx_cycles,
             isr_peak_cycles: self.dsp.isr_peak_cycles,
+            eq_cycles: self.dsp.eq_cycles,
         }
     }
 
@@ -865,7 +853,7 @@ impl FwNode {
         let p = param_idx.min(14);
         let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
         let safe_val = if val.is_finite() { val } else { 0.0 };
-        let val = if p == MODEL_PARAM_IDX {
+        let val = if p == MODEL_PARAM_IDX && crate::model_count(cat) > 1 {
             let id = effect_id_for_model(cat, (safe_val.max(0.0) + 0.5) as usize);
             self.set_slot_effect_id(s, id);
             effect_model_from_id(id, s) as f32
@@ -879,8 +867,13 @@ impl FwNode {
             self.select_cab_ir((val.max(0.0) + 0.5) as usize);
         } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
             self.select_nam_model((val.max(0.0) + 0.5) as usize);
-        } else if cat == 7 && (p == 0 || p == 7 || p == MODEL_PARAM_IDX) {
+        } else if cat == crate::CAT_AMP_MIX && (p == 0 || p == 6) {
             self.sync_amp_mix_assets();
+        } else if cat == 4 {
+            let model = effect_model_from_id(self.dsp.slots[s].effect_id, s);
+            if p == MODEL_PARAM_IDX || p == crate::amp_cab_match_param_idx(model) {
+                self.sync_cab_match_for_amp(s);
+            }
         } else if cat == 8
             && effect_model_from_id(self.dsp.slots[s].effect_id, s) == 7
             && p == 2
@@ -894,66 +887,79 @@ impl FwNode {
         }
     }
 
-    /// Syncs Cab B IR (`0`=Off, `1`=Built-in, `2..=11`=User IR `1..10`) and Amp B NAM (`8..=17`) when `Amp Mix` is active.
+    /// When `Cab Match` (`On`) is active on Whitebox `AMP` slot `amp_slot`, syncs the Built-In
+    /// `CAB` slot's cab selection (`p[6]`) to match the amp without overwriting any User IR (`IR Slot >= 1`).
+    pub fn sync_cab_match_for_amp(&mut self, amp_slot: usize) {
+        let s = amp_slot.min(BLOCK_COUNT - 1);
+        let eid = self.dsp.slots[s].effect_id;
+        if crate::is_effect_empty(eid) || effect_category_from_id(eid, s) != 4 {
+            return;
+        }
+        let model = effect_model_from_id(eid, s);
+        let match_idx = crate::amp_cab_match_param_idx(model);
+        if self.dsp.slots[s].params[match_idx] < 0.5 {
+            return;
+        }
+        let matched = crate::cab_sim::WhiteboxCabId::matched_for_amp(
+            crate::whitebox::BuiltinAmpId::from_usize(model),
+        ) as u8 as f32;
+        for c_idx in 0..BLOCK_COUNT {
+            let c_eid = self.dsp.slots[c_idx].effect_id;
+            if crate::is_effect_empty(c_eid) || effect_category_from_id(c_eid, c_idx) != 6 {
+                continue;
+            }
+            if self.dsp.slots[c_idx].params[CAB_IR_SLOT_PARAM_IDX] >= 0.5 {
+                continue;
+            }
+            self.dsp.slots[c_idx].params[6] = matched;
+            let off = 0x84 + c_idx * 0x44 + 8 + 6 * 4;
+            self.active_preset[off..off + 4].copy_from_slice(&matched.to_le_bytes());
+        }
+    }
+
+    /// Syncs Dual-Source `AMP MIX` (`CAT_AMP_MIX`) NAM captures for Branch A (`Src A = 8..=17`)
+    /// and dedicated SDRAM Branch B (`Src B = 8..=17`).
     #[inline(never)]
     pub fn sync_amp_mix_assets(&mut self) {
         let mut amp_mix_idx: Option<usize> = None;
         let mut primary_nam_on = false;
         for i in 0..BLOCK_COUNT {
-            if crate::is_effect_empty(self.dsp.slots[i].effect_id) {
+            let eid = self.dsp.slots[i].effect_id;
+            if crate::is_effect_empty(eid) {
                 continue;
             }
-            let cat = effect_category_from_id(self.dsp.slots[i].effect_id, i);
-            let m = effect_model_from_id(self.dsp.slots[i].effect_id, i);
+            let cat = effect_category_from_id(eid, i);
             if cat == 3 && self.dsp.slots[i].enabled {
                 primary_nam_on = true;
             }
-            if cat == 7 && m == 4 && amp_mix_idx.is_none() {
+            if cat == crate::CAT_AMP_MIX && amp_mix_idx.is_none() {
                 amp_mix_idx = Some(i);
             }
         }
         let Some(slot_i) = amp_mix_idx else {
             return;
         };
-        let cab_b_param = self.dsp.slots[slot_i].params[7];
-        let cab_b_sel = if cab_b_param.is_finite() {
-            (cab_b_param.clamp(0.0, (CAB_IR_BANK + 1) as f32) + 0.5) as usize
-        } else {
-            1
-        };
-        if cab_b_sel >= 1 {
-            let user_slot = cab_b_sel - 1; // 0 = Built-in, 1..=10 = User IR
-            let has_user = (1..=CAB_IR_BANK).contains(&user_slot) && self.cab_ir_len[user_slot - 1] > 0;
-            let eff_idx = if has_user { user_slot } else { 0 };
-            if self.loaded_cab_b_slot != Some(eff_idx) {
-                if has_user {
-                    let n = (self.cab_ir_len[user_slot - 1] as usize).min(CAB_IR_BANK_TAPS);
-                    #[cfg(target_os = "none")]
-                    {
-                        let taps = unsafe { &(&*SDRAM_CAB_IR_BANK.0.get())[user_slot - 1][..n] };
-                        self.dsp.load_cab_b_ir_i16(taps);
-                    }
-                    #[cfg(not(target_os = "none"))]
-                    {
-                        self.dsp.load_cab_b_ir_i16(&self.cab_ir_bank[user_slot - 1][..n]);
-                    }
-                } else {
-                    self.dsp.load_cab_b_default_ir();
-                }
-                self.loaded_cab_b_slot = Some(eff_idx);
-            }
-        }
         if !primary_nam_on {
-            let amp_b_param = self.dsp.slots[slot_i].params[0];
-            let amp_b_sel = if amp_b_param.is_finite() {
-                (amp_b_param.clamp(0.0, (7 + NAM_BANK) as f32) + 0.5) as usize
+            let src_a_p = self.dsp.slots[slot_i].params[0];
+            let src_a = if src_a_p.is_finite() {
+                (src_a_p.clamp(0.0, (7 + NAM_BANK) as f32) + 0.5) as usize
             } else {
-                2
+                0
             };
-            if amp_b_sel >= 8 {
-                let nam_slot = (amp_b_sel - 7).clamp(1, NAM_BANK);
+            if src_a >= 8 {
+                let nam_slot = (src_a - 7).clamp(1, NAM_BANK);
                 self.select_nam_model(nam_slot);
             }
+        }
+        let src_b_p = self.dsp.slots[slot_i].params[6];
+        let src_b = if src_b_p.is_finite() {
+            (src_b_p.clamp(0.0, (7 + NAM_BANK) as f32) + 0.5) as usize
+        } else {
+            2
+        };
+        if src_b >= 8 {
+            let nam_slot = (src_b - 7).clamp(1, NAM_BANK);
+            self.select_nam_b_model(nam_slot);
         }
     }
 
@@ -1102,6 +1108,43 @@ impl FwNode {
         self.loaded_nam_slot = Some(0);
     }
 
+    /// Loads NAM slot `idx` into dedicated Branch B engine (`fx_lines.nam_b`, SDRAM-backed).
+    #[inline(never)]
+    pub fn select_nam_b_model(&mut self, idx: usize) {
+        let has_user = (1..=NAM_BANK).contains(&idx) && self.nam_bank_ok[idx - 1];
+        let eff_idx = if has_user { idx } else { 0 };
+        if self.loaded_nam_b_slot == Some(eff_idx) {
+            return;
+        }
+        let defer = self.defer_nam_prewarm;
+        if has_user {
+            #[cfg(target_os = "none")]
+            let res = {
+                let img = unsafe { &(&*SDRAM_NAM_BANK.0.get())[idx - 1] };
+                if defer {
+                    self.dsp.nam_b_mut().decode_opnm_deferred(img)
+                } else {
+                    self.dsp.nam_b_mut().decode_opnm(img)
+                }
+            };
+            #[cfg(not(target_os = "none"))]
+            let res = {
+                let img = self.nam_bank[idx - 1];
+                if defer {
+                    self.dsp.nam_b_mut().decode_opnm_deferred(&img)
+                } else {
+                    self.dsp.nam_b_mut().decode_opnm(&img)
+                }
+            };
+            if res.is_ok() {
+                self.loaded_nam_b_slot = Some(idx);
+                return;
+            }
+        }
+        self.dsp.nam_b_mut().load_clean_tube_default();
+        self.loaded_nam_b_slot = Some(0);
+    }
+
     /// Reads user Cab IR bank slot `bank_idx` (`0..CAB_IR_BANK`) for NOR flash persistence.
     pub fn cab_bank_slot_data(&self, bank_idx: usize) -> Option<(&LibSlotMeta, &[i16])> {
         if bank_idx < CAB_IR_BANK {
@@ -1136,7 +1179,6 @@ impl FwNode {
         self.cab_ir_bank_mut()[bank_idx][..n].copy_from_slice(&taps[..n]);
         self.cab_ir_len[bank_idx] = n as u16;
         self.loaded_cab_slot = None;
-        self.loaded_cab_b_slot = None;
     }
 
     /// Reads user NAM bank slot `bank_idx` (`0..NAM_BANK`) for NOR flash persistence.
@@ -1171,7 +1213,6 @@ impl FwNode {
         self.cab_long_names[bank_idx] = *long_name;
         self.cab_ir_len[bank_idx] = tap_count.min(CAB_IR_BANK_TAPS) as u16;
         self.loaded_cab_slot = None;
-        self.loaded_cab_b_slot = None;
     }
 
     /// Commits a NAM slot already read in-place into `nam_bank_mut()[bank_idx]` (zero stack copy).
@@ -1189,6 +1230,7 @@ impl FwNode {
         self.nam_long_names[bank_idx] = *long_name;
         self.nam_bank_ok[bank_idx] = true;
         self.loaded_nam_slot = None;
+        self.loaded_nam_b_slot = None;
     }
 
     pub fn restore_nam_bank_slot_long(
@@ -1207,6 +1249,7 @@ impl FwNode {
         self.nam_bank_mut()[bank_idx] = *opnm;
         self.nam_bank_ok[bank_idx] = true;
         self.loaded_nam_slot = None;
+        self.loaded_nam_b_slot = None;
     }
 
     /// Returns the human-readable display name for NAM slot param `0` (Built-in) or `1..=NAM_BANK`.
@@ -1344,7 +1387,7 @@ impl FwNode {
                 || old_cat != new_cat
                 || (new_cat == 0 && (old_m == 0) != (new_m == 0))
                 || (new_cat == 4 && old_m != new_m)
-                || (new_cat == 7 && (old_m == 3 || new_m == 3 || old_m == 4 || new_m == 4))
+                || (new_cat == 7 && (old_m == 3 || new_m == 3))
                 || new_cat == 8;
             if layout_differs {
                 let mut next_p = default_params_for_effect(effect_id, s);
@@ -1368,8 +1411,11 @@ impl FwNode {
             }
         }
         self.active_preset[base + 4..base + 8].copy_from_slice(&effect_id.to_le_bytes());
-        if effect_category_from_id(effect_id, s) == 7 && effect_model_from_id(effect_id, s) == 4 {
+        let final_cat = effect_category_from_id(effect_id, s);
+        if final_cat == crate::CAT_AMP_MIX {
             self.sync_amp_mix_assets();
+        } else if final_cat == 4 {
+            self.sync_cab_match_for_amp(s);
         }
     }
 
@@ -1470,11 +1516,7 @@ impl FwNode {
 
     fn find_amp_mix_slot(&self) -> Option<usize> {
         for i in 0..BLOCK_COUNT {
-            let eid = self.dsp.slots[i].effect_id;
-            if !crate::is_effect_empty(eid)
-                && effect_category_from_id(eid, i) == 7
-                && effect_model_from_id(eid, i) == 4
-            {
+            if crate::is_amp_mix_effect(self.dsp.slots[i].effect_id, i) {
                 return Some(i);
             }
         }
@@ -2000,7 +2042,7 @@ impl FwNode {
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let preset_copy = self.active_preset;
@@ -2319,8 +2361,6 @@ impl FwNode {
             self.point_blocks_at(6, CAB_IR_SLOT_PARAM_IDX, (slot + 1) as f32);
             self.dsp.load_cab_ir_i32(&body[28..]);
             self.loaded_cab_slot = Some(slot + 1);
-            self.loaded_cab_b_slot = None;
-            self.sync_amp_mix_assets();
             self.dirty_cab_mask |= 1u16 << slot;
         } else if cmd == CMD_UPLOAD_NAM {
             self.nam_long_names[slot] = long_nm;
@@ -2349,6 +2389,8 @@ impl FwNode {
                     .copy_from_slice(&((slot + 1) as f32).to_le_bytes());
             }
             self.loaded_nam_slot = Some(slot + 1);
+            self.loaded_nam_b_slot = None;
+            self.sync_amp_mix_assets();
             self.dirty_nam_mask |= 1u16 << slot;
         } else if let Some(mut spec) = WhiteboxSpec::decode(&body[28..]) {
             spec.enabled = true;
@@ -2400,7 +2442,7 @@ impl FwNode {
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
                 self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
                 self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-                    .copy_from_slice(&PRESET_SCHEMA_V6.to_le_bytes());
+                    .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
                 self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
                     .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
                 let preset_copy = self.active_preset;
@@ -3304,8 +3346,8 @@ impl FwSysExReceiver {
         let cmd = ((hdr[5] as u32) << 16) | ((hdr[7] as u32) << 8) | (hdr[6] as u32);
         match cmd {
             CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
-            CMD_FX_POWER => take_n >= 14 && matches!(hdr[12], 3 | 6 | 7),
-            CMD_FX_SELECT => take_n >= 17 && matches!(hdr[16], 3 | 6 | 7),
+            CMD_FX_POWER => take_n >= 14 && matches!(hdr[12], 3 | 6 | 12),
+            CMD_FX_SELECT => take_n >= 17 && matches!(hdr[16], 3 | 6 | 12),
             CMD_FX_PARAM => {
                 if take_n < 22 {
                     return false;
@@ -3314,7 +3356,7 @@ impl FwSysExReceiver {
                 let p_idx = hdr[21];
                 (slot == 3 && (p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8))
                     || (slot == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX as u8)
-                    || (slot == 7 && (p_idx == 0 || p_idx == 7 || p_idx == MODEL_PARAM_IDX as u8))
+                    || (slot == 12 && (p_idx == 0 || p_idx == 6))
             }
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
             CMD_CUSTOM_BULK_XFER => take_n >= 13 && matches!(hdr[12], BULK_OP_START | BULK_OP_COMMIT),
@@ -3358,7 +3400,7 @@ impl FwSysExReceiver {
                 return false;
             }
             let cat = effect_category_from_id(eid, slot);
-            cat == 3 || cat == 6 || (cat == 7 && effect_model_from_id(eid, slot) == 4)
+            cat == 3 || cat == 6 || cat == crate::CAT_AMP_MIX
         };
         match cmd {
             CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
@@ -3381,9 +3423,7 @@ impl FwSysExReceiver {
                 match cat {
                     3 => p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8,
                     6 => p_idx == CAB_IR_SLOT_PARAM_IDX as u8,
-                    7 if effect_model_from_id(eid, slot) == 4 => {
-                        p_idx == 0 || p_idx == 7 || p_idx == MODEL_PARAM_IDX as u8
-                    }
+                    12 => p_idx == 0 || p_idx == 6,
                     _ => false,
                 }
             }

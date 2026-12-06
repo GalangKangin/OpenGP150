@@ -1,0 +1,967 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package org.opengp150.suite.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+import org.opengp150.suite.protocol.BlockCatalog
+import org.opengp150.suite.protocol.GlobalEqBand
+import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.protocol.ParamSpec
+import org.opengp150.suite.transport.TransportKind
+
+object KnobMath {
+    fun normalize(value: Float, min: Float, max: Float): Float {
+        val span = (max - min).coerceAtLeast(1e-5f)
+        return ((value - min) / span).coerceIn(0f, 1f)
+    }
+
+    fun snap(value: Float, min: Float, max: Float, step: Float): Float {
+        val c = value.coerceIn(min, max)
+        if (step <= 0f) return c
+        val snapped = min + ((c - min) / step).roundToInt() * step
+        val res = if (step < 0.09f) {
+            (snapped * 100f).roundToInt() / 100f
+        } else if (step < 0.99f) {
+            (snapped * 10f).roundToInt() / 10f
+        } else {
+            snapped
+        }
+        return res.coerceIn(min, max)
+    }
+
+    fun dragDeltaValue(
+        curVal: Float,
+        deltaY: Float,
+        min: Float,
+        max: Float,
+        step: Float,
+        sensitivityPx: Float = 150f,
+    ): Float {
+        val span = (max - min).coerceAtLeast(1e-5f)
+        val deltaNorm = -deltaY / sensitivityPx.coerceAtLeast(1f)
+        val next = (curVal + deltaNorm * span).coerceIn(min, max)
+        return snap(next, min, max, step)
+    }
+
+    fun defaultVal(min: Float, max: Float): Float =
+        if (min < 0f && max > 0f) 0f else ((min + max) * 0.5f)
+
+    private fun biquadMagDb(coeffs: FloatArray, w: Double): Double {
+        val c1 = cos(w)
+        val s1 = sin(w)
+        val c2 = 2.0 * c1 * c1 - 1.0
+        val s2 = 2.0 * s1 * c1
+        val nr = coeffs[0] + coeffs[1] * c1 + coeffs[2] * c2
+        val ni = -(coeffs[1] * s1 + coeffs[2] * s2)
+        val dr = 1.0 + coeffs[3] * c1 + coeffs[4] * c2
+        val di = -(coeffs[3] * s1 + coeffs[4] * s2)
+        val mag2 = ((nr * nr + ni * ni) / (dr * dr + di * di).coerceAtLeast(1e-12)).coerceAtLeast(1e-12)
+        return 10.0 * log10(mag2)
+    }
+
+    fun evalEqMagDb(g: GlobalSettings, freqHz: Double): Float {
+        val sr = 48000.0
+        var accDb = 0.0
+        if (g.eqLowCutHz in 20..500) {
+            val w0 = 2.0 * PI * g.eqLowCutHz / sr
+            val c = cos(w0)
+            val alpha = sin(w0) / sqrt(2.0)
+            val inv = 1.0 / (1.0 + alpha)
+            val coeffs = floatArrayOf(
+                ((1.0 + c) * 0.5 * inv).toFloat(),
+                (-(1.0 + c) * inv).toFloat(),
+                ((1.0 + c) * 0.5 * inv).toFloat(),
+                (-2.0 * c * inv).toFloat(),
+                ((1.0 - alpha) * inv).toFloat(),
+            )
+            accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+        }
+        if (g.eqHighCutHz in 1000..20000) {
+            val w0 = 2.0 * PI * g.eqHighCutHz / sr
+            val c = cos(w0)
+            val alpha = sin(w0) / sqrt(2.0)
+            val inv = 1.0 / (1.0 + alpha)
+            val coeffs = floatArrayOf(
+                ((1.0 - c) * 0.5 * inv).toFloat(),
+                ((1.0 - c) * inv).toFloat(),
+                ((1.0 - c) * 0.5 * inv).toFloat(),
+                (-2.0 * c * inv).toFloat(),
+                ((1.0 - alpha) * inv).toFloat(),
+            )
+            accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+        }
+        g.eqBands.forEachIndexed { idx, b ->
+            val gdb = b.gainDb10 * 0.1
+            if (kotlin.math.abs(gdb) > 0.05) {
+                val f = b.freqHz.coerceIn(20, 20000).toDouble()
+                val q = b.qX10.coerceIn(3, 100) * 0.1
+                val a = 10.0.pow(gdb / 40.0)
+                val w0 = 2.0 * PI * f / sr
+                val c = cos(w0)
+                val s = sin(w0)
+                val alpha = s / (2.0 * q)
+                val coeffs = when {
+                    idx == 0 && (g.eqBandTypes and 1) == 0 -> {
+                        val tsa = 2.0 * sqrt(a) * alpha
+                        val inv = 1.0 / ((a + 1.0) + (a - 1.0) * c + tsa)
+                        floatArrayOf(
+                            (a * ((a + 1.0) - (a - 1.0) * c + tsa) * inv).toFloat(),
+                            (2.0 * a * ((a - 1.0) - (a + 1.0) * c) * inv).toFloat(),
+                            (a * ((a + 1.0) - (a - 1.0) * c - tsa) * inv).toFloat(),
+                            (-2.0 * ((a - 1.0) + (a + 1.0) * c) * inv).toFloat(),
+                            (((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
+                        )
+                    }
+                    idx == 3 && (g.eqBandTypes and 2) == 0 -> {
+                        val tsa = 2.0 * sqrt(a) * alpha
+                        val inv = 1.0 / ((a + 1.0) - (a - 1.0) * c + tsa)
+                        floatArrayOf(
+                            (a * ((a + 1.0) + (a - 1.0) * c + tsa) * inv).toFloat(),
+                            (-2.0 * a * ((a - 1.0) + (a + 1.0) * c) * inv).toFloat(),
+                            (a * ((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
+                            (2.0 * ((a - 1.0) - (a + 1.0) * c) * inv).toFloat(),
+                            (((a + 1.0) - (a - 1.0) * c - tsa) * inv).toFloat(),
+                        )
+                    }
+                    else -> {
+                        val inv = 1.0 / (1.0 + alpha / a)
+                        floatArrayOf(
+                            ((1.0 + alpha * a) * inv).toFloat(),
+                            (-2.0 * c * inv).toFloat(),
+                            ((1.0 - alpha * a) * inv).toFloat(),
+                            (-2.0 * c * inv).toFloat(),
+                            ((1.0 - alpha / a) * inv).toFloat(),
+                        )
+                    }
+                }
+                accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+            }
+        }
+        return accDb.toFloat().coerceIn(-12f, 12f)
+    }
+
+    fun peqBlockAsGlobalSettings(modelIdx: Int, p: FloatArray): GlobalSettings? {
+        fun safe(idx: Int, def: Float): Float {
+            val v = p.getOrElse(idx) { def }
+            return if (v.isFinite()) v else def
+        }
+        return when (modelIdx) {
+            3 -> {
+                val loCut = safe(0, 20f).coerceIn(20f, 500f)
+                val loGain = safe(1, 0f).coerceIn(-12f, 12f)
+                val loFreq = safe(2, 120f).coerceIn(40f, 400f)
+                val m1Gain = safe(3, 0f).coerceIn(-12f, 12f)
+                val m1Freq = safe(4, 500f).coerceIn(150f, 2500f)
+                val m1Q = safe(5, 1.4f).coerceIn(0.3f, 10f)
+                val m2Gain = safe(6, 0f).coerceIn(-12f, 12f)
+                val m2Freq = safe(7, 2200f).coerceIn(600f, 8000f)
+                val m2Q = safe(8, 1.4f).coerceIn(0.3f, 10f)
+                val hiGain = safe(9, 0f).coerceIn(-12f, 12f)
+                val hiFreq = safe(10, 6000f).coerceIn(2000f, 16000f)
+                val hiCut = safe(11, 20000f).coerceIn(1000f, 20000f)
+                GlobalSettings(
+                    eqEnabled = true,
+                    eqLowCutHz = if (loCut > 22f) loCut.roundToInt() else 0,
+                    eqHighCutHz = if (hiCut < 19500f) hiCut.roundToInt() else 0,
+                    eqBandTypes = 0,
+                    eqBands = listOf(
+                        GlobalEqBand(loFreq.roundToInt(), (loGain * 10f).roundToInt(), 7),
+                        GlobalEqBand(m1Freq.roundToInt(), (m1Gain * 10f).roundToInt(), (m1Q * 10f).roundToInt()),
+                        GlobalEqBand(m2Freq.roundToInt(), (m2Gain * 10f).roundToInt(), (m2Q * 10f).roundToInt()),
+                        GlobalEqBand(hiFreq.roundToInt(), (hiGain * 10f).roundToInt(), 7),
+                    ),
+                )
+            }
+            0 -> {
+                val tight = safe(3, 0f) >= 0.5f
+                val kLo = safe(0, 50f).coerceIn(0f, 100f) * 0.01f
+                val kMid = safe(1, 50f).coerceIn(0f, 100f) * 0.01f
+                val kHi = safe(2, 50f).coerceIn(0f, 100f) * 0.01f
+                GlobalSettings(
+                    eqEnabled = true,
+                    eqLowCutHz = 0,
+                    eqHighCutHz = 0,
+                    eqBandTypes = 0,
+                    eqBands = listOf(
+                        GlobalEqBand(if (tight) 160 else 250, ((kLo - 0.5f) * 240f).roundToInt().coerceIn(-120, 120), 7),
+                        GlobalEqBand(if (tight) 720 else 900, ((kMid - 0.5f) * 240f).roundToInt().coerceIn(-120, 120), 10),
+                        GlobalEqBand(1600, 0, 14),
+                        GlobalEqBand(if (tight) 3200 else 2200, ((kHi - 0.5f) * 240f).roundToInt().coerceIn(-120, 120), 7),
+                    ),
+                )
+            }
+            else -> null
+        }
+    }
+}
+
+@Composable
+fun StudioTopBar(
+    connectionKind: TransportKind,
+    onBleClick: () -> Unit,
+    batteryPct: Int = 255,
+    batteryCharging: Boolean = false,
+) {
+    Surface(
+        color = StudioColors.SurfaceDark,
+        border = BorderStroke(1.dp, StudioColors.Border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .displayCutoutPadding()
+                .height(52.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Canvas(modifier = Modifier.size(width = 22.dp, height = 16.dp)) {
+                    val pts = listOf(
+                        230f to 512f, 352f to 512f, 424f to 316f,
+                        516f to 708f, 606f to 432f, 664f to 512f, 794f to 512f,
+                    )
+                    val path = Path().apply {
+                        pts.forEachIndexed { idx, (nx, ny) ->
+                            val x = size.width * ((nx - 210f) / 604f)
+                            val y = size.height * ((ny - 260f) / 504f)
+                            if (idx == 0) moveTo(x, y) else lineTo(x, y)
+                        }
+                    }
+                    drawPath(
+                        path = path,
+                        color = StudioColors.AccentOrange,
+                        style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+                }
+                Column {
+                    Text(
+                        "OpenGP150 Suite",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = StudioColors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            connectionKind.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when (connectionKind) {
+                                TransportKind.BLE_MIDI -> StudioColors.Accent
+                                TransportKind.USB_OTG -> StudioColors.Green
+                                TransportKind.DEMO -> StudioColors.Muted
+                            },
+                            maxLines = 1,
+                        )
+                        if (connectionKind != TransportKind.DEMO && (batteryPct in 0..100 || batteryPct == 255)) {
+                            val batLabel = when {
+                                batteryPct == 255 -> "BAT --%"
+                                batteryCharging -> "BAT $batteryPct%+"
+                                else -> "BAT $batteryPct%"
+                            }
+                            val batColor = when {
+                                batteryPct == 255 -> StudioColors.Muted
+                                batteryCharging -> StudioColors.Accent
+                                batteryPct <= 20 -> StudioColors.Red
+                                batteryPct <= 50 -> StudioColors.Amber
+                                else -> StudioColors.Green
+                            }
+                            Text(
+                                batLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = batColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+            val isBle = connectionKind == TransportKind.BLE_MIDI
+            OutlinedButton(
+                onClick = onBleClick,
+                border = BorderStroke(1.dp, if (isBle) StudioColors.Green else StudioColors.Accent),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.height(32.dp),
+            ) {
+                Icon(
+                    if (isBle) Icons.Default.BluetoothConnected else Icons.Default.Bluetooth,
+                    contentDescription = "Connect Bluetooth LE",
+                    tint = if (isBle) StudioColors.Green else StudioColors.Accent,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "BLE",
+                    color = if (isBle) StudioColors.Green else StudioColors.Accent,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                if (isBle) {
+                    Spacer(Modifier.width(5.dp))
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(StudioColors.Green))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun StudioBottomNav(
+    tabs: List<Pair<String, ImageVector>>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Surface(
+        color = StudioColors.SurfaceDark,
+        border = BorderStroke(1.dp, StudioColors.Border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .height(58.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            tabs.forEachIndexed { idx, (label, icon) ->
+                val sel = selectedIndex == idx
+                val tint = if (sel) StudioColors.Amber else StudioColors.Muted
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clickable { onSelect(idx) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(26.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (sel) StudioColors.AccentOrange else Color.Transparent),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        label,
+                        color = tint,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun StudioSegmentedControl(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    accentColor: Color = StudioColors.Amber,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(StudioColors.Canvas)
+            .border(1.dp, StudioColors.Border, RoundedCornerShape(6.dp))
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        options.forEachIndexed { idx, lbl ->
+            val sel = idx == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(if (sel) accentColor else Color.Transparent)
+                    .clickable { if (!sel) onSelect(idx) }
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    lbl,
+                    color = if (sel) StudioColors.Canvas else StudioColors.Text,
+                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun StudioCompactSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    accentColor: Color = StudioColors.Green,
+) {
+    Box(
+        modifier = Modifier
+            .width(44.dp)
+            .height(24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (checked) accentColor.copy(alpha = 0.25f) else StudioColors.Canvas)
+            .border(1.dp, if (checked) accentColor else StudioColors.Border, RoundedCornerShape(12.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 3.dp),
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(if (checked) accentColor else StudioColors.Muted),
+        )
+    }
+}
+
+@Composable
+fun StudioRotaryKnob(
+    spec: ParamSpec,
+    cat: Int,
+    value: Float,
+    accentColor: Color,
+    fineStepMode: Boolean,
+    boundCc: Int?,
+    onValueChange: (Float, Boolean) -> Unit,
+    onArmLearn: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val curVal = if (value.isFinite()) value.coerceIn(spec.min, spec.max) else spec.min
+    val stepInc = if (fineStepMode) {
+        when {
+            spec.step < 0.09f -> 0.05f
+            spec.step >= 5f -> spec.step
+            else -> 0.1f
+        }
+    } else {
+        when {
+            spec.step < 0.09f -> 0.05f
+            spec.step >= 5f -> spec.step
+            spec.max <= 10.5f && spec.min >= 0f -> 0.1f
+            else -> spec.step.coerceAtLeast(1f)
+        }
+    }
+    var dragVal by remember(spec.idx, spec.min, spec.max) { mutableFloatStateOf(curVal) }
+    var isDragging by remember { mutableStateOf(false) }
+    val displayVal = if (isDragging) dragVal else curVal
+    val norm = KnobMath.normalize(displayVal, spec.min, spec.max)
+
+    Surface(
+        color = StudioColors.CardDark,
+        border = BorderStroke(1.dp, if (isDragging) accentColor else StudioColors.Border),
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                spec.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = StudioColors.Muted,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(4.dp))
+            Canvas(
+                modifier = Modifier
+                    .size(54.dp)
+                    .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                val def = KnobMath.defaultVal(spec.min, spec.max)
+                                onValueChange(def, true)
+                            },
+                        )
+                    }
+                    .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
+                        detectDragGestures(
+                            onDragStart = {
+                                dragVal = curVal
+                                isDragging = true
+                            },
+                            onDragEnd = {
+                                isDragging = false
+                                onValueChange(dragVal, true)
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                                onValueChange(dragVal, true)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragVal = KnobMath.dragDeltaValue(
+                                    dragVal,
+                                    dragAmount.y,
+                                    spec.min,
+                                    spec.max,
+                                    stepInc,
+                                )
+                                onValueChange(dragVal, false)
+                            },
+                        )
+                    },
+            ) {
+                val strokeW = 4.dp.toPx()
+                val arcSize = Size(size.width - strokeW * 2, size.height - strokeW * 2)
+                val tl = Offset(strokeW, strokeW)
+                drawArc(
+                    color = StudioColors.Border,
+                    startAngle = 135f,
+                    sweepAngle = 270f,
+                    useCenter = false,
+                    topLeft = tl,
+                    size = arcSize,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = accentColor,
+                    startAngle = 135f,
+                    sweepAngle = 270f * norm,
+                    useCenter = false,
+                    topLeft = tl,
+                    size = arcSize,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                )
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                val capR = size.minDimension * 0.34f
+                drawCircle(
+                    brush = Brush.verticalGradient(
+                        listOf(StudioColors.CardElevated, StudioColors.Canvas),
+                    ),
+                    radius = capR,
+                    center = Offset(cx, cy),
+                )
+                drawCircle(
+                    color = StudioColors.Border,
+                    radius = capR,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.dp.toPx()),
+                )
+                val angRad = Math.toRadians((135.0 + 270.0 * norm))
+                val ix = cx + cos(angRad).toFloat() * (capR * 0.78f)
+                val iy = cy + sin(angRad).toFloat() * (capR * 0.78f)
+                drawLine(
+                    color = accentColor,
+                    start = Offset(cx + cos(angRad).toFloat() * (capR * 0.25f), cy + sin(angRad).toFloat() * (capR * 0.25f)),
+                    end = Offset(ix, iy),
+                    strokeWidth = 2.4.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+            Spacer(Modifier.height(3.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "−",
+                    color = StudioColors.Muted,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            val next = KnobMath.snap(curVal - stepInc, spec.min, spec.max, stepInc)
+                            onValueChange(next, true)
+                        }
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+                Text(
+                    BlockCatalog.formatValue(spec, displayVal, cat),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accentColor,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "+",
+                    color = StudioColors.Muted,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            val next = KnobMath.snap(curVal + stepInc, spec.min, spec.max, stepInc)
+                            onValueChange(next, true)
+                        }
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(StudioColors.Canvas)
+                    .clickable { onArmLearn() }
+                    .padding(vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (boundCc != null) "CC#$boundCc" else "MIDI",
+                    fontSize = 9.sp,
+                    color = if (boundCc != null) accentColor else StudioColors.Muted,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun StudioEqVisualizer(
+    eqSettings: GlobalSettings,
+    enabled: Boolean,
+    accentColor: Color,
+    bandLabels: List<String>,
+    skipBandIndex: Int? = null,
+    onBandDrag: ((bandIdx: Int, freqHz: Float, gainDb: Float, commit: Boolean) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val bandColors = listOf(
+        Color(0xFFE8C547),
+        Color(0xFF43D158),
+        Color(0xFF29B6F6),
+        Color(0xFFFF7043),
+    )
+    var activeDragBand by remember { mutableStateOf<Int?>(null) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+
+    Surface(
+        color = StudioColors.Canvas,
+        border = BorderStroke(1.dp, StudioColors.Border),
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier.fillMaxWidth().height(148.dp),
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 10.dp)
+                .onSizeChanged { canvasSize = it }
+                .pointerInput(eqSettings.eqBands, onBandDrag) {
+                    if (onBandDrag == null) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { startOffset ->
+                            val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                            val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                            var bestIdx: Int? = null
+                            var bestDist = 48f
+                            eqSettings.eqBands.forEachIndexed { idx, b ->
+                                if (skipBandIndex == idx) return@forEachIndexed
+                                val tx = (log10(b.freqHz.coerceIn(20, 20000) / 20.0) / 3.0).toFloat()
+                                val bx = tx * w
+                                val by = ((12f - (b.gainDb10 * 0.1f)) / 24f) * h
+                                val d = hypot(startOffset.x - bx, startOffset.y - by)
+                                if (d < bestDist) {
+                                    bestDist = d
+                                    bestIdx = idx
+                                }
+                            }
+                            activeDragBand = bestIdx
+                        },
+                        onDragEnd = {
+                            val bi = activeDragBand
+                            activeDragBand = null
+                            if (bi != null) {
+                                val b = eqSettings.eqBands.getOrNull(bi)
+                                if (b != null) onBandDrag(bi, b.freqHz.toFloat(), b.gainDb10 * 0.1f, true)
+                            }
+                        },
+                        onDragCancel = { activeDragBand = null },
+                        onDrag = { change, _ ->
+                            val bi = activeDragBand ?: return@detectDragGestures
+                            change.consume()
+                            val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                            val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                            val tx = (change.position.x / w).coerceIn(0f, 1f)
+                            val ty = (change.position.y / h).coerceIn(0f, 1f)
+                            val hz = (20.0 * 1000.0.pow(tx.toDouble())).toFloat().coerceIn(20f, 20000f)
+                            val db = ((12f - ty * 24f) * 2f).roundToInt() * 0.5f
+                            onBandDrag(bi, hz, db.coerceIn(-12f, 12f), false)
+                        },
+                    )
+                },
+        ) {
+            val midY = size.height * 0.5f
+            for (db in listOf(-6f, 0f, 6f)) {
+                val y = ((12f - db) / 24f) * size.height
+                drawLine(
+                    color = if (db == 0f) StudioColors.Muted.copy(alpha = 0.45f) else StudioColors.Border.copy(alpha = 0.65f),
+                    start = Offset(0f, y),
+                    end = Offset(size.width, y),
+                    strokeWidth = if (db == 0f) 1.5f else 1f,
+                )
+            }
+            for (hz in listOf(100.0, 500.0, 1000.0, 5000.0)) {
+                val tx = (log10(hz / 20.0) / 3.0).toFloat()
+                drawLine(
+                    color = StudioColors.Border.copy(alpha = 0.55f),
+                    start = Offset(tx * size.width, 0f),
+                    end = Offset(tx * size.width, size.height),
+                    strokeWidth = 1f,
+                )
+            }
+            val lineCol = if (enabled) accentColor else StudioColors.Muted
+            val curvePath = Path()
+            val fillPath = Path()
+            val steps = 80
+            for (i in 0 until steps) {
+                val t = i / (steps - 1f)
+                val hz = 20.0 * 1000.0.pow(t.toDouble())
+                val db = KnobMath.evalEqMagDb(eqSettings, hz)
+                val x = t * size.width
+                val y = ((12f - db) / 24f) * size.height
+                if (i == 0) {
+                    curvePath.moveTo(x, y)
+                    fillPath.moveTo(x, midY)
+                    fillPath.lineTo(x, y)
+                } else {
+                    curvePath.lineTo(x, y)
+                    fillPath.lineTo(x, y)
+                }
+                if (i == steps - 1) {
+                    fillPath.lineTo(x, midY)
+                    fillPath.close()
+                }
+            }
+            drawPath(fillPath, color = lineCol.copy(alpha = 0.16f))
+            drawPath(curvePath, color = lineCol, style = Stroke(width = 3.2f, cap = StrokeCap.Round))
+
+            eqSettings.eqBands.forEachIndexed { idx, b ->
+                if (skipBandIndex == idx) return@forEachIndexed
+                val tx = (log10(b.freqHz.coerceIn(20, 20000) / 20.0) / 3.0).toFloat()
+                val bx = tx * size.width
+                val by = ((12f - (b.gainDb10 * 0.1f)) / 24f) * size.height
+                val nCol = if (enabled) bandColors[idx % 4] else StudioColors.Muted
+                drawCircle(color = StudioColors.Canvas, radius = 8.dp.toPx(), center = Offset(bx, by))
+                drawCircle(color = nCol, radius = 8.dp.toPx(), center = Offset(bx, by), style = Stroke(width = 2.dp.toPx()))
+                drawCircle(color = nCol, radius = 3.dp.toPx(), center = Offset(bx, by))
+            }
+        }
+    }
+}
+
+@Composable
+fun StudioDualMicCabVisualizer(
+    enabled: Boolean,
+    micATag: String,
+    volA: Float,
+    posA: Float,
+    distA: Float,
+    micBTag: String,
+    volB: Float,
+    posB: Float,
+    distB: Float,
+    selectedMic: Int,
+    onSelectMic: (Int) -> Unit,
+    onDragMic: (mic: Int, pos: Float, dist: Float, commit: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var activeDragMic by remember { mutableStateOf<Int?>(null) }
+    var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(176.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(StudioColors.Canvas)
+            .border(1.dp, StudioColors.Border, RoundedCornerShape(8.dp))
+            .onSizeChanged { boxSize = it }
+            .pointerInput(enabled, posA, distA, posB, distB) {
+                if (!enabled) return@pointerInput
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        val w = boxSize.width.coerceAtLeast(1).toFloat()
+                        val h = boxSize.height.coerceAtLeast(1).toFloat()
+                        val r = minOf(w, h) * 0.40f
+                        val c = Offset(w * 0.5f, h * 0.5f)
+                        val ax = c.x + (posA * 0.01f) * (r - 6f)
+                        val ay = c.y - ((distA - 50f) * 0.01f) * (r * 0.9f)
+                        val bx = c.x - (posB * 0.01f) * (r - 6f)
+                        val by = c.y + ((distB - 50f) * 0.01f) * (r * 0.9f)
+                        val da = hypot(offset.x - ax, offset.y - ay)
+                        val db = hypot(offset.x - bx, offset.y - by)
+                        val picked = if (da <= db) 0 else 1
+                        activeDragMic = picked
+                        onSelectMic(picked)
+                    },
+                    onDrag = { change, _ ->
+                        change.consume()
+                        val target = activeDragMic ?: return@detectDragGestures
+                        val w = boxSize.width.coerceAtLeast(1).toFloat()
+                        val h = boxSize.height.coerceAtLeast(1).toFloat()
+                        val r = minOf(w, h) * 0.40f
+                        val c = Offset(w * 0.5f, h * 0.5f)
+                        val ptr = change.position
+                        val (np, nd) = if (target == 0) {
+                            (((ptr.x - c.x) / (r - 6f)) * 100f).coerceIn(0f, 100f) to
+                                (50f - ((ptr.y - c.y) / (r * 0.9f)) * 100f).coerceIn(0f, 100f)
+                        } else {
+                            (((c.x - ptr.x) / (r - 6f)) * 100f).coerceIn(0f, 100f) to
+                                (50f + ((ptr.y - c.y) / (r * 0.9f)) * 100f).coerceIn(0f, 100f)
+                        }
+                        onDragMic(target, np, nd, false)
+                    },
+                    onDragEnd = {
+                        val target = activeDragMic
+                        activeDragMic = null
+                        if (target == 0) onDragMic(0, posA, distA, true)
+                        else if (target == 1) onDragMic(1, posB, distB, true)
+                    },
+                    onDragCancel = { activeDragMic = null },
+                )
+            }
+            .pointerInput(enabled, posA, distA, posB, distB) {
+                if (!enabled) return@pointerInput
+                detectTapGestures { offset ->
+                    val w = boxSize.width.coerceAtLeast(1).toFloat()
+                    val h = boxSize.height.coerceAtLeast(1).toFloat()
+                    val r = minOf(w, h) * 0.40f
+                    val c = Offset(w * 0.5f, h * 0.5f)
+                    val ax = c.x + (posA * 0.01f) * (r - 6f)
+                    val ay = c.y - ((distA - 50f) * 0.01f) * (r * 0.9f)
+                    val bx = c.x - (posB * 0.01f) * (r - 6f)
+                    val by = c.y + ((distB - 50f) * 0.01f) * (r * 0.9f)
+                    val picked = if (hypot(offset.x - ax, offset.y - ay) <= hypot(offset.x - bx, offset.y - by)) 0 else 1
+                    onSelectMic(picked)
+                }
+            },
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val c = Offset(size.width * 0.5f, size.height * 0.5f)
+            val r = minOf(size.width, size.height) * 0.40f
+            drawCircle(StudioColors.Border, radius = r, center = c, style = Stroke(2.dp.toPx()))
+            drawCircle(StudioColors.Border.copy(alpha = 0.6f), radius = r * 0.66f, center = c, style = Stroke(1.dp.toPx()))
+            drawCircle(StudioColors.Border.copy(alpha = 0.45f), radius = r * 0.24f, center = c)
+            drawLine(StudioColors.Border.copy(alpha = 0.5f), Offset(c.x - r, c.y), Offset(c.x + r, c.y), 1f)
+            drawLine(StudioColors.Border.copy(alpha = 0.5f), Offset(c.x, c.y - r), Offset(c.x, c.y + r), 1f)
+
+            val ax = c.x + (posA * 0.01f) * (r - 6f)
+            val ay = c.y - ((distA - 50f) * 0.01f) * (r * 0.9f)
+            val bx = c.x - (posB * 0.01f) * (r - 6f)
+            val by = c.y + ((distB - 50f) * 0.01f) * (r * 0.9f)
+
+            val colA = if (!enabled || volA <= 0.1f) StudioColors.Muted.copy(alpha = 0.4f) else Color(0xFF29B6F6)
+            val colB = if (!enabled || volB <= 0.1f) StudioColors.Muted.copy(alpha = 0.4f) else StudioColors.Amber
+            for ((pt, col, sel) in listOf(
+                Triple(Offset(ax, ay), colA, selectedMic == 0),
+                Triple(Offset(bx, by), colB, selectedMic == 1),
+            )) {
+                drawCircle(col.copy(alpha = 0.22f), radius = if (sel) 12.dp.toPx() else 9.dp.toPx(), center = pt)
+                drawCircle(col, radius = if (sel) 12.dp.toPx() else 9.dp.toPx(), center = pt, style = Stroke(2.dp.toPx()))
+                drawCircle(col, radius = 3.5.dp.toPx(), center = pt)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                "A·$micATag (${volA.roundToInt()}%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (enabled && volA > 0.1f) Color(0xFF29B6F6) else StudioColors.Muted,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                "B·$micBTag (${volB.roundToInt()}%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (enabled && volB > 0.1f) StudioColors.Amber else StudioColors.Muted,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}

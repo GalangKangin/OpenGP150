@@ -144,6 +144,10 @@ class UsbMidiTransport private constructor(
         exchange(0, ProtocolConst.CMD_FX_PARAM, CmdBuilders.fxParam(slot, effectId, paramIdx, value), expectReply = false)
     }
 
+    override suspend fun setChainOrder(order: IntArray) {
+        exchange(0, ProtocolConst.CMD_CHAIN_ORDER, CmdBuilders.chainOrder(order), expectReply = false)
+    }
+
     override suspend fun getGlobal(): GlobalSettings? {
         val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(0)) ?: return null
         return GlobalSettings.decode(pkt.body)

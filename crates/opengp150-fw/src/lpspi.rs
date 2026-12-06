@@ -1429,6 +1429,130 @@ unsafe fn draw_mini_exp_curve(
     }
 }
 
+#[inline]
+fn int_sqrt_u32(v: u32) -> u32 {
+    if v <= 1 {
+        return v;
+    }
+    let mut x = v;
+    let mut y = (x + 1) >> 1;
+    while y < x {
+        x = y;
+        y = (x + v / x) >> 1;
+    }
+    x
+}
+
+unsafe fn draw_circle_ring(cx: i32, cy: i32, r: i32, col: u16) {
+    let r2 = r * r;
+    let diag = (r * 72 + 50) / 100;
+    for d in 0..=diag {
+        let rem = (r2 - d * d).max(0) as u32;
+        let q = int_sqrt_u32(rem) as i32;
+        for &(px, py) in &[
+            (cx + d, cy + q),
+            (cx - d, cy + q),
+            (cx + d, cy - q),
+            (cx - d, cy - q),
+            (cx + q, cy + d),
+            (cx - q, cy + d),
+            (cx + q, cy - d),
+            (cx - q, cy - d),
+        ] {
+            unsafe { lcd_draw_rect(px.max(0) as u16, py.max(0) as u16, 1, 1, col) };
+        }
+    }
+}
+
+unsafe fn draw_mini_dual_mic_cab_cone(
+    params: &[f32; 15],
+    card_bg: u16,
+    border: u16,
+    muted: u16,
+    white: u16,
+    cyan: u16,
+    amber: u16,
+    dim_col: u16,
+) {
+    use opengp150_core::cab_sim::{CabMicModel, WhiteboxCabId};
+    unsafe {
+        lcd_draw_rect(8, 66, 304, 60, card_bg);
+        draw_box_outline(8, 66, 304, 60, 1, border);
+
+        let cx = 42i32;
+        let cy = 96i32;
+        // Crosshair + concentric speaker cone + dust cap
+        lcd_draw_rect((cx - 24) as u16, cy as u16, 49, 1, border);
+        lcd_draw_rect(cx as u16, (cy - 24) as u16, 1, 49, border);
+        draw_circle_ring(cx, cy, 24, muted);
+        draw_circle_ring(cx, cy, 16, border);
+        draw_circle_ring(cx, cy, 7, dim_col);
+
+        let vol_a = if params[4].is_finite() { (params[4].clamp(0.0, 100.0) + 0.5) as i32 } else { 80 };
+        let vol_b = if params[5].is_finite() { (params[5].clamp(0.0, 100.0) + 0.5) as i32 } else { 50 };
+        let cab = WhiteboxCabId::from_u8(if params[6].is_finite() { (params[6].max(0.0) + 0.5) as u8 } else { 0 });
+        let mic_a = CabMicModel::from_u8(if params[7].is_finite() { (params[7].max(0.0) + 0.5) as u8 } else { 0 });
+        let pos_a = if params[8].is_finite() { params[8].clamp(0.0, 100.0) } else { 25.0 };
+        let dst_a = if params[9].is_finite() { params[9].clamp(0.0, 100.0) } else { 20.0 };
+        let mic_b = CabMicModel::from_u8(if params[10].is_finite() { (params[10].max(0.0) + 0.5) as u8 } else { 1 });
+        let pos_b = if params[11].is_finite() { params[11].clamp(0.0, 100.0) } else { 55.0 };
+        let dst_b = if params[12].is_finite() { params[12].clamp(0.0, 100.0) } else { 30.0 };
+        let flags = if params[13].is_finite() { (params[13].clamp(0.0, 7.0) + 0.5) as u8 } else { 0 };
+        let off_a = (flags & 1) != 0;
+        let off_b = (flags & 2) != 0;
+        let ph_b = (flags & 4) != 0;
+        let room_mix = if params[14].is_finite() { (params[14].clamp(0.0, 100.0) + 0.5) as i32 } else { 15 };
+
+        let col_a = if vol_a > 0 { cyan } else { dim_col };
+        let col_b = if vol_b > 0 { amber } else { dim_col };
+        let ax = (cx + ((pos_a * 0.21) as i32)).clamp(cx, cx + 22) as u16;
+        let ay = (cy - (((dst_a - 35.0) * 0.16) as i32)).clamp(cy - 20, cy + 20) as u16;
+        let bx = (cx - ((pos_b * 0.21) as i32)).clamp(cx - 22, cx) as u16;
+        let by = (cy + (((dst_b - 35.0) * 0.16) as i32)).clamp(cy - 20, cy + 20) as u16;
+        draw_box_outline(ax.saturating_sub(3), ay.saturating_sub(3), 7, 7, 1, col_a);
+        lcd_draw_rect(ax.saturating_sub(1), ay.saturating_sub(1), 3, 3, if vol_a > 0 { white } else { dim_col });
+        draw_box_outline(bx.saturating_sub(3), by.saturating_sub(3), 7, 7, 1, col_b);
+        lcd_draw_rect(bx.saturating_sub(1), by.saturating_sub(1), 3, 3, if vol_b > 0 { white } else { dim_col });
+
+        let mut line_a = *b"A:57  100% P: 25% D: 20%   ";
+        let tag_a = mic_a.num_tag().as_bytes();
+        line_a[2..2 + tag_a.len().min(3)].copy_from_slice(&tag_a[..tag_a.len().min(3)]);
+        if tag_a.len() == 2 {
+            line_a[4] = b' ';
+        }
+        format_i32_right(vol_a, &mut line_a[6..9]);
+        format_i32_right((pos_a + 0.5) as i32, &mut line_a[13..16]);
+        format_i32_right((dst_a + 0.5) as i32, &mut line_a[20..23]);
+        if off_a {
+            line_a[25..27].copy_from_slice(b"45");
+        }
+        lcd_draw_bytes(76, 73, &line_a, col_a, card_bg, 1);
+
+        let mut line_b = *b"B:121  50% P: 55% D: 30%   ";
+        let tag_b = mic_b.num_tag().as_bytes();
+        line_b[2..2 + tag_b.len().min(3)].copy_from_slice(&tag_b[..tag_b.len().min(3)]);
+        if tag_b.len() == 2 {
+            line_b[4] = b' ';
+        }
+        format_i32_right(vol_b, &mut line_b[6..9]);
+        format_i32_right((pos_b + 0.5) as i32, &mut line_b[13..16]);
+        format_i32_right((dst_b + 0.5) as i32, &mut line_b[20..23]);
+        if ph_b {
+            line_b[25..27].copy_from_slice(b"PI");
+        } else if off_b {
+            line_b[25..27].copy_from_slice(b"45");
+        }
+        lcd_draw_bytes(76, 91, &line_b, col_b, card_bg, 1);
+
+        let mut line_c = *b"Cab:                Rm:  0%";
+        let cname = cab.label().as_bytes();
+        let ctake = cname.len().min(15);
+        line_c[4..4 + ctake].copy_from_slice(&cname[..ctake]);
+        format_i32_right(room_mix, &mut line_c[23..26]);
+        lcd_draw_bytes(76, 109, &line_c, muted, card_bg, 1);
+    }
+}
+
 fn fmt_auto_eng_8(v: u8) -> [u8; 8] {
     if v == 0 {
         *b"OFF     "
@@ -1470,12 +1594,12 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
     const RED: u16 = rgb565(229, 57, 53);        // #E53935 Amp / Critical
     const DIM_PILL: u16 = rgb565(16, 18, 22);
 
-    // Order MUST match DSP slots 0..11 (`PRE..VOL`) & Suite category palette.
-    const BLOCK_NAMES: [&[u8; 3]; 12] = [
+    // Order MUST match categories 0..12 (`PRE..VOL`, `12=AMIX`) & Suite category palette.
+    const BLOCK_NAMES: [&[u8; 3]; 13] = [
         b"PRE", b"WAH", b"DST", b"NAM", b"AMP", b"NR ", b"CAB", b"EQ ", b"MOD", b"DLY", b"RVB",
-        b"VOL",
+        b"VOL", b"MIX",
     ];
-    const BLOCK_COLORS: [u16; 12] = [
+    const BLOCK_COLORS: [u16; 13] = [
         rgb565(232, 197, 71),  // PRE/Comp  #E8C547
         rgb565(232, 197, 71),  // WAH       #E8C547
         rgb565(245, 130, 32),  // DST/Drive #F58220
@@ -1488,13 +1612,14 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         rgb565(67, 209, 88),   // DLY       #43D158
         rgb565(255, 112, 67),  // RVB       #FF7043
         rgb565(156, 163, 175), // VOL       #9CA3AF
+        AMP_MIX_COL,           // AMP MIX   #EC407A
     ];
     const NOTE_NAMES: [&[u8; 2]; 12] = [
         b"C ", b"C#", b"D ", b"D#", b"E ", b"F ", b"F#", b"G ", b"G#", b"A ", b"A#", b"B ",
     ];
 
     let sel = (state.selected_block as usize).min(11);
-    let sel_cat = (state.block_categories[sel] as usize).min(11);
+    let sel_cat = (state.block_categories[sel] as usize).min(12);
     let preset_name = extract_preset_name(state.preset_name);
     let preview_vals = extract_preview_vals(state.selected_effect_id, sel_cat, state.block_params);
     let cur_snap = CachedUiState {
@@ -1804,7 +1929,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     let by = 34 + row * 56;
 
                     let slot = (state.order[pos] as usize).min(11);
-                    let cat = (state.block_categories[slot] as usize).min(11);
+                    let cat = (state.block_categories[slot] as usize).min(12);
                     let route = state.block_routes[slot].min(2);
                     let is_empty = ((state.empty_mask >> slot) & 1) != 0;
                     let is_mix = !is_empty && ((state.amp_mix_mask >> slot) & 1) != 0;
@@ -1812,7 +1937,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     let is_sel = slot == sel;
 
                     let p_slot = (prev.order[pos] as usize).min(11);
-                    let p_cat = (prev.block_categories[p_slot] as usize).min(11);
+                    let p_cat = (prev.block_categories[p_slot] as usize).min(12);
                     let p_route = prev.block_routes[p_slot].min(2);
                     let was_empty = ((prev.empty_mask >> p_slot) & 1) != 0;
                     let was_mix = !was_empty && ((prev.amp_mix_mask >> p_slot) & 1) != 0;
@@ -1888,7 +2013,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
                 let prev_sel_on = !prev_sel_empty && ((prev.active_mask >> prev_sel) & 1) != 0;
                 let sel_route = state.block_routes[sel].min(2);
-                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(11);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(12);
                 let prev_sel_route = prev.block_routes[prev_sel].min(2);
                 let sel_is_mix = !sel_empty && ((state.amp_mix_mask >> sel) & 1) != 0;
                 let sel_accent = if sel_empty {
@@ -2134,7 +2259,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
             }
             UiPage::BlockParams => {
                 let prev_sel = (prev.selected_block as usize).min(11);
-                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(11);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(12);
                 let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
                 let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
                 let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
@@ -2236,13 +2361,14 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 let is_geq7 = sel_cat == 7
                     && matches!(
                         opengp150_core::effect_model_from_id(state.selected_effect_id, sel),
-                        5 | 6
+                        4 | 5
                     );
                 let is_dynamics = opengp150_core::is_dynamics_effect(state.selected_effect_id, sel);
                 let cab_ir_val = state.block_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
                 let prev_cab_ir_val = prev.block_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
                 let cab_ir_toggled = sel_cat == 6
                     && ((cab_ir_val >= 0.5) != (prev_cab_ir_val >= 0.5));
+                let is_dual_mic_cab = sel_cat == 6 && cab_ir_val < 0.5;
                 let nam_pwr_val = state.block_params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
                 let prev_nam_pwr_val = prev.block_params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
                 let nam_pwr_toggled = sel_cat == 3
@@ -2265,7 +2391,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         const GTR_BAND_TAGS: [&[u8; 3]; 7] = [b"100", b"200", b"400", b"800", b"1k6", b"3k2", b"6k4"];
                         const BASS_BAND_TAGS: [&[u8; 3]; 7] = [b" 50", b"120", b"400", b"500", b"800", b"4k5", b"10k"];
                         let model = opengp150_core::effect_model_from_id(state.selected_effect_id, sel);
-                        let tags = if model == 6 { &BASS_BAND_TAGS } else { &GTR_BAND_TAGS };
+                        let tags = if model == 5 { &BASS_BAND_TAGS } else { &GTR_BAND_TAGS };
                         lcd_draw_rect(8, 66, 304, 60, CARD_BG);
                         draw_box_outline(8, 66, 304, 60, 1, BORDER);
                         lcd_draw_rect(14, 92, 260, 1, BORDER);
@@ -2329,6 +2455,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         );
                     }
                 } else {
+                    let peq_model = opengp150_core::effect_model_from_id(state.selected_effect_id, sel);
+                    let is_peq_block = sel_cat == 7 && matches!(peq_model, 0 | 3);
                     if is_dynamics
                         && (redraw_all || effect_changed || cur_snap.gr_db_x10 != prev.gr_db_x10)
                     {
@@ -2362,17 +2490,112 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         gbuf[3] = b'.';
                         gbuf[4] = b'0' + tenths as u8;
                         lcd_draw_bytes(224, 73, &gbuf, if gr > 0 { AMBER } else { MUTED }, CARD_BG, 1);
+                    } else if is_peq_block {
+                        let peq_changed = redraw_all
+                            || effect_changed
+                            || sel_on != prev_sel_on
+                            || cursor != prev_cursor
+                            || (0..13).any(|i| {
+                                state.block_params[i].to_bits() != prev.block_params[i].to_bits()
+                            });
+                        if peq_changed {
+                            if let Some(mut eq_g) = opengp150_core::dsp::peq_block_as_global_eq(
+                                peq_model,
+                                &state.block_params,
+                            ) {
+                                eq_g.eq_enabled = sel_on;
+                                draw_mini_global_eq_curve(
+                                    8, 66, 304, 60, &eq_g, CARD_BG, BORDER, block_col, MUTED,
+                                );
+                                // Highlight the active EQ band dot (0..3) based on selected parameter row
+                                let active_band = if peq_model == 3 {
+                                    match descs.get(cursor).map(|d| d.param_idx) {
+                                        Some(0..=2) => Some(0usize),
+                                        Some(3..=5) => Some(1usize),
+                                        Some(6..=8) => Some(2usize),
+                                        Some(9..=11) => Some(3usize),
+                                        _ => None,
+                                    }
+                                } else {
+                                    match descs.get(cursor).map(|d| d.param_idx) {
+                                        Some(0) => Some(0usize),
+                                        Some(1) => Some(1usize),
+                                        Some(2) => Some(3usize),
+                                        _ => None,
+                                    }
+                                };
+                                for (b_idx, band) in eq_g.eq_bands.iter().enumerate() {
+                                    if peq_model == 0 && b_idx == 2 {
+                                        continue;
+                                    }
+                                    let ratio = ((band.freq_hz as f32) / 20.0).max(1.0);
+                                    let bits = ratio.to_bits();
+                                    let e = ((bits >> 23) as i32 - 127) as f32;
+                                    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
+                                    let log2_r = e + m * (1.442_695 - 0.5 * m);
+                                    let t = (log2_r / 9.965_784).clamp(0.0, 1.0);
+                                    let bx: u16 = 10 + (t * 299.0) as u16;
+                                    let db = (band.gain_db10 as f32 * 0.1).clamp(-12.0, 12.0);
+                                    let by: u16 = (96.0 - (db / 12.0) * 28.0).clamp(68.0, 122.0) as u16;
+                                    let is_act = active_band == Some(b_idx);
+                                    if is_act {
+                                        lcd_draw_rect(bx.saturating_sub(3), by.saturating_sub(3), 7, 7, AMBER);
+                                        draw_box_outline(bx.saturating_sub(3), by.saturating_sub(3), 7, 7, 1, WHITE);
+                                    } else {
+                                        lcd_draw_rect(bx.saturating_sub(1), by.saturating_sub(1), 3, 3, block_col);
+                                    }
+                                }
+                            }
+                        }
+                    } else if is_dual_mic_cab {
+                        let cab_gfx_changed = redraw_all
+                            || effect_changed
+                            || cab_ir_toggled
+                            || (4..=14).any(|i| {
+                                state.block_params[i].to_bits() != prev.block_params[i].to_bits()
+                            });
+                        if cab_gfx_changed {
+                            draw_mini_dual_mic_cab_cone(
+                                state.block_params,
+                                CARD_BG,
+                                BORDER,
+                                MUTED,
+                                WHITE,
+                                CYAN,
+                                AMBER,
+                                EMPTY_COL,
+                            );
+                        }
                     }
 
-                    let row_vis = if is_dynamics { 4usize } else { visible };
-                    let row_y0 = if is_dynamics { 94u16 } else { 68u16 };
-                    let row_stride = if is_dynamics { 34u16 } else { 33u16 };
-                    let eff_scroll = if is_dynamics {
+                    let use_3row = is_peq_block || is_dual_mic_cab;
+                    let row_vis = if is_dynamics {
+                        4usize
+                    } else if use_3row {
+                        3usize
+                    } else {
+                        visible
+                    };
+                    let row_y0 = if is_dynamics {
+                        94u16
+                    } else if use_3row {
+                        132u16
+                    } else {
+                        68u16
+                    };
+                    let row_stride = if is_dynamics {
+                        34u16
+                    } else if use_3row {
+                        33u16
+                    } else {
+                        33u16
+                    };
+                    let eff_scroll = if is_dynamics || use_3row {
                         cursor.saturating_sub(row_vis - 1).min(count.saturating_sub(row_vis))
                     } else {
                         scroll
                     };
-                    let prev_eff_scroll = if is_dynamics {
+                    let prev_eff_scroll = if is_dynamics || use_3row {
                         prev_cursor.saturating_sub(row_vis - 1).min(prev_count.saturating_sub(row_vis))
                     } else {
                         prev_scroll
@@ -2508,7 +2731,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
             }
             UiPage::EditChain => {
                 let prev_sel = (prev.selected_block as usize).min(11);
-                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(11);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(12);
                 let prev_sel_route = prev.block_routes[prev_sel].min(2);
                 let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
                 let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
@@ -2541,7 +2764,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     let by = 60 + row * 36;
 
                     let slot = (state.order[pos] as usize).min(11);
-                    let cat = (state.block_categories[slot] as usize).min(11);
+                    let cat = (state.block_categories[slot] as usize).min(12);
                     let route = state.block_routes[slot].min(2);
                     let is_empty = ((state.empty_mask >> slot) & 1) != 0;
                     let is_mix = !is_empty && ((state.amp_mix_mask >> slot) & 1) != 0;
@@ -2549,7 +2772,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     let is_sel = slot == sel;
 
                     let p_slot = (prev.order[pos] as usize).min(11);
-                    let p_cat = (prev.block_categories[p_slot] as usize).min(11);
+                    let p_cat = (prev.block_categories[p_slot] as usize).min(12);
                     let p_route = prev.block_routes[p_slot].min(2);
                     let was_empty = ((prev.empty_mask >> p_slot) & 1) != 0;
                     let was_mix = !was_empty && ((prev.amp_mix_mask >> p_slot) & 1) != 0;
@@ -3158,7 +3381,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         5 => AMP_MIX_COL,
                         6 => CYAN,
                         _ => match t0.kind {
-                            1 | 2 | 3 => BLOCK_COLORS[(state.block_categories[t0.slot.min(11) as usize] as usize).min(11)],
+                            1 | 2 | 3 => BLOCK_COLORS[(state.block_categories[t0.slot.min(11) as usize] as usize).min(12)],
                             4 | 9 => GREEN,
                             5 => AMBER,
                             _ => CYAN,
@@ -3203,7 +3426,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     } else {
                         match t0.kind {
                             1 => {
-                                let bname = BLOCK_NAMES[(state.block_categories[t0.slot.min(11) as usize] as usize).min(11)];
+                                let bname = BLOCK_NAMES[(state.block_categories[t0.slot.min(11) as usize] as usize).min(12)];
                                 mid[..3].copy_from_slice(bname);
                                 let extra = stomp.targets[1..].iter().filter(|t| t.kind != 0).count();
                                 if extra > 0 {

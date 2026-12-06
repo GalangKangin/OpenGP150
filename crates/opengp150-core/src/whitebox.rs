@@ -114,6 +114,16 @@ impl ReactiveCabLoad {
     }
 }
 
+/// Resolves AMP `Cab Match` toggle (`>= 0.5` = `Matched`, `< 0.5` = `FlatResistive`).
+#[inline]
+pub fn cab_load_for_match_param(amp: BuiltinAmpId, p_val: f32) -> ReactiveCabLoad {
+    if !p_val.is_finite() || p_val >= 0.5 {
+        ReactiveCabLoad::Matched.resolve_for_amp(amp)
+    } else {
+        ReactiveCabLoad::FlatResistive
+    }
+}
+
 /// Exact `no_std` IEEE-754 single-precision `sqrt` (single hardware `VSQRT.F32` on Cortex-M7F).
 #[inline(always)]
 unsafe fn sqrt_pos_f32(x: f32) -> f32 {
@@ -316,6 +326,17 @@ impl WbBiquad {
     pub fn clear(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
+    }
+
+    /// Evaluates complex frequency response `(re, im)` at normalized angular frequency `(cos w, sin w, cos 2w, sin 2w)`.
+    #[inline]
+    pub fn eval_complex(&self, c1: f32, s1: f32, c2: f32, s2: f32) -> (f32, f32) {
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = -(self.b1 * s1 + self.b2 * s2);
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = -(self.a1 * s1 + self.a2 * s2);
+        let den = (dr * dr + di * di).max(1e-12);
+        ((nr * dr + ni * di) / den, (ni * dr - nr * di) / den)
     }
 
     pub fn set_peaking(&mut self, fc: f32, fs: f32, q: f32, gain_db: f32) {
@@ -2428,7 +2449,7 @@ impl WhiteboxEngine {
                 let vibrato_ch = p6 >= 0.5;
                 let bright_on = p7 >= 0.5;
                 let mid_boost = p8 >= 0.5;
-                let cab_load = ReactiveCabLoad::from_u8((p9.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p9);
                 st.power.reactive.configure(cab_load, 0.78, pres_norm, fs);
 
                 let a_in = one_pole_alpha_fast(12.0, fs_os2);
@@ -2503,7 +2524,7 @@ impl WhiteboxEngine {
                 let normal_ch = p6 >= 0.5;
                 let bright_on = p7 >= 0.5;
                 let tube_sag = p8 >= 0.5; // 0 = Tight, 1 = Tube Sag (GZ34)
-                let cab_load = ReactiveCabLoad::from_u8((p9.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p9);
                 // ZERO global NFB (`nfb_damping = 0.0`) -> full expressive open-back Alnico resonance!
                 st.power.reactive.configure(cab_load, 0.0, pres_norm, fs);
 
@@ -2600,7 +2621,7 @@ impl WhiteboxEngine {
                 let low_in = p6 >= 0.5;
                 let bright_on = p7 >= 0.5;
                 let boost_on = p8 >= 0.5;
-                let cab_load = ReactiveCabLoad::from_u8((p9.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p9);
                 st.power.reactive.configure(cab_load, 0.58, pres_norm, fs);
 
                 let a_in = one_pole_alpha_fast(12.0, fs_os2);
@@ -2713,7 +2734,7 @@ impl WhiteboxEngine {
                 const FAC_HZ: [f32; 6] = [338.6, 159.2, 72.3, 33.9, 15.9, 3.4];
                 let fac_idx = (p6.clamp(0.0, 5.0) + 0.5) as usize;
                 let boost_on = p7 >= 0.5;
-                let cab_load = ReactiveCabLoad::from_u8((p8.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p8);
                 // HF Drive adjusts LTP PI negative feedback (lower NFB damping => heavier doom cab resonance).
                 let hf_drive_01 = (pres * 0.01).clamp(0.0, 1.0);
                 st.power.reactive.configure(cab_load, 0.42 * (1.0 - 0.6 * hf_drive_01), pres_norm, fs);
@@ -2785,7 +2806,7 @@ impl WhiteboxEngine {
                 let chan = (p6.clamp(0.0, 2.0) + 0.5) as usize;
                 let bright_on = p7 >= 0.5;
                 let depth_norm = (p8.clamp(0.0, 100.0) * 0.01).clamp(0.0, 1.0);
-                let cab_load = ReactiveCabLoad::from_u8((p9.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p9);
                 // Active Depth reduces LF NFB damping, blooming speaker resonance organically.
                 st.power.reactive.configure(cab_load, (0.62 - 0.35 * depth_norm).clamp(0.15, 0.70), pres_norm, fs);
 
@@ -2909,7 +2930,7 @@ impl WhiteboxEngine {
                 let tube_rect = p7 >= 0.5;
                 let el34_tubes = p8 >= 0.5;
                 let spongy = p9 >= 0.5; // Variac ~15% B+ voltage drop
-                let cab_load = ReactiveCabLoad::from_u8((p10.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p10);
                 st.power.reactive.configure(cab_load, 0.68, pres_norm, fs);
 
                 let a_in = one_pole_alpha_fast(12.0, fs_os2);
@@ -2985,7 +3006,7 @@ impl WhiteboxEngine {
                 let tube_rect = p7 >= 0.5;
                 let el34_tubes = p8 >= 0.5;
                 let spongy = p9 >= 0.5;
-                let cab_load = ReactiveCabLoad::from_u8((p10.clamp(0.0, 5.0) + 0.5) as u8).resolve_for_amp(amp);
+                let cab_load = cab_load_for_match_param(amp, p10);
                 // Modern disconnects global NFB (`0.0`) -> full +7.8 dB 88 Hz Oversized 4x12 chest-thump!
                 let nfb_damp = match mode {
                     1 => 0.72, // Vintage closed-loop NFB (~9 dB)

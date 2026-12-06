@@ -23,7 +23,7 @@ fn cli_connect() -> Result<Link, String> {
     }
 }
 use opengp150::model::{
-    SLOT_SHORT_NAMES, effects_db, inspect_builtin_whitebox, inspect_custom_whitebox,
+    CATEGORY_SHORT_NAMES, effects_db, inspect_builtin_whitebox, inspect_custom_whitebox,
     prepare_whitebox_effect,
 };
 use opengp150::protocol::{CustomExtDiag, CustomNamDiag, LibraryKind, WhiteboxSpec, normalize_preset_slot};
@@ -252,7 +252,7 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
         "NamDiag: loaded={} active={} slot={} (blk_en={slot_en}) shape={}chx{}L act={} route={route} | \
          frames={} pkL={:.4} pkR={:.4} dc={:.5} wt_crc=0x{:08X} | overrun_skips={} rec={rec} fpscr_fz={fz} | \
          nam_cyc={} ({nam_pct:.1}%) cab_cyc={} ({cab_pct:.1}% dedup={cab_dedup}) isr_cyc={} ({isr_pct:.1}%) isr_peak={} ({peak_pct:.1}%) cpu={cpu_pct:.1}% clk={}MHz temp={}C | \
-         sub_cyc: wb={} ir_b={} rvb={} dly={} mod={} other={} | bt_corr(m1,0,p1)=({},{},{}) valid={}",
+         sub_cyc: wb={} ir_b={} eq={} rvb={} dly={} mod={} other={} | bt_corr(m1,0,p1)=({},{},{}) valid={}",
         n.nam_loaded,
         n.nam_active,
         n.nam_slot,
@@ -273,6 +273,7 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
         n.die_temp_c,
         n.wb_cycles,
         n.ir_b_cycles,
+        n.eq_cycles,
         n.reverb_cycles,
         n.delay_cycles,
         n.mod_cycles,
@@ -306,8 +307,13 @@ fn print_ext_diag(e: &CustomExtDiag) {
     } else {
         format!("{}mA", e.pmu_chg_ma)
     };
+    let pct_str = if e.bat_pct <= 100 {
+        format!("{}%", e.bat_pct)
+    } else {
+        "--%".to_string()
+    };
     println!(
-        "PmuDiag: raw=[{hex_str}] st=0x{:02X} aux=0x{:04X} tx={} ack={} | vbus={vbus} usb_chg={usb_chg} rev={rev} dc9v={dc9v} chg_path={chg} chg_pin={chg_pin} mode_ok={mode_ok} | chg_state={} batt_mv={}mV ocv_mv={}mV filt_mv={}mV chg_ma={chg_ma_str} raw_soc={}% display_pct={}% (adc={})",
+        "PmuDiag: raw=[{hex_str}] st=0x{:02X} aux=0x{:04X} tx={} ack={} | vbus={vbus} usb_chg={usb_chg} rev={rev} dc9v={dc9v} chg_path={chg} chg_pin={chg_pin} mode_ok={mode_ok} | power_state={} batt_mv={}mV ocv_mv={}mV filt_mv={}mV chg_ma={chg_ma_str} raw_soc={}% display_pct={pct_str} (adc={})",
         e.pmu_status,
         e.pmu_aux,
         e.pmu_tx,
@@ -317,7 +323,6 @@ fn print_ext_diag(e: &CustomExtDiag) {
         e.pmu_ocv_mv,
         e.pmu_filt_mv,
         e.pmu_raw_soc,
-        e.bat_pct,
         e.bat_adc_raw
     );
     println!(
@@ -568,8 +573,13 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
             if let Ok(t1) = link.custom_telemetry() {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 let t2 = link.custom_telemetry().unwrap_or(t1);
+                let bat_str = if t2.battery_pct <= 100 {
+                    format!("{}%", t2.battery_pct)
+                } else {
+                    "--%".to_string()
+                };
                 println!(
-                    "Telemetry: sai_blocks={} (+{} in 200ms) | spi_tx={} spi_rx={} | in_pk={:.4} out_pk={:.4} | cpu={:.1}% | bypass={} | bat={}% chg={}",
+                    "Telemetry: sai_blocks={} (+{} in 200ms) | spi_tx={} spi_rx={} | in_pk={:.4} out_pk={:.4} | cpu={:.1}% | bypass={} | bat={bat_str} chg={}",
                     t2.sai_blocks,
                     t2.sai_blocks.wrapping_sub(t1.sai_blocks),
                     t2.spi_tx_frames,
@@ -578,7 +588,6 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                     t2.output_peak,
                     t2.dsp_load_pct,
                     t2.global_bypass,
-                    t2.battery_pct,
                     t2.battery_charging
                 );
             }
@@ -645,7 +654,7 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                 println!(
                     "  {:2}. {} [{}] -> {} (0x{:08x}){route_tag}",
                     pos + 1,
-                    if is_empty { "---" } else { SLOT_SHORT_NAMES[cat] },
+                    if is_empty { "---" } else { CATEGORY_SHORT_NAMES.get(cat).copied().unwrap_or("BLK") },
                     if is_empty {
                         "EMPTY"
                     } else if m.enabled {

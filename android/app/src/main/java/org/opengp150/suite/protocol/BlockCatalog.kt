@@ -16,11 +16,40 @@ data class ParamSpec(
 
 object BlockCatalog {
     const val EFFECT_ID_EMPTY: Long = 0xE4FF0000L
+    const val CAT_AMP_MIX: Int = 12
+    const val CATEGORY_COUNT: Int = 13
 
     val SLOT_NAMES = listOf(
         "PRE", "WAH", "DST", "NAM", "AMP", "NR",
         "CAB", "EQ", "MOD", "DLY", "RVB", "VOL"
     )
+
+    val CATEGORY_NAMES = SLOT_NAMES + "AMIX"
+
+    val CAB_MODEL_NAMES = listOf(
+        "Matched Cab", "2x12 Double Clean", "2x12 Brit Blue", "4x12 Brit V30",
+        "4x12 Citrus OB", "4x12 Vintage Green", "4x12 Tread OB", "Flat Full-Range"
+    )
+
+    val CAB_MIC_NAMES = listOf("Dyn 57", "Rib 121", "Cond 87", "Dyn 421")
+    val CAB_MIC_TAGS = listOf("57", "121", "87", "421")
+
+    fun categoryShortName(cat: Int): String = CATEGORY_NAMES.getOrElse(cat) { "BLK" }
+
+    fun ampCabMatchParamIdx(model: Int): Int = when (model) {
+        0, 1, 2, 4 -> 9
+        3 -> 8
+        else -> 10
+    }
+
+    fun matchedCabForAmp(ampModel: Int): Int = when (ampModel) {
+        0 -> 1
+        1 -> 2
+        2 -> 3
+        3 -> 4
+        4 -> 5
+        else -> 6
+    }
 
     val STOMP_TARGET_LABELS = listOf(
         "None", "Block Bypass", "Amp Mix A/B", "Block Mode",
@@ -47,29 +76,29 @@ object BlockCatalog {
     fun categoryFromId(fallbackSlot: Int, effectId: Long): Int {
         if ((effectId and 0xFF000000L) == 0xE4000000L) {
             val cat = ((effectId ushr 16) and 0xFFL).toInt()
-            if (cat in 0..11) return cat
+            if (cat in 0 until CATEGORY_COUNT) return cat
         }
-        return fallbackSlot.coerceIn(0, 11)
+        return fallbackSlot.coerceIn(0, CATEGORY_COUNT - 1)
     }
 
     fun modelFromId(fallbackSlot: Int, effectId: Long): Int {
         val cat = categoryFromId(fallbackSlot, effectId)
-        if (cat == 11 || (effectId and 0xFF000000L) != 0xE4000000L) return 0
+        if (cat == 11 || cat == CAT_AMP_MIX || (effectId and 0xFF000000L) != 0xE4000000L) return 0
         val v = (effectId and 0xFFFFL).toInt()
         val m = if (v == 0) 0 else v - 1
         return m.coerceAtLeast(0)
     }
 
     fun effectIdForModel(cat: Int, model: Int): Long {
-        val c = cat.coerceIn(0, 11)
+        val c = cat.coerceIn(0, CATEGORY_COUNT - 1)
         if (c == 11) return 0xE40B0000L
         return 0xE4000000L or (c.toLong() shl 16) or (model.coerceAtLeast(0).toLong() + 1L)
     }
 
-    /** Returns true when a CAB block's procedural speaker/mic/room control is inapplicable because a User IR is loaded on that block instance. */
+    /** Returns true when a CAB block's built-in dual-mic/cab/room controls (`4..14`) are bypassed because a User IR is loaded. */
     fun isCabParamDisabledForIr(slotOrCat: Int, paramIdx: Int, irSlotVal: Float, effectId: Long = 0L): Boolean {
         val cat = if (effectId != 0L) categoryFromId(slotOrCat, effectId) else slotOrCat
-        return cat == 6 && irSlotVal.isFinite() && irSlotVal >= 0.5f && paramIdx in 6..12
+        return cat == 6 && irSlotVal.isFinite() && irSlotVal >= 0.5f && paramIdx in 4..14
     }
 
     /** Returns true for NAM Presence (11) & Resonance (12) when Power Amp (10) is Off (< 0.5). */
@@ -88,7 +117,7 @@ object BlockCatalog {
 
     fun slotColor(slot: Int, effectId: Long = 0L): Color {
         if (effectId != 0L && isEmptyEffect(effectId)) return Color(0xFF4B5563)
-        val cat = if (effectId != 0L) categoryFromId(slot, effectId) else slot.coerceIn(0, 11)
+        val cat = if (effectId != 0L) categoryFromId(slot, effectId) else slot.coerceIn(0, CATEGORY_COUNT - 1)
         return when (cat) {
             0, 1, 5 -> Color(0xFFE8C547) // Amber (Comp/Wah/Gate)
             2 -> Color(0xFFF58220)       // Orange (Drive)
@@ -98,11 +127,12 @@ object BlockCatalog {
             8 -> Color(0xFF29B6F6)       // Cyan (Mod)
             9 -> Color(0xFF43D158)       // Green (Delay)
             10 -> Color(0xFFFF7043)      // Coral (Reverb)
+            CAT_AMP_MIX -> Color(0xFFEC407A) // Magenta (Amp Mix)
             else -> Color(0xFF9CA3AF)    // Silver (Vol)
         }
     }
 
-    fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, 11)) {
+    fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, CATEGORY_COUNT - 1)) {
         0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up")
         1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah")
         2 -> listOf(
@@ -121,7 +151,7 @@ object BlockCatalog {
         6 -> listOf("Whitebox Cab / IR")
         7 -> listOf(
             "3-Band EQ", "Tilt EQ", "Mid Boost EQ", "4-Band Parametric",
-            "Dual Amp Mix A/B", "Sculpt 7G (Guitar 7-Band)", "LowSculpt 7B (Bass 7-Band)"
+            "Sculpt 7G (Guitar 7-Band)", "LowSculpt 7B (Bass 7-Band)"
         )
         8 -> listOf(
             "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
@@ -129,6 +159,7 @@ object BlockCatalog {
         )
         9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo")
         10 -> listOf("Tight Room", "Concert Hall", "Studio Plate", "Spring Tank", "Shimmer FDN")
+        CAT_AMP_MIX -> listOf("Dual Amp Mix A/B")
         else -> listOf("Master Volume")
     }
 
@@ -136,7 +167,7 @@ object BlockCatalog {
         if (isEmptyEffect(effectId)) return "Empty"
         val cat = categoryFromId(slot, effectId)
         val model = modelFromId(slot, effectId)
-        return categoryModels(cat).getOrElse(model) { "${SLOT_NAMES[cat]} #$model" }
+        return categoryModels(cat).getOrElse(model) { "${categoryShortName(cat)} #$model" }
     }
 
     fun paramLabel(slot: Int, paramIdx: Int, effectId: Long = 0L): String =
@@ -219,10 +250,10 @@ object BlockCatalog {
                 add(ParamSpec(7, if (model >= 5) "Rectifier" else "Bright", 0f, 1f, 1f, "", true))
                 if (model != 3) {
                     add(ParamSpec(8, if (model == 4) "Depth" else if (model >= 5) "Tubes" else "Sw 2", 0f, if (model == 4) 100f else 1f, if (model == 4) 0.1f else 1f, if (model == 4) "%" else "", model != 4))
-                    add(ParamSpec(9, if (model >= 5) "Power" else "Cab Load", 0f, if (model >= 5) 1f else 5f, 1f, "", true))
-                    if (model >= 5) add(ParamSpec(10, "Cab Load", 0f, 5f, 1f, "", true))
+                    add(ParamSpec(9, if (model >= 5) "Power" else "Cab Match", 0f, 1f, 1f, "", true))
+                    if (model >= 5) add(ParamSpec(10, "Cab Match", 0f, 1f, 1f, "", true))
                 } else {
-                    add(ParamSpec(8, "Cab Load", 0f, 5f, 1f, "", true))
+                    add(ParamSpec(8, "Cab Match", 0f, 1f, 1f, "", true))
                 }
             }
             5 -> listOf(
@@ -235,17 +266,19 @@ object BlockCatalog {
             6 -> listOf(
                 ParamSpec(3, "IR Slot", 0f, 10f, 1f, "", true),
                 ParamSpec(6, "Cab Model", 0f, 7f, 1f, "", true),
-                ParamSpec(7, "Mic Model", 0f, 5f, 1f, "", true),
-                ParamSpec(8, "Mic Axis", 0f, 100f, 0.1f, "%"),
-                ParamSpec(9, "Mic Dist", 0f, 100f, 0.1f, "%"),
-                ParamSpec(10, "Room Mix", 0f, 100f, 0.1f, "%"),
-                ParamSpec(11, "Room Size", 0f, 100f, 0.1f, "%"),
-                ParamSpec(12, "Room Type", 0f, 2f, 1f, "", true),
+                ParamSpec(7, "Mic A Type", 0f, 3f, 1f, "", true),
+                ParamSpec(4, "Mic A Vol", 0f, 100f, 0.1f, "%"),
+                ParamSpec(8, "Mic A Pos", 0f, 100f, 0.1f, "%"),
+                ParamSpec(9, "Mic A Dist", 0f, 100f, 0.1f, "%"),
+                ParamSpec(10, "Mic B Type", 0f, 3f, 1f, "", true),
+                ParamSpec(5, "Mic B Vol", 0f, 100f, 0.1f, "%"),
+                ParamSpec(11, "Mic B Pos", 0f, 100f, 0.1f, "%"),
+                ParamSpec(12, "Mic B Dist", 0f, 100f, 0.1f, "%"),
+                ParamSpec(13, "Mic Flags", 0f, 7f, 1f, "", true),
+                ParamSpec(14, "Room Mix", 0f, 100f, 1f, "%"),
                 ParamSpec(0, "Level", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Lo Cut", 20f, 2000f, 10f, "Hz"),
                 ParamSpec(2, "Hi Cut", 2000f, 20000f, 100f, "Hz"),
-                ParamSpec(4, "Phase", 0f, 1f, 1f, "", true),
-                ParamSpec(5, "Delay", 0f, 20f, 0.1f, "ms"),
             )
             7 -> when (model) {
                 3 -> listOf(
@@ -264,22 +297,6 @@ object BlockCatalog {
                     ParamSpec(12, "Level", -12f, 12f, 0.1f, "dB"),
                 )
                 4 -> listOf(
-                    ParamSpec(0, "Amp B", 0f, 17f, 1f, "", true),
-                    ParamSpec(1, "B Gain", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(2, "B Bass", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(3, "B Mid", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(4, "B Treb", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(5, "B Level", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(6, "B Voice", 0f, 2f, 1f, "", true),
-                    ParamSpec(7, "Cab B", 0f, 11f, 1f, "", true),
-                    ParamSpec(8, "Blend", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(9, "Spread", 0f, 100f, 0.1f, "%"),
-                    ParamSpec(10, "Phase B", 0f, 1f, 1f, "", true),
-                    ParamSpec(11, "Align B", 0f, 5f, 0.1f, "ms"),
-                    ParamSpec(12, "B LoCut", 20f, 500f, 5f, "Hz"),
-                    ParamSpec(13, "B HiCut", 2000f, 16000f, 100f, "Hz"),
-                )
-                5 -> listOf(
                     ParamSpec(0, "100Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(1, "200Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(2, "400Hz", -15f, 15f, 0.1f, "dB"),
@@ -289,7 +306,7 @@ object BlockCatalog {
                     ParamSpec(6, "6.4k", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(7, "Level", -15f, 15f, 0.1f, "dB"),
                 )
-                6 -> listOf(
+                5 -> listOf(
                     ParamSpec(0, "50Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(1, "120Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(2, "400Hz", -15f, 15f, 0.1f, "dB"),
@@ -348,6 +365,23 @@ object BlockCatalog {
                 if (model == 3) add(ParamSpec(10, "Drip", 0f, 100f, 0.1f, "%"))
                 if (model == 4) add(ParamSpec(10, "Shimmer", 0f, 100f, 0.1f, "%"))
             }
+            CAT_AMP_MIX -> listOf(
+                ParamSpec(0, "Src A", 0f, 17f, 1f, "", true),
+                ParamSpec(1, "Gain A", 0f, 100f, 0.1f, "%"),
+                ParamSpec(2, "Level A", 0f, 100f, 0.1f, "%"),
+                ParamSpec(3, "Bass A", 0f, 100f, 0.1f, "%"),
+                ParamSpec(4, "Mid A", 0f, 100f, 0.1f, "%"),
+                ParamSpec(5, "Treb A", 0f, 100f, 0.1f, "%"),
+                ParamSpec(6, "Src B", 0f, 17f, 1f, "", true),
+                ParamSpec(7, "Gain B", 0f, 100f, 0.1f, "%"),
+                ParamSpec(8, "Level B", 0f, 100f, 0.1f, "%"),
+                ParamSpec(9, "Bass B", 0f, 100f, 0.1f, "%"),
+                ParamSpec(10, "Mid B", 0f, 100f, 0.1f, "%"),
+                ParamSpec(11, "Treb B", 0f, 100f, 0.1f, "%"),
+                ParamSpec(12, "Mix", 0f, 100f, 0.1f, "%"),
+                ParamSpec(13, "Align B", 0f, 5f, 0.05f, "ms"),
+                ParamSpec(14, "Phs/Rte", 0f, 3f, 1f, "", true),
+            )
             else -> listOf(
                 ParamSpec(0, "Volume", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Min Vol", 0f, 100f, 0.1f, "%"),
@@ -363,6 +397,19 @@ object BlockCatalog {
             return when {
                 spec.max == 1f -> if (i >= 1) "ON" else "OFF"
                 cat == 6 && spec.idx == 3 -> if (i == 0) "Whitebox Cab" else "User IR #$i"
+                cat == 6 && spec.idx == 6 -> CAB_MODEL_NAMES.getOrElse(i) { "#$i" }
+                cat == 6 && (spec.idx == 7 || spec.idx == 10) -> CAB_MIC_NAMES.getOrElse(i) { "Dyn 57" }
+                cat == 6 && spec.idx == 13 -> {
+                    val ax = if ((i and 1) != 0 || (i and 2) != 0) "45°" else "0°"
+                    if ((i and 4) != 0) "$ax · 180°" else ax
+                }
+                cat == CAT_AMP_MIX && (spec.idx == 0 || spec.idx == 6) -> {
+                    if (i < 8) categoryModels(4).getOrElse(i) { "Amp #$i" } else "User NAM #${i - 7}"
+                }
+                cat == CAT_AMP_MIX && spec.idx == 14 -> {
+                    val rte = if ((i and 2) != 0) "Stereo" else "Mono"
+                    if ((i and 1) != 0) "$rte · 180°" else rte
+                }
                 cat == 3 && spec.idx == 6 -> if (i == 0) "Built-in A2 Drive" else "NAM #$i"
                 cat == 3 && spec.idx == 10 -> when (i) {
                     1 -> "6L6"

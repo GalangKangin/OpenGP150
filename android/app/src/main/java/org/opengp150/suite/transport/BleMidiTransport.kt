@@ -611,6 +611,10 @@ class BleMidiTransport private constructor(
         exchange(0, ProtocolConst.CMD_FX_PARAM, CmdBuilders.fxParam(slot, effectId, paramIdx, value), expectReply = false, waitAck = false)
     }
 
+    override suspend fun setChainOrder(order: IntArray) {
+        exchange(0, ProtocolConst.CMD_CHAIN_ORDER, CmdBuilders.chainOrder(order), expectReply = false, waitAck = false)
+    }
+
     override suspend fun getGlobal() =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(0))?.let { GlobalSettings.decode(it.body) }
 
