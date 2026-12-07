@@ -1,11 +1,11 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/github/v/release/GalangKangin/OpenGP150?include_prereleases&style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.4.1--alpha--hotfix.3-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Alpha `0.4.1-alpha` (`v0.4.0-alpha`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Alpha `0.4.1-alpha-hotfix.3` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
-Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ 600 MHz).
+Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ 528–792 MHz `AUTO` DVFS).
 
 > **Read [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) before flashing physical hardware.**  
 > Always validate images with `opengp150 --verify-fw <bin>` and confirm `SAFE FOR PHYSICAL GP-150 HARDWARE` prior to flashing.
@@ -27,14 +27,14 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 ## Key Features
 
 - **12-Block Real-Time Stereo DSP Engine (`48 kHz`, `64`-sample block):**
-  - Clean-room effect chain with stereo L/R routing (`routes` per slot), glitch-free preset crossfading, standardized `-18 dBFS` RMS gain staging, tuner, drum machine, and expression pedal mapping.
+  - Clean-room effect chain with stereo L/R routing (`routes` per slot), **`AMP MIX`** (simultaneous Dual Amp / Dual NAM A+B path), **`5-Band Parametric EQ`** (with live curve visualizer), **`Stereo Delay`** (independent L/R times, cross-feedback & quadrature modulation), glitch-free preset crossfading, standardized `-18 dBFS` RMS gain staging, tuner, drum machine, and expression pedal mapping.
 - **Unified MIDI Engine, 3x4 Stomp Mode & CC Mapper:**
   - Simultaneous USB-MIDI, BLE MIDI, and TRS MIDI (`LPUART1` on `EXP/FS` jack mode `2`) with 1-click **MIDI Learn**, configurable per-slot Stomp Deck toggles/momentary switches (`FS A/B` and external switches), and clock sync.
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
   - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
-- **Whitebox Cab Simulation, Studio Mics & Room Mic (`IR Slot = 0`):**
-  - Includes **`Matched Cab`** (automatically tracks the active built-in AMP + `Cab Load`) alongside 7 physical enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), 6 studio close-mic characters (`Dyn 57`, `Dyn 421`, `Ribbon 121`, `Cond 87`, `Dyn 906`, `Ribbon 160`) with continuous `Axis` & `Distance` modeling, and stereo **Room Mic** depth (`Iso Booth`, `Live Room`, `Studio Hall`) across both built-in Whitebox Cabs and user IRs.
+- **Whitebox Cab Simulation, Dual Studio Mics & Room Mic (`IR Slot = 0`) + `Mono | Stereo` Mode:**
+  - Includes **`Matched Cab`** (automatically tracks the active built-in AMP + `Cab Load`) alongside 7 physical enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), dual blendable studio close-mic characters (`Dyn 57`, `Rib 121`, `Cond 87`, `Dyn 421`) with continuous `Position`, `Distance`, `45° Off-Axis`, & `180° Phase` modeling, **`Mono | Stereo`** cab processing toggle (active for both Whitebox Cab and User IRs), and stereo **Room Mic** depth across built-in Whitebox Cabs.
 - **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support:**
   - Exact Official NAM Architecture 2 (`A2-Lite`, 23 layers x 3 channels) `.nam`/`.namb` and `SlimmableContainer` import (`OPNM` wire format) alongside `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
 - **Multi-Platform Controller Suite (USB + Wireless BLE-MIDI) & Virtual Firmware Engine:**
@@ -101,17 +101,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.4.0-alpha.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.4.0-alpha.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.4.0-alpha.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.4.0-alpha.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.4.0-alpha.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite
