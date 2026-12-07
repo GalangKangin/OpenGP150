@@ -757,6 +757,27 @@ fun RigScreen(vm: MainViewModel) {
                         } else if (cat == 6) {
                             var micTab by remember(mod.slot) { mutableIntStateOf(0) }
                             val irActive = mod.params.getOrElse(3) { 0f } >= 0.5f
+                            val isStereoCab = mod.params.getOrElse(15) { 0f } >= 0.5f
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "Channel Mode",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                StudioSegmentedControl(
+                                    options = listOf("Mono", "Stereo"),
+                                    selectedIndex = if (isStereoCab) 1 else 0,
+                                    onSelect = { sel ->
+                                        vm.updateBlockParam(mod.slot, 15, sel.toFloat(), commit = true, step = 1f)
+                                    },
+                                    accentColor = BlockCatalog.slotColor(mod.slot, mod.effectId),
+                                    modifier = Modifier.width(156.dp),
+                                )
+                            }
                             StudioParamGrid(
                                 vm = vm,
                                 mod = mod,

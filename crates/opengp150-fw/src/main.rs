@@ -2354,6 +2354,7 @@ mod bare_metal {
             let mut last_ui_ms = 0u32;
             let mut last_usb_ok = usb1::is_configured();
             let mut ui_dirty = false;
+            let mut passive_ui_dirty = false;
             let mut full_clear_next = false;
             let mut init_sr = [0u8; 1];
             controls_uart::shift_reg_exchange(&[0xFF], &mut init_sr);
@@ -4179,7 +4180,7 @@ mod bare_metal {
                         if cur_warn != last_dsp_warn || cur_cpu_px != last_cpu_bar_px {
                             last_dsp_warn = cur_warn;
                             last_cpu_bar_px = cur_cpu_px;
-                            ui_dirty = true;
+                            passive_ui_dirty = true;
                         }
                         with_irq_off(|| {
                             node.midi_router.clock.expire_if_stale(now_ms);
@@ -4252,7 +4253,7 @@ mod bare_metal {
                     };
                     node.set_lcd_gr_slot(lcd_gr_slot);
 
-                    if now_ms.wrapping_sub(last_meter_ms) >= 45 {
+                    if now_ms.wrapping_sub(last_meter_ms) >= 75 {
                         last_meter_ms = now_ms;
                         let meter_block_peak = opengp150_core::dsp::sanitize_meter_peak(
                             f32::from_bits(ATOMIC_METER_PEAK_BITS.swap(0, Ordering::AcqRel)),
@@ -4280,7 +4281,7 @@ mod bare_metal {
                         if panel.page == lpspi::UiPage::Home
                             && (next_pct != meter_level_pct || meter_clip_latched != prev_clip)
                         {
-                            ui_dirty = true;
+                            passive_ui_dirty = true;
                         }
                         meter_level_pct = next_pct;
 
@@ -4290,7 +4291,7 @@ mod bare_metal {
                             });
                             if cur_gr_x10 != last_gr_x10 {
                                 last_gr_x10 = cur_gr_x10;
-                                ui_dirty = true;
+                                passive_ui_dirty = true;
                             }
                         } else {
                             last_gr_x10 = 0;
@@ -4340,11 +4341,15 @@ mod bare_metal {
                     } else {
                         tuner_miss_cnt = 0;
                     }
-                    if ui_dirty && (full_clear_next || now_ms.wrapping_sub(last_ui_ms) >= 45) {
+                    let elapsed_ui = now_ms.wrapping_sub(last_ui_ms);
+                    if (ui_dirty && (full_clear_next || elapsed_ui >= 30))
+                        || (passive_ui_dirty && elapsed_ui >= 75)
+                    {
                         last_ui_ms = now_ms;
                         let clear = full_clear_next;
                         full_clear_next = false;
                         ui_dirty = false;
+                        passive_ui_dirty = false;
                         render_ui(
                             node,
                             usb_ok,

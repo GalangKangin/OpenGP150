@@ -165,7 +165,7 @@ object BlockCatalog {
             "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
             "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Whammy"
         )
-        9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo")
+        9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo", "Stereo Delay")
         10 -> listOf("Tight Room", "Concert Hall", "Studio Plate", "Spring Tank", "Shimmer FDN")
         CAT_AMP_MIX -> listOf("Dual Amp Mix A/B")
         else -> listOf("Master Volume")
@@ -272,6 +272,7 @@ object BlockCatalog {
                 ParamSpec(4, "Range", -80f, -6f, 0.1f, "dB"),
             )
             6 -> listOf(
+                ParamSpec(15, "Mode", 0f, 1f, 1f, "", true),
                 ParamSpec(3, "IR Slot", 0f, 10f, 1f, "", true),
                 ParamSpec(6, "Cab Model", 0f, 7f, 1f, "", true),
                 ParamSpec(7, "Mic A Type", 0f, 3f, 1f, "", true),
@@ -351,7 +352,18 @@ object BlockCatalog {
                 add(ParamSpec(5, "Tone", 800f, 20000f, 100f, "Hz"))
                 add(ParamSpec(6, "Spread", 0f, 180f, 1f, "deg"))
             }
-            9 -> listOf(
+            9 -> if (model == 4) listOf(
+                ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"),
+                ParamSpec(1, "Feedback", 0f, 95f, 0.1f, "%"),
+                ParamSpec(2, "Time L", 20f, 1500f, 0.1f, "ms"),
+                ParamSpec(3, "Sync", 0f, 5f, 1f, "", true),
+                ParamSpec(4, "Time R", 20f, 1500f, 0.1f, "ms"),
+                ParamSpec(5, "Hi Cut", 1000f, 16000f, 100f, "Hz"),
+                ParamSpec(6, "Mod Rate", 0.1f, 5f, 0.1f, "Hz"),
+                ParamSpec(7, "Mod Dpth", 0f, 100f, 0.1f, "%"),
+                ParamSpec(8, "Cross Fb", 0f, 80f, 0.1f, "%"),
+                ParamSpec(10, "Trails", 0f, 1f, 1f, "", true),
+            ) else listOf(
                 ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Feedback", 0f, 100f, 0.1f, "%"),
                 ParamSpec(2, "Time", 1f, 2000f, 5f, "ms"),
@@ -408,7 +420,9 @@ object BlockCatalog {
         if (spec.isDiscrete) {
             val i = v.roundToInt()
             return when {
+                spec.max == 1f && cat == 6 && spec.idx == 15 -> if (i >= 1) "Stereo" else "Mono"
                 spec.max == 1f -> if (i >= 1) "ON" else "OFF"
+                cat == 9 && spec.idx == 3 -> listOf("Off", "1/4", "1/8D", "1/8", "1/4T", "1/16").getOrElse(i) { "#$i" }
                 cat == 6 && spec.idx == 3 -> if (i == 0) "Whitebox Cab" else "User IR #$i"
                 cat == 6 && spec.idx == 6 -> CAB_MODEL_NAMES.getOrElse(i) { "#$i" }
                 cat == 6 && (spec.idx == 7 || spec.idx == 10) -> CAB_MIC_NAMES.getOrElse(i) { "Dyn 57" }

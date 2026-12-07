@@ -2,7 +2,7 @@
 // OpenGP150-Core — Official NAM A2-Lite (23L x 3ch WaveNet) & OPNM v1/v2/v3 neural amp DSP engine.
 
 use crate::simd_arm::{
-    a2lite_conv_lrelu_head_quads, a2lite_head_k16_quads, a2lite_res3x3_block,
+    a2lite_conv_lrelu_head_quads, a2lite_head_k16_quads, a2lite_res3x3_block, fma_f32,
     nam_conv1d_ch4_2out_block, nam_conv1d_ch8_4out_acc_block, nam_conv1d_ch8_4out_init_block,
     nam_res1x1_ch4_4out_block, nam_res1x1_ch8_4out_block, nam_tanh_skip_ch4_block,
     nam_tanh_skip_ch8_4ch_block,
@@ -36,6 +36,10 @@ pub const A2_LITE_DILATIONS: [u16; A2_LITE_LAYERS] = [
 pub const A2_LITE_KERNELS: [u8; A2_LITE_LAYERS] = [
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6,
 ];
+
+/// Cache-line (32-byte) aligned stack scratch buffer for Cortex-M7F L1 D-Cache & DMA/DSP bursts.
+#[repr(C, align(32))]
+struct AlignedBuf<const N: usize>([f32; N]);
 
 const fn build_a2_lookbacks() -> [usize; A2_LITE_LAYERS] {
     let mut out = [0usize; A2_LITE_LAYERS];
@@ -1041,10 +1045,12 @@ impl NamA2LiteEngine {
             return;
         }
 
-        let mut cond = [0.0f32; NAM_BLOCK_MAX];
+        let mut cond = AlignedBuf([0.0f32; NAM_BLOCK_MAX]);
         for s in 0..nf {
-            let x_raw = if chunk[s].is_finite() { chunk[s] } else { 0.0 };
-            cond[s] = x_raw * in_scale;
+            // Safety: `nf = chunk.len().min(NAM_BLOCK_MAX)`, so `s < chunk.len()` and `s < NAM_BLOCK_MAX`.
+            let c_in = unsafe { *chunk.get_unchecked(s) };
+            let x_raw = if c_in.is_finite() { c_in } else { 0.0 };
+            unsafe { *cond.0.get_unchecked_mut(s) = x_raw * in_scale };
         }
 
         // Rechannel 1 -> 3 directly into layer 0's mirror ring buffer starting at wp0.
@@ -1054,20 +1060,25 @@ impl NamA2LiteEngine {
         let cols0 = A2_RB_COLS[0];
         let off0 = A2_RB_OFFSETS[0];
         let mut col0 = (self.a2_wp[0] as usize) % cols0;
-        let rb0 = &mut self.ring_buf[off0..off0 + (cols0 + NAM_BLOCK_MAX) * 3];
-        for &c in &cond[..nf] {
+        // Safety: `off0 == 0` and `(cols0 + NAM_BLOCK_MAX) * 3 <= A2_RB_FLOATS`.
+        let rb0 = unsafe { self.ring_buf.get_unchecked_mut(off0..off0 + (cols0 + NAM_BLOCK_MAX) * 3) };
+        for s in 0..nf {
+            // Safety: `s < nf <= NAM_BLOCK_MAX` and `col0 < cols0` guarantees mirror indices `< rb0.len()`.
+            let c = unsafe { *cond.0.get_unchecked(s) };
             let v0 = rw0 * c;
             let v1 = rw1 * c;
             let v2 = rw2 * c;
             let idx = col0 * 3;
-            rb0[idx] = v0;
-            rb0[idx + 1] = v1;
-            rb0[idx + 2] = v2;
-            if col0 < NAM_BLOCK_MAX {
-                let midx = (col0 + cols0) * 3;
-                rb0[midx] = v0;
-                rb0[midx + 1] = v1;
-                rb0[midx + 2] = v2;
+            unsafe {
+                *rb0.get_unchecked_mut(idx) = v0;
+                *rb0.get_unchecked_mut(idx + 1) = v1;
+                *rb0.get_unchecked_mut(idx + 2) = v2;
+                if col0 < NAM_BLOCK_MAX {
+                    let midx = (col0 + cols0) * 3;
+                    *rb0.get_unchecked_mut(midx) = v0;
+                    *rb0.get_unchecked_mut(midx + 1) = v1;
+                    *rb0.get_unchecked_mut(midx + 2) = v2;
+                }
             }
             col0 += 1;
             if col0 == cols0 {
@@ -1078,43 +1089,52 @@ impl NamA2LiteEngine {
         // Zero head accumulator region (`hbuf[hist_f..hist_f + nf*3]`) while keeping `(15 * hd)` history columns.
         let hd = (self.head_dilation as usize).clamp(1, A2_LITE_MAX_HEAD_DILATION);
         let hist_f = (A2_LITE_HEAD_K - 1) * hd * A2_LITE_CHANNELS;
-        self.a2_hbuf[hist_f..hist_f + nf * 3].fill(0.0);
+        // Safety: `hist_f <= 15 * 8 * 3 = 360` and `nf * 3 <= 192`, so `hist_f + nf * 3 <= A2_HBUF_FLOATS`.
+        unsafe {
+            core::ptr::write_bytes(self.a2_hbuf.as_mut_ptr().add(hist_f), 0, nf * 3);
+        }
 
         for l_idx in 0..A2_LITE_LAYERS {
-            let wp = (self.a2_wp[l_idx] as usize) % A2_RB_COLS[l_idx];
-            let cols = A2_RB_COLS[l_idx];
-            let dil = A2_LITE_DILATIONS[l_idx] as usize;
-            let w_off = A2_W_OFFSETS[l_idx];
+            // Safety: `l_idx < A2_LITE_LAYERS`, and all table offsets fit `ring_buf`/`a2_weights`.
+            let cols = unsafe { *A2_RB_COLS.get_unchecked(l_idx) };
+            let wp = (unsafe { *self.a2_wp.get_unchecked(l_idx) } as usize) % cols;
+            let dil = unsafe { *A2_LITE_DILATIONS.get_unchecked(l_idx) } as usize;
+            let w_off = unsafe { *A2_W_OFFSETS.get_unchecked(l_idx) };
             let next_wp = if l_idx + 1 < A2_LITE_LAYERS {
-                self.a2_wp[l_idx + 1] as usize
+                unsafe { *self.a2_wp.get_unchecked(l_idx + 1) as usize }
             } else {
                 0
             };
 
-            let in_start = A2_RB_OFFSETS[l_idx];
+            let in_start = unsafe { *A2_RB_OFFSETS.get_unchecked(l_idx) };
             let in_len = (cols + NAM_BLOCK_MAX) * 3;
             let (in_rb, out_rb_cols): (&[f32], Option<(&mut [f32], usize, usize)>) =
                 if l_idx + 1 < A2_LITE_LAYERS {
-                    let out_start = A2_RB_OFFSETS[l_idx + 1];
-                    let out_cols = A2_RB_COLS[l_idx + 1];
+                    let out_start = unsafe { *A2_RB_OFFSETS.get_unchecked(l_idx + 1) };
+                    let out_cols = unsafe { *A2_RB_COLS.get_unchecked(l_idx + 1) };
                     let out_len = (out_cols + NAM_BLOCK_MAX) * 3;
                     // Layers are strictly ordered by offset so `in_start + in_len <= out_start`.
-                    let (left_half, right_half) = self.ring_buf.split_at_mut(out_start);
-                    (&left_half[in_start..in_start + in_len], Some((&mut right_half[..out_len], out_cols, next_wp % out_cols)))
+                    let (left_half, right_half) = unsafe { self.ring_buf.split_at_mut_unchecked(out_start) };
+                    (
+                        unsafe { left_half.get_unchecked(in_start..in_start + in_len) },
+                        Some((unsafe { right_half.get_unchecked_mut(..out_len) }, out_cols, next_wp % out_cols)),
+                    )
                 } else {
-                    (&self.ring_buf[in_start..in_start + in_len], None)
+                    (unsafe { self.ring_buf.get_unchecked(in_start..in_start + in_len) }, None)
                 };
 
-            let w_slice = &self.a2_weights[w_off..];
-            if A2_LITE_KERNELS[l_idx] == 15 {
+            let w_slice = unsafe { self.a2_weights.get_unchecked(w_off..) };
+            let cond_slice = unsafe { cond.0.get_unchecked(..nf) };
+            let head_slice = unsafe { self.a2_hbuf.get_unchecked_mut(hist_f..hist_f + nf * 3) };
+            if unsafe { *A2_LITE_KERNELS.get_unchecked(l_idx) } == 15 {
                 a2lite_layer_run::<15>(
                     w_slice,
                     in_rb,
                     wp,
                     cols,
                     dil,
-                    &cond[..nf],
-                    &mut self.a2_hbuf[hist_f..hist_f + nf * 3],
+                    cond_slice,
+                    head_slice,
                     out_rb_cols,
                     nf,
                 );
@@ -1125,40 +1145,41 @@ impl NamA2LiteEngine {
                     wp,
                     cols,
                     dil,
-                    &cond[..nf],
-                    &mut self.a2_hbuf[hist_f..hist_f + nf * 3],
+                    cond_slice,
+                    head_slice,
                     out_rb_cols,
                     nf,
                 );
             }
             let new_wp = wp + nf;
-            self.a2_wp[l_idx] = (if new_wp >= cols { new_wp - cols } else { new_wp }) as u16;
+            unsafe {
+                *self.a2_wp.get_unchecked_mut(l_idx) =
+                    (if new_wp >= cols { new_wp - cols } else { new_wp }) as u16;
+            }
         }
 
         // Multi-tap Conv1d head (`k=16`, dilation `hd`) + slide `15 * hd` history columns + head_scale.
-        let mut hout = [0.0f32; NAM_BLOCK_MAX];
+        let mut hout = AlignedBuf([0.0f32; NAM_BLOCK_MAX]);
+        let head_w = unsafe { self.a2_weights.get_unchecked(A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48) };
+        let head_b = unsafe { *self.a2_weights.get_unchecked(A2_HEAD_B_OFF) };
+        let hout_slice = unsafe { hout.0.get_unchecked_mut(..nf) };
         if hd == 1 {
-            a2lite_head_k16(
-                &self.a2_weights[A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48],
-                self.a2_weights[A2_HEAD_B_OFF],
-                &self.a2_hbuf,
-                &mut hout[..nf],
-            );
+            a2lite_head_k16(head_w, head_b, &self.a2_hbuf, hout_slice);
         } else {
-            a2lite_head_k16_dilated(
-                &self.a2_weights[A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48],
-                self.a2_weights[A2_HEAD_B_OFF],
-                &self.a2_hbuf,
-                hd,
-                &mut hout[..nf],
-            );
+            a2lite_head_k16_dilated(head_w, head_b, &self.a2_hbuf, hd, hout_slice);
         }
-        self.a2_hbuf.copy_within(nf * 3..nf * 3 + hist_f, 0);
+        // Safety: `nf * 3 + hist_f <= A2_HBUF_FLOATS`.
+        unsafe {
+            core::ptr::copy(self.a2_hbuf.as_ptr().add(nf * 3), self.a2_hbuf.as_mut_ptr(), hist_f);
+        }
 
-        let hs = self.a2_weights[A2_HEAD_SCALE_OFF] * out_scale;
+        let hs = unsafe { *self.a2_weights.get_unchecked(A2_HEAD_SCALE_OFF) } * out_scale;
         if !apply_dc_and_clamp {
             for s in 0..nf {
-                chunk[s] = hout[s] * hs;
+                // Safety: `s < nf <= chunk.len().min(NAM_BLOCK_MAX)`.
+                unsafe {
+                    *chunk.get_unchecked_mut(s) = *hout.0.get_unchecked(s) * hs;
+                }
             }
             return;
         }
@@ -1166,7 +1187,8 @@ impl NamA2LiteEngine {
         // Post-NAM 5 Hz 1-pole DC blocker (`R = 1 / (1 + 2*pi*5/48000)`) + DC offset monitor for telemetry.
         const DC_R: f32 = 0.999_345_95;
         for s in 0..nf {
-            let raw = hout[s] * hs;
+            // Safety: `s < nf <= chunk.len().min(NAM_BLOCK_MAX)`.
+            let raw = unsafe { *hout.0.get_unchecked(s) } * hs;
             let hp = raw - self.dc_block_x + DC_R * self.dc_block_y;
             self.dc_block_x = raw;
             self.dc_block_y = if hp.is_finite() && hp.abs() >= 1e-20 { hp } else { 0.0 };
@@ -1174,7 +1196,9 @@ impl NamA2LiteEngine {
             if dc_est.is_finite() {
                 self.dc_offset_estimate = self.dc_offset_estimate * 0.999 + dc_est * 0.001;
             }
-            chunk[s] = self.dc_block_y;
+            unsafe {
+                *chunk.get_unchecked_mut(s) = self.dc_block_y;
+            }
         }
     }
 
@@ -1461,39 +1485,72 @@ fn a2lite_layer_run<const K: usize>(
     mut out_opt: Option<(&mut [f32], usize, usize)>,
     nf: usize,
 ) {
-    let mut tap_col = [0usize; K];
-    for (k, tc) in tap_col.iter_mut().enumerate() {
-        let lag = (K - 1 - k) * dil;
-        let rem = lag % cols;
-        *tc = if wp >= rem { wp - rem } else { wp + cols - rem };
-    }
-
     let cb_off = K * 9;
     let mx_off = cb_off + 3;
     let lw_off = mx_off + 3;
     let lb_off = lw_off + 9;
+    if cols == 0
+        || wp >= cols
+        || nf == 0
+        || nf > NAM_BLOCK_MAX
+        || w.len() < lb_off + 3
+        || rb.len() < (cols + NAM_BLOCK_MAX) * 3
+        || cond.len() < nf
+        || head.len() < nf * 3
+    {
+        return;
+    }
 
-    let cb = [w[cb_off], w[cb_off + 1], w[cb_off + 2]];
-    let mx = [w[mx_off], w[mx_off + 1], w[mx_off + 2]];
-    let lw = &w[lw_off..lw_off + 9];
-    let lb = [w[lb_off], w[lb_off + 1], w[lb_off + 2]];
+    let mut tap_col = [0usize; K];
+    for k in 0..K {
+        let lag = (K - 1 - k) * dil;
+        let rem = lag % cols;
+        // Safety: `k < K` and `cols > 0` checked above.
+        unsafe {
+            *tap_col.get_unchecked_mut(k) = if wp >= rem { wp - rem } else { wp + cols - rem };
+        }
+    }
 
-    let last_tap_col = tap_col[K - 1];
+    // Safety: `w.len() >= lb_off + 3` checked once at entry.
+    let (cb, mx, lw, lb) = unsafe {
+        (
+            [
+                *w.get_unchecked(cb_off),
+                *w.get_unchecked(cb_off + 1),
+                *w.get_unchecked(cb_off + 2),
+            ],
+            [
+                *w.get_unchecked(mx_off),
+                *w.get_unchecked(mx_off + 1),
+                *w.get_unchecked(mx_off + 2),
+            ],
+            &*(w.as_ptr().add(lw_off) as *const [f32; 9]),
+            [
+                *w.get_unchecked(lb_off),
+                *w.get_unchecked(lb_off + 1),
+                *w.get_unchecked(lb_off + 2),
+            ],
+        )
+    };
+
+    let last_tap_col = unsafe { *tap_col.get_unchecked(K - 1) };
     let n_quads = nf / 4;
-    let mut f = n_quads * 4;
+    let f = n_quads * 4;
 
     if n_quads > 0 {
         let mut tap_byte_offs = [0u32; K];
         for k in 0..K {
-            tap_byte_offs[k] = (tap_col[k] * 12) as u32;
+            unsafe {
+                *tap_byte_offs.get_unchecked_mut(k) = (*tap_col.get_unchecked(k) * 12) as u32;
+            }
         }
         use core::mem::MaybeUninit;
-        let mut act_uninit = MaybeUninit::<[f32; NAM_BLOCK_MAX * 3]>::uninit();
+        let mut act_uninit = MaybeUninit::<AlignedBuf<{ NAM_BLOCK_MAX * 3 }>>::uninit();
         // Safety: `a2lite_conv_lrelu_head_quads` writes every float in `0..f * 3` (`n_quads * 12`).
         let act_buf: &mut [f32] =
             unsafe { core::slice::from_raw_parts_mut(act_uninit.as_mut_ptr() as *mut f32, f * 3) };
         a2lite_conv_lrelu_head_quads(
-            &w[..K * 9],
+            unsafe { w.get_unchecked(..K * 9) },
             &cb,
             &mx,
             rb,
@@ -1504,71 +1561,115 @@ fn a2lite_layer_run<const K: usize>(
             n_quads,
         );
         if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
-            let mut lw_arr = [0.0f32; 9];
-            lw_arr.copy_from_slice(lw);
-            let cols = *out_cols;
+            let ocols = *out_cols;
             let wp0 = *out_wp;
-            let first = f.min(cols - wp0);
-            if first == f {
-                // Fast contiguous path: write `a2lite_res3x3_block` directly into live ring columns.
-                a2lite_res3x3_block(
-                    &rb[last_tap_col * 3..],
-                    act_buf,
-                    &lw_arr,
-                    &lb,
-                    &mut out_rb[wp0 * 3..(wp0 + f) * 3],
-                    f,
-                );
-                if wp0 < NAM_BLOCK_MAX {
-                    let m1 = f.min(NAM_BLOCK_MAX - wp0);
-                    out_rb.copy_within(wp0 * 3..(wp0 + m1) * 3, (cols + wp0) * 3);
+            if ocols > 0 && wp0 < ocols && out_rb.len() >= (ocols + NAM_BLOCK_MAX) * 3 {
+                let first = f.min(ocols - wp0);
+                // Safety: `(last_tap_col + f) * 3 <= (cols + NAM_BLOCK_MAX) * 3 <= rb.len()`.
+                let rb_in = unsafe { rb.get_unchecked(last_tap_col * 3..) };
+                if first == f {
+                    // Fast contiguous path: write `a2lite_res3x3_block` directly into live ring columns.
+                    let out_slice = unsafe {
+                        core::slice::from_raw_parts_mut(out_rb.as_mut_ptr().add(wp0 * 3), f * 3)
+                    };
+                    a2lite_res3x3_block(rb_in, act_buf, lw, &lb, out_slice, f);
+                    if wp0 < NAM_BLOCK_MAX {
+                        let m1 = f.min(NAM_BLOCK_MAX - wp0);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                out_rb.as_ptr().add(wp0 * 3),
+                                out_rb.as_mut_ptr().add((ocols + wp0) * 3),
+                                m1 * 3,
+                            );
+                        }
+                    }
+                } else {
+                    let mut res_uninit = MaybeUninit::<AlignedBuf<{ NAM_BLOCK_MAX * 3 }>>::uninit();
+                    // Safety: `a2lite_res3x3_block` writes every float in `0..f * 3` (`nf = f`).
+                    let res_buf: &mut [f32] = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            res_uninit.as_mut_ptr() as *mut f32,
+                            f * 3,
+                        )
+                    };
+                    a2lite_res3x3_block(rb_in, act_buf, lw, &lb, res_buf, f);
+                    let rem = f - first;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            res_buf.as_ptr(),
+                            out_rb.as_mut_ptr().add(wp0 * 3),
+                            first * 3,
+                        );
+                        core::ptr::copy_nonoverlapping(
+                            res_buf.as_ptr().add(first * 3),
+                            out_rb.as_mut_ptr(),
+                            rem * 3,
+                        );
+                        if wp0 < NAM_BLOCK_MAX {
+                            let m1 = first.min(NAM_BLOCK_MAX - wp0);
+                            core::ptr::copy_nonoverlapping(
+                                res_buf.as_ptr(),
+                                out_rb.as_mut_ptr().add((ocols + wp0) * 3),
+                                m1 * 3,
+                            );
+                        }
+                        let m2 = rem.min(NAM_BLOCK_MAX);
+                        core::ptr::copy_nonoverlapping(
+                            res_buf.as_ptr().add(first * 3),
+                            out_rb.as_mut_ptr().add(ocols * 3),
+                            m2 * 3,
+                        );
+                    }
                 }
-            } else {
-                let mut res_uninit = MaybeUninit::<[f32; NAM_BLOCK_MAX * 3]>::uninit();
-                // Safety: `a2lite_res3x3_block` writes every float in `0..f * 3` (`nf = f`).
-                let res_buf: &mut [f32] =
-                    unsafe { core::slice::from_raw_parts_mut(res_uninit.as_mut_ptr() as *mut f32, f * 3) };
-                a2lite_res3x3_block(
-                    &rb[last_tap_col * 3..],
-                    act_buf,
-                    &lw_arr,
-                    &lb,
-                    res_buf,
-                    f,
-                );
-                out_rb[wp0 * 3..(wp0 + first) * 3].copy_from_slice(&res_buf[..first * 3]);
-                let rem = f - first;
-                out_rb[..rem * 3].copy_from_slice(&res_buf[first * 3..f * 3]);
-                if wp0 < NAM_BLOCK_MAX {
-                    let m1 = first.min(NAM_BLOCK_MAX - wp0);
-                    out_rb[(cols + wp0) * 3..(cols + wp0 + m1) * 3].copy_from_slice(&res_buf[..m1 * 3]);
-                }
-                let m2 = rem.min(NAM_BLOCK_MAX);
-                out_rb[cols * 3..(cols + m2) * 3].copy_from_slice(&res_buf[first * 3..(first + m2) * 3]);
             }
         }
     }
 
-    // Scalar tail for arbitrary block sizes (`1`, `16`, `48`, etc.).
+    if f < nf {
+        a2lite_layer_tail::<K>(
+            w, rb, &tap_col, last_tap_col, &cb, &mx, lw, &lb, cond, head, out_opt, f, nf,
+        );
+    }
+}
+
+/// Cold scalar tail for non-quad frame remainders (`nf % 4 != 0`), kept in Flash to preserve ITCM & remove bounds checks.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn a2lite_layer_tail<const K: usize>(
+    w: &[f32],
+    rb: &[f32],
+    tap_col: &[usize; K],
+    last_tap_col: usize,
+    cb: &[f32; 3],
+    mx: &[f32; 3],
+    lw: &[f32; 9],
+    lb: &[f32; 3],
+    cond: &[f32],
+    head: &mut [f32],
+    mut out_opt: Option<(&mut [f32], usize, usize)>,
+    mut f: usize,
+    nf: usize,
+) {
     while f < nf {
         let cf = cond[f];
-        let mut a0 = cb[0] + mx[0] * cf;
-        let mut a1 = cb[1] + mx[1] * cf;
-        let mut a2 = cb[2] + mx[2] * cf;
+        let mut a0 = fma_f32(mx[0], cf, cb[0]);
+        let mut a1 = fma_f32(mx[1], cf, cb[1]);
+        let mut a2 = fma_f32(mx[2], cf, cb[2]);
         let mut wk = 0usize;
-        for &tc in &tap_col {
+        for &tc in tap_col {
             let base = (tc + f) * 3;
             for ic in 0..3 {
                 let x = rb[base + ic];
-                a0 += w[wk] * x;
-                a1 += w[wk + 1] * x;
-                a2 += w[wk + 2] * x;
+                a0 = fma_f32(w[wk], x, a0);
+                a1 = fma_f32(w[wk + 1], x, a1);
+                a2 = fma_f32(w[wk + 2], x, a2);
                 wk += 3;
             }
         }
-        let act0 = if a0 >= 0.0 { a0 } else { 0.01 * a0 };
-        let act1 = if a1 >= 0.0 { a1 } else { 0.01 * a1 };
-        let act2 = if a2 >= 0.0 { a2 } else { 0.01 * a2 };
+        let act0 = a0.max(0.0) + 0.01 * a0.min(0.0);
+        let act1 = a1.max(0.0) + 0.01 * a1.min(0.0);
+        let act2 = a2.max(0.0) + 0.01 * a2.min(0.0);
         let h_off = f * 3;
         head[h_off] += act0;
         head[h_off + 1] += act1;
@@ -1576,9 +1677,9 @@ fn a2lite_layer_run<const K: usize>(
 
         if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
             let xin_base = (last_tap_col + f) * 3;
-            let r0 = rb[xin_base] + lb[0] + lw[0] * act0 + lw[3] * act1 + lw[6] * act2;
-            let r1 = rb[xin_base + 1] + lb[1] + lw[1] * act0 + lw[4] * act1 + lw[7] * act2;
-            let r2 = rb[xin_base + 2] + lb[2] + lw[2] * act0 + lw[5] * act1 + lw[8] * act2;
+            let r0 = rb[xin_base] + lb[0] + fma_f32(lw[0], act0, fma_f32(lw[3], act1, lw[6] * act2));
+            let r1 = rb[xin_base + 1] + lb[1] + fma_f32(lw[1], act0, fma_f32(lw[4], act1, lw[7] * act2));
+            let r2 = rb[xin_base + 2] + lb[2] + fma_f32(lw[2], act0, fma_f32(lw[5], act1, lw[8] * act2));
             let mut oc = *out_wp + f;
             if oc >= *out_cols {
                 oc -= *out_cols;

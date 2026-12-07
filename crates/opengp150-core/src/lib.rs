@@ -1486,6 +1486,8 @@ pub const SLOT_LABELS: [&str; BLOCK_COUNT] = [
 pub const MODEL_PARAM_IDX: usize = 14;
 /// CAB block parameter index selecting the IR slot (`0` = built-in, `1..=CAB_IR_BANK` = user IR).
 pub const CAB_IR_SLOT_PARAM_IDX: usize = 3;
+/// CAB block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; active for Built-in Cab & User IR).
+pub const CAB_MODE_PARAM_IDX: usize = 15;
 /// NAM block parameter index selecting the NAM model slot (`0` = built-in, `1..=NAM_BANK` = user).
 pub const NAM_SLOT_PARAM_IDX: usize = 6;
 /// NAM block parameter index selecting dedicated musical Gain (`0.0..=10.0`, default `5.0` = unity).
@@ -1593,7 +1595,7 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     &[("CAB", "Whitebox Dual-Mic Cab / IR")],
     &[("PARA5", "5-Band Parametric EQ"), ("GTR7EQ", "Sculpt 7G (Guitar 7-Band EQ)"), ("BSS7EQ", "LowSculpt 7B (Bass 7-Band EQ)"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ")],
     &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("WHAMMY", "Red Bend Pitch Whammy")],
-    &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo")],
+    &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo"), ("STER", "Stereo Delay")],
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
     &[("VOLUME", "Volume")],
     &[("AMPMIX", "Amp Mix (Dual Amp / Dual NAM)")],
@@ -1669,6 +1671,35 @@ impl EqModel {
     }
 }
 
+/// Single-source-of-truth Delay model IDs shared identically across firmware DSP, LCD, Desktop, and Android.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlyModel {
+    Digital = 0,
+    AnalogBbd = 1,
+    DualPingPong = 2,
+    VintageTape = 3,
+    StereoDelay = 4,
+}
+
+impl DlyModel {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Digital,
+            1 => Self::AnalogBbd,
+            2 => Self::DualPingPong,
+            3 => Self::VintageTape,
+            _ => Self::StereoDelay,
+        }
+    }
+
+    #[inline]
+    pub const fn from_usize(v: usize) -> Self {
+        Self::from_u8(if v > 4 { 4 } else { v as u8 })
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamUnit {
@@ -1698,6 +1729,7 @@ pub enum ParamUnit {
     AmpPowerVariac,
     NamPowerAmp,
     CabModel,
+    CabMode,
     CabMic,
     CabMicFlags,
     CabRoomType,
@@ -2062,7 +2094,8 @@ const PARAMS_NR: [BlockParamDesc; 6] = [
     pdesc(4, "Range", -80.0, -6.0, 1.0, -60.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 1.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_CAB: [BlockParamDesc; 15] = [
+const PARAMS_CAB: [BlockParamDesc; 16] = [
+    pdesc(CAB_MODE_PARAM_IDX as u8, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(3, "IR Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
     pdesc(6, "Cab Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::CabModel, ParamTaper::Linear),
     pdesc(7, "Mic A Type", 0.0, 3.0, 1.0, 0.0, ParamUnit::CabMic, ParamTaper::Linear),
@@ -2244,7 +2277,7 @@ const PARAMS_DLY_DIGI: [BlockParamDesc; 13] = [
     pdesc(9, "Spread", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Ducking", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_BBD: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2259,7 +2292,7 @@ const PARAMS_DLY_BBD: [BlockParamDesc; 13] = [
     pdesc(9, "Spread", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Mod Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::BbdModMode, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_DUAL: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2274,7 +2307,7 @@ const PARAMS_DLY_DUAL: [BlockParamDesc; 13] = [
     pdesc(9, "Spread", 0.0, 100.0, 1.0, 95.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Ratio", 0.0, 3.0, 1.0, 0.0, ParamUnit::DualRatio, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_TAPE: [BlockParamDesc; 14] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2290,7 +2323,20 @@ const PARAMS_DLY_TAPE: [BlockParamDesc; 14] = [
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Heads", 0.0, 5.0, 1.0, 0.0, ParamUnit::TapeHead, ParamTaper::Linear),
     pdesc(12, "EP-3 Pre", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_DLY_STEREO: [BlockParamDesc; 11] = [
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Feedback", 0.0, 95.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Time L", 20.0, 1500.0, 5.0, 360.0, ParamUnit::Ms, ParamTaper::Log),
+    pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
+    pdesc(4, "Time R", 20.0, 1500.0, 5.0, 480.0, ParamUnit::Ms, ParamTaper::Log),
+    pdesc(5, "Hi Cut", 1000.0, 16000.0, 100.0, 6500.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(6, "Mod Rate", 0.1, 5.0, 0.1, 0.8, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(7, "Mod Dpth", 0.0, 100.0, 1.0, 15.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(8, "Cross Fb", 0.0, 80.0, 1.0, 20.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_RVB_STD: [BlockParamDesc; 12] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 28.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2442,10 +2488,13 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (8, 6) => &PARAMS_MOD_ROTARY,
         (8, 7) => &PARAMS_MOD_WHAMMY,
         (8, _) => &PARAMS_MOD_CHORUS,
-        (9, 1) => &PARAMS_DLY_BBD,
-        (9, 2) => &PARAMS_DLY_DUAL,
-        (9, 3) => &PARAMS_DLY_TAPE,
-        (9, _) => &PARAMS_DLY_DIGI,
+        (9, m) => match DlyModel::from_usize(m) {
+            DlyModel::AnalogBbd => &PARAMS_DLY_BBD,
+            DlyModel::DualPingPong => &PARAMS_DLY_DUAL,
+            DlyModel::VintageTape => &PARAMS_DLY_TAPE,
+            DlyModel::StereoDelay => &PARAMS_DLY_STEREO,
+            DlyModel::Digital => &PARAMS_DLY_DIGI,
+        },
         (10, 3) => &PARAMS_RVB_SPRING,
         (10, 4) => &PARAMS_RVB_SHIMMER,
         (10, _) => &PARAMS_RVB_STD,
@@ -2733,6 +2782,7 @@ pub fn step_param_value_with_mode(
         | ParamUnit::AmpPowerVariac
         | ParamUnit::NamPowerAmp
         | ParamUnit::CabModel
+        | ParamUnit::CabMode
         | ParamUnit::CabMic
         | ParamUnit::CabMicFlags
         | ParamUnit::CabRoomType
@@ -2987,6 +3037,9 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         ParamUnit::CabModel => {
             let s = WhiteboxCabId::from_u8((v + 0.5) as u8).short_label();
             push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::CabMode => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"Stereo" } else { b"Mono" });
         }
         ParamUnit::CabMic => {
             let s = CabMicModel::from_u8((v + 0.5) as u8).short_label();

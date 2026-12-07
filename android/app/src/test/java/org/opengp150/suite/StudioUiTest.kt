@@ -128,5 +128,22 @@ class StudioUiTest {
         assertFalse(org.opengp150.suite.protocol.BlockCatalog.isCabParamDisabledForIr(6, 1, 1f))
         assertFalse(org.opengp150.suite.protocol.BlockCatalog.isCabParamDisabledForIr(6, 2, 1f))
         assertFalse(org.opengp150.suite.protocol.BlockCatalog.isCabParamDisabledForIr(6, 3, 1f))
+        assertFalse(org.opengp150.suite.protocol.BlockCatalog.isCabParamDisabledForIr(6, 15, 1f))
+
+        // Stereo Delay (DLY model 4) + Cab Mode (idx 15) catalog parity
+        val dlyModels = org.opengp150.suite.protocol.BlockCatalog.categoryModels(9)
+        assertEquals(5, dlyModels.size)
+        assertEquals("Stereo Delay", dlyModels[4])
+        val sdlyId = org.opengp150.suite.protocol.BlockCatalog.effectIdForModel(9, 4)
+        val sdlySpecs = org.opengp150.suite.protocol.BlockCatalog.paramSpecs(9, sdlyId)
+        assertEquals("Time L", sdlySpecs.first { it.idx == 2 }.label)
+        assertEquals("Time R", sdlySpecs.first { it.idx == 4 }.label)
+        assertEquals("Cross Fb", sdlySpecs.first { it.idx == 8 }.label)
+
+        val cabId = org.opengp150.suite.protocol.BlockCatalog.effectIdForModel(6, 0)
+        val cabSpecs = org.opengp150.suite.protocol.BlockCatalog.paramSpecs(6, cabId)
+        val cabModeSpec = cabSpecs.first { it.idx == 15 }
+        assertEquals("Mono", org.opengp150.suite.protocol.BlockCatalog.formatValue(cabModeSpec, 0f, 6))
+        assertEquals("Stereo", org.opengp150.suite.protocol.BlockCatalog.formatValue(cabModeSpec, 1f, 6))
     }
 }

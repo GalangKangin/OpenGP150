@@ -5506,6 +5506,7 @@ fn upols_fft_cab_ir_matches_direct_fir_and_dynamic_tap_governor() {
             }
             eng.slots[6].effect_id = effect_id_for_model(6, 0);
             eng.slots[6].params = default_params_for_effect(eng.slots[6].effect_id, 6);
+            eng.slots[6].params[opengp150_core::CAB_MODE_PARAM_IDX] = 1.0; // Stereo mode for L!=R test phase
             eng.slots[6].params[0] = 65.0;
             eng.slots[6].params[1] = 75.0;
             eng.slots[6].params[2] = 10_500.0;
@@ -6510,8 +6511,8 @@ fn amp_mix_dual_amp_dual_cab_blend_phase_spread_align_and_guard() {
         .unwrap();
     let lag = pk_idx as i32 - 10;
     assert!(
-        (92..=104).contains(&lag),
-        "Amp Mix Align=2.0 ms expected ~96 sample delay (+OS group delay), got lag={lag} (pk_idx={pk_idx})"
+        (92..=112).contains(&lag),
+        "Amp Mix Align=2.0 ms expected ~96 sample delay (+linear-phase OS group delay), got lag={lag} (pk_idx={pk_idx})"
     );
 
     // 4. Simultaneous Dual NAM A2-Lite runs without fallback guard (`amp_mix_nam_guarded == false`)
@@ -8327,6 +8328,9 @@ fn whitebox_matched_cab_mics_axis_distance_and_room_mic_simulation() {
         p[9] = dist;
         p[13] = 0.0;
         p[14] = room_mix;
+        if room_mix > 0.0 {
+            p[opengp150_core::CAB_MODE_PARAM_IDX] = 1.0; // Stereo Cab for stereo room-mic decorrelation test
+        }
         dsp.slots[6].params = p;
 
         let mut ph = 0.0f32;
@@ -8893,6 +8897,86 @@ fn live_hw_torture_p099_benchmark() {
     );
 
     // Always restore original AudioEngineConfig and P001 cleanly!
+    let _ = link.set_audio_cfg(orig_cfg);
+    let p1_restored = link.read_preset(Some(1)).expect("restore P001");
+    assert_eq!(p1_restored.name, p1_orig.name);
+}
+
+#[test]
+#[ignore = "requires physical GP-150 connected over USB-C"]
+fn live_hw_cab_mono_stereo_and_stereo_delay_benchmark() {
+    use opengp150::link::{Link, TargetLink};
+    use opengp150_core::{
+        CAB_IR_SLOT_PARAM_IDX, CAB_MODE_PARAM_IDX, CAT_AMP_MIX, DlyModel, NAM_SLOT_PARAM_IDX,
+        effect_id_for_model,
+    };
+
+    let mut link = TargetLink::Hardware(Link::connect(None).expect("connect to live GP-150"));
+    let p1_orig = link.read_preset(Some(1)).expect("read P001 baseline");
+    let orig_cfg = link.get_audio_cfg().unwrap_or_default();
+
+    let _ = link.read_preset(Some(99)).expect("switch to P099");
+    for s in 0..12u8 {
+        link.set_fx_power(s, false).unwrap();
+    }
+    let nam_id = effect_id_for_model(3, 0);
+    let cab_id = effect_id_for_model(6, 0);
+    let sdly_id = effect_id_for_model(9, DlyModel::StereoDelay as usize);
+    let ampmix_id = effect_id_for_model(CAT_AMP_MIX, 0);
+
+    link.select_fx(3, nam_id).unwrap();
+    link.select_fx(6, cab_id).unwrap();
+    link.select_fx(9, sdly_id).unwrap();
+    link.select_fx(7, ampmix_id).unwrap();
+    link.set_slot_routes(&[0; 12]).unwrap();
+    link.set_fx_param(3, nam_id, NAM_SLOT_PARAM_IDX as u8, 1.0).unwrap();
+    link.set_fx_param(6, cab_id, CAB_IR_SLOT_PARAM_IDX as u8, 1.0).unwrap();
+
+    let _ = link.set_audio_cfg(opengp150_core::AudioEngineConfig {
+        sample_rate: orig_cfg.sample_rate,
+        ir_taps: 2048,
+    });
+
+    let print_case = |label: &str, lk: &mut TargetLink| {
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        let d = lk.read_nam_diag().unwrap();
+        let ahd = lk.audio_hw_diag().unwrap();
+        let budget = ((d.cpu_mhz.max(528) as u64 * 1_000_000 * 64) / 48_000).max(1);
+        let pct = (d.isr_cycles as f32 * 100.0) / (budget as f32);
+        eprintln!(
+            "{label}: clk={}MHz isr={}/{} ({pct:.1}% peak={}) nam={} wb={} cab={} dly={} overrun={} rec={}",
+            d.cpu_mhz, d.isr_cycles, budget, d.isr_peak_cycles, d.nam_cycles, d.wb_cycles,
+            d.cab_cycles, d.delay_cycles, d.overrun_skips, ahd[1]
+        );
+        assert_eq!(d.overrun_skips, 0, "{label}: overrun_skips must be 0");
+        assert_eq!(ahd[1], 0, "{label}: audio recovery count must be 0");
+    };
+
+    // Case 1: NAM A2-Lite + Stereo Delay + 2048-tap UPOLS IR (Cab = Mono)
+    link.set_fx_power(7, false).unwrap();
+    link.set_fx_power(3, true).unwrap();
+    link.set_fx_power(6, true).unwrap();
+    link.set_fx_power(9, true).unwrap();
+    link.set_fx_param(6, cab_id, CAB_MODE_PARAM_IDX as u8, 0.0).unwrap(); // Mono
+    print_case("BENCH#SDLY_1 NAM+SDLY+2048IR(Cab=Mono)", &mut link);
+
+    // Case 2: Same chain with Cab = Stereo (compare Mono vs Stereo Cab cycles!)
+    link.set_fx_param(6, cab_id, CAB_MODE_PARAM_IDX as u8, 1.0).unwrap(); // Stereo
+    print_case("BENCH#SDLY_1B NAM+SDLY+2048IR(Cab=Stereo)", &mut link);
+
+    // Case 3: Stereo AMP MIX (L/R Panned) + 2048-tap UPOLS IR (Cab = Stereo) + Stereo Delay
+    link.set_fx_power(3, false).unwrap();
+    link.set_fx_power(7, true).unwrap();
+    link.set_fx_param(7, ampmix_id, 0, 0.0).unwrap(); // Cali Double
+    link.set_fx_param(7, ampmix_id, 6, 7.0).unwrap(); // DualTreadCh3
+    link.set_fx_param(7, ampmix_id, 14, 2.0).unwrap(); // Stereo A/B Pan
+    link.set_fx_param(6, cab_id, CAB_MODE_PARAM_IDX as u8, 1.0).unwrap(); // Stereo
+    print_case("BENCH#SDLY_2 StereoAmpMix+2048IR(Cab=Stereo)+SDLY", &mut link);
+
+    // Same Stereo AMP MIX with Cab = Mono (shows ~45-50% Cab IR savings on stereo source!)
+    link.set_fx_param(6, cab_id, CAB_MODE_PARAM_IDX as u8, 0.0).unwrap(); // Mono
+    print_case("BENCH#SDLY_2B StereoAmpMix+2048IR(Cab=Mono)+SDLY", &mut link);
+
     let _ = link.set_audio_cfg(orig_cfg);
     let p1_restored = link.read_preset(Some(1)).expect("restore P001");
     assert_eq!(p1_restored.name, p1_orig.name);
@@ -11138,6 +11222,320 @@ fn redo_phase3_para_knob_exact_1_0_and_0_1_stepping_across_all_blocks() {
     assert_eq!(accumulate_quadrature_steps(&mut acc, -4), -1);
     assert_eq!(acc, 0);
 }
+
+#[test]
+fn halfband2x_fir_passband_flatness_and_alias_rejection() {
+    use opengp150_core::whitebox::Halfband2xState;
+
+    // 1) Unity DC gain across upsample -> downsample
+    let mut dc_st = Halfband2xState::zeroed();
+    let mut dc_out = 0.0f32;
+    for _ in 0..64 {
+        let (u0, u1) = dc_st.upsample(1.0);
+        dc_out = dc_st.downsample(u0, u1);
+    }
+    assert!(
+        (dc_out - 1.0).abs() < 1e-4,
+        "Halfband2x DC gain mismatch: got {dc_out} (expected 1.0)"
+    );
+
+    // 2) Flat passband across 1 kHz .. 14 kHz (<= 0.15 dB deviation per half-band FIR filter)
+    // and clean end-to-end 2x oversample->downsample reconstruction
+    let fs = 48_000.0f64;
+    let fs2 = 96_000.0f64;
+    for &freq_hz in &[1_000.0f64, 3_000.0, 5_000.0, 8_000.0, 10_000.0, 12_000.0, 14_000.0] {
+        // Standalone upsampler passband flatness at 2*fs
+        let mut up_st = Halfband2xState::zeroed();
+        let mut up_in_sq = 0.0f64;
+        let mut up_out_sq = 0.0f64;
+        for n in 0..512usize {
+            let x = (2.0 * std::f64::consts::PI * freq_hz * (n as f64) / fs).sin() as f32;
+            let (y0, y1) = up_st.upsample(x);
+            if n >= 64 {
+                up_in_sq += (x as f64) * (x as f64);
+                up_out_sq += 0.5 * ((y0 as f64) * (y0 as f64) + (y1 as f64) * (y1 as f64));
+            }
+        }
+        let up_gain_db = 20.0 * (up_out_sq / up_in_sq).sqrt().log10();
+        assert!(
+            up_gain_db.abs() <= 0.15,
+            "Upsampler passband flatness exceeded 0.15 dB at {freq_hz} Hz: {up_gain_db:+.4} dB"
+        );
+
+        // Standalone downsampler passband flatness at 2*fs -> fs
+        let mut dn_st = Halfband2xState::zeroed();
+        let mut dn_in_sq = 0.0f64;
+        let mut dn_out_sq = 0.0f64;
+        for n in 0..512usize {
+            let m0 = (2 * n) as f64;
+            let m1 = (2 * n + 1) as f64;
+            let s0 = (2.0 * std::f64::consts::PI * freq_hz * m0 / fs2).sin() as f32;
+            let s1 = (2.0 * std::f64::consts::PI * freq_hz * m1 / fs2).sin() as f32;
+            let y = dn_st.downsample(s0, s1);
+            if n >= 64 {
+                dn_in_sq += 0.5 * ((s0 as f64) * (s0 as f64) + (s1 as f64) * (s1 as f64));
+                dn_out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let dn_gain_db = 20.0 * (dn_out_sq / dn_in_sq).sqrt().log10();
+        assert!(
+            dn_gain_db.abs() <= 0.15,
+            "Downsampler passband flatness exceeded 0.15 dB at {freq_hz} Hz: {dn_gain_db:+.4} dB"
+        );
+    }
+
+    // 3) Alias stopband rejection at 36 kHz and 40 kHz (> 42 dB attenuation)
+    for &alias_hz in &[36_000.0f64, 40_000.0f64] {
+        let mut st = Halfband2xState::zeroed();
+        let mut in_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        for n in 0..512usize {
+            let m0 = (2 * n) as f64;
+            let m1 = (2 * n + 1) as f64;
+            let s0 = (2.0 * std::f64::consts::PI * alias_hz * m0 / fs2).sin() as f32;
+            let s1 = (2.0 * std::f64::consts::PI * alias_hz * m1 / fs2).sin() as f32;
+            let y = st.downsample(s0, s1);
+            if n >= 64 {
+                in_sq += 0.5 * ((s0 as f64) * (s0 as f64) + (s1 as f64) * (s1 as f64));
+                out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let atten_db = -20.0 * (out_sq / in_sq).sqrt().log10();
+        assert!(
+            atten_db > 42.0,
+            "Alias rejection at {alias_hz} Hz must exceed 42 dB: got {atten_db:.2} dB"
+        );
+    }
+}
+
+#[test]
+fn stereo_delay_independent_lr_crossfeed_dry_and_slot_isolation() {
+    use opengp150_core::{
+        BLOCK_COUNT, DlyModel, SAMPLE_RATE, default_params_for_effect, effect_id_for_model,
+    };
+
+    // 1) Independent L (250ms = 12000 samp) & R (375ms = 18000 samp) echoes + Cross-Feed check
+    let run_impulse = |cross_fb: f32, mix: f32| -> (Vec<f32>, Vec<f32>) {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 9;
+            dsp.routes[s] = 0;
+        }
+        let sdly_id = effect_id_for_model(9, DlyModel::StereoDelay as usize);
+        dsp.slots[9].effect_id = sdly_id;
+        dsp.slots[9].params = default_params_for_effect(sdly_id, 9);
+        dsp.slots[9].params[0] = mix;
+        dsp.slots[9].params[1] = 50.0; // Feedback
+        dsp.slots[9].params[2] = 250.0; // Time L = 12,000 samples @ 48 kHz
+        dsp.slots[9].params[3] = 0.0; // Sync Off
+        dsp.slots[9].params[4] = 375.0; // Time R = 18,000 samples @ 48 kHz
+        dsp.slots[9].params[5] = 16_000.0; // Bright Hi-Cut
+        dsp.slots[9].params[7] = 0.0; // Mod Depth 0% for exact sample alignment
+        dsp.slots[9].params[8] = cross_fb;
+
+        let total_samples = 36_000usize;
+        let mut out_l = Vec::with_capacity(total_samples);
+        let mut out_r = Vec::with_capacity(total_samples);
+        for blk in 0..(total_samples / 64) {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if blk == 0 {
+                l[0] = 0.5;
+                r[0] = 0.5;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            out_l.extend_from_slice(&l);
+            out_r.extend_from_slice(&r);
+        }
+        (out_l, out_r)
+    };
+
+    // Dual-mono mode (Cross Feed = 0%): L echoes @ 12000 & 24000, R echoes @ 18000, zero @ 30000
+    let (l0, r0) = run_impulse(0.0, 50.0);
+    let peak_near = |buf: &[f32], center: usize| -> f32 {
+        buf[center.saturating_sub(16)..=(center + 16).min(buf.len() - 1)]
+            .iter()
+            .fold(0.0f32, |m, &x| m.max(x.abs()))
+    };
+    assert_eq!(SAMPLE_RATE, 48_000);
+    assert!(peak_near(&l0, 12_000) > 0.10, "L primary echo missing at 12000");
+    assert!(peak_near(&r0, 12_000) < 1e-4, "R leaked L echo at 12000");
+    assert!(peak_near(&r0, 18_000) > 0.10, "R primary echo missing at 18000");
+    assert!(peak_near(&l0, 18_000) < 1e-4, "L leaked R echo at 18000");
+    assert!(peak_near(&r0, 30_000) < 1e-4, "Unexpected cross-echo when Cross Feed=0%");
+
+    // Cross-Feed = 25%: L(12000) -> R(18000) = cross-echo at 30000 on both L and R!
+    let (l25, r25) = run_impulse(25.0, 50.0);
+    assert_ne!(l25, r25, "Stereo Delay must maintain distinct L/R output");
+    assert!(
+        peak_near(&r25, 30_000) > 0.015 && peak_near(&l25, 30_000) > 0.015,
+        "Cross-feedback echo missing at 30000 samples (l={:.4}, r={:.4})",
+        peak_near(&l25, 30_000),
+        peak_near(&r25, 30_000)
+    );
+
+    // 2) Mix = 0.0% passes pure dry signal untouched
+    let (l_dry, r_dry) = run_impulse(25.0, 0.0);
+    assert!((l_dry[0] - 0.5).abs() < 1e-6 && (r_dry[0] - 0.5).abs() < 1e-6);
+    assert!(l_dry[1..].iter().all(|&v| v.abs() < 1e-7));
+    assert!(r_dry[1..].iter().all(|&v| v.abs() < 1e-7));
+
+    // 3) Two Stereo Delay slots in the same chain stay 100% isolated (`bank 0` vs `bank 1`)
+    let make_dual_dly_out = |enable_second: bool| -> (Vec<f32>, Vec<f32>) {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 1 || (enable_second && s == 9);
+            dsp.routes[s] = 0;
+        }
+        let sdly_id = effect_id_for_model(9, DlyModel::StereoDelay as usize);
+        dsp.slots[1].effect_id = sdly_id;
+        dsp.slots[1].params = default_params_for_effect(sdly_id, 1);
+        dsp.slots[1].params[2] = 60.0;
+        dsp.slots[1].params[4] = 95.0;
+        dsp.slots[1].params[7] = 0.0;
+
+        dsp.slots[9].effect_id = sdly_id;
+        dsp.slots[9].params = default_params_for_effect(sdly_id, 9);
+        dsp.slots[9].params[0] = 0.0; // Mix=0 so slot 9 acts purely to verify zero bank cross-talk
+        dsp.slots[9].params[2] = 150.0;
+        dsp.slots[9].params[4] = 210.0;
+
+        let mut ol = Vec::new();
+        let mut or = Vec::new();
+        for b in 0..160usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b < 10 {
+                for i in 0..64 {
+                    l[i] = 0.25 * (((b * 64 + i) as f32) * 0.11).sin();
+                    r[i] = l[i];
+                }
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            ol.extend_from_slice(&l);
+            or.extend_from_slice(&r);
+        }
+        (ol, or)
+    };
+    let (ref_l, ref_r) = make_dual_dly_out(false);
+    let (dup_l, dup_r) = make_dual_dly_out(true);
+    let diff = ref_l
+        .iter()
+        .zip(&dup_l)
+        .chain(ref_r.iter().zip(&dup_r))
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(diff < 1e-6, "Two Stereo Delay slots collided across banks: max_diff={diff}");
+}
+
+#[test]
+fn cab_mono_vs_stereo_mode_builtin_and_user_ir() {
+    use opengp150_core::{
+        BLOCK_COUNT, CAB_IR_SLOT_PARAM_IDX, CAB_MODE_PARAM_IDX, default_params_for_effect,
+        effect_id_for_model,
+    };
+
+    let mut ir = vec![0i16; 1024];
+    for (i, dst) in ir.iter_mut().enumerate() {
+        let v = if i == 0 {
+            0.7
+        } else {
+            0.4 * (-(i as f32) * 0.004).exp() * ((i as f32) * 0.21).cos()
+        };
+        *dst = (v * 20_000.0).clamp(-32_767.0, 32_767.0) as i16;
+    }
+
+    for &use_user_ir in &[false, true] {
+        // 1) Mono Mode (`CAB_MODE_PARAM_IDX = 0.0`) sums L!=R to mono -> L_out == R_out & deduped
+        let mut eng_mono = Box::new(DspEngine::zeroed());
+        eng_mono.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng_mono.slots[s].enabled = s == 6;
+            eng_mono.routes[s] = 0;
+        }
+        eng_mono.slots[6].effect_id = effect_id_for_model(6, 0);
+        eng_mono.slots[6].params = default_params_for_effect(eng_mono.slots[6].effect_id, 6);
+        eng_mono.slots[6].params[CAB_MODE_PARAM_IDX] = 0.0; // Mono
+        if use_user_ir {
+            eng_mono.slots[6].params[CAB_IR_SLOT_PARAM_IDX] = 1.0;
+            eng_mono.load_cab_ir_i16(&ir);
+            eng_mono.set_ir_taps(1024);
+        }
+
+        let mut mono_diff = 0.0f32;
+        let mut mono_energy = 0.0f32;
+        for b in 0..16usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32;
+                l[i] = 0.35 * (t * 0.08).sin();
+                r[i] = 0.25 * (t * 0.13).cos();
+            }
+            eng_mono.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                mono_diff = mono_diff.max((l[i] - r[i]).abs());
+                mono_energy = mono_energy.max(l[i].abs());
+            }
+            assert!(
+                eng_mono.cab_last_deduped,
+                "Mono Cab must stay deduped even on L!=R input (user_ir={use_user_ir}, block={b})"
+            );
+        }
+        assert!(mono_energy > 0.02, "Mono Cab output too quiet (user_ir={use_user_ir})");
+        assert!(
+            mono_diff < 1e-6,
+            "Mono Cab must output exact L==R (user_ir={use_user_ir}, diff={mono_diff})"
+        );
+
+        // 2) Stereo Mode (`CAB_MODE_PARAM_IDX = 1.0`): L != R runs 2 independent paths with 0 bleed
+        let mut eng_st = Box::new(DspEngine::zeroed());
+        eng_st.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng_st.slots[s].enabled = s == 6;
+            eng_st.routes[s] = 0;
+        }
+        eng_st.slots[6].effect_id = effect_id_for_model(6, 0);
+        eng_st.slots[6].params = default_params_for_effect(eng_st.slots[6].effect_id, 6);
+        eng_st.slots[6].params[CAB_MODE_PARAM_IDX] = 1.0; // Stereo
+        if !use_user_ir {
+            eng_st.slots[6].params[14] = 0.0; // Isolate speaker/mic channels with Room=0% for bleed check
+        } else {
+            eng_st.slots[6].params[CAB_IR_SLOT_PARAM_IDX] = 1.0;
+            eng_st.load_cab_ir_i16(&ir);
+            eng_st.set_ir_taps(1024);
+        }
+
+        let mut st_l_pk = 0.0f32;
+        let mut st_r_bleed = 0.0f32;
+        for b in 0..16usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32;
+                l[i] = 0.35 * (t * 0.08).sin();
+                r[i] = 0.0; // Right completely silent -> must have 0 cross-bleed in Stereo mode!
+            }
+            eng_st.process_stereo_block(&mut l, &mut r);
+            for i in 0..64 {
+                st_l_pk = st_l_pk.max(l[i].abs());
+                st_r_bleed = st_r_bleed.max(r[i].abs());
+            }
+            assert!(
+                !eng_st.cab_last_deduped,
+                "Stereo Cab on L!=R must not dedup (user_ir={use_user_ir}, block={b})"
+            );
+        }
+        assert!(st_l_pk > 0.02, "Stereo Cab L output silent (user_ir={use_user_ir})");
+        assert!(
+            st_r_bleed < 1e-6,
+            "Stereo Cab bled Left into Right (user_ir={use_user_ir}, bleed={st_r_bleed})"
+        );
+    }
+}
+
+
 
 
 

@@ -4344,10 +4344,17 @@ impl OpenGp150App {
                                         }
                                     });
                             } else if cat == 6 {
-                                let top_params: Vec<&ParamDef> = [3u8, 6, 0, 1, 2]
-                                    .iter()
-                                    .filter_map(|&pi| fx.params.iter().find(|p| p.index == pi))
-                                    .collect();
+                                let top_params: Vec<&ParamDef> = [
+                                    3u8,
+                                    opengp150_core::CAB_MODE_PARAM_IDX as u8,
+                                    6,
+                                    0,
+                                    1,
+                                    2,
+                                ]
+                                .iter()
+                                .filter_map(|&pi| fx.params.iter().find(|p| p.index == pi))
+                                .collect();
                                 emit_cards!(ui, &top_params);
                                 let ir_active = mod_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX] >= 0.5;
                                 Frame::new()

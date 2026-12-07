@@ -2675,7 +2675,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         let cab_gfx_changed = redraw_all
                             || effect_changed
                             || cab_ir_toggled
-                            || (4..=14).any(|i| {
+                            || (4..=opengp150_core::CAB_MODE_PARAM_IDX).any(|i| {
                                 state.block_params[i].to_bits() != prev.block_params[i].to_bits()
                             });
                         if cab_gfx_changed {

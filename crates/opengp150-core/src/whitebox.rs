@@ -7,6 +7,7 @@
 //   2) User-editable `.amp` / `OWBX` v1 custom circuits (`WhiteboxSpec`)
 //   3) The static/dynamic Whitebox Circuit Inspector (CLI `--inspect-whitebox` & Suite UI)
 
+use crate::simd_arm::fma_f32;
 use crate::{SAMPLE_RATE, decode_cstr};
 
 pub const OWBX_MAGIC: [u8; 4] = *b"OWBX";
@@ -181,17 +182,21 @@ pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1:
         *prev_f1 = 0.0;
         return m;
     }
-    let cap = if uc >= 0.0 { pos_cap } else { neg_cap };
-    let r = uc / cap;
-    let f1 = (unsafe { sqrt_pos_f32(1.0 + r * r) } - 1.0) * (cap * cap);
+    let inv_pos = 1.0 / pos_cap;
+    let inv_neg = 1.0 / neg_cap;
+    let pos2 = pos_cap * pos_cap;
+    let neg2 = neg_cap * neg_cap;
+    let (inv_cap, cap2) = if uc >= 0.0 { (inv_pos, pos2) } else { (inv_neg, neg2) };
+    let r = uc * inv_cap;
+    let f1 = (unsafe { sqrt_pos_f32(fma_f32(r, r, 1.0)) } - 1.0) * cap2;
     let du = uc - *prev_u;
     let y = if du.abs() > 1.0e-4 {
         (f1 - *prev_f1) / du
     } else {
         let m = 0.5 * (uc + *prev_u);
-        let m_cap = if m >= 0.0 { pos_cap } else { neg_cap };
-        let rm = m / m_cap;
-        m / unsafe { sqrt_pos_f32(1.0 + rm * rm) }
+        let m_inv_cap = if m >= 0.0 { inv_pos } else { inv_neg };
+        let rm = m * m_inv_cap;
+        m / unsafe { sqrt_pos_f32(fma_f32(rm, rm, 1.0)) }
     };
     *prev_u = uc;
     *prev_f1 = f1;
@@ -208,93 +213,90 @@ pub fn adaa1_softclip(u: f32, prev_u: &mut f32, prev_f1: &mut f32) -> f32 {
         *prev_f1 = 0.0;
         return m;
     }
-    let f1 = unsafe { sqrt_pos_f32(1.0 + uc * uc) } - 1.0;
+    let f1 = unsafe { sqrt_pos_f32(fma_f32(uc, uc, 1.0)) } - 1.0;
     let du = uc - *prev_u;
     let y = if du.abs() > 1.0e-4 {
         (f1 - *prev_f1) / du
     } else {
         let m = 0.5 * (uc + *prev_u);
-        m / unsafe { sqrt_pos_f32(1.0 + m * m) }
+        m / unsafe { sqrt_pos_f32(fma_f32(m, m, 1.0)) }
     };
     *prev_u = uc;
     *prev_f1 = f1;
     y
 }
 
-/// Steep 2-branch polyphase IIR all-pass halfband 2x oversampler (`>52 dB` stopband, `<0.02 dB` passband ripple).
+/// Linear-phase 15-tap symmetric halfband FIR 2x oversampler (skips zero odd taps, zero IIR dependency).
 #[derive(Debug, Clone, Copy)]
 pub struct Halfband2xState {
-    up_a0: f32,
-    up_a1: f32,
-    up_b0: f32,
-    up_b1: f32,
-    dn_a0: f32,
-    dn_a1: f32,
-    dn_b0: f32,
-    dn_b1: f32,
-    up_xa0: f32,
-    up_xa1: f32,
-    up_xb0: f32,
-    up_xb1: f32,
-    dn_xa0: f32,
-    dn_xa1: f32,
-    dn_xb0: f32,
-    dn_xb1: f32,
+    up: [f32; 7],
+    dn_e: [f32; 4],
+    dn_o: [f32; 7],
 }
 
 impl Halfband2xState {
-    const A0: f32 = 0.079_866_4;
-    const A1: f32 = 0.545_353_6;
-    const B0: f32 = 0.283_829_3;
-    const B1: f32 = 0.834_411_9;
+    // Kaiser beta=5.2 halfband symmetric coefficients normalized to C0+C1+C2+C3 = 0.5 (unity DC).
+    const C0: f32 = -0.002_810_0;
+    const C1: f32 = 0.032_340_0;
+    const C2: f32 = -0.135_890_0;
+    const C3: f32 = 0.606_360_0;
 
     pub const fn zeroed() -> Self {
         Self {
-            up_a0: 0.0,
-            up_a1: 0.0,
-            up_b0: 0.0,
-            up_b1: 0.0,
-            dn_a0: 0.0,
-            dn_a1: 0.0,
-            dn_b0: 0.0,
-            dn_b1: 0.0,
-            up_xa0: 0.0,
-            up_xa1: 0.0,
-            up_xb0: 0.0,
-            up_xb1: 0.0,
-            dn_xa0: 0.0,
-            dn_xa1: 0.0,
-            dn_xb0: 0.0,
-            dn_xb1: 0.0,
+            up: [0.0; 7],
+            dn_e: [0.0; 4],
+            dn_o: [0.0; 7],
         }
     }
 
-    #[inline(always)]
-    fn ap1(x: f32, c: f32, prev_x: &mut f32, prev_y: &mut f32) -> f32 {
-        let y = c * (x - *prev_y) + *prev_x;
-        *prev_x = x;
-        *prev_y = flush_subnormal(y);
-        *prev_y
-    }
-
-    /// Polyphase 2x upsample: 1 base-rate sample -> `(even, odd)` at `2 * fs`.
+    /// Polyphase 2x upsample: 1 base-rate sample -> `(even, odd)` at `2 * fs` in chronological order.
     #[inline(always)]
     pub fn upsample(&mut self, x: f32) -> (f32, f32) {
-        let a0 = Self::ap1(x, Self::A0, &mut self.up_xa0, &mut self.up_a0);
-        let y0 = Self::ap1(a0, Self::A1, &mut self.up_xa1, &mut self.up_a1);
-        let b0 = Self::ap1(x, Self::B0, &mut self.up_xb0, &mut self.up_b0);
-        let y1 = Self::ap1(b0, Self::B1, &mut self.up_xb1, &mut self.up_b1);
-        (y0, y1)
+        let y_odd = fma_f32(
+            Self::C3,
+            self.up[2] + self.up[3],
+            fma_f32(
+                Self::C2,
+                self.up[1] + self.up[4],
+                fma_f32(Self::C1, self.up[0] + self.up[5], Self::C0 * (x + self.up[6])),
+            ),
+        );
+        let y_even = self.up[2];
+        self.up[6] = self.up[5];
+        self.up[5] = self.up[4];
+        self.up[4] = self.up[3];
+        self.up[3] = self.up[2];
+        self.up[2] = self.up[1];
+        self.up[1] = self.up[0];
+        self.up[0] = x;
+        (y_odd, y_even)
     }
 
-    /// Polyphase 2x downsample: `(even, odd)` at `2 * fs` -> 1 bandlimited sample at `fs`.
+    /// Polyphase 2x downsample: `(y_odd, y_even)` at `2 * fs` -> 1 bandlimited sample at `fs`.
     #[inline(always)]
-    pub fn downsample(&mut self, y0: f32, y1: f32) -> f32 {
-        let b0 = Self::ap1(y0, Self::B0, &mut self.dn_xb0, &mut self.dn_b0);
-        let pb = Self::ap1(b0, Self::B1, &mut self.dn_xb1, &mut self.dn_b1);
-        let a0 = Self::ap1(y1, Self::A0, &mut self.dn_xa0, &mut self.dn_a0);
-        let pa = Self::ap1(a0, Self::A1, &mut self.dn_xa1, &mut self.dn_a1);
-        0.5 * (pb + pa)
+    pub fn downsample(&mut self, y_odd: f32, y_even: f32) -> f32 {
+        let fir_odd = fma_f32(
+            Self::C3,
+            self.dn_o[2] + self.dn_o[3],
+            fma_f32(
+                Self::C2,
+                self.dn_o[1] + self.dn_o[4],
+                fma_f32(Self::C1, self.dn_o[0] + self.dn_o[5], Self::C0 * (y_odd + self.dn_o[6])),
+            ),
+        );
+        let d_even = self.dn_e[3];
+        self.dn_e[3] = self.dn_e[2];
+        self.dn_e[2] = self.dn_e[1];
+        self.dn_e[1] = self.dn_e[0];
+        self.dn_e[0] = y_even;
+        self.dn_o[6] = self.dn_o[5];
+        self.dn_o[5] = self.dn_o[4];
+        self.dn_o[4] = self.dn_o[3];
+        self.dn_o[3] = self.dn_o[2];
+        self.dn_o[2] = self.dn_o[1];
+        self.dn_o[1] = self.dn_o[0];
+        self.dn_o[0] = y_odd;
+        0.5 * (d_even + fir_odd)
     }
 }
 

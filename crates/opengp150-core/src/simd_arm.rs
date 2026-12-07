@@ -1,6 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // OpenGP150-Core — ARMv7E-M SIMD / VFPv5-SP assembly DSP kernels with portable Rust fallbacks.
 
+/// Hardware single-rounding fused multiply-add (`a * b + c`) using VFPv5 `vfma.f32` on Cortex-M7F.
+#[allow(unused_mut)]
+#[inline(always)]
+pub(crate) fn fma_f32(a: f32, b: f32, mut c: f32) -> f32 {
+    #[cfg(target_arch = "arm")]
+    // Safety: VFPv5 `vfma.f32` updates scalar register `c += a * b` with no memory or flag side effects.
+    unsafe {
+        core::arch::asm!(
+            "vfma.f32 {c}, {a}, {b}",
+            a = in(sreg) a,
+            b = in(sreg) b,
+            c = inout(sreg) c,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        c
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        a * b + c
+    }
+}
+
+/// Hardware single-rounding fused multiply-subtract (`c - a * b`) using VFPv5 `vfms.f32` on Cortex-M7F.
+#[allow(unused_mut)]
+#[inline(always)]
+pub(crate) fn fms_f32(a: f32, b: f32, mut c: f32) -> f32 {
+    #[cfg(target_arch = "arm")]
+    // Safety: VFPv5 `vfms.f32` computes `c += (-a) * b = c - a * b` in FPU scalar registers.
+    unsafe {
+        core::arch::asm!(
+            "vfms.f32 {c}, {a}, {b}",
+            a = in(sreg) a,
+            b = in(sreg) b,
+            c = inout(sreg) c,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        c
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        c - a * b
+    }
+}
+
 /// 4-byte-aligned 8-element `i16` vector for single-instruction ARM `SMLAD` paired MACs.
 #[repr(C, align(4))]
 #[derive(Clone, Copy)]

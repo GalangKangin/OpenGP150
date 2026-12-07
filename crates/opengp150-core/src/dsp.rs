@@ -7,7 +7,7 @@ use crate::cab_sim::{
     CAB_ROOM_BUF_LEN, CabMicModel, CabRoomType, WhiteboxCabEngine, WhiteboxCabId,
 };
 use crate::nam::NamA2LiteEngine;
-use crate::simd_arm::{fft_cmac_64_bins, fir_dot4_f32, fir_dot8_f32, fir_dot_f32};
+use crate::simd_arm::{fft_cmac_64_bins, fir_dot4_f32, fir_dot8_f32, fir_dot_f32, fma_f32, fms_f32};
 use crate::whitebox::{
     BuiltinAmpId, PowerAmpTransformer, PowerTubeVoice, ReactiveCabLoad, WhiteboxEngine,
     WhiteboxSpec, adaa1_asym, adaa1_softclip,
@@ -219,26 +219,39 @@ static TWIDDLE_128_SIN: [f32; 64] = [
 #[inline(always)]
 fn twiddle_128(idx: usize, inverse: bool) -> (f32, f32) {
     let k = idx & 127;
+    // Safety: `k < 128`, so `k < 64` or `k - 64 < 64`, matching `TWIDDLE_128_*` len `64`.
     let (c, s) = if k < 64 {
-        (TWIDDLE_128_COS[k], TWIDDLE_128_SIN[k])
+        unsafe { (*TWIDDLE_128_COS.get_unchecked(k), *TWIDDLE_128_SIN.get_unchecked(k)) }
     } else {
-        (-TWIDDLE_128_COS[k - 64], -TWIDDLE_128_SIN[k - 64])
+        unsafe {
+            (
+                -*TWIDDLE_128_COS.get_unchecked(k - 64),
+                -*TWIDDLE_128_SIN.get_unchecked(k - 64),
+            )
+        }
     };
     (c, if inverse { s } else { -s })
 }
+
+/// 32-byte cache-line aligned 128-float FFT scratch buffer for UPOLS convolution.
+#[repr(C, align(32))]
+struct AlignedFft([f32; IR_FFT_LEN]);
 
 /// In-place 64-point Radix-4 DIT complex FFT (3 stages) on interleaved `(re, im)` pairs.
 #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
 #[inline(never)]
 fn cfft_64(buf: &mut [f32; IR_FFT_LEN], inverse: bool) {
-    // Base-4 digit-reversal permutation
+    // Base-4 digit-reversal permutation (all `FFT64_REV4` indices `< 64`, so `b + 1 < 128`).
     for (i, &rev_u8) in FFT64_REV4.iter().enumerate() {
         let j = rev_u8 as usize;
         if i < j {
             let a = i * 2;
             let b = j * 2;
-            buf.swap(a, b);
-            buf.swap(a + 1, b + 1);
+            unsafe {
+                let p = buf.as_mut_ptr();
+                core::ptr::swap(p.add(a), p.add(b));
+                core::ptr::swap(p.add(a + 1), p.add(b + 1));
+            }
         }
     }
 
@@ -247,32 +260,35 @@ fn cfft_64(buf: &mut [f32; IR_FFT_LEN], inverse: bool) {
     // Stage 1: radix-4 butterflies at distance 1 (twiddles = 1)
     let mut base = 0usize;
     while base < IR_FFT_LEN {
-        let r0 = buf[base];
-        let i0 = buf[base + 1];
-        let r1 = buf[base + 2];
-        let i1 = buf[base + 3];
-        let r2 = buf[base + 4];
-        let i2 = buf[base + 5];
-        let r3 = buf[base + 6];
-        let i3 = buf[base + 7];
+        // Safety: `base` steps by 8 (`0..=120`), so `base + 7 < 128 == IR_FFT_LEN`.
+        unsafe {
+            let r0 = *buf.get_unchecked(base);
+            let i0 = *buf.get_unchecked(base + 1);
+            let r1 = *buf.get_unchecked(base + 2);
+            let i1 = *buf.get_unchecked(base + 3);
+            let r2 = *buf.get_unchecked(base + 4);
+            let i2 = *buf.get_unchecked(base + 5);
+            let r3 = *buf.get_unchecked(base + 6);
+            let i3 = *buf.get_unchecked(base + 7);
 
-        let t0r = r0 + r2;
-        let t0i = i0 + i2;
-        let t1r = r0 - r2;
-        let t1i = i0 - i2;
-        let t2r = r1 + r3;
-        let t2i = i1 + i3;
-        let t3r = r1 - r3;
-        let t3i = i1 - i3;
+            let t0r = r0 + r2;
+            let t0i = i0 + i2;
+            let t1r = r0 - r2;
+            let t1i = i0 - i2;
+            let t2r = r1 + r3;
+            let t2i = i1 + i3;
+            let t3r = r1 - r3;
+            let t3i = i1 - i3;
 
-        buf[base] = t0r + t2r;
-        buf[base + 1] = t0i + t2i;
-        buf[base + 4] = t0r - t2r;
-        buf[base + 5] = t0i - t2i;
-        buf[base + 2] = t1r - s_j * t3i;
-        buf[base + 3] = t1i + s_j * t3r;
-        buf[base + 6] = t1r + s_j * t3i;
-        buf[base + 7] = t1i - s_j * t3r;
+            *buf.get_unchecked_mut(base) = t0r + t2r;
+            *buf.get_unchecked_mut(base + 1) = t0i + t2i;
+            *buf.get_unchecked_mut(base + 4) = t0r - t2r;
+            *buf.get_unchecked_mut(base + 5) = t0i - t2i;
+            *buf.get_unchecked_mut(base + 2) = fms_f32(s_j, t3i, t1r);
+            *buf.get_unchecked_mut(base + 3) = fma_f32(s_j, t3r, t1i);
+            *buf.get_unchecked_mut(base + 6) = fma_f32(s_j, t3i, t1r);
+            *buf.get_unchecked_mut(base + 7) = fms_f32(s_j, t3r, t1i);
+        }
         base += 8;
     }
 
@@ -288,49 +304,59 @@ fn cfft_64(buf: &mut [f32; IR_FFT_LEN], inverse: bool) {
                 let p2 = p1 + q_step;
                 let p3 = p2 + q_step;
 
-                let r0 = buf[p0];
-                let i0 = buf[p0 + 1];
+                // Safety: for `(4, 8)` max `p3 + 1 = 127`; for `(16, 2)` max `p3 + 1 = 127`.
+                unsafe {
+                    let r0 = *buf.get_unchecked(p0);
+                    let i0 = *buf.get_unchecked(p0 + 1);
 
-                let (r1, i1, r2, i2, r3, i3) = if j == 0 {
-                    (buf[p1], buf[p1 + 1], buf[p2], buf[p2 + 1], buf[p3], buf[p3 + 1])
-                } else {
-                    let tw1_idx = j * tw_step;
-                    let (c1, s1) = twiddle_128(tw1_idx, inverse);
-                    let (c2, s2) = twiddle_128(tw1_idx * 2, inverse);
-                    let (c3, s3) = twiddle_128(tw1_idx * 3, inverse);
-                    let x1r = buf[p1];
-                    let x1i = buf[p1 + 1];
-                    let x2r = buf[p2];
-                    let x2i = buf[p2 + 1];
-                    let x3r = buf[p3];
-                    let x3i = buf[p3 + 1];
-                    (
-                        x1r * c1 - x1i * s1,
-                        x1r * s1 + x1i * c1,
-                        x2r * c2 - x2i * s2,
-                        x2r * s2 + x2i * c2,
-                        x3r * c3 - x3i * s3,
-                        x3r * s3 + x3i * c3,
-                    )
-                };
+                    let (r1, i1, r2, i2, r3, i3) = if j == 0 {
+                        (
+                            *buf.get_unchecked(p1),
+                            *buf.get_unchecked(p1 + 1),
+                            *buf.get_unchecked(p2),
+                            *buf.get_unchecked(p2 + 1),
+                            *buf.get_unchecked(p3),
+                            *buf.get_unchecked(p3 + 1),
+                        )
+                    } else {
+                        let tw1_idx = j * tw_step;
+                        let (c1, s1) = twiddle_128(tw1_idx, inverse);
+                        let (c2, s2) = twiddle_128(tw1_idx * 2, inverse);
+                        let (c3, s3) = twiddle_128(tw1_idx * 3, inverse);
+                        let x1r = *buf.get_unchecked(p1);
+                        let x1i = *buf.get_unchecked(p1 + 1);
+                        let x2r = *buf.get_unchecked(p2);
+                        let x2i = *buf.get_unchecked(p2 + 1);
+                        let x3r = *buf.get_unchecked(p3);
+                        let x3i = *buf.get_unchecked(p3 + 1);
+                        (
+                            fms_f32(x1i, s1, x1r * c1),
+                            fma_f32(x1r, s1, x1i * c1),
+                            fms_f32(x2i, s2, x2r * c2),
+                            fma_f32(x2r, s2, x2i * c2),
+                            fms_f32(x3i, s3, x3r * c3),
+                            fma_f32(x3r, s3, x3i * c3),
+                        )
+                    };
 
-                let t0r = r0 + r2;
-                let t0i = i0 + i2;
-                let t1r = r0 - r2;
-                let t1i = i0 - i2;
-                let t2r = r1 + r3;
-                let t2i = i1 + i3;
-                let t3r = r1 - r3;
-                let t3i = i1 - i3;
+                    let t0r = r0 + r2;
+                    let t0i = i0 + i2;
+                    let t1r = r0 - r2;
+                    let t1i = i0 - i2;
+                    let t2r = r1 + r3;
+                    let t2i = i1 + i3;
+                    let t3r = r1 - r3;
+                    let t3i = i1 - i3;
 
-                buf[p0] = t0r + t2r;
-                buf[p0 + 1] = t0i + t2i;
-                buf[p2] = t0r - t2r;
-                buf[p2 + 1] = t0i - t2i;
-                buf[p1] = t1r - s_j * t3i;
-                buf[p1 + 1] = t1i + s_j * t3r;
-                buf[p3] = t1r + s_j * t3i;
-                buf[p3 + 1] = t1i - s_j * t3r;
+                    *buf.get_unchecked_mut(p0) = t0r + t2r;
+                    *buf.get_unchecked_mut(p0 + 1) = t0i + t2i;
+                    *buf.get_unchecked_mut(p2) = t0r - t2r;
+                    *buf.get_unchecked_mut(p2 + 1) = t0i - t2i;
+                    *buf.get_unchecked_mut(p1) = fms_f32(s_j, t3i, t1r);
+                    *buf.get_unchecked_mut(p1 + 1) = fma_f32(s_j, t3r, t1i);
+                    *buf.get_unchecked_mut(p3) = fma_f32(s_j, t3i, t1r);
+                    *buf.get_unchecked_mut(p3 + 1) = fms_f32(s_j, t3r, t1i);
+                }
             }
             grp += grp_stride;
         }
@@ -352,22 +378,25 @@ pub fn rfft_128(time_in: &[f32; IR_FFT_LEN], spec_out: &mut [f32; IR_FFT_LEN]) {
         let kc = 64 - k;
         let p1 = k * 2;
         let p2 = kc * 2;
-        let r1 = spec_out[p1];
-        let i1 = spec_out[p1 + 1];
-        let r2 = spec_out[p2];
-        let i2 = spec_out[p2 + 1];
-        let er = 0.5 * (r1 + r2);
-        let ei = 0.5 * (i1 - i2);
-        let or = 0.5 * (i1 + i2);
-        let oi = -0.5 * (r1 - r2);
-        let c = TWIDDLE_128_COS[k];
-        let s = TWIDDLE_128_SIN[k];
-        let tr = c * or + s * oi;
-        let ti = c * oi - s * or;
-        spec_out[p1] = er + tr;
-        spec_out[p1 + 1] = ei + ti;
-        spec_out[p2] = er - tr;
-        spec_out[p2 + 1] = -(ei - ti);
+        // Safety: `k in 1..32` implies `p1 in 2..64`, `p2 in 66..128`, all `< 128`.
+        unsafe {
+            let r1 = *spec_out.get_unchecked(p1);
+            let i1 = *spec_out.get_unchecked(p1 + 1);
+            let r2 = *spec_out.get_unchecked(p2);
+            let i2 = *spec_out.get_unchecked(p2 + 1);
+            let er = 0.5 * (r1 + r2);
+            let ei = 0.5 * (i1 - i2);
+            let or = 0.5 * (i1 + i2);
+            let oi = -0.5 * (r1 - r2);
+            let c = *TWIDDLE_128_COS.get_unchecked(k);
+            let s = *TWIDDLE_128_SIN.get_unchecked(k);
+            let tr = fma_f32(c, or, s * oi);
+            let ti = fms_f32(s, or, c * oi);
+            *spec_out.get_unchecked_mut(p1) = er + tr;
+            *spec_out.get_unchecked_mut(p1 + 1) = ei + ti;
+            *spec_out.get_unchecked_mut(p2) = er - tr;
+            *spec_out.get_unchecked_mut(p2 + 1) = -(ei - ti);
+        }
     }
     spec_out[65] = -spec_out[65];
 }
@@ -385,22 +414,25 @@ pub fn irfft_128(spec_in: &[f32; IR_FFT_LEN], time_out: &mut [f32; IR_FFT_LEN], 
         let kc = 64 - k;
         let p1 = k * 2;
         let p2 = kc * 2;
-        let xr = spec_in[p1];
-        let xi = spec_in[p1 + 1];
-        let yr = spec_in[p2];
-        let yi = spec_in[p2 + 1];
-        let sr = xr + yr;
-        let si = xi - yi;
-        let dr = xr - yr;
-        let di = xi + yi;
-        let c = TWIDDLE_128_COS[k];
-        let s = TWIDDLE_128_SIN[k];
-        let or = -(c * di + s * dr);
-        let oi = c * dr - s * di;
-        time_out[p1] = 0.5 * (sr + or);
-        time_out[p1 + 1] = 0.5 * (si + oi);
-        time_out[p2] = 0.5 * (sr - or);
-        time_out[p2 + 1] = -0.5 * (si - oi);
+        // Safety: `k in 1..32` implies `p1 in 2..64`, `p2 in 66..128`, all `< 128`.
+        unsafe {
+            let xr = *spec_in.get_unchecked(p1);
+            let xi = *spec_in.get_unchecked(p1 + 1);
+            let yr = *spec_in.get_unchecked(p2);
+            let yi = *spec_in.get_unchecked(p2 + 1);
+            let sr = xr + yr;
+            let si = xi - yi;
+            let dr = xr - yr;
+            let di = xi + yi;
+            let c = *TWIDDLE_128_COS.get_unchecked(k);
+            let s = *TWIDDLE_128_SIN.get_unchecked(k);
+            let or = -fma_f32(c, di, s * dr);
+            let oi = fms_f32(s, di, c * dr);
+            *time_out.get_unchecked_mut(p1) = 0.5 * (sr + or);
+            *time_out.get_unchecked_mut(p1 + 1) = 0.5 * (si + oi);
+            *time_out.get_unchecked_mut(p2) = 0.5 * (sr - or);
+            *time_out.get_unchecked_mut(p2 + 1) = -0.5 * (si - oi);
+        }
     }
     time_out[64] = spec_in[64];
     time_out[65] = -spec_in[65];
@@ -975,6 +1007,10 @@ pub struct DspEngine {
     delay_tap_target: [f32; FX_BANKS],
     delay_tap_alt: [f32; FX_BANKS],
     delay_xfade: [f32; FX_BANKS],
+    delay_tap_r_smooth: [f32; FX_BANKS],
+    delay_tap_r_target: [f32; FX_BANKS],
+    delay_tap_r_alt: [f32; FX_BANKS],
+    delay_xfade_r: [f32; FX_BANKS],
     delay_lfo_phase: [f32; FX_BANKS],
     delay_flutter_phase: [f32; FX_BANKS],
     delay_hpf_l: [f32; FX_BANKS],
@@ -1178,6 +1214,10 @@ impl DspEngine {
             delay_tap_target: [0.0; FX_BANKS],
             delay_tap_alt: [0.0; FX_BANKS],
             delay_xfade: [1.0; FX_BANKS],
+            delay_tap_r_smooth: [0.0; FX_BANKS],
+            delay_tap_r_target: [0.0; FX_BANKS],
+            delay_tap_r_alt: [0.0; FX_BANKS],
+            delay_xfade_r: [1.0; FX_BANKS],
             delay_lfo_phase: [0.0; FX_BANKS],
             delay_flutter_phase: [0.0; FX_BANKS],
             delay_hpf_l: [0.0; FX_BANKS],
@@ -1275,6 +1315,10 @@ impl DspEngine {
         self.nam_power_l.clear();
         self.nam_power_r.clear();
         self.delay_xfade = [1.0; FX_BANKS];
+        self.delay_tap_r_smooth = [0.0; FX_BANKS];
+        self.delay_tap_r_target = [0.0; FX_BANKS];
+        self.delay_tap_r_alt = [0.0; FX_BANKS];
+        self.delay_xfade_r = [1.0; FX_BANKS];
         self.rvb_pd_smooth = [-1.0; FX_BANKS];
         self.switch_fade_mode = 0;
         self.switch_fade_pos = 0;
@@ -1729,6 +1773,10 @@ impl DspEngine {
         self.delay_tap_target.fill(0.0);
         self.delay_tap_alt.fill(0.0);
         self.delay_xfade.fill(1.0);
+        self.delay_tap_r_smooth.fill(0.0);
+        self.delay_tap_r_target.fill(0.0);
+        self.delay_tap_r_alt.fill(0.0);
+        self.delay_xfade_r.fill(1.0);
         self.delay_lfo_phase.fill(0.0);
         self.delay_flutter_phase.fill(0.0);
         self.delay_hpf_l.fill(0.0);
@@ -1944,6 +1992,10 @@ impl DspEngine {
                 self.delay_tap_target.fill(0.0);
                 self.delay_tap_alt.fill(0.0);
                 self.delay_xfade.fill(1.0);
+                self.delay_tap_r_smooth.fill(0.0);
+                self.delay_tap_r_target.fill(0.0);
+                self.delay_tap_r_alt.fill(0.0);
+                self.delay_xfade_r.fill(1.0);
                 self.delay_lfo_phase.fill(0.0);
                 self.delay_flutter_phase.fill(0.0);
                 self.delay_hpf_l.fill(0.0);
@@ -2269,6 +2321,9 @@ impl DspEngine {
                         let t0 = dwt_cyccnt_inline();
                         self.run_cab_fir(left, right, &slot.params, route);
                         blk_cab = blk_cab.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                        if self.cab_last_deduped {
+                            is_stereo = false;
+                        }
                     }
                     crate::CAT_EQ => {
                         let t0 = dwt_cyccnt_inline();
@@ -3349,6 +3404,15 @@ impl DspEngine {
 
         let do_l = route != 2 && !self.no_cab_left;
         let do_r = route != 1 && !self.no_cab_right;
+        let cab_stereo = p[crate::CAB_MODE_PARAM_IDX].is_finite() && p[crate::CAB_MODE_PARAM_IDX] >= 0.5;
+        let force_mono = !cab_stereo && do_l && do_r;
+        if force_mono && left[..n] != right[..n] {
+            for i in 0..n {
+                let m = 0.5 * (left[i] + right[i]);
+                left[i] = m;
+                right[i] = m;
+            }
+        }
 
         let ir_slot = if p[crate::CAB_IR_SLOT_PARAM_IDX].is_finite() {
             (p[crate::CAB_IR_SLOT_PARAM_IDX].clamp(0.0, crate::CAB_IR_BANK as f32) + 0.5) as usize
@@ -3390,6 +3454,9 @@ impl DspEngine {
                 off_axis_b: (flags & 2) != 0,
                 phase_b_inv: (flags & 4) != 0,
             };
+            if force_mono {
+                self.cab_sim.sync_r_from_l();
+            }
             let deduped = self.cab_sim.process_dual_mic(
                 &cfg,
                 level_base,
@@ -3399,12 +3466,46 @@ impl DspEngine {
                 do_l,
                 do_r,
             );
-            if deduped && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6 && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6 {
+            let room_mix = if p[14].is_finite() { p[14].clamp(0.0, 100.0) * 0.01 } else { 0.15 };
+            if force_mono || (deduped && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6 && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6) {
                 apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
                 self.cab_lo_r = self.cab_lo_l;
                 self.cab_hi_r = self.cab_hi_l;
-                right[..n].copy_from_slice(&left[..n]);
-                self.cab_last_deduped = true;
+                if force_mono {
+                    let lines = self.fx_lines.get_mut();
+                    self.cab_sim.process_room_mic(
+                        &mut left[..n],
+                        &mut right[..n],
+                        &mut lines.cab_room_er_l,
+                        &mut lines.cab_room_er_r,
+                        &mut lines.cab_room_fdn,
+                        room_mix,
+                        0.42,
+                        CabRoomType::LiveRoom,
+                        sr,
+                        true,
+                        false,
+                    );
+                    right[..n].copy_from_slice(&left[..n]);
+                    self.cab_last_deduped = true;
+                } else {
+                    right[..n].copy_from_slice(&left[..n]);
+                    let lines = self.fx_lines.get_mut();
+                    self.cab_sim.process_room_mic(
+                        &mut left[..n],
+                        &mut right[..n],
+                        &mut lines.cab_room_er_l,
+                        &mut lines.cab_room_er_r,
+                        &mut lines.cab_room_fdn,
+                        room_mix,
+                        0.42,
+                        CabRoomType::LiveRoom,
+                        sr,
+                        do_l,
+                        do_r,
+                    );
+                    self.cab_last_deduped = left[..n] == right[..n];
+                }
             } else {
                 self.cab_last_deduped = false;
                 if do_l {
@@ -3413,22 +3514,21 @@ impl DspEngine {
                 if do_r {
                     apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
                 }
+                let lines = self.fx_lines.get_mut();
+                self.cab_sim.process_room_mic(
+                    &mut left[..n],
+                    &mut right[..n],
+                    &mut lines.cab_room_er_l,
+                    &mut lines.cab_room_er_r,
+                    &mut lines.cab_room_fdn,
+                    room_mix,
+                    0.42,
+                    CabRoomType::LiveRoom,
+                    sr,
+                    do_l,
+                    do_r,
+                );
             }
-            let room_mix = if p[14].is_finite() { p[14].clamp(0.0, 100.0) * 0.01 } else { 0.15 };
-            let lines = self.fx_lines.get_mut();
-            self.cab_sim.process_room_mic(
-                &mut left[..n],
-                &mut right[..n],
-                &mut lines.cab_room_er_l,
-                &mut lines.cab_room_er_r,
-                &mut lines.cab_room_fdn,
-                room_mix,
-                0.42,
-                CabRoomType::LiveRoom,
-                sr,
-                do_l,
-                do_r,
-            );
             return;
         }
 
@@ -3454,10 +3554,11 @@ impl DspEngine {
                 self.ir_dyn_prev_parts = num_parts as u8;
 
                 let input_is_mono = do_l && do_r && left[..n] == right[..n];
-                if input_is_mono
-                    && self.ir_fdl_r_synced
-                    && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
-                    && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
+                if force_mono
+                    || (input_is_mono
+                        && self.ir_fdl_r_synced
+                        && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
+                        && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6)
                 {
                     let hot = self.hot_lines.get_mut();
                     let written_head = upols_convolve_channel(
@@ -3473,6 +3574,7 @@ impl DspEngine {
                     hot.ir_fdl_r[written_head] = hot.ir_fdl_l[written_head];
                     self.ir_prev_in_r = self.ir_prev_in_l;
                     self.ir_fdl_head_r = self.ir_fdl_head_l;
+                    self.ir_fdl_r_synced = true;
                     apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
                     self.cab_lo_r = self.cab_lo_l;
                     self.cab_hi_r = self.cab_hi_l;
@@ -3534,12 +3636,13 @@ impl DspEngine {
                 let taps = active_taps & !3;
                 let start = MAX_IR_TAPS - taps;
                 let lines = self.fx_lines.get_mut();
-                if do_l
-                    && do_r
-                    && left[..n] == right[..n]
-                    && lines.ir_hist_l[start..MAX_IR_TAPS] == lines.ir_hist_r[start..MAX_IR_TAPS]
-                    && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
-                    && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6
+                if force_mono
+                    || (do_l
+                        && do_r
+                        && left[..n] == right[..n]
+                        && lines.ir_hist_l[start..MAX_IR_TAPS] == lines.ir_hist_r[start..MAX_IR_TAPS]
+                        && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6
+                        && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6)
                 {
                     convolve_fir_channel(
                         &mut lines.ir_hist_l,
@@ -4110,19 +4213,69 @@ impl DspEngine {
         trails_mute_in: bool,
     ) {
         let bank = bank.min(FX_BANKS - 1);
+        let is_stereo_dly = model == crate::DlyModel::StereoDelay as usize;
         let mix_tgt = norm_0_100(p[0]);
-        let fb_tgt = (norm_0_100(p[1]) * 0.96).clamp(0.0, 0.96);
+        let fb_tgt = if is_stereo_dly {
+            (norm_0_100(p[1]) * 0.95).clamp(0.0, 0.95)
+        } else {
+            (norm_0_100(p[1]) * 0.96).clamp(0.0, 0.96)
+        };
         let sr = self.sample_rate.max(44_100) as f32;
         let sync_div = if p[3].is_finite() { (p[3].clamp(0.0, 5.0) + 0.5) as usize } else { 0 };
-        let time_ms = sync_div_ms(sync_div, self.tempo_bpm)
-            .unwrap_or_else(|| if p[2].is_finite() { p[2].clamp(1.0, 2000.0) } else { 350.0 });
-        let locut_hz = if p[4].is_finite() { p[4].clamp(20.0, 1000.0) } else { 100.0 };
-        let hicut_hz = if p[5].is_finite() { p[5].clamp(800.0, 20000.0) } else { 6500.0 };
-        let mod_rate = if p[6].is_finite() { p[6].clamp(0.1, 6.0) } else { 1.2 };
+        let time_ms = sync_div_ms(sync_div, self.tempo_bpm).unwrap_or_else(|| {
+            if is_stereo_dly {
+                if p[2].is_finite() { p[2].clamp(20.0, 1500.0) } else { 360.0 }
+            } else if p[2].is_finite() {
+                p[2].clamp(1.0, 2000.0)
+            } else {
+                350.0
+            }
+        });
+        let time_r_ms = if is_stereo_dly {
+            if p[4].is_finite() { p[4].clamp(20.0, 1500.0) } else { 480.0 }
+        } else {
+            time_ms
+        };
+        let locut_hz = if is_stereo_dly {
+            80.0
+        } else if p[4].is_finite() {
+            p[4].clamp(20.0, 1000.0)
+        } else {
+            100.0
+        };
+        let hicut_hz = if is_stereo_dly {
+            if p[5].is_finite() { p[5].clamp(1000.0, 16000.0) } else { 6500.0 }
+        } else if p[5].is_finite() {
+            p[5].clamp(800.0, 20000.0)
+        } else {
+            6500.0
+        };
+        let mod_rate = if is_stereo_dly {
+            if p[6].is_finite() { p[6].clamp(0.1, 5.0) } else { 0.8 }
+        } else if p[6].is_finite() {
+            p[6].clamp(0.1, 6.0)
+        } else {
+            1.2
+        };
         let mod_depth = norm_0_100(p[7]);
-        let drive = norm_0_100(p[8]);
-        let spread = norm_0_100(p[9]);
-        let opt11 = if p[11].is_finite() { (p[11].clamp(0.0, 5.0) + 0.5) as usize } else { 0 };
+        let drive = if is_stereo_dly { 0.0 } else { norm_0_100(p[8]) };
+        let spread = if is_stereo_dly {
+            1.0
+        } else {
+            norm_0_100(p[9])
+        };
+        let cross_fb_amt = if is_stereo_dly {
+            if p[8].is_finite() { p[8].clamp(0.0, 80.0) * 0.01 } else { 0.20 }
+        } else {
+            0.0
+        };
+        let opt11 = if is_stereo_dly {
+            0
+        } else if p[11].is_finite() {
+            (p[11].clamp(0.0, 5.0) + 0.5) as usize
+        } else {
+            0
+        };
         let ep3_pre = model == 3 && p[12].is_finite() && p[12] >= 0.5;
         let duck_on = model == 0 && opt11 != 0;
         let bbd_mod_scale = if model == 1 {
@@ -4147,6 +4300,7 @@ impl DspEngine {
 
         let max_tap = (DELAY_BUF_LEN - 16) as f32;
         let tap_target = (time_ms * 0.001 * sr).clamp(4.0, max_tap);
+        let tap_r_target = (time_r_ms * 0.001 * sr).clamp(4.0, max_tap);
 
         let is_glide = model == 1 || model == 3;
         if self.delay_tap_smooth[bank] < 1.0 {
@@ -4154,13 +4308,32 @@ impl DspEngine {
             self.delay_tap_target[bank] = tap_target;
             self.delay_tap_alt[bank] = tap_target;
             self.delay_xfade[bank] = 1.0;
+            self.delay_tap_r_smooth[bank] = tap_r_target;
+            self.delay_tap_r_target[bank] = tap_r_target;
+            self.delay_tap_r_alt[bank] = tap_r_target;
+            self.delay_xfade_r[bank] = 1.0;
             self.delay_mix_smooth[bank] = mix_tgt;
             self.delay_fb_smooth[bank] = fb_tgt;
-        } else if !is_glide && (tap_target - self.delay_tap_target[bank]).abs() > 12.0 {
-            self.delay_tap_alt[bank] = self.delay_tap_smooth[bank];
-            self.delay_tap_target[bank] = tap_target;
-            self.delay_tap_smooth[bank] = tap_target;
-            self.delay_xfade[bank] = 0.0;
+        } else {
+            if !is_glide && (tap_target - self.delay_tap_target[bank]).abs() > 12.0 {
+                self.delay_tap_alt[bank] = self.delay_tap_smooth[bank];
+                self.delay_tap_target[bank] = tap_target;
+                self.delay_tap_smooth[bank] = tap_target;
+                self.delay_xfade[bank] = 0.0;
+            }
+            if is_stereo_dly {
+                if self.delay_tap_r_smooth[bank] < 1.0 {
+                    self.delay_tap_r_smooth[bank] = tap_r_target;
+                    self.delay_tap_r_target[bank] = tap_r_target;
+                    self.delay_tap_r_alt[bank] = tap_r_target;
+                    self.delay_xfade_r[bank] = 1.0;
+                } else if (tap_r_target - self.delay_tap_r_target[bank]).abs() > 12.0 {
+                    self.delay_tap_r_alt[bank] = self.delay_tap_r_smooth[bank];
+                    self.delay_tap_r_target[bank] = tap_r_target;
+                    self.delay_tap_r_smooth[bank] = tap_r_target;
+                    self.delay_xfade_r[bank] = 0.0;
+                }
+            }
         }
 
         let hp_a = one_pole_hz_coeff(locut_hz, sr);
@@ -4170,13 +4343,19 @@ impl DspEngine {
         let mod_inc = mod_rate / sr;
         let flutter_inc = 7.3 / sr;
         let dual_mode = model == 2;
-        let ping_amt = if dual_mode { 0.45 * spread } else { 0.35 * spread };
+        let ping_amt = if is_stereo_dly {
+            cross_fb_amt
+        } else if dual_mode {
+            0.45 * spread
+        } else {
+            0.35 * spread
+        };
         let r_ratio = if dual_mode {
             1.0 - (1.0 - dual_r_ratio) * spread.max(0.25)
         } else {
             1.0
         };
-        let half_widen = if dual_mode || spread <= 0.05 {
+        let half_widen = if is_stereo_dly || dual_mode || spread <= 0.05 {
             0.0
         } else {
             spread * sr * 0.0020
@@ -4201,6 +4380,9 @@ impl DspEngine {
         let mut tap_s = self.delay_tap_smooth[bank];
         let tap_alt = self.delay_tap_alt[bank];
         let mut xfade = self.delay_xfade[bank];
+        let mut tap_r_s = self.delay_tap_r_smooth[bank];
+        let tap_r_alt = self.delay_tap_r_alt[bank];
+        let mut xfade_r = self.delay_xfade_r[bank];
         let mut lfo_ph = self.delay_lfo_phase[bank];
         let mut fl_ph = self.delay_flutter_phase[bank];
         let mut lfo_s = fast_sin(lfo_ph);
@@ -4223,8 +4405,19 @@ impl DspEngine {
             fb_s += 0.015 * (fb_tgt - fb_s);
             if is_glide {
                 tap_s += 0.0012 * (tap_target - tap_s);
-            } else if xfade < 1.0 {
-                xfade = (xfade + 0.0011).min(1.0);
+            } else {
+                if xfade < 1.0 {
+                    xfade = (xfade + 0.0011).min(1.0);
+                } else if (tap_target - tap_s).abs() > 0.05 {
+                    tap_s += 0.002 * (tap_target - tap_s);
+                }
+                if is_stereo_dly {
+                    if xfade_r < 1.0 {
+                        xfade_r = (xfade_r + 0.0011).min(1.0);
+                    } else if (tap_r_target - tap_r_s).abs() > 0.05 {
+                        tap_r_s += 0.002 * (tap_r_target - tap_r_s);
+                    }
+                }
             }
 
             // Optional Tape Echo JFET preamp coloring on dry & send path
@@ -4246,6 +4439,7 @@ impl DspEngine {
             lfo_s = ns;
             lfo_c = nc;
             let mut lfo = lfo_s * mod_scale;
+            let lfo_r_quad = lfo_c * mod_scale;
             if model == 3 {
                 let fns = fl_s * fl_step_c + fl_c * fl_step_s;
                 let fnc = fl_c * fl_step_c - fl_s * fl_step_s;
@@ -4253,7 +4447,27 @@ impl DspEngine {
                 fl_c = fnc;
                 lfo += fl_s * flut_scale;
             }
-            let (mut dl, mut dr) = if model == 3 && opt11 > 0 {
+            let (mut dl, mut dr) = if is_stereo_dly {
+                let tap_l = (tap_s + lfo).clamp(1.0, max_tap);
+                let tap_r = (tap_r_s + lfo_r_quad).clamp(1.0, max_tap);
+                let nl = if xfade < 1.0 {
+                    let alt_l = (tap_alt + lfo).clamp(1.0, max_tap);
+                    let cur_l = read_cubic_hermite_pow2(buf_l, idx, tap_l, DELAY_BUF_MASK);
+                    let old_l = read_cubic_hermite_pow2(buf_l, idx, alt_l, DELAY_BUF_MASK);
+                    old_l * (1.0 - xfade) + cur_l * xfade
+                } else {
+                    read_cubic_hermite_pow2(buf_l, idx, tap_l, DELAY_BUF_MASK)
+                };
+                let nr = if xfade_r < 1.0 {
+                    let alt_r = (tap_r_alt + lfo_r_quad).clamp(1.0, max_tap);
+                    let cur_r = read_cubic_hermite_pow2(buf_r, idx, tap_r, DELAY_BUF_MASK);
+                    let old_r = read_cubic_hermite_pow2(buf_r, idx, alt_r, DELAY_BUF_MASK);
+                    old_r * (1.0 - xfade_r) + cur_r * xfade_r
+                } else {
+                    read_cubic_hermite_pow2(buf_r, idx, tap_r, DELAY_BUF_MASK)
+                };
+                (nl, nr)
+            } else if model == 3 && opt11 > 0 {
                 // Multi-head Tape Echo playback (Head 1=1.0, Head 2=0.67, Head 3=0.37)
                 let read_hd = |buf: &[f32; DELAY_BUF_LEN + RING_CACHE_STAGGER], scale: f32, off: f32| {
                     let t = (tap_s * scale + off).clamp(1.0, max_tap);
@@ -4360,6 +4574,8 @@ impl DspEngine {
         self.delay_idx[bank] = idx;
         self.delay_tap_smooth[bank] = tap_s;
         self.delay_xfade[bank] = xfade;
+        self.delay_tap_r_smooth[bank] = tap_r_s;
+        self.delay_xfade_r[bank] = xfade_r;
         self.delay_lfo_phase[bank] = lfo_ph;
         self.delay_flutter_phase[bank] = fl_ph;
         self.delay_hpf_l[bank] = hpf_l;
@@ -5738,22 +5954,39 @@ fn upols_convolve_channel(
     block: &mut [f32],
     level: f32,
 ) -> usize {
-    let mut time_buf = [0.0f32; IR_FFT_LEN];
-    time_buf[..IR_PART_LEN].copy_from_slice(prev_in);
-    time_buf[IR_PART_LEN..].copy_from_slice(&block[..IR_PART_LEN]);
-    prev_in.copy_from_slice(&block[..IR_PART_LEN]);
-
-    let cur_head = (*head as usize) & (IR_MAX_PARTS - 1);
-    rfft_128(&time_buf, &mut fdl[cur_head]);
-
-    let min_p = xfade_from.map(|old| old.min(num_parts)).unwrap_or(num_parts);
-    let mut acc = [0.0f32; IR_FFT_LEN];
-    for p in 0..min_p {
-        let slot = (cur_head + IR_MAX_PARTS - p) & (IR_MAX_PARTS - 1);
-        fft_cmac_64_bins(&fdl[slot], &part_fft[p], &mut acc);
+    if block.len() < IR_PART_LEN {
+        return *head as usize;
     }
 
-    irfft_128(&acc, &mut time_buf, 1.0);
+    let mut time_buf = AlignedFft([0.0f32; IR_FFT_LEN]);
+    // Safety: `block.len() >= IR_PART_LEN`, `prev_in.len() == IR_PART_LEN`, `time_buf.0.len() == 2 * IR_PART_LEN`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(prev_in.as_ptr(), time_buf.0.as_mut_ptr(), IR_PART_LEN);
+        core::ptr::copy_nonoverlapping(
+            block.as_ptr(),
+            time_buf.0.as_mut_ptr().add(IR_PART_LEN),
+            IR_PART_LEN,
+        );
+        core::ptr::copy_nonoverlapping(block.as_ptr(), prev_in.as_mut_ptr(), IR_PART_LEN);
+    }
+
+    let cur_head = (*head as usize) & (IR_MAX_PARTS - 1);
+    rfft_128(&time_buf.0, unsafe { fdl.get_unchecked_mut(cur_head) });
+
+    let min_p = xfade_from
+        .map(|old| old.min(num_parts))
+        .unwrap_or(num_parts)
+        .min(IR_MAX_PARTS);
+    let mut acc = AlignedFft([0.0f32; IR_FFT_LEN]);
+    for p in 0..min_p {
+        let slot = (cur_head + IR_MAX_PARTS - p) & (IR_MAX_PARTS - 1);
+        // Safety: `slot < IR_MAX_PARTS` (masked) and `p < min_p <= IR_MAX_PARTS`.
+        unsafe {
+            fft_cmac_64_bins(fdl.get_unchecked(slot), part_fft.get_unchecked(p), &mut acc.0);
+        }
+    }
+
+    irfft_128(&acc.0, &mut time_buf.0, 1.0);
 
     if let Some(old_parts) = xfade_from {
         upols_apply_xfade(
@@ -5763,13 +5996,16 @@ fn upols_convolve_channel(
             min_p,
             old_parts,
             num_parts,
-            &time_buf,
+            &time_buf.0,
             block,
             level,
         );
     } else {
         for i in 0..IR_PART_LEN {
-            block[i] = time_buf[IR_PART_LEN + i] * level;
+            // Safety: `i < IR_PART_LEN <= block.len()` and `IR_PART_LEN + i < IR_FFT_LEN`.
+            unsafe {
+                *block.get_unchecked_mut(i) = *time_buf.0.get_unchecked(IR_PART_LEN + i) * level;
+            }
         }
     }
 

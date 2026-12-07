@@ -877,13 +877,13 @@ impl WhiteboxCabEngine {
     }
 
     #[inline]
-    fn states_match(&self) -> bool {
+    pub fn states_match(&self) -> bool {
         (self.ch[0].ap_y - self.ch[1].ap_y).abs() < 1e-6
             && (self.ch[0].ap_x - self.ch[1].ap_x).abs() < 1e-6
     }
 
     #[inline]
-    fn sync_r_from_l(&mut self) {
+    pub fn sync_r_from_l(&mut self) {
         self.ch[1] = self.ch[0];
     }
 

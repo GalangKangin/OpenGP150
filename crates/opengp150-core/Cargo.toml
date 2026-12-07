@@ -1,6 +1,6 @@
 [package]
 name = "opengp150-core"
-version = "0.4.1-alpha-hotfix.2"
+version = "0.4.1-alpha-hotfix.3"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Clean-room no_std DSP engine, DataXfer framing, and OpenGP150 custom firmware protocol core"
