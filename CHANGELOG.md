@@ -2,6 +2,20 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.1-alpha...v0.5.0-alpha) (2026-12-07)
+
+
+### Features
+
+* **dsp,ui:** Cortex-M7F optimizations, Stereo Delay & Cab Mono/Stereo (v0.4.1-alpha-hotfix.3) ([a245712](https://github.com/GalangKangin/OpenGP150/commit/a2457126b0ccb7b0ca45a0b143ee43e9743dc549))
+* **ui,ota,icons,splash:** fix UI scaling/BLE OTA reboot and add obsidian-pulse icons & LCD splash ([338bb56](https://github.com/GalangKangin/OpenGP150/commit/338bb5606ae7b6fbbca3c155ed07d1fec920705b))
+
+
+### Bug Fixes
+
+* **pmu,dsp,controls,ui:** release v0.4.1-alpha-hotfix.2 ([3d025da](https://github.com/GalangKangin/OpenGP150/commit/3d025daece895654bde855e6451507a3c8402bb8))
+* **pmu,dsp,ui:** amp mix category, dual-mic cab, fuel gauge & Cortex-M7F DSP opts (0.4.1 hotfix) ([f1a65e0](https://github.com/GalangKangin/OpenGP150/commit/f1a65e031c57f127b15ff65bc9a09e2ccf7915bf))
+
 ## [0.4.1-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.0-alpha...v0.4.1-alpha) (2026-12-06)
 
 
