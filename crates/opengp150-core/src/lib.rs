@@ -1796,140 +1796,140 @@ const PARAMS_PRE_COMP: [BlockParamDesc; 10] = [
     pdesc(3, "Release", 10.0, 1000.0, 5.0, 120.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(4, "Makeup", 0.0, 24.0, 0.5, 4.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(5, "SC HPF", 20.0, 250.0, 5.0, 60.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(6, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(6, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::CompMode, ParamTaper::Linear),
     pdesc(8, "AllBtn/Lim", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_BOOST: [BlockParamDesc; 5] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Level", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Voicing", 0.0, 2.0, 1.0, 0.0, ParamUnit::BoostVoice, ParamTaper::Linear),
     pdesc(3, "Rail", 0.0, 1.0, 1.0, 0.0, ParamUnit::Voltage918, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_TREBLE: [BlockParamDesc; 5] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Range", 0.0, 2.0, 1.0, 0.0, ParamUnit::TrebleRange, ParamTaper::Linear),
     pdesc(3, "Transistr", 0.0, 1.0, 1.0, 0.0, ParamUnit::TransistorGeSi, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_OCTUP: [BlockParamDesc; 5] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Octave", 0.0, 1.0, 1.0, 0.0, ParamUnit::OctMode, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::OctVoice, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_WAH_PEDAL: [BlockParamDesc; 5] = [
-    pdesc(0, "Position", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Q", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Level", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Position", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Q", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Inductor", 0.0, 2.0, 1.0, 0.0, ParamUnit::WahVoice, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 2.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_WAH_AUTO: [BlockParamDesc; 7] = [
-    pdesc(0, "Sens", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Q", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Sens", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Q", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Decay", 10.0, 500.0, 5.0, 120.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(4, "Dir", 0.0, 1.0, 1.0, 0.0, ParamUnit::AutoWahDir, ParamTaper::Linear),
     pdesc(5, "Filter", 0.0, 1.0, 1.0, 0.0, ParamUnit::AutoWahMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 2.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_GREEN: [BlockParamDesc; 6] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Clip", 0.0, 1.0, 1.0, 0.0, ParamUnit::G9Clip, ParamTaper::Linear),
     pdesc(4, "Fat 100n", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_RODENT: [BlockParamDesc; 6] = [
-    pdesc(0, "Distort", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Filter", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Distort", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Filter", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::RodentMode, ParamTaper::Linear),
     pdesc(4, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_YELLOW: [BlockParamDesc; 6] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Clip", 0.0, 1.0, 1.0, 0.0, ParamUnit::AsymOdClip, ParamTaper::Linear),
     pdesc(4, "C6 Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_PIFUZZ: [BlockParamDesc; 6] = [
-    pdesc(0, "Sustain", 0.0, 100.0, 2.0, 62.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Sustain", 0.0, 100.0, 1.0, 62.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "ToneMode", 0.0, 2.0, 1.0, 0.0, ParamUnit::PiFuzzToneMode, ParamTaper::Linear),
     pdesc(4, "Voicing", 0.0, 2.0, 1.0, 0.0, ParamUnit::PiFuzzVoice, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_MYTHOS: [BlockParamDesc; 6] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Output", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Treble", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Output", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Diodes", 0.0, 1.0, 1.0, 0.0, ParamUnit::MythosClip, ParamTaper::Linear),
     pdesc(4, "Fat", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_FUZZ: [BlockParamDesc; 6] = [
-    pdesc(0, "Fuzz", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Bias", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Fuzz", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Bias", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Transistr", 0.0, 1.0, 1.0, 0.0, ParamUnit::TransistorGeSi, ParamTaper::Linear),
     pdesc(4, "Cleanup", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_ORG: [BlockParamDesc; 5] = [
-    pdesc(0, "Dist", 0.0, 100.0, 2.0, 58.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Dist", 0.0, 100.0, 1.0, 58.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Mod", 0.0, 2.0, 1.0, 0.0, ParamUnit::OrgDstMod, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_METAL: [BlockParamDesc; 7] = [
-    pdesc(0, "Dist", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "High", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Level", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Low", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(4, "Mid", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Dist", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "High", 0.0, 100.0, 1.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(3, "Low", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Mid", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Mid Freq", 200.0, 5000.0, 25.0, 800.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_PBOX: [BlockParamDesc; 6] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Treble", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(3, "Bass", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Treble", 0.0, 100.0, 1.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(3, "Bass", 0.0, 100.0, 1.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(4, "Comp", 0.0, 2.0, 1.0, 0.0, ParamUnit::BlkBoxComp, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 8.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_OBSIDIAN: [BlockParamDesc; 6] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 52.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Peak", 0.0, 1.0, 1.0, 0.0, ParamUnit::ObsidianPeak, ParamTaper::Linear),
     pdesc(4, "Rail", 0.0, 1.0, 1.0, 0.0, ParamUnit::Voltage918, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 9.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_BLUES: [BlockParamDesc; 6] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "High Cut", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(4, "HardClip", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 11.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DST_DAWN: [BlockParamDesc; 6] = [
-    pdesc(0, "Drive", 0.0, 100.0, 2.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Tone", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Volume", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Drive", 0.0, 100.0, 1.0, 48.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Tone", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Volume", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Gain Sw", 0.0, 1.0, 1.0, 0.0, ParamUnit::DawnGain, ParamTaper::Linear),
     pdesc(4, "Hi Cut", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 12.0, 1.0, 12.0, ParamUnit::ModelIndex, ParamTaper::Linear),
@@ -1949,12 +1949,12 @@ const PARAMS_NAM: [BlockParamDesc; 12] = [
     pdesc(12, "Resonance", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
 ];
 const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Presence", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpCalChan, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "MidBoost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
@@ -1962,12 +1962,12 @@ const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_CHIM30: [BlockParamDesc; 11] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Tone Cut", 0.0, 100.0, 2.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Tone Cut", 0.0, 100.0, 1.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpChimeChan, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpChimeRect, ParamTaper::Linear),
@@ -1975,12 +1975,12 @@ const PARAMS_AMP_CHIM30: [BlockParamDesc; 11] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_STK800: [BlockParamDesc; 11] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Presence", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Input", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpHiLo, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
@@ -1988,37 +1988,37 @@ const PARAMS_AMP_STK800: [BlockParamDesc; 11] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_CT120: [BlockParamDesc; 10] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "HF Drive", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "HF Drive", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "FAC", 0.0, 5.0, 1.0, 2.0, ParamUnit::AmpCitrusFac, ParamTaper::Linear),
     pdesc(7, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_SOL100: [BlockParamDesc; 11] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Presence", 0.0, 100.0, 2.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Channel", 0.0, 2.0, 1.0, 0.0, ParamUnit::AmpSoloChan, ParamTaper::Linear),
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(8, "Depth", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(8, "Depth", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_TRDCH1: [BlockParamDesc; 12] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 35.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Presence", 0.0, 100.0, 2.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 35.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTreadCh1Mode, ParamTaper::Linear),
     pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpTreadRect, ParamTaper::Linear),
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
@@ -2027,12 +2027,12 @@ const PARAMS_AMP_TRDCH1: [BlockParamDesc; 12] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_TRDCH2: [BlockParamDesc; 12] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 68.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 62.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Presence", 0.0, 100.0, 2.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 68.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 62.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Voicing", 0.0, 2.0, 1.0, 1.0, ParamUnit::AmpTreadMode, ParamTaper::Linear),
     pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpTreadRect, ParamTaper::Linear),
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
@@ -2041,12 +2041,12 @@ const PARAMS_AMP_TRDCH2: [BlockParamDesc; 12] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_TRDCH3: [BlockParamDesc; 12] = [
-    pdesc(0, "Gain", 0.0, 100.0, 2.0, 72.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Master", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Bass", 0.0, 100.0, 2.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(3, "Middle", 0.0, 100.0, 2.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(4, "Treble", 0.0, 100.0, 2.0, 64.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(5, "Presence", 0.0, 100.0, 2.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 72.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 64.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(6, "Voicing", 0.0, 2.0, 1.0, 2.0, ParamUnit::AmpTreadMode, ParamTaper::Linear),
     pdesc(7, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTreadRect, ParamTaper::Linear),
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
@@ -2059,7 +2059,7 @@ const PARAMS_NR: [BlockParamDesc; 6] = [
     pdesc(1, "Decay", 5.0, 500.0, 5.0, 60.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(2, "Hysteres", 0.0, 18.0, 0.5, 4.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(3, "Attack", 0.0, 1.0, 1.0, 0.0, ParamUnit::GateAttack, ParamTaper::Linear),
-    pdesc(4, "Range", -80.0, -6.0, 2.0, -60.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(4, "Range", -80.0, -6.0, 1.0, -60.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 1.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_CAB: [BlockParamDesc; 15] = [
@@ -2074,22 +2074,22 @@ const PARAMS_CAB: [BlockParamDesc; 15] = [
     pdesc(11, "Mic B Pos", 0.0, 100.0, 0.1, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(12, "Mic B Dist", 0.0, 100.0, 0.1, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(13, "Mic Flags", 0.0, 7.0, 1.0, 0.0, ParamUnit::CabMicFlags, ParamTaper::Linear),
-    pdesc(14, "Room Mix", 0.0, 100.0, 2.0, 15.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(0, "Level", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Room Mix", 0.0, 100.0, 1.0, 15.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Lo Cut", 20.0, 2000.0, 10.0, 80.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Hi Cut", 2000.0, 20000.0, 250.0, 16000.0, ParamUnit::Hz, ParamTaper::Log),
 ];
 const PARAMS_EQ_TILT: [BlockParamDesc; 5] = [
-    pdesc(0, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Treble", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Middle", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Treble", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::EqVoice, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_EQ_MIDBST: [BlockParamDesc; 5] = [
-    pdesc(0, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(1, "Middle", 0.0, 100.0, 2.0, 0.0, ParamUnit::Plain, ParamTaper::Linear),
-    pdesc(2, "Treble", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(0, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Middle", 0.0, 100.0, 1.0, 0.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Treble", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::EqVoice, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
@@ -2154,9 +2154,9 @@ const PARAMS_EQ_BASS7: [BlockParamDesc; 9] = [
     pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 1.1, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Depth", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Depth", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "PreDly", 0.0, 30.0, 0.5, 6.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 9000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 120.0, ParamUnit::Degrees, ParamTaper::Linear),
@@ -2164,9 +2164,9 @@ const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_DETUNE: [BlockParamDesc; 8] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 0.5, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Detune", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Detune", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "PreDly", 0.0, 30.0, 0.5, 10.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 180.0, ParamUnit::Degrees, ParamTaper::Linear),
@@ -2174,9 +2174,9 @@ const PARAMS_MOD_DETUNE: [BlockParamDesc; 8] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_OPTTRM: [BlockParamDesc; 8] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 3.5, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Depth", 0.0, 100.0, 2.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Depth", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Wave", 0.0, 2.0, 1.0, 0.0, ParamUnit::TremWave, ParamTaper::Linear),
@@ -2184,18 +2184,18 @@ const PARAMS_MOD_OPTTRM: [BlockParamDesc; 8] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_HRMTRM: [BlockParamDesc; 7] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 3.5, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Depth", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Depth", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Wave", 0.0, 2.0, 1.0, 0.0, ParamUnit::TremWave, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_FLANGE: [BlockParamDesc; 9] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 0.45, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Depth", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Depth", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "PreDly", 0.0, 30.0, 0.5, 2.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(4, "Regen", -95.0, 95.0, 5.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 8000.0, ParamUnit::Hz, ParamTaper::Log),
@@ -2204,9 +2204,9 @@ const PARAMS_MOD_FLANGE: [BlockParamDesc; 9] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_PHASER: [BlockParamDesc; 9] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 0.7, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Depth", 0.0, 100.0, 2.0, 70.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Depth", 0.0, 100.0, 1.0, 70.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(4, "Regen", -95.0, 95.0, 5.0, 40.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
@@ -2215,91 +2215,91 @@ const PARAMS_MOD_PHASER: [BlockParamDesc; 9] = [
     pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_ROTARY: [BlockParamDesc; 7] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "FastHz", 0.05, 10.0, 0.1, 5.8, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(2, "Depth", 0.0, 100.0, 2.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Depth", 0.0, 100.0, 1.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 7500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 120.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Speed", 0.0, 2.0, 1.0, 0.0, ParamUnit::RotarySpeed, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_WHAMMY: [BlockParamDesc; 6] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Pedal", 0.0, 100.0, 2.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Pedal", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Mode", 0.0, 15.0, 1.0, 0.0, ParamUnit::WhammyMode, ParamTaper::Linear),
     pdesc(3, "Feel", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyFeel, ParamTaper::Linear),
     pdesc(4, "Heel/Toe", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyDir, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_DIGI: [BlockParamDesc; 13] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Feedback", 0.0, 100.0, 2.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 6500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.2, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(7, "Mod Dpth", 0.0, 100.0, 2.0, 20.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(8, "Drive", 0.0, 100.0, 2.0, 25.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(9, "Spread", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Mod Dpth", 0.0, 100.0, 1.0, 20.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(8, "Drive", 0.0, 100.0, 1.0, 25.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(9, "Spread", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Ducking", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_BBD: [BlockParamDesc; 13] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Feedback", 0.0, 100.0, 2.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 3400.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.2, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(7, "Mod Dpth", 0.0, 100.0, 2.0, 32.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(8, "Drive", 0.0, 100.0, 2.0, 40.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(9, "Spread", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Mod Dpth", 0.0, 100.0, 1.0, 32.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(8, "Drive", 0.0, 100.0, 1.0, 40.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(9, "Spread", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Mod Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::BbdModMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_DUAL: [BlockParamDesc; 13] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Feedback", 0.0, 100.0, 2.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 8500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.2, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(7, "Mod Dpth", 0.0, 100.0, 2.0, 20.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(8, "Drive", 0.0, 100.0, 2.0, 25.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(9, "Spread", 0.0, 100.0, 2.0, 95.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Mod Dpth", 0.0, 100.0, 1.0, 20.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(8, "Drive", 0.0, 100.0, 1.0, 25.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(9, "Spread", 0.0, 100.0, 1.0, 95.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Ratio", 0.0, 3.0, 1.0, 0.0, ParamUnit::DualRatio, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_TAPE: [BlockParamDesc; 14] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Feedback", 0.0, 100.0, 2.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 4200.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.6, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(7, "Mod Dpth", 0.0, 100.0, 2.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(8, "Drive", 0.0, 100.0, 2.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(9, "Spread", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Mod Dpth", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(8, "Drive", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(9, "Spread", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Heads", 0.0, 5.0, 1.0, 0.0, ParamUnit::TapeHead, ParamTaper::Linear),
     pdesc(12, "EP-3 Pre", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 3.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_RVB_STD: [BlockParamDesc; 12] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 28.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 28.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Decay", 100.0, 20000.0, 50.0, 1800.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(2, "PreDly", 0.0, 250.0, 2.0, 20.0, ParamUnit::Ms, ParamTaper::Linear),
+    pdesc(2, "PreDly", 0.0, 250.0, 1.0, 20.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(3, "Damping", 500.0, 16000.0, 100.0, 5500.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(4, "Diffusn", 0.0, 100.0, 2.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Diffusn", 0.0, 100.0, 1.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Mod Rate", 0.1, 5.0, 0.1, 0.6, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(6, "Mod Dpth", 0.0, 100.0, 2.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(6, "Mod Dpth", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(7, "Lo Cut", 20.0, 600.0, 10.0, 120.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(8, "Hi Cut", 1000.0, 20000.0, 250.0, 9000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(9, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
@@ -2307,38 +2307,38 @@ const PARAMS_RVB_STD: [BlockParamDesc; 12] = [
     pdesc(14, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_RVB_SPRING: [BlockParamDesc; 13] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 32.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 32.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Decay", 100.0, 20000.0, 50.0, 1400.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(2, "PreDly", 0.0, 250.0, 2.0, 8.0, ParamUnit::Ms, ParamTaper::Linear),
+    pdesc(2, "PreDly", 0.0, 250.0, 1.0, 8.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(3, "Damping", 500.0, 16000.0, 100.0, 4200.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(4, "Diffusn", 0.0, 100.0, 2.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Diffusn", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Mod Rate", 0.1, 5.0, 0.1, 0.5, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(6, "Mod Dpth", 0.0, 100.0, 2.0, 18.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(6, "Mod Dpth", 0.0, 100.0, 1.0, 18.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(7, "Lo Cut", 20.0, 600.0, 10.0, 140.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(8, "Hi Cut", 1000.0, 20000.0, 250.0, 6500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(9, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(10, "Drip", 0.0, 100.0, 2.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(10, "Drip", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(11, "Tank", 0.0, 1.0, 1.0, 0.0, ParamUnit::SpringTank, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_RVB_SHIMMER: [BlockParamDesc; 13] = [
-    pdesc(0, "Mix", 0.0, 100.0, 2.0, 36.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Mix", 0.0, 100.0, 1.0, 36.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Decay", 100.0, 20000.0, 50.0, 5500.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(2, "PreDly", 0.0, 250.0, 2.0, 35.0, ParamUnit::Ms, ParamTaper::Linear),
+    pdesc(2, "PreDly", 0.0, 250.0, 1.0, 35.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(3, "Damping", 500.0, 16000.0, 100.0, 8500.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(4, "Diffusn", 0.0, 100.0, 2.0, 88.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Diffusn", 0.0, 100.0, 1.0, 88.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Mod Rate", 0.1, 5.0, 0.1, 0.45, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(6, "Mod Dpth", 0.0, 100.0, 2.0, 42.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(6, "Mod Dpth", 0.0, 100.0, 1.0, 42.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(7, "Lo Cut", 20.0, 600.0, 10.0, 120.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(8, "Hi Cut", 1000.0, 20000.0, 250.0, 13000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(9, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(10, "Shimmer", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(10, "Shimmer", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(11, "Interval", 0.0, 2.0, 1.0, 0.0, ParamUnit::ShimmerInt, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_VOL: [BlockParamDesc; 3] = [
-    pdesc(0, "Volume", 0.0, 100.0, 2.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(1, "Min Vol", 0.0, 100.0, 2.0, 0.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(0, "Volume", 0.0, 100.0, 1.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Min Vol", 0.0, 100.0, 1.0, 0.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Taper", 0.0, 1.0, 1.0, 0.0, ParamUnit::VolTaper, ParamTaper::Linear),
 ];
 
@@ -2693,7 +2693,16 @@ pub fn step_param_value(desc: &BlockParamDesc, cur: f32, delta: i8) -> f32 {
     step_param_value_with_mode(desc, cur, delta, true)
 }
 
-/// Steps a parameter cleanly on hardware encoders using either Extra-Fine (`0.1`) or Normal (`desc.step.max(1.0)`) continuous increments.
+/// Accumulates signed raw quadrature edge counts (`POSDH`) and returns exact `div=4` detent steps.
+#[inline]
+pub fn accumulate_quadrature_steps(accum: &mut i16, raw_delta: i16) -> i8 {
+    *accum = accum.saturating_add(raw_delta);
+    let steps = *accum / 4;
+    *accum %= 4;
+    steps.clamp(-32, 32) as i8
+}
+
+/// Steps a parameter cleanly on hardware encoders using either Extra-Fine (`0.1`) or Normal (`1.0`) continuous increments.
 pub fn step_param_value_with_mode(
     desc: &BlockParamDesc,
     cur: f32,
@@ -2789,16 +2798,16 @@ pub fn step_param_value_with_mode(
         ParamUnit::Plain
         | ParamUnit::Percent
         | ParamUnit::Db
-        | ParamUnit::Dbu
-        | ParamUnit::Q
-        | ParamUnit::Ratio => {
-            if extra_fine { 0.1 } else { desc.step.max(1.0) }
+        | ParamUnit::Dbu => {
+            if extra_fine { 0.1 } else { 1.0 }
         }
-        ParamUnit::Decimal1 => {
+        ParamUnit::Q
+        | ParamUnit::Ratio
+        | ParamUnit::Decimal1 => {
             if extra_fine { 0.1 } else { desc.step.max(0.1) }
         }
         ParamUnit::Ms => {
-            if extra_fine { 0.1 } else { desc.step.max(1.0) }
+            if extra_fine { 0.1 } else { 1.0 }
         }
         _ => desc.step.max(0.05),
     };

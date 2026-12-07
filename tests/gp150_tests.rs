@@ -11013,4 +11013,132 @@ fn nam_slot_select_auto_loads_user_capture_and_power_syncs() {
     assert_eq!(node.dsp.nam.weight_crc32, expected_crc);
 }
 
+#[test]
+fn redo_phase2_battery_clock_hold_audio_dt_and_boot_full() {
+    use opengp150_core::pmu::{BatterySocTracker, PmuChargeState};
+
+    // 1. 48 kHz audio block timebase accuracy (750 blocks * 64 samples / 48000 Hz = 1000 ms)
+    let mut tr = BatterySocTracker::new();
+    let _ = tr.dt_ms_from_audio_blocks(1000, 250);
+    assert_eq!(tr.dt_ms_from_audio_blocks(1750, 10), 1000);
+    assert_eq!(tr.dt_ms_from_audio_blocks(1938, 10), 250);
+
+    // 2. Boot while already topped off (`vbus=true, chg_path_en=false, chg_pin=false, 4185 mV`) -> ChargeDone (100%)
+    let mut tr_full = BatterySocTracker::new();
+    for step in 1..=8u32 {
+        let dt = tr_full.dt_ms_from_audio_blocks(step * 188, 250);
+        tr_full.update(4185, None, true, true, false, false, false, false, dt, step * 250);
+    }
+    assert_eq!(tr_full.chg_state, PmuChargeState::ChargeDone);
+    assert_eq!(tr_full.display_pct, 100);
+    assert!(!tr_full.is_actively_charging());
+
+    // 3. 2.0 s clock-step sag hold freezes display_pct across -50 mV DVFS sag
+    let mut tr_clk = BatterySocTracker::new();
+    let mut now = 0u32;
+    for _ in 0..8 {
+        now += 250;
+        tr_clk.update(4000, None, true, false, false, false, false, false, 250, now);
+    }
+    assert_eq!(tr_clk.display_pct, 80);
+    tr_clk.notify_clock_step();
+    for _ in 0..8 {
+        now += 250;
+        let pct = tr_clk.update(3950, None, true, false, false, false, false, false, 250, now);
+        assert_eq!(pct, 80, "Clock-step 2.0s hold must block -50 mV sag from perturbing display_pct");
+    }
+
+    // 4. Plug-in at 80% + CHRG# flicker (< 8s) must NEVER falsely trigger ChargeDone 100%
+    now += 250;
+    let pct_p = tr_clk.update(4180, None, true, true, false, true, false, true, 250, now);
+    assert_eq!(pct_p, 80);
+    for _ in 0..20 {
+        now += 250;
+        let p = tr_clk.update(4180, None, true, true, false, true, false, true, 250, now);
+        assert!(p <= 81, "3s plug-in anchor must stay near 80%, got {p}%");
+    }
+    // Brief 4s CHRG# deassert must not latch ChargeDone (requires >= 8s)
+    for _ in 0..16 {
+        now += 250;
+        let p = tr_clk.update(4170, None, true, true, false, false, false, false, 250, now);
+        assert_ne!(tr_clk.chg_state, PmuChargeState::ChargeDone);
+        assert!(p <= 99);
+    }
+}
+
+#[test]
+fn redo_phase3_para_knob_exact_1_0_and_0_1_stepping_across_all_blocks() {
+    use opengp150_core::{
+        CATEGORY_COUNT, ParamTaper, ParamUnit, accumulate_quadrature_steps,
+        default_params_for_effect, effect_id_for_model, effect_param_descs, model_count,
+        step_param_value_with_mode,
+    };
+
+    // 1) Exhaustively verify EVERY category & model: 0..100 Plain/Percent/Db/Dbu NEVER jumps 2.0 in Normal mode!
+    for cat in 0..CATEGORY_COUNT {
+        let m_cnt = model_count(cat).max(1);
+        for model in 0..m_cnt {
+            let eid = effect_id_for_model(cat, model);
+            let defaults = default_params_for_effect(eid, cat);
+            let descs = effect_param_descs(eid, cat);
+            for d in descs {
+                let cur = if (d.param_idx as usize) < defaults.len() {
+                    defaults[d.param_idx as usize]
+                } else {
+                    d.default
+                };
+                if d.taper == ParamTaper::Linear
+                    && matches!(
+                        d.unit,
+                        ParamUnit::Plain | ParamUnit::Percent | ParamUnit::Db | ParamUnit::Dbu
+                    )
+                {
+                    let up = step_param_value_with_mode(d, cur, 1, false);
+                    let dn = step_param_value_with_mode(d, up, -1, false);
+                    if up < d.max - 1e-4 && cur > d.min + 1e-4 {
+                        assert!(
+                            ((up - cur) - 1.0).abs() < 1e-4,
+                            "Normal PARA step != 1.0 on cat={cat} model={model} param={} ({cur} -> {up})",
+                            d.name
+                        );
+                        assert!(
+                            (dn - cur).abs() < 1e-4,
+                            "Normal PARA -1 did not return cleanly on cat={cat} model={model} param={}",
+                            d.name
+                        );
+                    }
+                    let fine_up = step_param_value_with_mode(d, cur, 1, true);
+                    if fine_up < d.max - 1e-4 {
+                        assert!(
+                            ((fine_up - cur) - 0.1).abs() < 1e-4,
+                            "Fine PARA step != 0.1 on cat={cat} model={model} param={} ({cur} -> {fine_up})",
+                            d.name
+                        );
+                    }
+                } else if d.unit == ParamUnit::Decimal1 {
+                    let up = step_param_value_with_mode(d, cur, 1, false);
+                    if up < d.max - 1e-4 {
+                        assert!(
+                            ((up - cur) - 0.1).abs() < 1e-4,
+                            "Decimal1 PARA step != 0.1 on cat={cat} model={model} param={} ({cur} -> {up})",
+                            d.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Quadrature encoder detent accumulation: +/-4 counts = exact +/-1 detent, bounce cancels to 0
+    let mut acc = 0i16;
+    assert_eq!(accumulate_quadrature_steps(&mut acc, 2), 0);
+    assert_eq!(accumulate_quadrature_steps(&mut acc, -1), 0); // mechanical bounce
+    assert_eq!(accumulate_quadrature_steps(&mut acc, 3), 1);  // net +4 => +1 step, acc=0
+    assert_eq!(acc, 0);
+    assert_eq!(accumulate_quadrature_steps(&mut acc, -4), -1);
+    assert_eq!(acc, 0);
+}
+
+
+
 

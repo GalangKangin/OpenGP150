@@ -2,7 +2,7 @@
 // OpenGP150-FW — Clean-room i.MX RT106x clocks, PLLs, DCDC/PMU, XBARA1, PIT/GPT & SNVS reboot.
 // Derived from GP-150 bare-metal startup (600 MHz ARM, 48 kHz/44.1 kHz Audio PLL4, USB1/ENET/SYS PLLs).
 
-use core::sync::atomic::{AtomicI8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, Ordering};
 
 use crate::hal::{
     dsb, isb, mmio_modify32, mmio_read16, mmio_read32, mmio_write16, mmio_write32, nvic_enable_irq,
@@ -13,6 +13,7 @@ use crate::hal::{
 
 static CURRENT_CPU_HZ: AtomicU32 = AtomicU32::new(600_000_000);
 static DISPLAY_BUDGET_CYCLES: AtomicU32 = AtomicU32::new(960_000);
+static CLOCK_STEP_EVENT: AtomicBool = AtomicBool::new(false);
 static CURRENT_IPG_HZ: AtomicU32 = AtomicU32::new(150_000_000);
 static TEMPMON_ROOM_CNT: AtomicU32 = AtomicU32::new(1600);
 static TEMPMON_HOT_CNT: AtomicU32 = AtomicU32::new(1150);
@@ -324,6 +325,11 @@ pub fn current_display_budget_cycles() -> u32 {
     DISPLAY_BUDGET_CYCLES.load(Ordering::Relaxed)
 }
 
+#[inline(always)]
+pub fn take_clock_step_event() -> bool {
+    CLOCK_STEP_EVENT.swap(false, Ordering::AcqRel)
+}
+
 /// Updates the steady-state display budget denominator from the selected `cpu_mode` ceiling
 /// (`528/600/720/792 MHz`) so background DVFS frequency scaling never makes DSP % jump backwards.
 pub fn set_display_budget_for_mode(cpu_mode: u8, thermal_cap_mhz: u16) -> u32 {
@@ -332,7 +338,7 @@ pub fn set_display_budget_for_mode(cpu_mode: u8, thermal_cap_mhz: u16) -> u32 {
         2 => 600u16,
         3 => 720u16,
         4 => 792u16,
-        _ => 720u16, // AUTO mode scales seamlessly up to 720 MHz ceiling
+        _ => 792u16, // AUTO mode scales seamlessly across 528..=792 MHz
     };
     let mut eff_mhz = ceil_mhz.min(thermal_cap_mhz).clamp(528, 792);
     if eff_mhz > 600 && (unsafe { mmio_read32(CCM_CBCDR) } & (1 << 6)) == 0 {
@@ -415,6 +421,7 @@ pub unsafe fn set_arm_clock(target_mhz: u16) -> u32 {
         let new_ipg_hz = new_cpu_hz / (ipg_podf + 1);
         CURRENT_CPU_HZ.store(new_cpu_hz, Ordering::Release);
         CURRENT_IPG_HZ.store(new_ipg_hz, Ordering::Release);
+        CLOCK_STEP_EVENT.store(true, Ordering::Release);
         // Keep GPT1 free-running microsecond prescaler calibrated if enabled.
         if (mmio_read32(GPT1_BASE) & 1) != 0 {
             mmio_write32(GPT1_BASE + 0x04, (new_ipg_hz / 1_000_000).saturating_sub(1));

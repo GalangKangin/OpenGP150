@@ -475,6 +475,7 @@ mod bare_metal {
     static AUDIO_OVERRUN_SKIP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     static AUDIO_OVERRUN_STREAK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     static AUDIO_OVERRUN_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static AUDIO_WINDOW_PEAK_CYC: AtomicU32 = AtomicU32::new(0);
     static AUDIO_LAST_OVERRUN_MS: AtomicU32 = AtomicU32::new(0);
     static AUDIO_HAD_OVERRUN: AtomicBool = AtomicBool::new(false);
     static AUDIO_RESYNC_REQ: AtomicBool = AtomicBool::new(false);
@@ -758,6 +759,7 @@ mod bare_metal {
                 ATOMIC_OUTPUT_CLIP.store(true, Ordering::Relaxed);
             }
             let cyc_used = hal::dwt_cyccnt().wrapping_sub(cyc_start);
+            AUDIO_WINDOW_PEAK_CYC.fetch_max(cyc_used, Ordering::Relaxed);
             let budget_cyc = clocks::current_block_budget_cycles().max(1);
             node.dsp.update_dynamic_ir_budget_for(cyc_used, budget_cyc);
             let reseed = CPU_METER_RESEED.swap(false, Ordering::AcqRel);
@@ -855,15 +857,23 @@ mod bare_metal {
 
     unsafe fn finish_switch_fade_in(node: &mut FwNode) {
         unsafe {
-            // 1) Pre-bump DVFS clock to 720 MHz WHILE MUTED (before chunked NAM prewarm) so NAM prewarms fast
-            //    and never causes a post-fade clock step!
+            // 1) Pre-bump DVFS clock while MUTED (before chunked NAM prewarm) so NAM prewarms fast
+            //    and heavy AUTO/TURBO presets start with full cycle headroom.
             if node.dsp.preset_uses_nam()
                 && (node.global.cpu_mode == 0 || node.global.cpu_mode == 4)
-                && clocks::current_cpu_mhz() < 720
-                && clocks::tempmon_read_celsius() < 75
             {
-                clocks::set_arm_clock(720);
-                node.dsp.cpu_mhz = clocks::current_cpu_mhz();
+                let die_c = clocks::tempmon_read_celsius();
+                let pre_mhz = if die_c <= 70 {
+                    792
+                } else if die_c < 75 {
+                    720
+                } else {
+                    600
+                };
+                if clocks::current_cpu_mhz() < pre_mhz {
+                    clocks::set_arm_clock(pre_mhz);
+                    node.dsp.cpu_mhz = clocks::current_cpu_mhz();
+                }
             }
 
             // 2) Non-blocking chunked NAM receptive-field zero-input prewarm with audio IRQs ENABLED (`rec == 0`).
@@ -1949,7 +1959,7 @@ mod bare_metal {
         let g = &mut node.global;
         match item_idx {
             0 => g.input_level_db = (g.input_level_db as i32 + d).clamp(-20, 20) as i8,
-            1 => g.output_vol = (g.output_vol as i32 + d * 2).clamp(0, 100) as u8,
+            1 => g.output_vol = (g.output_vol as i32 + d).clamp(0, 100) as u8,
             2 => {
                 g.no_cab_left = !g.no_cab_left;
                 node.dsp.no_cab_left = g.no_cab_left;
@@ -1959,9 +1969,9 @@ mod bare_metal {
                 node.dsp.no_cab_right = g.no_cab_right;
             }
             4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(3) as u8,
-            5 => g.usb_audio_vol = (g.usb_audio_vol as i32 + d * 2).clamp(0, 100) as u8,
-            6 => g.usb_rec_vol = (g.usb_rec_vol as i32 + d * 2).clamp(0, 100) as u8,
-            8 => g.bt_vol = (g.bt_vol as i32 + d * 2).clamp(0, 100) as u8,
+            5 => g.usb_audio_vol = (g.usb_audio_vol as i32 + d).clamp(0, 100) as u8,
+            6 => g.usb_rec_vol = (g.usb_rec_vol as i32 + d).clamp(0, 100) as u8,
+            8 => g.bt_vol = (g.bt_vol as i32 + d).clamp(0, 100) as u8,
             9 => g.midi_channel = (g.midi_channel as i32 + d).rem_euclid(17) as u8,
             10 => g.midi_in_source = (g.midi_in_source as i32 + d).rem_euclid(4) as u8,
             11 => g.eq_enabled = !g.eq_enabled,
@@ -2261,10 +2271,13 @@ mod bare_metal {
             let init_chg_pin = controls_uart::read_charger_ic_active();
             let init_adc = controls_uart::read_adc_etc_channels();
             let mut bat_trim = controls_uart::BatAdcTrimFilter::new(init_adc[6]);
-            let mut bat_smoothed = init_adc[6].min(4095);
+            let mut bat_smoothed = bat_trim.prime_burst(&TICK_MS);
             let mut bat_tracker = opengp150_core::pmu::BatterySocTracker::new();
+            let _ = clocks::take_clock_step_event();
             let init_pmu = controls_uart::pmu_ext_diag();
             let init_mv = controls_uart::battery_mv_from_adc(bat_smoothed);
+            let init_blk = with_irq_off(|| node.dsp.blocks_processed);
+            let init_dt_ms = bat_tracker.dt_ms_from_audio_blocks(init_blk, 10);
             let init_pct = bat_tracker.update(
                 init_mv,
                 None,
@@ -2274,7 +2287,7 @@ mod bare_metal {
                 (init_pmu.flags & 0x10) != 0,
                 (init_pmu.flags & 0x04) != 0,
                 init_chg_pin,
-                10,
+                init_dt_ms,
                 1,
             );
             node.battery_charging = bat_tracker.is_actively_charging();
@@ -2386,9 +2399,9 @@ mod bare_metal {
             let mut edit_hold_triggered = false;
             let mut dvfs_target_mhz: u16 = clocks::current_cpu_mhz();
             let mut dvfs_last_eval_ms: u32 = 0;
-            let mut dvfs_up_streak: u8 = 0;
-            let mut dvfs_down_streak: u8 = 0;
+            let mut dvfs_down_streak: u16 = 0;
             let mut dvfs_prev_overruns: u16 = 0;
+            let mut dvfs_prev_recoveries: u8 = 0;
             let mut dvfs_thermal_cap: u16 = 792;
             let mut dvfs_last_blk: u32 = with_irq_off(|| node.dsp.blocks_processed);
             let mut dvfs_last_mode: u8 = node.global.cpu_mode;
@@ -2861,10 +2874,14 @@ mod bare_metal {
                     let chg_pin_raw = controls_uart::read_charger_ic_active();
                     let _ = controls_uart::pmu_service_10ms(now_ms);
                     bt.tick_10ms(now_ms);
+                    if clocks::take_clock_step_event() {
+                        bat_tracker.notify_clock_step();
+                    }
                     let dt_pmu = now_ms.wrapping_sub(last_pmu_poll_ms);
                     let need_pmu_seed = !bat_tracker.seeded && controls_uart::pmu_status_seen();
                     if need_pmu_seed || dt_pmu >= 250 {
-                        let dt_step = dt_pmu.clamp(10, 1000);
+                        let audio_blk = with_irq_off(|| node.dsp.blocks_processed);
+                        let dt_step = bat_tracker.dt_ms_from_audio_blocks(audio_blk, dt_pmu.clamp(10, 1000));
                         last_pmu_poll_ms = now_ms;
                         let pmu_now = controls_uart::pmu_ext_diag();
                         let bat_mv = controls_uart::battery_mv_from_adc(bat_smoothed);
@@ -4342,7 +4359,7 @@ mod bare_metal {
                     }
                 }
 
-                // 7) Thermal-guarded Auto-Boost DVFS governor (executes OPP switch right after an audio ISR finishes).
+                // 7) Peak-aware thermal-guarded Auto-Boost DVFS governor (`528 <-> 600 <-> 720 <-> 792 MHz`).
                 let (cur_blk, cur_mode, cur_overruns, cur_isr_cyc) = with_irq_off(|| {
                     (
                         node.dsp.blocks_processed,
@@ -4353,9 +4370,20 @@ mod bare_metal {
                 });
                 let mode_changed = cur_mode != dvfs_last_mode;
                 let overrun_jumped = cur_overruns != dvfs_prev_overruns;
-                if mode_changed || overrun_jumped || now_ms.wrapping_sub(dvfs_last_eval_ms) >= 50 {
+                let rec_jumped = audio_recoveries != dvfs_prev_recoveries;
+                let live_peak = AUDIO_WINDOW_PEAK_CYC.load(Ordering::Relaxed);
+                let live_budget = clocks::current_block_budget_cycles().max(1);
+                let spike_urgent = cur_mode == 0
+                    && ((live_peak as u64) * 1000 > (live_budget as u64) * 650);
+                if mode_changed
+                    || overrun_jumped
+                    || rec_jumped
+                    || spike_urgent
+                    || now_ms.wrapping_sub(dvfs_last_eval_ms) >= 10
+                {
                     dvfs_last_eval_ms = now_ms;
                     dvfs_last_mode = cur_mode;
+                    let window_peak = AUDIO_WINDOW_PEAK_CYC.swap(0, Ordering::AcqRel).max(cur_isr_cyc);
                     let die_c = clocks::tempmon_read_celsius();
                     with_irq_off(|| {
                         node.dsp.die_temp_c = die_c;
@@ -4384,43 +4412,41 @@ mod bare_metal {
                         1 => 528,
                         2 => 600,
                         3 => 720,
+                        4 => 792,
                         _ => {
-                            let ceil_mhz = if cur_mode == 4 { 792 } else { 720 };
+                            let ceil_mhz = 792u16;
                             let budget = clocks::current_block_budget_cycles().max(1);
-                            let load_pm = ((cur_isr_cyc as u64) * 1000) / (budget as u64);
-                            if overrun_jumped {
-                                dvfs_up_streak = 0;
+                            let peak_pm = ((window_peak as u64) * 1000) / (budget as u64);
+                            if overrun_jumped || rec_jumped {
                                 dvfs_down_streak = 0;
                                 match cur_mhz {
                                     0..=528 => 600,
                                     529..=600 => 720,
                                     _ => ceil_mhz,
                                 }
-                            } else if load_pm >= 720 {
+                            } else if peak_pm > 650 {
+                                // Fast 0-delay upward step directly to the OPP that keeps single-block peak <= 65%.
                                 dvfs_down_streak = 0;
-                                dvfs_up_streak = dvfs_up_streak.saturating_add(1);
-                                if dvfs_up_streak >= 2 {
-                                    dvfs_up_streak = 0;
-                                    match cur_mhz {
-                                        0..=528 => 600,
-                                        529..=600 => 720,
-                                        _ => ceil_mhz,
+                                let mut picked = ceil_mhz;
+                                for cand in [528u16, 600, 720, 792] {
+                                    let cand_budget = ((cand as u64) * 1_000_000) / 750;
+                                    if ((window_peak as u64) * 1000) <= cand_budget * 650 {
+                                        picked = cand;
+                                        break;
                                     }
-                                } else {
-                                    cur_mhz.min(ceil_mhz)
                                 }
-                            } else if load_pm <= 520 {
-                                dvfs_up_streak = 0;
+                                picked.max(cur_mhz).min(ceil_mhz)
+                            } else {
                                 let lower_mhz = match cur_mhz {
                                     757..=u16::MAX => 720,
                                     661..=756 => 600,
                                     _ => 528,
                                 };
                                 let lower_budget = ((lower_mhz as u64) * 1_000_000) / 750;
-                                let proj_pm = ((cur_isr_cyc as u64) * 1000) / lower_budget.max(1);
-                                if lower_mhz < cur_mhz && proj_pm <= 650 {
+                                let proj_pm = ((window_peak as u64) * 1000) / lower_budget.max(1);
+                                if lower_mhz < cur_mhz && proj_pm < 420 {
                                     dvfs_down_streak = dvfs_down_streak.saturating_add(1);
-                                    if dvfs_down_streak >= 40 {
+                                    if dvfs_down_streak >= 400 {
                                         dvfs_down_streak = 0;
                                         lower_mhz
                                     } else {
@@ -4430,15 +4456,12 @@ mod bare_metal {
                                     dvfs_down_streak = 0;
                                     cur_mhz.min(ceil_mhz)
                                 }
-                            } else {
-                                dvfs_up_streak = 0;
-                                dvfs_down_streak = 0;
-                                cur_mhz.min(ceil_mhz)
                             }
                         }
                     }
                     .min(dvfs_thermal_cap);
                     dvfs_prev_overruns = cur_overruns;
+                    dvfs_prev_recoveries = audio_recoveries;
                 }
                 if cur_blk != dvfs_last_blk {
                     dvfs_last_blk = cur_blk;

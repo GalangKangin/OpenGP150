@@ -378,7 +378,8 @@ impl FwNode {
         self.midi_router = MidiRouter::new();
         self.last_tap_ms = 0;
         self.fw_status = FwUpdateStatus::zeroed();
-        self.battery_pct = 100;
+        // Real hardware starts at 255 (Calibrating) until BatterySocTracker settles; host demo/virtual stays 100%.
+        self.battery_pct = if cfg!(target_os = "none") { 255 } else { 100 };
         self.battery_charging = false;
         self.host_gr_slot_p1 = 0;
         self.lcd_gr_slot_p1 = 0;

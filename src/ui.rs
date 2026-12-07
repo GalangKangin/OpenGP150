@@ -2231,9 +2231,15 @@ impl OpenGp150App {
 
                         if tel.battery_pct <= 100 || tel.battery_pct == 255 {
                             let calibrating = tel.battery_pct == 255;
+                            let chg_state = self
+                                .custom_ext_diag
+                                .map(|e| PmuChargeState::from_u8(e.pmu_chg_state));
+                            let actively_chg = chg_state
+                                .map(|s| s == PmuChargeState::ChargingCcCv)
+                                .unwrap_or(tel.battery_charging);
                             let bat_col = if calibrating {
                                 pal.muted
-                            } else if tel.battery_charging {
+                            } else if actively_chg {
                                 pal.accent
                             } else if tel.battery_pct <= 20 {
                                 pal.danger
@@ -2244,7 +2250,7 @@ impl OpenGp150App {
                             };
                             let label = if calibrating {
                                 "--%".to_string()
-                            } else if tel.battery_charging {
+                            } else if actively_chg {
                                 format!("{}%+", tel.battery_pct)
                             } else {
                                 format!("{}%", tel.battery_pct)
@@ -2294,6 +2300,8 @@ impl OpenGp150App {
                             );
                             resp.on_hover_text(if calibrating {
                                 "GP-150 Battery: Calibrating...".to_string()
+                            } else if let Some(st) = chg_state {
+                                format!("GP-150 Battery: {}% ({})", tel.battery_pct, st.label())
                             } else {
                                 format!(
                                     "GP-150 Battery: {}%{}",
@@ -7727,8 +7735,10 @@ impl OpenGp150App {
                                 ui.label(RichText::new(chg_state.label()).strong().color(state_col));
                                 if let Some(e) = ed {
                                     ui.separator();
+                                    let vbus = (e.pmu_flags & 0x01) != 0;
+                                    let chg_pin = (e.pmu_flags & 0x40) != 0;
                                     ui.monospace(format!(
-                                        "V_meas={}mV  V_ocv={}mV  V_filt={}mV  raw_soc={}%",
+                                        "V_meas={}mV  V_ocv={}mV  V_filt={}mV  raw_soc={}%  vbus={vbus}  chg_pin={chg_pin}",
                                         e.bat_mv, e.pmu_ocv_mv, e.pmu_filt_mv, e.pmu_raw_soc
                                     ));
                                     if e.pmu_raw_len > 0 {
@@ -7748,7 +7758,7 @@ impl OpenGp150App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("CPU Power Mode:");
                         const CPU_MODES: [(u8, &str); 5] = [
-                            (0, "Auto (528-720)"),
+                            (0, "Auto (528-792)"),
                             (1, "Eco 528"),
                             (2, "Stock 600"),
                             (3, "Boost 720"),
@@ -9298,6 +9308,14 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
             | crate::model::ParamUnit::Ratio
     ) {
         param.step.max(0.1)
+    } else if matches!(
+        param.unit,
+        crate::model::ParamUnit::Plain
+            | crate::model::ParamUnit::Percent
+            | crate::model::ParamUnit::Db
+            | crate::model::ParamUnit::Dbu
+    ) {
+        1.0
     } else {
         param.step.max(1.0)
     };
@@ -9358,10 +9376,9 @@ fn rotary_knob(
     if resp.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.2 {
-            let cur_n = opengp150_core::param_to_norm(&desc, *value);
-            let step_dir = scroll_y.signum() * if ui.input(|i| i.modifiers.shift) { 0.01 } else { 0.03 };
-            let next = opengp150_core::norm_to_param(&desc, (cur_n + step_dir).clamp(0.0, 1.0));
-            let stepped = snap_knob_param(param, next, fine_step_mode);
+            let dir: i8 = if scroll_y > 0.0 { 1 } else { -1 };
+            let fine = fine_step_mode || ui.input(|i| i.modifiers.shift);
+            let stepped = opengp150_core::step_param_value_with_mode(&desc, *value, dir, fine);
             if (stepped - *value).abs() > 1e-6 {
                 *value = stepped;
                 committed = true;

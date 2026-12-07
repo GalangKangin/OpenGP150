@@ -1009,6 +1009,10 @@ pub struct DspEngine {
     rvb_shim_lp_l: [f32; FX_BANKS],
     rvb_shim_lp_r: [f32; FX_BANKS],
     rvb_tail_energy: [f32; FX_BANKS],
+    rvb_rt60_key: [u64; FX_BANKS],
+    rvb_fdn_lens: [[usize; 8]; FX_BANKS],
+    rvb_fdn_lens_f32: [[f32; 8]; FX_BANKS],
+    rvb_g_rt60: [[f32; 8]; FX_BANKS],
 
     mod_phase: [f32; BLOCK_COUNT],
     mod_phase2: [f32; FX_BANKS],
@@ -1207,6 +1211,10 @@ impl DspEngine {
             rvb_shim_lp_l: [0.0; FX_BANKS],
             rvb_shim_lp_r: [0.0; FX_BANKS],
             rvb_tail_energy: [0.0; FX_BANKS],
+            rvb_rt60_key: [0; FX_BANKS],
+            rvb_fdn_lens: [[0; 8]; FX_BANKS],
+            rvb_fdn_lens_f32: [[0.0; 8]; FX_BANKS],
+            rvb_g_rt60: [[0.0; 8]; FX_BANKS],
             mod_phase: [0.0; BLOCK_COUNT],
             mod_phase2: [0.0; FX_BANKS],
             mod_idx: [0; FX_BANKS],
@@ -1377,14 +1385,12 @@ impl DspEngine {
     }
 
     /// Dynamic IR tap governor (600 MHz legacy helper): scales active partitioned FFT taps (`256..=ir_taps`).
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn update_dynamic_ir_budget(&mut self, isr_cycles: u32) {
         self.update_dynamic_ir_budget_for(isr_cycles, 800_000);
     }
 
     /// Clock-aware dynamic IR tap governor: scales active partitioned FFT taps (`256..=ir_taps`)
     /// under sustained Cortex-M7F overload (`> 80%`) and restores user `ir_taps` once headroom returns (`< 67.5%`).
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn update_dynamic_ir_budget_for(&mut self, isr_cycles: u32, block_budget_cycles: u32) {
         if self.ir_taps <= 256 {
             self.ir_dyn_taps = self.ir_taps;
@@ -1753,6 +1759,7 @@ impl DspEngine {
         self.rvb_shim_lp_l.fill(0.0);
         self.rvb_shim_lp_r.fill(0.0);
         self.rvb_tail_energy.fill(0.0);
+        self.rvb_rt60_key.fill(0);
         self.mod_phase.fill(0.0);
         self.mod_phase2.fill(0.0);
         self.mod_lpf_l.fill(0.0);
@@ -1972,6 +1979,7 @@ impl DspEngine {
                 self.rvb_shim_lp_l.fill(0.0);
                 self.rvb_shim_lp_r.fill(0.0);
                 self.rvb_tail_energy.fill(0.0);
+                self.rvb_rt60_key.fill(0);
                 if let Some(hot) = self.hot_lines.try_get_mut() {
                     hot.clear_diff();
                 }
@@ -4407,24 +4415,43 @@ impl DspEngine {
         if self.rvb_pd_smooth[bank] < 0.0 {
             self.rvb_pd_smooth[bank] = pd_target;
         }
-        let room_scale = match model {
-            1 => if rvb_modern { 1.12 } else { 1.00 }, // Dynamic Hall
-            2 => if rvb_modern { 0.78 } else { 0.68 }, // Studio Plate
-            3 => if spring_2 { 0.44 } else { 0.56 },   // 2-Spring vs 3-Spring Tank
-            4 => 1.15,                                 // Ambient Shimmer
-            _ => if rvb_modern { 0.56 } else { 0.48 }, // Tight Room / Chamber
+        let rt60_key = ((model as u64) << 48)
+            | ((u64::from(rvb_modern)) << 44)
+            | ((u64::from(spring_2)) << 43)
+            | ((self.sample_rate.max(44_100) as u64) << 24)
+            | ((decay_ms * 10.0 + 0.5) as u64);
+        let (fdn_lens, fdn_lens_f32, g_rt60) = if self.rvb_rt60_key[bank] == rt60_key {
+            (
+                self.rvb_fdn_lens[bank],
+                self.rvb_fdn_lens_f32[bank],
+                self.rvb_g_rt60[bank],
+            )
+        } else {
+            let room_scale = match model {
+                1 => if rvb_modern { 1.12 } else { 1.00 }, // Dynamic Hall
+                2 => if rvb_modern { 0.78 } else { 0.68 }, // Studio Plate
+                3 => if spring_2 { 0.44 } else { 0.56 },   // 2-Spring vs 3-Spring Tank
+                4 => 1.15,                                 // Ambient Shimmer
+                _ => if rvb_modern { 0.56 } else { 0.48 }, // Tight Room / Chamber
+            };
+            let mut lens = [0usize; 8];
+            let mut lens_f32 = [0.0f32; 8];
+            let mut rt60 = [0.0f32; 8];
+            let rt60_s = decay_ms * 0.001;
+            for c in 0..8 {
+                let l_samp = ((FDN_BASE_PRIMES[c] as f32 * room_scale) as usize)
+                    .clamp(256, RVB_FDN_LEN - 32);
+                lens[c] = l_samp;
+                lens_f32[c] = l_samp as f32;
+                let delay_s = (l_samp as f32) / sr;
+                rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, 0.9992);
+            }
+            self.rvb_rt60_key[bank] = rt60_key;
+            self.rvb_fdn_lens[bank] = lens;
+            self.rvb_fdn_lens_f32[bank] = lens_f32;
+            self.rvb_g_rt60[bank] = rt60;
+            (lens, lens_f32, rt60)
         };
-        let mut fdn_lens = [0usize; 8];
-        let mut fdn_lens_f32 = [0.0f32; 8];
-        let mut g_rt60 = [0.0f32; 8];
-        let rt60_s = decay_ms * 0.001;
-        for c in 0..8 {
-            let l_samp = ((FDN_BASE_PRIMES[c] as f32 * room_scale) as usize).clamp(256, RVB_FDN_LEN - 32);
-            fdn_lens[c] = l_samp;
-            fdn_lens_f32[c] = l_samp as f32;
-            let delay_s = (l_samp as f32) / sr;
-            g_rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, 0.9992);
-        }
 
         let diff_g = match model {
             3 => -(if spring_2 { 0.62 } else { 0.52 } * diff + 0.14 * spec_amt).clamp(0.0, 0.76),
@@ -4703,7 +4730,6 @@ impl DspEngine {
     }
 
     /// Snapshots and 4x-decimates the 1024-sample circular tuner history buffer into 256 samples.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn snapshot_tuner_decimated4(&self, out: &mut [f32; 256]) {
         let base = self.tuner_idx;
         for (i, slot) in out.iter_mut().enumerate() {
@@ -4717,7 +4743,6 @@ impl DspEngine {
     }
 
     /// Runs McLeod NSDF first-peak + parabolic interpolation on a 256-sample 4x-decimated buffer.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn detect_pitch_decimated4(
         dec: &[f32; 256],
         sample_rate: u32,
@@ -5673,7 +5698,6 @@ fn convolve_fir_channel(
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
 fn upols_apply_xfade(
     fdl: &[[f32; IR_FFT_LEN]; IR_MAX_PARTS],
     part_fft: &[[f32; IR_FFT_LEN]; IR_MAX_PARTS],

@@ -203,10 +203,7 @@ pub unsafe fn read_encoder_deltas(accum: &mut [i16; 4]) -> [i8; 4] {
             let _ = mmio_read16(base + 0x0E); // UPOSH
             let _ = mmio_read16(base + 0x14); // LPOSH
             let delta = mmio_read16(base + 0x08) as i16; // POSDH signed quadrature delta
-            accum[i] = accum[i].saturating_add(delta);
-            let steps = accum[i] / 4;
-            accum[i] %= 4;
-            out[i] = steps.clamp(-32, 32) as i8;
+            out[i] = opengp150_core::accumulate_quadrature_steps(&mut accum[i], delta);
         }
     }
     out
@@ -365,6 +362,25 @@ impl BatAdcTrimFilter {
             cnt += 1;
         }
         ((sum + cnt / 2) / cnt.max(1)) as u16
+    }
+
+    /// Reads 16 fresh PIT-paced (`~1 ms`) battery ADC samples into the trimmed-mean buffer and returns the mean of the middle 12.
+    pub unsafe fn prime_burst(&mut self, tick_ms: &core::sync::atomic::AtomicU32) -> u16 {
+        let mut out = self.buf[0];
+        let mut last_tick = tick_ms.load(Ordering::Relaxed);
+        for _ in 0..16 {
+            for _ in 0..80_000u32 {
+                let cur = tick_ms.load(Ordering::Relaxed);
+                if cur != last_tick {
+                    last_tick = cur;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let adc = unsafe { read_adc_etc_channels() };
+            out = self.push(adc[6]);
+        }
+        out
     }
 }
 

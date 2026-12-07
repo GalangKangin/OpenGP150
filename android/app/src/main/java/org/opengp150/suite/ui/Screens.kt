@@ -1127,7 +1127,20 @@ private fun StudioParamGrid(
                         fineStepMode = vm.global.fineParamStep,
                         boundCc = bound?.ccNum,
                         onValueChange = { nv, commit ->
-                            val stepInc = if (vm.global.fineParamStep) 0.1f else spec.step.coerceAtLeast(0.1f)
+                            val stepInc = if (vm.global.fineParamStep) {
+                                when {
+                                    spec.step < 0.09f -> 0.05f
+                                    spec.step >= 5f -> spec.step
+                                    else -> 0.1f
+                                }
+                            } else {
+                                when {
+                                    spec.step < 0.09f -> 0.05f
+                                    spec.step >= 5f -> spec.step
+                                    spec.max <= 10.5f && spec.min >= 0f -> 0.1f
+                                    else -> spec.step.coerceAtLeast(1f)
+                                }
+                            }
                             vm.updateBlockParam(mod.slot, spec.idx, nv, commit = commit, step = stepInc)
                         },
                         onArmLearn = { vm.armLearnParam(mod.slot, spec.idx) },
