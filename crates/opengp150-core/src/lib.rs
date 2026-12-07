@@ -30,7 +30,11 @@ pub const DEVICE_ID_GP150: u16 = 0x1500;
 pub const PRESET_LEN: usize = 0x468; // 1128 bytes
 pub const BLOCK_COUNT: usize = 12;
 pub const CATEGORY_COUNT: usize = 13;
+pub const CAT_EQ: usize = 7;
 pub const CAT_AMP_MIX: usize = 12;
+pub const MAX_SLOT_PARAMS: usize = 18;
+pub const MODEL_SELECT_PARAM_IDX: usize = 18;
+pub const PRESET_EXT_PARAMS_OFFSET: usize = 0x3B4;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_BLOCK_SAMPLES: usize = 64;
 pub const PRESET_SLOT_MIN: u16 = 1;
@@ -44,6 +48,17 @@ pub const PRESET_SCHEMA_V4: u16 = 0x0004;
 pub const PRESET_SCHEMA_V5: u16 = 0x0005;
 pub const PRESET_SCHEMA_V6: u16 = 0x0006;
 pub const PRESET_SCHEMA_V7: u16 = 0x0007;
+pub const PRESET_SCHEMA_V8: u16 = 0x0008;
+
+/// Byte offset inside a `PRESET_LEN` (1128 B) binary preset for `slot` (`0..12`), `param_idx` (`0..18`).
+#[inline]
+pub const fn preset_param_offset(slot: usize, param_idx: usize) -> usize {
+    if param_idx < 15 {
+        0x84 + slot * 0x44 + 8 + param_idx * 4
+    } else {
+        PRESET_EXT_PARAMS_OFFSET + slot * 12 + (param_idx - 15) * 4
+    }
+}
 
 /// Clamps any preset slot index strictly into `1..=99` (`P000` is permanently removed).
 #[inline]
@@ -1576,7 +1591,7 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     ],
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
     &[("CAB", "Whitebox Dual-Mic Cab / IR")],
-    &[("3BAND", "3-Band EQ"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ"), ("PARAEQ", "4-Band Parametric EQ"), ("GTR7EQ", "Sculpt 7G (Guitar 7-Band EQ)"), ("BSS7EQ", "LowSculpt 7B (Bass 7-Band EQ)")],
+    &[("PARA5", "5-Band Parametric EQ"), ("GTR7EQ", "Sculpt 7G (Guitar 7-Band EQ)"), ("BSS7EQ", "LowSculpt 7B (Bass 7-Band EQ)"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ")],
     &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("WHAMMY", "Red Bend Pitch Whammy")],
     &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo")],
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
@@ -1622,6 +1637,35 @@ pub const fn amp_cab_match_param_idx(model: usize) -> usize {
         3 => 8,
         5..=7 => 10,
         _ => 9,
+    }
+}
+
+/// Single-source-of-truth EQ model IDs shared identically across firmware DSP, LCD, Desktop, and Android.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqModel {
+    Para5Band = 0,
+    Gtr7Band = 1,
+    Bass7Band = 2,
+    Tilt = 3,
+    MidBoost = 4,
+}
+
+impl EqModel {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Para5Band,
+            1 => Self::Gtr7Band,
+            2 => Self::Bass7Band,
+            3 => Self::Tilt,
+            _ => Self::MidBoost,
+        }
+    }
+
+    #[inline]
+    pub const fn from_usize(v: usize) -> Self {
+        Self::from_u8(if v > 4 { 4 } else { v as u8 })
     }
 }
 
@@ -2035,35 +2079,40 @@ const PARAMS_CAB: [BlockParamDesc; 15] = [
     pdesc(1, "Lo Cut", 20.0, 2000.0, 10.0, 80.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Hi Cut", 2000.0, 20000.0, 250.0, 16000.0, ParamUnit::Hz, ParamTaper::Log),
 ];
-const PARAMS_EQ_CLASSIC: [BlockParamDesc; 5] = [
+const PARAMS_EQ_TILT: [BlockParamDesc; 5] = [
     pdesc(0, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Middle", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Treble", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::EqVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 5.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_EQ_MIDBST: [BlockParamDesc; 5] = [
     pdesc(0, "Bass", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Middle", 0.0, 100.0, 2.0, 0.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Treble", 0.0, 100.0, 2.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::EqVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 5.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_EQ_PARA: [BlockParamDesc; 14] = [
+const PARAMS_EQ_PARA5: [BlockParamDesc; 19] = [
     pdesc(0, "Lo Cut", 20.0, 500.0, 5.0, 20.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(1, "Lo Gain", -12.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(2, "Lo Freq", 40.0, 400.0, 5.0, 120.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(3, "M1 Gain", -12.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(4, "M1 Freq", 150.0, 2500.0, 10.0, 500.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(5, "Mid1 Q", 0.3, 10.0, 0.1, 1.4, ParamUnit::Q, ParamTaper::Log),
-    pdesc(6, "M2 Gain", -12.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(7, "M2 Freq", 600.0, 8000.0, 50.0, 2200.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(8, "Mid2 Q", 0.3, 10.0, 0.1, 1.4, ParamUnit::Q, ParamTaper::Log),
-    pdesc(9, "Hi Gain", -12.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(10, "Hi Freq", 2000.0, 16000.0, 100.0, 6000.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(11, "Hi Cut", 1000.0, 20000.0, 250.0, 20000.0, ParamUnit::Hz, ParamTaper::Log),
-    pdesc(12, "Level", -12.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 5.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(1, "B1 Freq", 30.0, 400.0, 5.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(2, "B1 Gain", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(3, "B1 Q", 0.3, 10.0, 0.1, 0.7, ParamUnit::Q, ParamTaper::Log),
+    pdesc(4, "B2 Freq", 100.0, 1200.0, 10.0, 320.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(5, "B2 Gain", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(6, "B2 Q", 0.3, 10.0, 0.1, 1.4, ParamUnit::Q, ParamTaper::Log),
+    pdesc(7, "B3 Freq", 250.0, 4000.0, 20.0, 1000.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(8, "B3 Gain", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(9, "B3 Q", 0.3, 10.0, 0.1, 1.4, ParamUnit::Q, ParamTaper::Log),
+    pdesc(10, "B4 Freq", 800.0, 8000.0, 50.0, 3200.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(11, "B4 Gain", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(12, "B4 Q", 0.3, 10.0, 0.1, 1.4, ParamUnit::Q, ParamTaper::Log),
+    pdesc(13, "B5 Freq", 2000.0, 16000.0, 100.0, 8000.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(14, "B5 Gain", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(15, "B5 Q", 0.3, 10.0, 0.1, 0.7, ParamUnit::Q, ParamTaper::Log),
+    pdesc(16, "Hi Cut", 2000.0, 20000.0, 100.0, 20000.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(17, "Level", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(MODEL_SELECT_PARAM_IDX as u8, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_MIX: [BlockParamDesc; 15] = [
     pdesc(0, "Src A", 0.0, 17.0, 1.0, 0.0, ParamUnit::AmpMixModel, ParamTaper::Linear),
@@ -2083,26 +2132,26 @@ const PARAMS_AMP_MIX: [BlockParamDesc; 15] = [
     pdesc(14, "Phs/Rte", 0.0, 3.0, 1.0, 0.0, ParamUnit::AmpMixFlags, ParamTaper::Linear),
 ];
 const PARAMS_EQ_GTR7: [BlockParamDesc; 9] = [
-    pdesc(0, "100Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(1, "200Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(2, "400Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(3, "800Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(4, "1.6k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(5, "3.2k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(6, "6.4k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(7, "Level", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 5.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(0, "100Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(1, "200Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(2, "400Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(3, "800Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(4, "1.6k", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(5, "3.2k", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(6, "6.4k", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(7, "Level", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_EQ_BASS7: [BlockParamDesc; 9] = [
-    pdesc(0, "50Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(1, "120Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(2, "400Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(3, "500Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(4, "800Hz", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(5, "4.5k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(6, "10k", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(7, "Level", -15.0, 15.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 5.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(0, "50Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(1, "120Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(2, "400Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(3, "500Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(4, "800Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(5, "4.5k", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(6, "10k", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(7, "Level", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
     pdesc(0, "Mix", 0.0, 100.0, 2.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2317,13 +2366,22 @@ pub const fn is_effect_empty(effect_id: u32) -> bool {
     effect_id == EFFECT_ID_EMPTY
 }
 
-/// Returns `true` when `(effect_id, fallback_slot)` selects the dedicated `AMP MIX` block (`CAT_AMP_MIX` or legacy EQ model 4).
+/// Returns `true` when `(effect_id, fallback_slot)` selects the dedicated `AMP MIX` block (`CAT_AMP_MIX`).
 #[inline]
 pub const fn is_amp_mix_effect(effect_id: u32, fallback_slot: usize) -> bool {
-    !is_effect_empty(effect_id)
-        && (effect_category_from_id(effect_id, fallback_slot) == CAT_AMP_MIX
-            || (effect_category_from_id(effect_id, fallback_slot) == 7
-                && (effect_id & 0xFFFF) == 5))
+    !is_effect_empty(effect_id) && effect_category_from_id(effect_id, fallback_slot) == CAT_AMP_MIX
+}
+
+/// Returns `true` when `cat`/`model`/`param_idx` selects the block's effect model selector.
+#[inline]
+pub const fn is_model_select_param(cat: usize, model: usize, param_idx: usize) -> bool {
+    if model_count(cat) <= 1 {
+        false
+    } else if cat == CAT_EQ && model == EqModel::Para5Band as usize {
+        param_idx == MODEL_SELECT_PARAM_IDX
+    } else {
+        param_idx == MODEL_PARAM_IDX
+    }
 }
 
 /// Returns the default active effect ID (`0xE4CC_0001`, or `0xE40B_0000` for VOL) for category `0..CATEGORY_COUNT`.
@@ -2369,11 +2427,13 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (4, _) => &PARAMS_AMP_DBLCAL,
         (5, _) => &PARAMS_NR,
         (6, _) => &PARAMS_CAB,
-        (7, 2) => &PARAMS_EQ_MIDBST,
-        (7, 3) => &PARAMS_EQ_PARA,
-        (7, 4) => &PARAMS_EQ_GTR7,
-        (7, 5) => &PARAMS_EQ_BASS7,
-        (7, _) => &PARAMS_EQ_CLASSIC,
+        (7, m) => match EqModel::from_usize(m) {
+            EqModel::Para5Band => &PARAMS_EQ_PARA5,
+            EqModel::Gtr7Band => &PARAMS_EQ_GTR7,
+            EqModel::Bass7Band => &PARAMS_EQ_BASS7,
+            EqModel::Tilt => &PARAMS_EQ_TILT,
+            EqModel::MidBoost => &PARAMS_EQ_MIDBST,
+        },
         (8, 1) => &PARAMS_MOD_DETUNE,
         (8, 2) => &PARAMS_MOD_OPTTRM,
         (8, 3) => &PARAMS_MOD_FLANGE,
@@ -2453,15 +2513,15 @@ pub fn move_block_in_order(order: &mut [u8; BLOCK_COUNT], from_pos: usize, to_po
 }
 
 #[inline]
-pub fn default_params_for_effect(effect_id: u32, fallback_slot: usize) -> [f32; 15] {
-    let mut out = [0.0f32; 15];
+pub fn default_params_for_effect(effect_id: u32, fallback_slot: usize) -> [f32; MAX_SLOT_PARAMS] {
+    let mut out = [0.0f32; MAX_SLOT_PARAMS];
     if is_effect_empty(effect_id) {
         return out;
     }
     let descs = effect_param_descs(effect_id, fallback_slot);
     for d in descs {
         let idx = d.param_idx as usize;
-        if idx < 15 {
+        if idx < MAX_SLOT_PARAMS {
             out[idx] = if d.unit == ParamUnit::ModelIndex {
                 effect_model_from_id(effect_id, fallback_slot) as f32
             } else {
@@ -3243,18 +3303,21 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         return false;
     }
     let ver = u16::from_le_bytes([preset[PRESET_SCHEMA_OFFSET], preset[PRESET_SCHEMA_OFFSET + 1]]);
-    if ver >= PRESET_SCHEMA_V7 {
+    if ver >= PRESET_SCHEMA_V8 {
         return false;
     }
     let read_f32 = |buf: &[u8; PRESET_LEN], slot: usize, p: usize| -> f32 {
-        let off = 0x84 + slot * 0x44 + 8 + p * 4;
+        let off = preset_param_offset(slot, p);
         let v = f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
         if v.is_finite() { v } else { 0.0 }
     };
     let write_f32 = |buf: &mut [u8; PRESET_LEN], slot: usize, p: usize, v: f32| {
-        let off = 0x84 + slot * 0x44 + 8 + p * 4;
+        let off = preset_param_offset(slot, p);
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     };
+    if ver < PRESET_SCHEMA_V8 {
+        preset[PRESET_EXT_PARAMS_OFFSET..PRESET_EXT_PARAMS_OFFSET + BLOCK_COUNT * 12].fill(0);
+    }
     for s in 0..BLOCK_COUNT {
         let base = 0x84 + s * 0x44;
         let fx_id = u32::from_le_bytes([
@@ -3417,9 +3480,96 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
                 write_f32(preset, s, MODEL_PARAM_IDX, ((fx_id & 0xFFFF) - 2) as f32);
             }
         }
+        if ver < PRESET_SCHEMA_V8 {
+            let cur_eid = u32::from_le_bytes([
+                preset[base + 4],
+                preset[base + 5],
+                preset[base + 6],
+                preset[base + 7],
+            ]);
+            if effect_category_from_id(cur_eid, s) == CAT_EQ {
+                let old_var = (cur_eid & 0xFFFF) as usize;
+                let old_m = if old_var == 0 { 0 } else { old_var - 1 };
+                let to_db = |v: f32| ((v.clamp(0.0, 100.0) - 50.0) * 0.24).clamp(-12.0, 12.0);
+                match old_m {
+                    0 => {
+                        let b = read_f32(preset, s, 0);
+                        let m = read_f32(preset, s, 1);
+                        let t = read_f32(preset, s, 2);
+                        let tight = read_f32(preset, s, 3) >= 0.5;
+                        let nid = effect_id_for_model(CAT_EQ, EqModel::Para5Band as usize);
+                        preset[base + 4..base + 8].copy_from_slice(&nid.to_le_bytes());
+                        let defs = default_params_for_effect(nid, s);
+                        for (p, &d) in defs.iter().enumerate() {
+                            write_f32(preset, s, p, d);
+                        }
+                        write_f32(preset, s, 1, if tight { 160.0 } else { 250.0 });
+                        write_f32(preset, s, 2, to_db(b));
+                        write_f32(preset, s, 7, 1000.0);
+                        write_f32(preset, s, 8, to_db(m));
+                        write_f32(preset, s, 13, if tight { 3200.0 } else { 2200.0 });
+                        write_f32(preset, s, 14, to_db(t));
+                    }
+                    1 => {
+                        let nid = effect_id_for_model(CAT_EQ, EqModel::Tilt as usize);
+                        preset[base + 4..base + 8].copy_from_slice(&nid.to_le_bytes());
+                        write_f32(preset, s, MODEL_PARAM_IDX, EqModel::Tilt as u8 as f32);
+                    }
+                    2 => {
+                        let nid = effect_id_for_model(CAT_EQ, EqModel::MidBoost as usize);
+                        preset[base + 4..base + 8].copy_from_slice(&nid.to_le_bytes());
+                        write_f32(preset, s, MODEL_PARAM_IDX, EqModel::MidBoost as u8 as f32);
+                    }
+                    3 => {
+                        let lo_cut = read_f32(preset, s, 0).clamp(20.0, 500.0);
+                        let lo_g = read_f32(preset, s, 1).clamp(-15.0, 15.0);
+                        let lo_f = read_f32(preset, s, 2).clamp(30.0, 400.0);
+                        let m1_g = read_f32(preset, s, 3).clamp(-15.0, 15.0);
+                        let m1_f = read_f32(preset, s, 4).clamp(100.0, 1200.0);
+                        let m1_q = read_f32(preset, s, 5).clamp(0.3, 10.0);
+                        let m2_g = read_f32(preset, s, 6).clamp(-15.0, 15.0);
+                        let m2_f = read_f32(preset, s, 7).clamp(250.0, 4000.0);
+                        let m2_q = read_f32(preset, s, 8).clamp(0.3, 10.0);
+                        let hi_g = read_f32(preset, s, 9).clamp(-15.0, 15.0);
+                        let hi_f = read_f32(preset, s, 10).clamp(2000.0, 16000.0);
+                        let hi_cut = read_f32(preset, s, 11).clamp(2000.0, 20000.0);
+                        let lvl = read_f32(preset, s, 12).clamp(-15.0, 15.0);
+                        let nid = effect_id_for_model(CAT_EQ, EqModel::Para5Band as usize);
+                        preset[base + 4..base + 8].copy_from_slice(&nid.to_le_bytes());
+                        let defs = default_params_for_effect(nid, s);
+                        for (p, &d) in defs.iter().enumerate() {
+                            write_f32(preset, s, p, d);
+                        }
+                        write_f32(preset, s, 0, lo_cut);
+                        write_f32(preset, s, 1, lo_f);
+                        write_f32(preset, s, 2, lo_g);
+                        write_f32(preset, s, 4, m1_f);
+                        write_f32(preset, s, 5, m1_g);
+                        write_f32(preset, s, 6, m1_q);
+                        write_f32(preset, s, 7, m2_f);
+                        write_f32(preset, s, 8, m2_g);
+                        write_f32(preset, s, 9, m2_q);
+                        write_f32(preset, s, 13, hi_f);
+                        write_f32(preset, s, 14, hi_g);
+                        write_f32(preset, s, 16, hi_cut);
+                        write_f32(preset, s, 17, lvl);
+                    }
+                    4 => {
+                        let nid = effect_id_for_model(CAT_EQ, EqModel::Gtr7Band as usize);
+                        preset[base + 4..base + 8].copy_from_slice(&nid.to_le_bytes());
+                        write_f32(preset, s, MODEL_PARAM_IDX, EqModel::Gtr7Band as u8 as f32);
+                    }
+                    _ => {
+                        let nid = effect_id_for_model(CAT_EQ, EqModel::Bass7Band as usize);
+                        preset[base + 4..base + 8].copy_from_slice(&nid.to_le_bytes());
+                        write_f32(preset, s, MODEL_PARAM_IDX, EqModel::Bass7Band as u8 as f32);
+                    }
+                }
+            }
+        }
     }
     preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-        .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
+        .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
     true
 }
 

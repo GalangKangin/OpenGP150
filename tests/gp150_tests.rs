@@ -3858,7 +3858,7 @@ fn five_schematic_whitebox_amps_and_circuit_inspector() {
         dsp.whitebox.spec.enabled = false; // Built-in schematic mode
         dsp.slots[4].enabled = true;
         dsp.slots[4].effect_id = effect_id_for_model(4, m);
-        dsp.slots[4].params = [72.0, 55.0, 52.0, 58.0, 60.0, 54.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, m as f32];
+        dsp.slots[4].params = [72.0, 55.0, 52.0, 58.0, 60.0, 54.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, m as f32, 0.0, 0.0, 0.0];
         dsp.routes[4] = 0;
 
         let mut prev_y = 0.0f32;
@@ -4463,7 +4463,7 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
         (l, r)
     }
 
-    fn calibrated_params(cat: usize, effect_id: u32) -> [f32; 15] {
+    fn calibrated_params(cat: usize, effect_id: u32) -> [f32; opengp150_core::MAX_SLOT_PARAMS] {
         let mut p = opengp150_core::default_params_for_effect(effect_id, cat);
         match cat {
             5 => p[0] = -36.0, // NR open threshold on 0.25 chord (-12 dBFS)
@@ -4580,6 +4580,7 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
             for desc in effect_param_descs(id, cat) {
                 let p_idx = desc.param_idx as usize;
                 if p_idx == MODEL_PARAM_IDX
+                    || p_idx == opengp150_core::MODEL_SELECT_PARAM_IDX
                     || (cat == 3 && p_idx == NAM_SLOT_PARAM_IDX)
                     || (cat == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX)
                     || (cat == 9 && p_idx == 10) // Trails toggle tested on bypass
@@ -4618,20 +4619,16 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
                 } else if cat == 5 {
                     eng_min.slots[5].params[0] = -26.0;
                     eng_max.slots[5].params[0] = -26.0;
-                } else if cat == 7 && model < 3 {
+                } else if cat == 7 && model == 0 {
+                    for gidx in [2usize, 5, 8, 11, 14] {
+                        eng_min.slots[7].params[gidx] = 6.0;
+                        eng_max.slots[7].params[gidx] = 6.0;
+                    }
+                } else if cat == 7 && matches!(model, 3 | 4) {
                     eng_min.slots[7].params[0] = 6.0;
                     eng_max.slots[7].params[0] = 6.0;
                     eng_min.slots[7].params[2] = -6.0;
                     eng_max.slots[7].params[2] = -6.0;
-                } else if cat == 7 && model == 3 {
-                    eng_min.slots[7].params[1] = 6.0;
-                    eng_max.slots[7].params[1] = 6.0;
-                    eng_min.slots[7].params[3] = 6.0;
-                    eng_max.slots[7].params[3] = 6.0;
-                    eng_min.slots[7].params[6] = 6.0;
-                    eng_max.slots[7].params[6] = 6.0;
-                    eng_min.slots[7].params[9] = 6.0;
-                    eng_max.slots[7].params[9] = 6.0;
                 } else if cat == 8 && model == 6 && p_idx == 1 {
                     eng_min.slots[8].params[7] = 1.0;
                     eng_max.slots[8].params[7] = 1.0;
@@ -4698,7 +4695,7 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
         eng.reset_defaults();
         for s in 0..BLOCK_COUNT {
             eng.slots[s].enabled = true;
-            eng.slots[s].params = [bad; 15];
+            eng.slots[s].params = [bad; opengp150_core::MAX_SLOT_PARAMS];
         }
         let _ = run_blocks(&mut eng, 8, 0.25);
     }
@@ -4712,16 +4709,16 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
             // Pick strongly transforming parameters on all categories so processed channel differs cleanly.
             eng.slots[cat].params = match cat {
                 0 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[4] = 18.0; p } // Comp +18dB makeup on active channel
-                2 => [100.0; 15],
-                1 => { let mut p = [80.0; 15]; p[0] = 90.0; p[1] = 85.0; p }
-                3 | 4 => { let mut p = [50.0; 15]; p[1] = 0.0; p } // Master=0 mutes active channel only
+                2 => [100.0; opengp150_core::MAX_SLOT_PARAMS],
+                1 => { let mut p = [80.0; opengp150_core::MAX_SLOT_PARAMS]; p[0] = 90.0; p[1] = 85.0; p }
+                3 | 4 => { let mut p = [50.0; opengp150_core::MAX_SLOT_PARAMS]; p[1] = 0.0; p } // Master=0 mutes active channel only
                 5 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[0] = -10.0; p } // NR closed gates active channel only
-                6 => { let mut p = [0.0; 15]; p[1] = 80.0; p[2] = 12_000.0; p } // Vol=0 mutes active cab channel
-                7 => { let mut p = [50.0; 15]; p[0] = 100.0; p[2] = 0.0; p }
+                6 => { let mut p = [0.0; opengp150_core::MAX_SLOT_PARAMS]; p[1] = 80.0; p[2] = 12_000.0; p } // Vol=0 mutes active cab channel
+                7 => { let mut p = [0.0; opengp150_core::MAX_SLOT_PARAMS]; p[0] = 350.0; p[2] = -12.0; p[16] = 2500.0; p[17] = -6.0; p }
                 8 => opengp150_core::default_params_for_effect(id, cat),
                 9 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[0] = 100.0; p[2] = 20.0; p }
                 10 => { let mut p = opengp150_core::default_params_for_effect(id, cat); p[0] = 100.0; p }
-                _ => [0.0; 15], // VOL=0 mutes active channel only
+                _ => [0.0; opengp150_core::MAX_SLOT_PARAMS], // VOL=0 mutes active channel only
             };
             let blocks = if matches!(cat, 9 | 10) { 64 } else { 16 };
             let amp = if cat == 5 { 0.04 } else { 0.25 };
@@ -4866,17 +4863,20 @@ fn eq_and_tone_stack_flat_unity_and_bt_boot_off_tests() {
         }
     }
 
-    // 2. EQ block models (3BAND@50/50/50, TILT@50/50/50, MIDBST@50/0/50) exact 0 dB unity
-    for (model, mid_flat) in [(0usize, 50.0f32), (1, 50.0), (2, 0.0)] {
+    // 2. EQ block models (Tilt@50/50/50, MidBoost@50/0/50, Para5@flat) exact 0 dB unity
+    for (model, mid_flat, is_para5) in [(3usize, 50.0f32, false), (4, 0.0, false), (0, 0.0, true)] {
         let mut eng = Box::new(DspEngine::zeroed());
         eng.reset_defaults();
         for s in 0..BLOCK_COUNT {
             eng.slots[s].enabled = s == 7;
         }
         eng.slots[7].effect_id = effect_id_for_model(7, model);
-        eng.slots[7].params[0] = 50.0;
-        eng.slots[7].params[1] = mid_flat;
-        eng.slots[7].params[2] = 50.0;
+        eng.slots[7].params = opengp150_core::default_params_for_effect(eng.slots[7].effect_id, 7);
+        if !is_para5 {
+            eng.slots[7].params[0] = 50.0;
+            eng.slots[7].params[1] = mid_flat;
+            eng.slots[7].params[2] = 50.0;
+        }
 
         for b in 0..24 {
             let mut l = [0.0f32; 64];
@@ -5337,9 +5337,9 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
         );
     }
 
-    // 2. 4-Band Parametric EQ flat unity & Mid1 +10 dB boost
+    // 2. 5-Band Parametric EQ flat unity & Band 3 +10 dB boost
     {
-        let peq_id = effect_id_for_model(7, 3);
+        let peq_id = effect_id_for_model(7, opengp150_core::EqModel::Para5Band as usize);
         let mut eng = Box::new(DspEngine::zeroed());
         eng.reset_defaults();
         for s in 0..BLOCK_COUNT {
@@ -5359,8 +5359,8 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
                 assert!((l[i] - ref_l[i]).abs() < 1e-6, "ParaEQ flat not unity");
             }
         }
-        eng.slots[7].params[3] = 10.0; // M1 +10 dB
-        eng.slots[7].params[4] = 800.0;
+        eng.slots[7].params[7] = 800.0; // B3 Freq
+        eng.slots[7].params[8] = 10.0;  // B3 +10 dB
         let mut boost_sq = 0.0f64;
         for b in 0..32 {
             let mut l = [0.0f32; 64];
@@ -5415,7 +5415,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V7);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V8);
         assert!((node.dsp.slots[0].params[0] - (-30.4)).abs() < 0.1);
         assert!((node.dsp.slots[5].params[0] - (-44.4)).abs() < 0.1);
         assert!((node.dsp.slots[9].params[2] - 413.0).abs() < 0.1);
@@ -5440,7 +5440,7 @@ fn pro_dynamics_peq_drive_legacy_migration_and_full_chain_benchmark() {
         for s in 0..BLOCK_COUNT {
             eng.slots[s].enabled = s != 4; // Comp+Wah+DST+NAM A2-Lite+NR+CAB+ParaEQ+Mod+TapeDly+ShimmerFDN+Vol
         }
-        eng.slots[7].effect_id = effect_id_for_model(7, 3);
+        eng.slots[7].effect_id = effect_id_for_model(7, 0);
         eng.slots[7].params = default_params_for_effect(eng.slots[7].effect_id, 7);
         eng.slots[9].effect_id = effect_id_for_model(9, 3); // Tape Echo
         eng.slots[9].params = default_params_for_effect(eng.slots[9].effect_id, 9);
@@ -5870,7 +5870,7 @@ fn dual_different_amps_lr_no_feedback_loop_and_v2_preset_preserved() {
             node.active_preset[PRESET_SCHEMA_OFFSET],
             node.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]);
-        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V7);
+        assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V8);
     }
 }
 
@@ -5879,7 +5879,7 @@ fn amp_model_switches_and_channels_schematic_behavior() {
     use opengp150_core::whitebox::WhiteboxEngine;
     use opengp150_core::{default_params_for_effect, effect_id_for_model};
 
-    fn run_sine_rms(amp_idx: usize, mut params: [f32; 15], freq_hz: f32, amp: f32) -> f32 {
+    fn run_sine_rms(amp_idx: usize, mut params: [f32; opengp150_core::MAX_SLOT_PARAMS], freq_hz: f32, amp: f32) -> f32 {
         let mut wb = WhiteboxEngine::zeroed();
         wb.set_sample_rate(48_000);
         let mut buf = [0.0f32; 64];
@@ -6199,7 +6199,7 @@ fn dual_tread_three_channels_schematic_verification() {
     use opengp150_core::{default_params_for_effect, effect_id_for_model};
     use opengp150_core::whitebox::WhiteboxEngine;
 
-    fn run_tread(amp_idx: usize, params: [f32; 15], freq_hz: f32, amp: f32) -> (f32, f32) {
+    fn run_tread(amp_idx: usize, params: [f32; opengp150_core::MAX_SLOT_PARAMS], freq_hz: f32, amp: f32) -> (f32, f32) {
         let mut wb = WhiteboxEngine::zeroed();
         wb.set_sample_rate(48_000);
         let fs = 48_000.0f32;
@@ -7329,7 +7329,7 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
         )
     };
 
-    let render_model = |cat: usize, model: usize, params: [f32; 15]| -> (Vec<f32>, Vec<f32>) {
+    let render_model = |cat: usize, model: usize, params: [f32; opengp150_core::MAX_SLOT_PARAMS]| -> (Vec<f32>, Vec<f32>) {
         let mut eng = DspEngine::new();
         for s in 0..12 {
             eng.slots[s].enabled = false;
@@ -7720,7 +7720,7 @@ fn nam_desktop_a2_lite_parity_gain_and_tonestack() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V7);
+    assert_eq!(ver, opengp150_core::PRESET_SCHEMA_V8);
     let migrated: Vec<f32> = (0..13)
         .map(|i| {
             let o = s_off + 8 + i * 4;
@@ -8581,9 +8581,9 @@ fn collect_golden_cases() -> Vec<(&'static str, f32, Vec<f32>)> {
         dsp.slots[6].params = default_params_for_effect(dsp.slots[6].effect_id, 6);
         dsp.slots[6].params[3] = 1.0;
         dsp.slots[6].params[10] = 35.0; // Whitebox Room Mic depth
-        dsp.slots[7].effect_id = effect_id_for_model(7, 3); // ParaEQ
+        dsp.slots[7].effect_id = effect_id_for_model(7, 0); // 5-Band ParaEQ
         dsp.slots[7].params = default_params_for_effect(dsp.slots[7].effect_id, 7);
-        dsp.slots[7].params[3] = 4.0;
+        dsp.slots[7].params[5] = 4.0; // B2 +4 dB
         dsp.slots[8].effect_id = effect_id_for_model(8, 0); // Tri-Chorus
         dsp.slots[8].params = default_params_for_effect(dsp.slots[8].effect_id, 8);
         dsp.slots[9].effect_id = effect_id_for_model(9, 3); // Tape Echo
@@ -8743,11 +8743,11 @@ fn live_hw_torture_p099_benchmark() {
     let _ = link.read_preset(Some(99)).expect("switch to P099");
     let slots_dual: [(u8, usize, usize); 9] = [
         (0, 0, 0),  // Studio Comp
-        (1, 7, 3),  // 4-Band ParaEQ
+        (1, 7, 0),  // 5-Band ParaEQ
         (2, 2, 9),  // Obsessive Drive (OCD)
         (3, 3, 0),  // NAM A2-Lite
         (6, 6, 0),  // Cab IR A
-        (7, 7, 4),  // Amp Mix (Dual Amp + Cab B)
+        (7, 12, 0), // Amp Mix (Dual Amp + Cab B)
         (8, 8, 0),  // Vintage Tri-Chorus
         (9, 9, 3),  // Vintage Tape Echo
         (10, 10, 1), // Dynamic Hall Reverb
@@ -8755,16 +8755,23 @@ fn live_hw_torture_p099_benchmark() {
     for s in 0..12u8 {
         link.set_fx_power(s, false).unwrap();
     }
-    let ampmix_id = effect_id_for_model(7, 4);
+    let ampmix_id = effect_id_for_model(opengp150_core::CAT_AMP_MIX, 0);
+    let eq_id = effect_id_for_model(opengp150_core::CAT_EQ, opengp150_core::EqModel::Para5Band as usize);
     let nam_id = effect_id_for_model(3, 0);
     let cab_id = effect_id_for_model(6, 0);
     let ocd_id = effect_id_for_model(2, 9);
+    let dly_id = effect_id_for_model(9, 3);
+    let rvb_id = effect_id_for_model(10, 1);
     for &(slot, cat, model) in &slots_dual {
         let eid = effect_id_for_model(cat, model);
         link.select_fx(slot, eid).unwrap();
-        link.set_fx_power(slot, true).unwrap();
+        // Keep Slot 7 (AMP MIX) OFF until Scenario C so setup never runs dual NAM before Scenario A/B.
+        link.set_fx_power(slot, slot != 7).unwrap();
     }
     link.set_slot_routes(&[0; 12]).unwrap();
+    link.set_fx_param(1, eq_id, 2, 3.0).unwrap();  // 5-Band PEQ active B1
+    link.set_fx_param(1, eq_id, 8, -2.5).unwrap(); // 5-Band PEQ active B3
+    link.set_fx_param(1, eq_id, 14, 2.0).unwrap(); // 5-Band PEQ active B5
     link.set_fx_param(2, ocd_id, 3, 1.0).unwrap(); // OCD HP
     link.set_fx_param(3, nam_id, NAM_SLOT_PARAM_IDX as u8, 1.0).unwrap(); // NAM slot 1
     link.set_fx_param(6, cab_id, CAB_IR_SLOT_PARAM_IDX as u8, 1.0).unwrap(); // Cab IR slot 1
@@ -8773,21 +8780,94 @@ fn live_hw_torture_p099_benchmark() {
     link.set_fx_param(7, ampmix_id, 7, 1.0).unwrap(); // Cab B IR ON
     link.set_fx_param(7, ampmix_id, 9, 100.0).unwrap(); // 100% stereo spread
 
+    // Helper for budget + printing
+    let print_diag = |tag: &str, d: opengp150_core::CustomNamDiag, ahd: [u8; 32]| {
+        let budget = ((d.cpu_mhz.max(528) as u64 * 1_000_000 * 64) / 48_000) as f32;
+        let pct = (d.isr_cycles as f32 * 100.0) / budget;
+        eprintln!(
+            "{tag}: clk={}MHz isr={}/{} ({pct:.1}% peak={}) nam={} cab={} eq={} wb={} ir_b={} mod={} dly={} rvb={} other={} overrun={} rec={}",
+            d.cpu_mhz, d.isr_cycles, budget as u32, d.isr_peak_cycles, d.nam_cycles, d.cab_cycles,
+            d.eq_cycles, d.wb_cycles, d.ir_b_cycles, d.mod_cycles, d.delay_cycles, d.reverb_cycles,
+            d.other_fx_cycles, d.overrun_skips, ahd[1]
+        );
+    };
+
+    let orig_cfg = link.get_audio_cfg().unwrap_or_default();
+    // Scenario A (Single Lossless NAM A2-Lite + 1024-tap UPOLS IR + 5-Band Para EQ + Full Stereo FX)
+    link.set_fx_power(7, false).unwrap();
+    link.set_fx_power(0, false).unwrap();
+    link.set_fx_power(2, false).unwrap();
+    let _ = link.set_audio_cfg(opengp150_core::AudioEngineConfig {
+        sample_rate: orig_cfg.sample_rate,
+        ir_taps: 1024,
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let diag_comp_off = link.read_nam_diag().unwrap();
+    let tel_comp_off = link.custom_telemetry().unwrap();
+    print_diag(
+        "BENCH#1 Single NAM+1024IR+5ParaEQ+FX",
+        diag_comp_off,
+        link.audio_hw_diag().unwrap(),
+    );
+    // Verify turning Studio Compressor ON strictly increases ISR cycles and never drops DSP %
+    link.set_fx_power(0, true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let diag_comp_on = link.read_nam_diag().unwrap();
+    let tel_comp_on = link.custom_telemetry().unwrap();
+    eprintln!(
+        "LIVE COMP MONOTONICITY: OFF(isr={}, cpu={:.1}%, clk={}MHz) -> ON(isr={}, cpu={:.1}%, clk={}MHz)",
+        diag_comp_off.isr_cycles, tel_comp_off.dsp_load_pct, diag_comp_off.cpu_mhz,
+        diag_comp_on.isr_cycles, tel_comp_on.dsp_load_pct, diag_comp_on.cpu_mhz,
+    );
+    assert!(
+        diag_comp_on.isr_cycles > diag_comp_off.isr_cycles
+            && tel_comp_on.dsp_load_pct >= tel_comp_off.dsp_load_pct,
+        "Studio Compressor ON must increase DSP cycles/usage: OFF={:.1}% ({}) -> ON={:.1}% ({})",
+        tel_comp_off.dsp_load_pct, diag_comp_off.isr_cycles,
+        tel_comp_on.dsp_load_pct, diag_comp_on.isr_cycles,
+    );
+    link.set_fx_power(0, false).unwrap();
+
+    // Scenario B (Single Lossless NAM A2-Lite + 2048-tap UPOLS IR + Full Stereo FX)
+    let _ = link.set_audio_cfg(opengp150_core::AudioEngineConfig {
+        sample_rate: orig_cfg.sample_rate,
+        ir_taps: 2048,
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    print_diag(
+        "BENCH#2 Single NAM+2048IR+FX",
+        link.read_nam_diag().unwrap(),
+        link.audio_hw_diag().unwrap(),
+    );
+
+    // Scenario C (Dual Lossless NAM A2-Lite CAT_AMP_MIX + 1024-tap UPOLS IR)
+    let _ = link.set_audio_cfg(opengp150_core::AudioEngineConfig {
+        sample_rate: orig_cfg.sample_rate,
+        ir_taps: 1024,
+    });
+    link.set_fx_param(9, dly_id, 10, 0.0).unwrap();  // Disable Delay Trails for clean Scenario C
+    link.set_fx_param(10, rvb_id, 9, 0.0).unwrap();  // Disable Reverb Trails for clean Scenario C
+    link.set_fx_power(3, false).unwrap();
+    link.set_fx_power(7, true).unwrap();
+    link.set_fx_param(7, ampmix_id, 0, 8.0).unwrap(); // Src A = NAM #1
+    link.set_fx_param(7, ampmix_id, 6, 9.0).unwrap(); // Src B = NAM #2
+    link.set_fx_power(8, false).unwrap();
+    link.set_fx_power(9, false).unwrap();
+    link.set_fx_power(10, false).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(350));
     let mut peak_isr = 0u32;
     for sample in 0..3 {
         std::thread::sleep(std::time::Duration::from_millis(80));
-        let d = link.read_nam_diag().expect("P099 dual rig diag");
-        let ahd = link.audio_hw_diag().expect("P099 dual rig audio_hw");
+        let d = link.read_nam_diag().expect("P099 dual NAM diag");
+        let ahd = link.audio_hw_diag().expect("P099 dual NAM audio_hw");
         peak_isr = peak_isr.max(d.isr_peak_cycles);
-        eprintln!(
-            "LIVE P099 DUAL[{sample}]: clk={}MHz isr={}/{} nam={} wb={} cab={} ir_b={} rvb={} dly={} mod={} other={} overrun={} rec={}",
-            d.cpu_mhz, d.isr_cycles, d.isr_peak_cycles, d.nam_cycles, d.wb_cycles,
-            d.cab_cycles, d.ir_b_cycles, d.reverb_cycles, d.delay_cycles, d.mod_cycles,
-            d.other_fx_cycles, d.overrun_skips, ahd[1]
-        );
+        print_diag(&format!("BENCH#3 Dual NAM+1024IR[{sample}]"), d, ahd);
     }
     assert!(peak_isr > 0);
+    // Restore Stereo FX for duplicate bank check below
+    link.set_fx_power(8, true).unwrap();
+    link.set_fx_power(9, true).unwrap();
+    link.set_fx_power(10, true).unwrap();
 
     // 3) Duplicate FX Isolation: 2x Reverbs + 2x Delays active simultaneously on P099
     link.set_fx_power(3, false).unwrap();
@@ -8812,7 +8892,8 @@ fn live_hw_torture_p099_benchmark() {
         dup_d.other_fx_cycles, dup_d.overrun_skips, dup_ahd[1]
     );
 
-    // Always restore P001 cleanly!
+    // Always restore original AudioEngineConfig and P001 cleanly!
+    let _ = link.set_audio_cfg(orig_cfg);
     let p1_restored = link.read_preset(Some(1)).expect("restore P001");
     assert_eq!(p1_restored.name, p1_orig.name);
 }
@@ -9084,7 +9165,7 @@ fn pass1_graphic_7band_guitar_and_bass_eq() {
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
 
-    for &model in &[5usize, 6usize] {
+    for &model in &[opengp150_core::EqModel::Gtr7Band as usize, opengp150_core::EqModel::Bass7Band as usize] {
         let mut dsp = Box::new(DspEngine::zeroed());
         dsp.reset_defaults();
         for s in 0..BLOCK_COUNT {
@@ -9269,7 +9350,7 @@ fn pass2_fine_01_knob_resolution_and_formatting() {
     let v1 = step_param_value(nam_gain, 5.0, 1);
     assert!((v1 - 5.1).abs() < 1e-4, "expected 5.1, got {v1}");
 
-    let eq_descs = effect_param_descs(effect_id_for_model(7, 5), 7); // Sculpt 7G
+    let eq_descs = effect_param_descs(effect_id_for_model(7, opengp150_core::EqModel::Gtr7Band as usize), 7); // Sculpt 7G
     let band0 = &eq_descs[0];
     let b1 = step_param_value(band0, 0.0, 1);
     assert!((b1 - 0.1).abs() < 1e-4, "EQ band must step by 0.1 dB, got {b1}");
@@ -10233,34 +10314,27 @@ fn ui_param_grid_zero_staircase_and_stomp_exp_bounds() {
 fn peq_block_curve_matches_dsp_boost_cut_and_cuts() {
     use opengp150_core::dsp::{eval_global_eq_mag_db, peq_block_as_global_eq};
 
-    let mut params = [0.0f32; 15];
+    let mut params = [0.0f32; opengp150_core::MAX_SLOT_PARAMS];
     params[0] = 120.0;   // Lo Cut 120 Hz
-    params[1] = 0.0;
-    params[2] = 120.0;
-    params[3] = 6.0;     // M1 +6 dB @ 800 Hz
-    params[4] = 800.0;
-    params[5] = 1.4;
-    params[6] = 0.0;
-    params[7] = 2200.0;
-    params[8] = 1.4;
-    params[9] = 0.0;
-    params[10] = 6000.0;
-    params[11] = 4000.0; // Hi Cut 4000 Hz
-    let g = peq_block_as_global_eq(3, &params).expect("4-Band Parametric EQ");
+    params[1] = 120.0;   // B1 Freq
+    params[2] = 0.0;     // B1 Gain
+    params[3] = 0.7;     // B1 Q
+    params[4] = 500.0;   // B2 Freq
+    params[5] = 0.0;     // B2 Gain
+    params[6] = 1.4;     // B2 Q
+    params[7] = 800.0;   // B3 Freq
+    params[8] = 6.0;     // B3 +6 dB @ 800 Hz
+    params[9] = 1.4;     // B3 Q
+    params[10] = 3200.0;
+    params[12] = 1.4;
+    params[13] = 8000.0;
+    params[15] = 0.7;
+    params[16] = 4000.0; // Hi Cut 4000 Hz
+    let g = peq_block_as_global_eq(opengp150_core::EqModel::Para5Band as usize, &params).expect("5-Band Parametric EQ");
     assert!(eval_global_eq_mag_db(&g, 40.0, 48_000.0) < -6.0, "Low Cut must attenuate 40 Hz");
-    assert!(eval_global_eq_mag_db(&g, 800.0, 48_000.0) > 4.5, "M1 +6 dB must boost 800 Hz");
+    assert!(eval_global_eq_mag_db(&g, 800.0, 48_000.0) > 4.5, "B3 +6 dB must boost 800 Hz");
     assert!(eval_global_eq_mag_db(&g, 12_000.0, 48_000.0) < -6.0, "High Cut must attenuate 12 kHz");
-
-    // 3-Band EQ (model 0): Bass boosted, Mid scooped, Treble boosted
-    let mut b3 = [50.0f32; 15];
-    b3[0] = 80.0; // Bass boost
-    b3[1] = 20.0; // Mid cut
-    b3[2] = 80.0; // Treble boost
-    b3[3] = 0.0;  // Wide voicing
-    let g3 = peq_block_as_global_eq(0, &b3).expect("3-Band EQ");
-    assert!(eval_global_eq_mag_db(&g3, 80.0, 48_000.0) > 3.0);
-    assert!(eval_global_eq_mag_db(&g3, 900.0, 48_000.0) < -3.0);
-    assert!(eval_global_eq_mag_db(&g3, 8000.0, 48_000.0) > 3.0);
+    assert!(opengp150_core::dsp::peq5_response_db(&params, 800.0, 48_000.0) > 4.5);
 }
 
 #[test]
@@ -10293,7 +10367,7 @@ fn amp_mix_dedicated_category_dual_nam_and_phase_coherence() {
     };
 
     assert_eq!(CATEGORY_COUNT, 13);
-    assert_eq!(MODELS[7].len(), 6, "AMPMIX must be removed from EQ category");
+    assert_eq!(MODELS[7].len(), 5, "AMPMIX must be removed from EQ category");
     let mix_eid = effect_id_for_model(CAT_AMP_MIX, 0);
     assert_eq!(effect_category_from_id(mix_eid, 2), CAT_AMP_MIX);
 
@@ -10429,7 +10503,7 @@ fn dual_mic_cab_blending_isolation_mute_phase_and_trademarks() {
         default_params_for_effect, dsp::DspEngine, effect_id_for_model,
     };
 
-    let run_dual_cab = |p_edit: &dyn Fn(&mut [f32; 15]), freq_hz: f32| -> f32 {
+    let run_dual_cab = |p_edit: &dyn Fn(&mut [f32; opengp150_core::MAX_SLOT_PARAMS]), freq_hz: f32| -> f32 {
         let mut dsp = Box::new(DspEngine::new());
         for s in &mut dsp.slots {
             s.enabled = false;
@@ -10662,8 +10736,9 @@ fn mono_before_stereo_chain_exact_equivalence() {
             eng.routes[s] = 0;
         }
         eng.slots[4].effect_id = effect_id_for_model(4, 2); // Brit Stack 800
-        eng.slots[7].effect_id = effect_id_for_model(7, 3); // 4-band PEQ
-        eng.slots[7].params[3] = 3.5; // M1 +3.5 dB
+        eng.slots[7].effect_id = effect_id_for_model(7, 0); // 5-band PEQ
+        eng.slots[7].params = opengp150_core::default_params_for_effect(eng.slots[7].effect_id, 7);
+        eng.slots[7].params[5] = 3.5; // B2 +3.5 dB
     }
 
     let mut max_diff = 0.0f32;
@@ -10695,6 +10770,247 @@ fn mono_before_stereo_chain_exact_equivalence() {
         "Mono-before-stereo optimization differed from dual-channel by {max_diff}"
     );
     assert!(eng_mono.eq_cycles == 0 || eng_mono.blocks_processed > 0);
+}
+
+fn measure_sine_gain_db(eng: &mut opengp150_core::dsp::DspEngine, freq_hz: f32) -> f32 {
+    eng.clear_slot_state(7);
+    let mut in_sq = 0.0f64;
+    let mut out_sq = 0.0f64;
+    for b in 0..48usize {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let t = (b * 64 + i) as f32 / 48_000.0;
+            let s = 0.2 * (std::f32::consts::TAU * freq_hz * t).sin();
+            l[i] = s;
+            r[i] = s;
+            if b >= 24 {
+                in_sq += (s * s) as f64;
+            }
+        }
+        eng.process_stereo_block(&mut l, &mut r);
+        if b >= 24 {
+            for &s in &l {
+                out_sq += (s * s) as f64;
+            }
+        }
+    }
+    (10.0 * (out_sq / in_sq.max(1e-18)).log10()) as f32
+}
+
+#[test]
+fn hotfix_eq_model_id_parity_and_acoustic_proofs() {
+    use opengp150_core::dsp::{DspEngine, peq5_response_db};
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::{
+        BLOCK_COUNT, CAT_AMP_MIX, CAT_EQ, EqModel, MAX_SLOT_PARAMS, MODELS, MODEL_SELECT_PARAM_IDX,
+        PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V8, default_params_for_effect,
+        effect_category_from_id, effect_id_for_model, effect_model_from_id, is_amp_mix_effect,
+        migrate_legacy_preset_bytes,
+    };
+
+    // 1. Single-source-of-truth EqModel parity & zero AmpMix inside EQ
+    assert_eq!(EqModel::Para5Band as u8, 0);
+    assert_eq!(EqModel::Gtr7Band as u8, 1);
+    assert_eq!(EqModel::Bass7Band as u8, 2);
+    assert_eq!(EqModel::Tilt as u8, 3);
+    assert_eq!(EqModel::MidBoost as u8, 4);
+    assert_eq!(MODELS[CAT_EQ].len(), 5);
+    assert!(!MODELS[CAT_EQ].iter().any(|&(s, l)| {
+        s.eq_ignore_ascii_case("AMPMIX") || l.to_ascii_lowercase().contains("amp mix")
+    }));
+    let old_clash_eid = effect_id_for_model(CAT_EQ, EqModel::Gtr7Band as usize);
+    assert!(!is_amp_mix_effect(old_clash_eid, 7));
+    assert!(!is_amp_mix_effect(0xE407_0005, 7));
+    let ampmix_eid = effect_id_for_model(CAT_AMP_MIX, 0);
+    assert!(is_amp_mix_effect(ampmix_eid, 4));
+    assert_eq!(effect_category_from_id(ampmix_eid, 7), CAT_AMP_MIX);
+
+    // Cross-check Android BlockCatalog.kt constants & EQ model list match Rust EqModel 1:1
+    let kt_src = std::fs::read_to_string(
+        "android/app/src/main/java/org/opengp150/suite/protocol/BlockCatalog.kt",
+    )
+    .expect("read BlockCatalog.kt");
+    assert!(kt_src.contains("const val EQ_PARA5: Int = 0"));
+    assert!(kt_src.contains("const val EQ_GTR7: Int = 1"));
+    assert!(kt_src.contains("const val EQ_BASS7: Int = 2"));
+    assert!(kt_src.contains("\"5-Band Parametric EQ\""));
+    assert!(kt_src.contains("\"Sculpt 7G (Guitar 7-Band)\""));
+    assert!(kt_src.contains("\"LowSculpt 7B (Bass 7-Band)\""));
+
+    // 2. Acoustic proof for Gtr 7-Band (Sculpt 7G): +12 dB at 800 Hz & 6.4 kHz, 100 Hz neutral
+    {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 7;
+        }
+        let eid = effect_id_for_model(CAT_EQ, EqModel::Gtr7Band as usize);
+        eng.slots[7].effect_id = eid;
+        eng.slots[7].params = default_params_for_effect(eid, 7);
+        eng.slots[7].params[3] = 12.0; // 800 Hz +12 dB
+        eng.slots[7].params[6] = 12.0; // 6.4 kHz +12 dB
+        let g100 = measure_sine_gain_db(&mut eng, 100.0);
+        let g800 = measure_sine_gain_db(&mut eng, 800.0);
+        let g6k4 = measure_sine_gain_db(&mut eng, 6400.0);
+        assert!(g100.abs() < 1.2, "Gtr 7-Band 100 Hz should stay near 0 dB, got {g100}");
+        assert!((10.5..=13.5).contains(&g800), "Gtr 7-Band 800 Hz out of range: {g800}");
+        assert!((10.5..=13.5).contains(&g6k4), "Gtr 7-Band 6.4 kHz out of range: {g6k4}");
+    }
+
+    // 3. Acoustic proof for Bass 7-Band (LowSculpt 7B): +12 dB at 50 Hz, 800 Hz, 10 kHz
+    {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 7;
+        }
+        let eid = effect_id_for_model(CAT_EQ, EqModel::Bass7Band as usize);
+        eng.slots[7].effect_id = eid;
+        eng.slots[7].params = default_params_for_effect(eid, 7);
+        eng.slots[7].params[0] = 12.0; // 50 Hz +12 dB
+        eng.slots[7].params[4] = 12.0; // 800 Hz +12 dB
+        eng.slots[7].params[6] = 12.0; // 10 kHz +12 dB
+        let g50 = measure_sine_gain_db(&mut eng, 50.0);
+        let g800 = measure_sine_gain_db(&mut eng, 800.0);
+        let g10k = measure_sine_gain_db(&mut eng, 10_000.0);
+        assert!((10.5..=13.5).contains(&g50), "Bass 7-Band 50 Hz out of range: {g50}");
+        assert!((10.5..=13.5).contains(&g800), "Bass 7-Band 800 Hz out of range: {g800}");
+        assert!((10.5..=13.5).contains(&g10k), "Bass 7-Band 10 kHz out of range: {g10k}");
+    }
+
+    // 4. 5-Band Parametric EQ: all 18 params round-trip, p[14] does NOT switch model, and all 5 bands + Cuts shape audio
+    {
+        let mut node = Box::new(FwNode::new());
+        node.init_defaults();
+        let eid = effect_id_for_model(CAT_EQ, EqModel::Para5Band as usize);
+        node.set_slot_effect_id(7, eid);
+        node.set_slot_power(7, true);
+        let custom_vals: [(usize, f32); 18] = [
+            (0, 80.0),    // Lo Cut
+            (1, 90.0),    // B1 F
+            (2, 8.5),     // B1 G
+            (3, 0.7),     // B1 Q
+            (4, 250.0),   // B2 F
+            (5, -6.5),    // B2 G
+            (6, 2.0),     // B2 Q
+            (7, 1100.0),  // B3 F
+            (8, 7.5),     // B3 G
+            (9, 1.8),     // B3 Q
+            (10, 3400.0), // B4 F
+            (11, -5.5),   // B4 G
+            (12, 2.2),    // B4 Q
+            (13, 9500.0), // B5 F
+            (14, 6.2),    // B5 Gain (formerly collided with MODEL_PARAM_IDX!)
+            (15, 0.7),    // B5 Q
+            (16, 12000.0),// Hi Cut
+            (17, 1.5),    // Level
+        ];
+        for &(pi, v) in &custom_vals {
+            node.set_slot_param(7, pi, v);
+        }
+        assert_eq!(effect_model_from_id(node.dsp.slots[7].effect_id, 7), 0, "p[14] must NOT switch Para5 model!");
+        let raw_snap = node.active_preset;
+        assert_eq!(u16::from_le_bytes([raw_snap[PRESET_SCHEMA_OFFSET], raw_snap[PRESET_SCHEMA_OFFSET + 1]]), PRESET_SCHEMA_V8);
+
+        let mut node2 = Box::new(FwNode::new());
+        node2.active_preset = raw_snap;
+        node2.sync_dsp_from_active();
+        for &(pi, v) in &custom_vals {
+            assert!((node2.dsp.slots[7].params[pi] - v).abs() < 1e-4, "Para5 param {pi} round-trip mismatch");
+        }
+        // Switching via MODEL_SELECT_PARAM_IDX switches model cleanly
+        node2.set_slot_param(7, MODEL_SELECT_PARAM_IDX, EqModel::Gtr7Band as u8 as f32);
+        assert_eq!(effect_model_from_id(node2.dsp.slots[7].effect_id, 7), EqModel::Gtr7Band as usize);
+
+        // Verify each of B1..B5, LoCut, HiCut actively shapes audio
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == 7;
+        }
+        eng.slots[7].effect_id = eid;
+        eng.slots[7].params = default_params_for_effect(eid, 7);
+        for &(f_idx, g_idx, test_hz) in &[(1, 2, 100.0f32), (4, 5, 320.0), (7, 8, 1000.0), (10, 11, 3200.0), (13, 14, 8000.0)] {
+            eng.slots[7].params = default_params_for_effect(eid, 7);
+            eng.slots[7].params[g_idx] = 9.0;
+            let meas = measure_sine_gain_db(&mut eng, test_hz);
+            let pred = peq5_response_db(&eng.slots[7].params, test_hz, 48_000.0);
+            assert!(meas > 4.0 && (meas - pred).abs() < 0.5, "Band idx {f_idx} @ {test_hz} Hz: meas={meas}, pred={pred}");
+        }
+        eng.slots[7].params = default_params_for_effect(eid, 7);
+        eng.slots[7].params[0] = 350.0; // Lo Cut 350 Hz
+        assert!(measure_sine_gain_db(&mut eng, 60.0) < -18.0);
+        eng.slots[7].params[0] = 20.0;
+        eng.slots[7].params[16] = 2500.0; // Hi Cut 2.5 kHz
+        assert!(measure_sine_gain_db(&mut eng, 10_000.0) < -18.0);
+    }
+
+    // 5. Legacy Schema V7 EQ migration (old model 3 -> Para5, old model 4 -> Gtr7)
+    {
+        let mut v7 = [0u8; PRESET_LEN];
+        v7[0..2].copy_from_slice(&0x3011u16.to_le_bytes());
+        v7[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2].copy_from_slice(&7u16.to_le_bytes());
+        let base7 = 0x84 + 7 * 0x44;
+        v7[base7 + 4..base7 + 8].copy_from_slice(&(0xE407_0005u32).to_le_bytes()); // V7 Sculpt 7G
+        assert!(migrate_legacy_preset_bytes(&mut v7));
+        let eid = u32::from_le_bytes(v7[base7 + 4..base7 + 8].try_into().unwrap());
+        assert_eq!(effect_model_from_id(eid, 7), EqModel::Gtr7Band as usize);
+    }
+
+    // 6. Frequency-aware CPU budget across pushed-up AUTO tiers
+    for mhz in [528u32, 600, 720, 792] {
+        let budget = (mhz as u64 * 1_000_000 * 64) / 48_000;
+        let pct = (480_000.0f32 * 100.0) / (budget as f32);
+        assert!(pct > 30.0 && pct < 80.0);
+    }
+    assert_eq!(MAX_SLOT_PARAMS, 18);
+}
+
+#[test]
+fn nam_slot_select_auto_loads_user_capture_and_power_syncs() {
+    use opengp150::link::box_fw_node;
+    use opengp150::protocol::CMD_FX_SELECT;
+    use opengp150_core::fw_node::FwSysExReceiver;
+    use opengp150_core::{EFFECT_ID_EMPTY, NAM_SLOT_PARAM_IDX, nam::OPNM_WIRE_LEN};
+
+    let (opnm, _) = load_or_synth_a2lite_opnm();
+    let opnm_arr: [u8; OPNM_WIRE_LEN] = opnm.as_slice().try_into().unwrap();
+
+    let mut node = box_fw_node();
+    node.init_defaults();
+    node.restore_nam_bank_slot(0, b"Test_A2Lite_01  ", &opnm_arr);
+
+    // Clear slot 3 to Empty cleanly (simulating a Clean / Amp-less preset)
+    node.set_slot_power(3, false);
+    node.set_slot_effect_id(3, EFFECT_ID_EMPTY);
+    assert!(!node.dsp.nam.is_a2_lite);
+
+    // Selecting NAM (0xE403_0001) into empty slot 3 via SysEx must trigger muted switch & load user A2-Lite capture!
+    let body = build_fx_select(3, 0xE403_0001);
+    let f = frames(0, CMD_FX_SELECT, &body, 0, FRAME_SIZE_DEFAULT).unwrap();
+    let syx = to_sysex(&f[0]).unwrap();
+    assert!(
+        FwSysExReceiver::sysex_needs_muted_switch_for_node(&node, &syx),
+        "CMD_FX_SELECT placing NAM into an empty slot must trigger MutedLoading switch"
+    );
+
+    let mut rx = FwSysExReceiver::new();
+    rx.process_sysex(&mut node, &syx, |_| {}).unwrap();
+    assert!(
+        (node.dsp.slots[3].params[NAM_SLOT_PARAM_IDX] - 1.0).abs() < 1e-4,
+        "Expected auto-selected NAM slot 1, got {}",
+        node.dsp.slots[3].params[NAM_SLOT_PARAM_IDX]
+    );
+    assert!(node.dsp.nam.loaded && node.dsp.nam.is_a2_lite);
+    assert_ne!(node.dsp.nam.weight_crc32, 0);
+
+    // Toggling power off then on must keep/re-sync the loaded A2-Lite capture cleanly
+    let expected_crc = node.dsp.nam.weight_crc32;
+    node.set_slot_power(3, false);
+    node.set_slot_power(3, true);
+    assert!(node.dsp.nam.loaded && node.dsp.nam.is_a2_lite);
+    assert_eq!(node.dsp.nam.weight_crc32, expected_crc);
 }
 
 

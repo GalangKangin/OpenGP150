@@ -909,7 +909,7 @@ pub struct LcdUiState<'a> {
     pub selected_block: u8,
     pub selected_effect_id: u32,
     pub selected_model_label: &'a [u8; 24],
-    pub block_params: &'a [f32; 15],
+    pub block_params: &'a [f32; opengp150_core::MAX_SLOT_PARAMS],
     pub param_cursor: u8,
     pub param_scroll: u8,
     pub param_editing: bool,
@@ -1122,7 +1122,7 @@ struct CachedUiState {
     selected_effect_id: u32,
     selected_model_label: [u8; 24],
     preview_vals: [i32; 3],
-    block_params: [f32; 15],
+    block_params: [f32; opengp150_core::MAX_SLOT_PARAMS],
     param_cursor: u8,
     param_scroll: u8,
     param_editing: bool,
@@ -1171,13 +1171,41 @@ fn extract_preset_name(src: &[u8]) -> [u8; 13] {
     out
 }
 
-fn extract_preview_vals(effect_id: u32, cat: usize, params: &[f32; 15]) -> [i32; 3] {
+fn extract_preview_vals(
+    effect_id: u32,
+    cat: usize,
+    params: &[f32; opengp150_core::MAX_SLOT_PARAMS],
+) -> [i32; 3] {
     let descs = opengp150_core::effect_param_descs(effect_id, cat);
     let mut out = [0i32; 3];
     for k in 0..3.min(descs.len()) {
-        out[k] = (params[descs[k].param_idx as usize] * 100.0) as i32;
+        let p_idx = descs[k].param_idx as usize;
+        let val = if descs[k].unit == opengp150_core::ParamUnit::ModelIndex
+            || p_idx >= opengp150_core::MAX_SLOT_PARAMS
+        {
+            opengp150_core::effect_model_from_id(effect_id, cat) as f32
+        } else {
+            params[p_idx]
+        };
+        out[k] = (val * 100.0) as i32;
     }
     out
+}
+
+#[inline]
+fn read_desc_param_val(
+    desc: &opengp150_core::BlockParamDesc,
+    effect_id: u32,
+    slot_or_cat: usize,
+    params: &[f32; opengp150_core::MAX_SLOT_PARAMS],
+) -> f32 {
+    let p_idx = desc.param_idx as usize;
+    if desc.unit == opengp150_core::ParamUnit::ModelIndex || p_idx >= opengp150_core::MAX_SLOT_PARAMS
+    {
+        opengp150_core::effect_model_from_id(effect_id, slot_or_cat) as f32
+    } else {
+        params[p_idx]
+    }
 }
 
 fn format_param_right(
@@ -1357,6 +1385,43 @@ fn is_discrete_param_unit(unit: opengp150_core::ParamUnit) -> bool {
     )
 }
 
+unsafe fn draw_mini_peq5_curve(
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    enabled: bool,
+    params: &[f32; opengp150_core::MAX_SLOT_PARAMS],
+    bg: u16,
+    border: u16,
+    curve_col: u16,
+    muted: u16,
+) {
+    unsafe {
+        lcd_draw_rect(x, y, w, h, bg);
+        draw_box_outline(x, y, w, h, 1, border);
+        let mid_y = y + h / 2;
+        lcd_draw_rect(x + 2, mid_y, w - 4, 1, border);
+        let col = if enabled { curve_col } else { muted };
+        let inner_w = (w - 4) as usize;
+        let half_h = ((h as i32) / 2 - 2).max(1) as f32;
+        let denom = inner_w.saturating_sub(1).max(1) as f32;
+        for i in 0..inner_w {
+            let t = (i as f32) / denom;
+            let ex = t * 9.965_784; // log2(20000 / 20)
+            let ei = ex as u32;
+            let ef = ex - (ei as f32);
+            let ep = 1.0 + ef * (0.693_147 + ef * (0.240_227 + ef * 0.055_504));
+            let freq = 20.0 * f32::from_bits((ei + 127) << 23) * ep;
+            let db = opengp150_core::dsp::peq5_response_db(params, freq, 48_000.0)
+                .clamp(-15.0, 15.0);
+            let dy = ((db / 15.0) * half_h) as i32;
+            let py = ((mid_y as i32) - dy).clamp((y + 1) as i32, (y + h - 3) as i32) as u16;
+            lcd_draw_rect(x + 2 + i as u16, py, 1, 2, col);
+        }
+    }
+}
+
 unsafe fn draw_mini_global_eq_curve(
     x: u16,
     y: u16,
@@ -1465,7 +1530,7 @@ unsafe fn draw_circle_ring(cx: i32, cy: i32, r: i32, col: u16) {
 }
 
 unsafe fn draw_mini_dual_mic_cab_cone(
-    params: &[f32; 15],
+    params: &[f32; opengp150_core::MAX_SLOT_PARAMS],
     card_bg: u16,
     border: u16,
     muted: u16,
@@ -1776,20 +1841,28 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
             let usb_fg = if state.usb_configured { GREEN } else { MUTED };
             lcd_draw_bytes(202, 9, b"USB", usb_fg, TOP_BG, 1);
         }
-        // Compact CPU mini bar (x=226..254, y=8..17) — auto-clears cleanly when load drops.
-        let cpu_quant = (state.cpu_pct.min(100) / 4) * 4;
-        let prev_cpu_quant = (prev.cpu_pct.min(100) / 4) * 4;
-        if redraw_all || cpu_quant != prev_cpu_quant || state.dsp_warn != prev.dsp_warn {
-            let border_col = if state.dsp_warn >= 2 { RED } else { BORDER };
-            draw_box_outline(226, 8, 28, 9, 1, border_col);
-            let bar_col = if state.dsp_warn >= 2 || state.cpu_pct >= 85 {
+        // Compact CPU mini bar (x=226..254, y=8..17) — redraws on every 1px step or color threshold change.
+        let cpu_px = |pct: u8| -> u16 { (((pct.min(100) as u16) * 24 + 50) / 100).clamp(1, 24) };
+        let cpu_bar_col = |warn: u8, pct: u8| -> u16 {
+            if warn >= 2 || pct >= 88 {
                 RED
-            } else if state.dsp_warn == 1 || state.cpu_pct >= 65 {
+            } else if warn == 1 || pct >= 70 {
                 AMBER
             } else {
                 GREEN
-            };
-            let fill_w = (((state.cpu_pct.min(100) as u16) * 24) / 100).max(1);
+            }
+        };
+        let fill_w = cpu_px(state.cpu_pct);
+        let prev_fill_w = cpu_px(prev.cpu_pct);
+        let bar_col = cpu_bar_col(state.dsp_warn, state.cpu_pct);
+        let prev_bar_col = cpu_bar_col(prev.dsp_warn, prev.cpu_pct);
+        if redraw_all
+            || fill_w != prev_fill_w
+            || bar_col != prev_bar_col
+            || state.dsp_warn != prev.dsp_warn
+        {
+            let border_col = if state.dsp_warn >= 2 { RED } else { BORDER };
+            draw_box_outline(226, 8, 28, 9, 1, border_col);
             draw_h_bar(228, 10, 24, 5, fill_w, bar_col, BG);
         }
 
@@ -2196,7 +2269,12 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                                 let len = n.len().min(6);
                                 p_line[base..base + len].copy_from_slice(&n[..len]);
                                 p_line[base + len] = b':';
-                                let val = state.block_params[descs[k].param_idx as usize];
+                                let val = read_desc_param_val(
+                                    &descs[k],
+                                    state.selected_effect_id,
+                                    sel_cat,
+                                    state.block_params,
+                                );
                                 format_param_right(
                                     &descs[k],
                                     val,
@@ -2358,10 +2436,12 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     lcd_draw_rect(8, 68, 304, 166, BG);
                 }
 
-                let is_geq7 = sel_cat == 7
+                let eq_model_idx = opengp150_core::effect_model_from_id(state.selected_effect_id, sel);
+                let eq_model = opengp150_core::EqModel::from_usize(eq_model_idx);
+                let is_geq7 = sel_cat == opengp150_core::CAT_EQ
                     && matches!(
-                        opengp150_core::effect_model_from_id(state.selected_effect_id, sel),
-                        4 | 5
+                        eq_model,
+                        opengp150_core::EqModel::Gtr7Band | opengp150_core::EqModel::Bass7Band
                     );
                 let is_dynamics = opengp150_core::is_dynamics_effect(state.selected_effect_id, sel);
                 let cab_ir_val = state.block_params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
@@ -2390,8 +2470,11 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     if geq_changed {
                         const GTR_BAND_TAGS: [&[u8; 3]; 7] = [b"100", b"200", b"400", b"800", b"1k6", b"3k2", b"6k4"];
                         const BASS_BAND_TAGS: [&[u8; 3]; 7] = [b" 50", b"120", b"400", b"500", b"800", b"4k5", b"10k"];
-                        let model = opengp150_core::effect_model_from_id(state.selected_effect_id, sel);
-                        let tags = if model == 5 { &BASS_BAND_TAGS } else { &GTR_BAND_TAGS };
+                        let tags = if eq_model == opengp150_core::EqModel::Bass7Band {
+                            &BASS_BAND_TAGS
+                        } else {
+                            &GTR_BAND_TAGS
+                        };
                         lcd_draw_rect(8, 66, 304, 60, CARD_BG);
                         draw_box_outline(8, 66, 304, 60, 1, BORDER);
                         lcd_draw_rect(14, 92, 260, 1, BORDER);
@@ -2442,7 +2525,12 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         let mut lbl = [b' '; 9];
                         copy_label(&mut lbl, d.name.as_bytes());
                         lcd_draw_bytes(18, y + 8, &lbl, WHITE, row_bg, 2);
-                        let val = state.block_params[d.param_idx as usize];
+                        let val = read_desc_param_val(
+                            &d,
+                            state.selected_effect_id,
+                            sel,
+                            state.block_params,
+                        );
                         let mut vbuf = [b' '; 10];
                         format_param_right(&d, val, sel_cat, &mut vbuf);
                         lcd_draw_bytes(
@@ -2455,8 +2543,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         );
                     }
                 } else {
-                    let peq_model = opengp150_core::effect_model_from_id(state.selected_effect_id, sel);
-                    let is_peq_block = sel_cat == 7 && matches!(peq_model, 0 | 3);
+                    let is_peq_block = sel_cat == opengp150_core::CAT_EQ
+                        && eq_model == opengp150_core::EqModel::Para5Band;
                     if is_dynamics
                         && (redraw_all || effect_changed || cur_snap.gr_db_x10 != prev.gr_db_x10)
                     {
@@ -2495,55 +2583,91 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             || effect_changed
                             || sel_on != prev_sel_on
                             || cursor != prev_cursor
-                            || (0..13).any(|i| {
+                            || (0..opengp150_core::MAX_SLOT_PARAMS).any(|i| {
                                 state.block_params[i].to_bits() != prev.block_params[i].to_bits()
                             });
                         if peq_changed {
-                            if let Some(mut eq_g) = opengp150_core::dsp::peq_block_as_global_eq(
-                                peq_model,
-                                &state.block_params,
-                            ) {
-                                eq_g.eq_enabled = sel_on;
-                                draw_mini_global_eq_curve(
-                                    8, 66, 304, 60, &eq_g, CARD_BG, BORDER, block_col, MUTED,
-                                );
-                                // Highlight the active EQ band dot (0..3) based on selected parameter row
-                                let active_band = if peq_model == 3 {
-                                    match descs.get(cursor).map(|d| d.param_idx) {
-                                        Some(0..=2) => Some(0usize),
-                                        Some(3..=5) => Some(1usize),
-                                        Some(6..=8) => Some(2usize),
-                                        Some(9..=11) => Some(3usize),
-                                        _ => None,
-                                    }
+                            draw_mini_peq5_curve(
+                                8,
+                                66,
+                                304,
+                                60,
+                                sel_on,
+                                state.block_params,
+                                CARD_BG,
+                                BORDER,
+                                block_col,
+                                MUTED,
+                            );
+                            let active_band = match descs.get(cursor).map(|d| d.param_idx) {
+                                Some(1..=3) => Some(0usize),
+                                Some(4..=6) => Some(1usize),
+                                Some(7..=9) => Some(2usize),
+                                Some(10..=12) => Some(3usize),
+                                Some(13..=15) => Some(4usize),
+                                _ => None,
+                            };
+                            const BAND_COLS: [u16; 5] = [
+                                rgb565(232, 197, 71),
+                                rgb565(67, 209, 88),
+                                rgb565(41, 182, 246),
+                                rgb565(171, 71, 188),
+                                rgb565(255, 112, 67),
+                            ];
+                            let mut dots: [(f32, f32); 5] = [
+                                (100.0, 0.0),
+                                (320.0, 0.0),
+                                (1000.0, 0.0),
+                                (3200.0, 0.0),
+                                (8000.0, 0.0),
+                            ];
+                            for b_idx in 0..5 {
+                                let fi = 1 + b_idx * 3;
+                                let gi = 2 + b_idx * 3;
+                                let fhz = state.block_params[fi];
+                                let gdb = state.block_params[gi];
+                                if fhz.is_finite() {
+                                    dots[b_idx].0 = fhz;
+                                }
+                                if gdb.is_finite() {
+                                    dots[b_idx].1 = gdb;
+                                }
+                            }
+                            for (b_idx, &(fhz, gdb)) in dots.iter().enumerate() {
+                                let ratio = (fhz.clamp(20.0, 20000.0) / 20.0).max(1.0);
+                                let bits = ratio.to_bits();
+                                let e = ((bits >> 23) as i32 - 127) as f32;
+                                let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
+                                let log2_r = e + m * (1.442_695 - 0.5 * m);
+                                let t = (log2_r / 9.965_784).clamp(0.0, 1.0);
+                                let bx: u16 = 10 + (t * 299.0) as u16;
+                                let db = gdb.clamp(-15.0, 15.0);
+                                let by: u16 = (96.0 - (db / 15.0) * 28.0).clamp(68.0, 122.0) as u16;
+                                let is_act = active_band == Some(b_idx);
+                                if is_act {
+                                    lcd_draw_rect(
+                                        bx.saturating_sub(3),
+                                        by.saturating_sub(3),
+                                        7,
+                                        7,
+                                        AMBER,
+                                    );
+                                    draw_box_outline(
+                                        bx.saturating_sub(3),
+                                        by.saturating_sub(3),
+                                        7,
+                                        7,
+                                        1,
+                                        WHITE,
+                                    );
                                 } else {
-                                    match descs.get(cursor).map(|d| d.param_idx) {
-                                        Some(0) => Some(0usize),
-                                        Some(1) => Some(1usize),
-                                        Some(2) => Some(3usize),
-                                        _ => None,
-                                    }
-                                };
-                                for (b_idx, band) in eq_g.eq_bands.iter().enumerate() {
-                                    if peq_model == 0 && b_idx == 2 {
-                                        continue;
-                                    }
-                                    let ratio = ((band.freq_hz as f32) / 20.0).max(1.0);
-                                    let bits = ratio.to_bits();
-                                    let e = ((bits >> 23) as i32 - 127) as f32;
-                                    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
-                                    let log2_r = e + m * (1.442_695 - 0.5 * m);
-                                    let t = (log2_r / 9.965_784).clamp(0.0, 1.0);
-                                    let bx: u16 = 10 + (t * 299.0) as u16;
-                                    let db = (band.gain_db10 as f32 * 0.1).clamp(-12.0, 12.0);
-                                    let by: u16 = (96.0 - (db / 12.0) * 28.0).clamp(68.0, 122.0) as u16;
-                                    let is_act = active_band == Some(b_idx);
-                                    if is_act {
-                                        lcd_draw_rect(bx.saturating_sub(3), by.saturating_sub(3), 7, 7, AMBER);
-                                        draw_box_outline(bx.saturating_sub(3), by.saturating_sub(3), 7, 7, 1, WHITE);
-                                    } else {
-                                        lcd_draw_rect(bx.saturating_sub(1), by.saturating_sub(1), 3, 3, block_col);
-                                    }
+                                    lcd_draw_rect(
+                                        bx.saturating_sub(1),
+                                        by.saturating_sub(1),
+                                        3,
+                                        3,
+                                        BAND_COLS[b_idx],
+                                    );
                                 }
                             }
                         }
@@ -2672,8 +2796,19 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             );
                         }
 
-                        let val = state.block_params[d.param_idx as usize];
-                        if row_bg_changed || val.to_bits() != prev.block_params[d.param_idx as usize].to_bits() {
+                        let val = read_desc_param_val(
+                            &d,
+                            state.selected_effect_id,
+                            sel,
+                            state.block_params,
+                        );
+                        let prev_val = read_desc_param_val(
+                            &d,
+                            prev.selected_effect_id,
+                            prev_sel,
+                            &prev.block_params,
+                        );
+                        if row_bg_changed || val.to_bits() != prev_val.to_bits() {
                             if is_disabled {
                                 lcd_draw_bytes(176, y + 8, b"N/A (IR)", MUTED, row_bg, 2);
                             } else if is_discrete_param_unit(d.unit) {

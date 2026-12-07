@@ -1506,32 +1506,43 @@ fn a2lite_layer_run<const K: usize>(
         if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
             let mut lw_arr = [0.0f32; 9];
             lw_arr.copy_from_slice(lw);
-            let mut res_uninit = MaybeUninit::<[f32; NAM_BLOCK_MAX * 3]>::uninit();
-            // Safety: `a2lite_res3x3_block` writes every float in `0..f * 3` (`nf = f`).
-            let res_buf: &mut [f32] =
-                unsafe { core::slice::from_raw_parts_mut(res_uninit.as_mut_ptr() as *mut f32, f * 3) };
-            a2lite_res3x3_block(
-                &rb[last_tap_col * 3..],
-                act_buf,
-                &lw_arr,
-                &lb,
-                res_buf,
-                f,
-            );
             let cols = *out_cols;
             let wp0 = *out_wp;
             let first = f.min(cols - wp0);
-            out_rb[wp0 * 3..(wp0 + first) * 3].copy_from_slice(&res_buf[..first * 3]);
-            if first < f {
+            if first == f {
+                // Fast contiguous path: write `a2lite_res3x3_block` directly into live ring columns.
+                a2lite_res3x3_block(
+                    &rb[last_tap_col * 3..],
+                    act_buf,
+                    &lw_arr,
+                    &lb,
+                    &mut out_rb[wp0 * 3..(wp0 + f) * 3],
+                    f,
+                );
+                if wp0 < NAM_BLOCK_MAX {
+                    let m1 = f.min(NAM_BLOCK_MAX - wp0);
+                    out_rb.copy_within(wp0 * 3..(wp0 + m1) * 3, (cols + wp0) * 3);
+                }
+            } else {
+                let mut res_uninit = MaybeUninit::<[f32; NAM_BLOCK_MAX * 3]>::uninit();
+                // Safety: `a2lite_res3x3_block` writes every float in `0..f * 3` (`nf = f`).
+                let res_buf: &mut [f32] =
+                    unsafe { core::slice::from_raw_parts_mut(res_uninit.as_mut_ptr() as *mut f32, f * 3) };
+                a2lite_res3x3_block(
+                    &rb[last_tap_col * 3..],
+                    act_buf,
+                    &lw_arr,
+                    &lb,
+                    res_buf,
+                    f,
+                );
+                out_rb[wp0 * 3..(wp0 + first) * 3].copy_from_slice(&res_buf[..first * 3]);
                 let rem = f - first;
                 out_rb[..rem * 3].copy_from_slice(&res_buf[first * 3..f * 3]);
-            }
-            if wp0 < NAM_BLOCK_MAX {
-                let m1 = first.min(NAM_BLOCK_MAX - wp0);
-                out_rb[(cols + wp0) * 3..(cols + wp0 + m1) * 3].copy_from_slice(&res_buf[..m1 * 3]);
-            }
-            if first < f {
-                let rem = f - first;
+                if wp0 < NAM_BLOCK_MAX {
+                    let m1 = first.min(NAM_BLOCK_MAX - wp0);
+                    out_rb[(cols + wp0) * 3..(cols + wp0 + m1) * 3].copy_from_slice(&res_buf[..m1 * 3]);
+                }
                 let m2 = rem.min(NAM_BLOCK_MAX);
                 out_rb[cols * 3..(cols + m2) * 3].copy_from_slice(&res_buf[first * 3..(first + m2) * 3]);
             }

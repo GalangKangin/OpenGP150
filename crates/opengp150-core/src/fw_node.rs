@@ -23,14 +23,16 @@ use crate::{
     CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT,
     CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB,
     CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
-    DrumState, FwUpdateStatus, GlobalSettings, PRESET_BPM_OFFSET, PRESET_LEN,
-    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V7, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
+    DrumState, FwUpdateStatus, GlobalSettings, MAX_SLOT_PARAMS, MODEL_SELECT_PARAM_IDX,
+    PRESET_BPM_OFFSET, PRESET_EXT_PARAMS_OFFSET, PRESET_LEN,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V8, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
     CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
     NAM_SLOT_PARAM_IDX,
     default_params_for_effect, effect_category_from_id, effect_id_for_model, effect_model_from_id,
-    effect_param_descs, migrate_legacy_preset_bytes, norm_to_param, normalize_preset_slot,
+    effect_param_descs, is_model_select_param, migrate_legacy_preset_bytes, norm_to_param,
+    normalize_preset_slot, preset_param_offset,
 };
 use crate::nam::OPNM_WIRE_LEN;
 
@@ -92,6 +94,24 @@ unsafe impl Sync for SdramBankMidiCfg {}
 #[unsafe(link_section = ".sdram_bss")]
 static SDRAM_BANK_MIDI_CFG: SdramBankMidiCfg =
     SdramBankMidiCfg(core::cell::UnsafeCell::new([PresetMidiConfig::zeroed(); BANK_CACHE_SLOTS]));
+
+#[cfg(target_os = "none")]
+struct SdramBankCtrlMaps(core::cell::UnsafeCell<[PresetControlMap; BANK_CACHE_SLOTS]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramBankCtrlMaps {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_BANK_CTRL_MAPS: SdramBankCtrlMaps =
+    SdramBankCtrlMaps(core::cell::UnsafeCell::new([PresetControlMap::zeroed(); BANK_CACHE_SLOTS]));
+
+#[cfg(target_os = "none")]
+struct SdramBulkAssetBuf(core::cell::UnsafeCell<[u8; BULK_ASSET_MAX_LEN]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramBulkAssetBuf {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_BULK_ASSET_BUF: SdramBulkAssetBuf =
+    SdramBulkAssetBuf(core::cell::UnsafeCell::new([0u8; BULK_ASSET_MAX_LEN]));
 
 /// Outcome summary produced by `FwNode::process_midi_message`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -170,6 +190,7 @@ pub struct FwNode {
     pub tuner: TunerState,
     pub drum: DrumState,
     pub ctrl_map: PresetControlMap,
+    #[cfg(not(target_os = "none"))]
     bank_ctrl_maps: [PresetControlMap; BANK_CACHE_SLOTS],
     pub midi_cfg: PresetMidiConfig,
     #[cfg(not(target_os = "none"))]
@@ -191,6 +212,7 @@ pub struct FwNode {
     fw_wire_prefix_left: u8,
     fw_wire_prefix_bad: bool,
     pub bulk: BulkTransferEngine,
+    #[cfg(not(target_os = "none"))]
     pub bulk_asset_buf: [u8; BULK_ASSET_MAX_LEN],
     pub bulk_commit_pending: bool,
     pub bulk_reboot_requested: bool,
@@ -270,6 +292,7 @@ impl FwNode {
             tuner: TunerState::zeroed(),
             drum: DrumState::zeroed(),
             ctrl_map: PresetControlMap::zeroed(),
+            #[cfg(not(target_os = "none"))]
             bank_ctrl_maps: [PresetControlMap::zeroed(); BANK_CACHE_SLOTS],
             midi_cfg: PresetMidiConfig::zeroed(),
             #[cfg(not(target_os = "none"))]
@@ -288,6 +311,7 @@ impl FwNode {
             fw_wire_prefix_left: 0,
             fw_wire_prefix_bad: false,
             bulk: BulkTransferEngine::new(),
+            #[cfg(not(target_os = "none"))]
             bulk_asset_buf: [0u8; BULK_ASSET_MAX_LEN],
             bulk_commit_pending: false,
             bulk_reboot_requested: false,
@@ -344,7 +368,9 @@ impl FwNode {
         self.tuner = TunerState::default();
         self.drum = DrumState::default();
         self.ctrl_map = PresetControlMap::default();
-        self.bank_ctrl_maps = [PresetControlMap::default(); BANK_CACHE_SLOTS];
+        for cm in self.bank_ctrl_maps_mut().iter_mut() {
+            *cm = PresetControlMap::default();
+        }
         self.midi_cfg = PresetMidiConfig::defaults();
         for cfg in self.bank_midi_cfgs_mut().iter_mut() {
             *cfg = PresetMidiConfig::defaults();
@@ -404,7 +430,7 @@ impl FwNode {
         self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let n = name.len().min(16);
@@ -419,7 +445,7 @@ impl FwNode {
             self.active_preset[base] = u8::from(s.enabled);
             self.active_preset[base + 4..base + 8].copy_from_slice(&s.effect_id.to_le_bytes());
             for (p_idx, &val) in s.params.iter().enumerate() {
-                let off = base + 8 + p_idx * 4;
+                let off = preset_param_offset(i, p_idx);
                 self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
         }
@@ -460,8 +486,8 @@ impl FwNode {
                 self.dsp.slots[i].enabled =
                     self.active_preset[base] != 0 || self.active_preset[base + 1] != 0;
             }
-            for p in 0..15 {
-                let off = base + 8 + p * 4;
+            for p in 0..MAX_SLOT_PARAMS {
+                let off = preset_param_offset(i, p);
                 self.dsp.slots[i].params[p] = f32::from_le_bytes([
                     self.active_preset[off],
                     self.active_preset[off + 1],
@@ -486,13 +512,22 @@ impl FwNode {
                 self.active_preset[base4 + 1] = 0;
             }
         }
-        let mut nam_idx = 0usize;
-        let mut cab_idx = 0usize;
+        self.sync_active_nam_and_cab_assets();
+    }
+
+    /// Synchronizes active `NAM` (`cat == 3`), `CAB` (`cat == 6`), and `AMP MIX` (`cat == 12`)
+    /// DSP engines from preset slots, preferring enabled slots over disabled ones.
+    pub fn sync_active_nam_and_cab_assets(&mut self) {
+        let mut enabled_nam_idx: Option<usize> = None;
+        let mut any_nam_idx: Option<usize> = None;
+        let mut enabled_cab_idx: Option<usize> = None;
+        let mut any_cab_idx: Option<usize> = None;
         for i in 0..BLOCK_COUNT {
             if crate::is_effect_empty(self.dsp.slots[i].effect_id) {
                 continue;
             }
             let cat = effect_category_from_id(self.dsp.slots[i].effect_id, i);
+            let en = self.dsp.slots[i].enabled;
             if cat == 3 {
                 let raw_slot = self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX];
                 if !raw_slot.is_finite() || raw_slot < 0.0 || raw_slot > NAM_BANK as f32 {
@@ -501,19 +536,35 @@ impl FwNode {
                     let off = 0x84 + i * 0x44 + 8 + NAM_SLOT_PARAM_IDX * 4;
                     self.active_preset[off..off + 4].copy_from_slice(&fallback.to_le_bytes());
                 }
-                nam_idx = (self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX]
+                let idx = (self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX]
                     .clamp(0.0, NAM_BANK as f32)
                     + 0.5) as usize;
+                if en && enabled_nam_idx.is_none() {
+                    enabled_nam_idx = Some(idx);
+                }
+                if any_nam_idx.is_none() {
+                    any_nam_idx = Some(idx);
+                }
             } else if cat == 6 {
                 let raw_slot = self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX];
                 if !raw_slot.is_finite() || raw_slot < 0.0 || raw_slot > CAB_IR_BANK as f32 {
                     self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX] = 0.0;
+                    let off = 0x84 + i * 0x44 + 8 + CAB_IR_SLOT_PARAM_IDX * 4;
+                    self.active_preset[off..off + 4].copy_from_slice(&0.0f32.to_le_bytes());
                 }
-                cab_idx = (self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX]
+                let idx = (self.dsp.slots[i].params[CAB_IR_SLOT_PARAM_IDX]
                     .clamp(0.0, CAB_IR_BANK as f32)
                     + 0.5) as usize;
+                if en && enabled_cab_idx.is_none() {
+                    enabled_cab_idx = Some(idx);
+                }
+                if any_cab_idx.is_none() {
+                    any_cab_idx = Some(idx);
+                }
             }
         }
+        let nam_idx = enabled_nam_idx.or(any_nam_idx).unwrap_or(0);
+        let cab_idx = enabled_cab_idx.or(any_cab_idx).unwrap_or(0);
         self.select_nam_model(nam_idx);
         self.select_cab_ir(cab_idx);
         self.sync_amp_mix_assets();
@@ -816,13 +867,29 @@ impl FwNode {
         }
     }
 
+    #[inline]
+    pub fn bank_ctrl_maps_mut(&mut self) -> &mut [PresetControlMap; BANK_CACHE_SLOTS] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_BANK_CTRL_MAPS.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.bank_ctrl_maps
+        }
+    }
+
     pub fn bank_slot_mut(&mut self, idx: usize) -> Option<(&mut [u8; PRESET_LEN], &mut PresetControlMap)> {
         if idx < BANK_CACHE_SLOTS {
             #[cfg(target_os = "none")]
             let preset_ref = unsafe { &mut (*SDRAM_BANK_PRESETS.0.get())[idx] };
             #[cfg(not(target_os = "none"))]
             let preset_ref = &mut self.bank_presets[idx];
-            Some((preset_ref, &mut self.bank_ctrl_maps[idx]))
+            #[cfg(target_os = "none")]
+            let ctrl_ref = unsafe { &mut (*SDRAM_BANK_CTRL_MAPS.0.get())[idx] };
+            #[cfg(not(target_os = "none"))]
+            let ctrl_ref = &mut self.bank_ctrl_maps[idx];
+            Some((preset_ref, ctrl_ref))
         } else {
             None
         }
@@ -850,28 +917,38 @@ impl FwNode {
         if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
             return;
         }
-        let p = param_idx.min(14);
         let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
+        let cur_model = effect_model_from_id(self.dsp.slots[s].effect_id, s);
         let safe_val = if val.is_finite() { val } else { 0.0 };
-        let val = if p == MODEL_PARAM_IDX && crate::model_count(cat) > 1 {
-            let id = effect_id_for_model(cat, (safe_val.max(0.0) + 0.5) as usize);
-            self.set_slot_effect_id(s, id);
-            effect_model_from_id(id, s) as f32
-        } else {
-            safe_val
-        };
-        self.dsp.slots[s].params[p] = val;
-        let off = 0x84 + s * 0x44 + 8 + p * 4;
-        self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        if is_model_select_param(cat, cur_model, param_idx) {
+            if crate::model_count(cat) > 1 {
+                let id = effect_id_for_model(cat, (safe_val.max(0.0) + 0.5) as usize);
+                self.set_slot_effect_id(s, id);
+                let new_m = effect_model_from_id(id, s);
+                if !is_model_select_param(cat, new_m, MODEL_SELECT_PARAM_IDX) {
+                    self.dsp.slots[s].params[MODEL_PARAM_IDX] = new_m as f32;
+                    let off = preset_param_offset(s, MODEL_PARAM_IDX);
+                    self.active_preset[off..off + 4].copy_from_slice(&(new_m as f32).to_le_bytes());
+                }
+            }
+            if cat == 4 {
+                self.sync_cab_match_for_amp(s);
+            }
+            return;
+        }
+        let p = param_idx.min(MAX_SLOT_PARAMS - 1);
+        self.dsp.slots[s].params[p] = safe_val;
+        let off = preset_param_offset(s, p);
+        self.active_preset[off..off + 4].copy_from_slice(&safe_val.to_le_bytes());
         if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
-            self.select_cab_ir((val.max(0.0) + 0.5) as usize);
+            self.select_cab_ir((safe_val.max(0.0) + 0.5) as usize);
         } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
-            self.select_nam_model((val.max(0.0) + 0.5) as usize);
+            self.select_nam_model((safe_val.max(0.0) + 0.5) as usize);
         } else if cat == crate::CAT_AMP_MIX && (p == 0 || p == 6) {
             self.sync_amp_mix_assets();
         } else if cat == 4 {
             let model = effect_model_from_id(self.dsp.slots[s].effect_id, s);
-            if p == MODEL_PARAM_IDX || p == crate::amp_cab_match_param_idx(model) {
+            if p == crate::amp_cab_match_param_idx(model) {
                 self.sync_cab_match_for_amp(s);
             }
         } else if cat == 8
@@ -879,10 +956,10 @@ impl FwNode {
             && p == 2
         {
             // Auto Mix: 100% for Whammy/DiveBomb (0..=9), 50% for Harmony/Detune (10..=15)
-            let mode = (val.clamp(0.0, 15.0) + 0.5) as usize;
+            let mode = (safe_val.clamp(0.0, 15.0) + 0.5) as usize;
             let auto_mix = if mode >= 10 { 50.0 } else { 100.0 };
             self.dsp.slots[s].params[0] = auto_mix;
-            let off0 = 0x84 + s * 0x44 + 8;
+            let off0 = preset_param_offset(s, 0);
             self.active_preset[off0..off0 + 4].copy_from_slice(&auto_mix.to_le_bytes());
         }
     }
@@ -1077,7 +1154,10 @@ impl FwNode {
     pub fn select_nam_model(&mut self, idx: usize) {
         let has_user = (1..=NAM_BANK).contains(&idx) && self.nam_bank_ok[idx - 1];
         let eff_idx = if has_user { idx } else { 0 };
-        if self.loaded_nam_slot == Some(eff_idx) {
+        if self.loaded_nam_slot == Some(eff_idx)
+            && self.dsp.nam.loaded
+            && (eff_idx == 0 || self.dsp.nam.weight_crc32 != 0)
+        {
             return;
         }
         if has_user {
@@ -1113,7 +1193,11 @@ impl FwNode {
     pub fn select_nam_b_model(&mut self, idx: usize) {
         let has_user = (1..=NAM_BANK).contains(&idx) && self.nam_bank_ok[idx - 1];
         let eff_idx = if has_user { idx } else { 0 };
-        if self.loaded_nam_b_slot == Some(eff_idx) {
+        let b_ok = {
+            let b = self.dsp.nam_b_mut();
+            b.loaded && (eff_idx == 0 || b.weight_crc32 != 0)
+        };
+        if self.loaded_nam_b_slot == Some(eff_idx) && b_ok {
             return;
         }
         let defer = self.defer_nam_prewarm;
@@ -1364,18 +1448,23 @@ impl FwNode {
         if crate::is_effect_empty(effect_id) {
             self.dsp.slots[s].enabled = false;
             self.dsp.slots[s].effect_id = crate::EFFECT_ID_EMPTY;
-            self.dsp.slots[s].params = [0.0; 15];
+            self.dsp.slots[s].params = [0.0; MAX_SLOT_PARAMS];
             self.dsp.clear_slot_state(s);
             self.active_preset[base] = 0;
             self.active_preset[base + 1] = 0;
             self.active_preset[base + 4..base + 8].copy_from_slice(&crate::EFFECT_ID_EMPTY.to_le_bytes());
             self.active_preset[base + 8..base + 8 + 15 * 4].fill(0);
+            self.active_preset[PRESET_EXT_PARAMS_OFFSET + s * 12..PRESET_EXT_PARAMS_OFFSET + s * 12 + 12].fill(0);
             return;
         }
         let old_id = self.dsp.slots[s].effect_id;
+        let old_cat = if crate::is_effect_empty(old_id) {
+            255
+        } else {
+            effect_category_from_id(old_id, s)
+        };
         if old_id != effect_id {
             let old_empty = crate::is_effect_empty(old_id);
-            let old_cat = effect_category_from_id(old_id, s);
             let old_m = effect_model_from_id(old_id, s);
             let new_cat = effect_category_from_id(effect_id, s);
             let new_m = effect_model_from_id(effect_id, s);
@@ -1387,11 +1476,15 @@ impl FwNode {
                 || old_cat != new_cat
                 || (new_cat == 0 && (old_m == 0) != (new_m == 0))
                 || (new_cat == 4 && old_m != new_m)
-                || (new_cat == 7 && (old_m == 3 || new_m == 3))
+                || (new_cat == crate::CAT_EQ && old_m != new_m && !(matches!(old_m, 3 | 4) && matches!(new_m, 3 | 4)))
                 || new_cat == 8;
             if layout_differs {
                 let mut next_p = default_params_for_effect(effect_id, s);
-                if !old_empty && old_cat == new_cat && new_cat == 4 {
+                if new_cat == 3 && next_p[NAM_SLOT_PARAM_IDX] < 0.5 {
+                    if let Some(first_ok) = self.nam_bank_ok.iter().position(|&ok| ok) {
+                        next_p[NAM_SLOT_PARAM_IDX] = (first_ok + 1) as f32;
+                    }
+                } else if !old_empty && old_cat == new_cat && new_cat == 4 {
                     // Preserve common Gain..Presence knobs (0..=5); reset model-specific switches/channels (6..14).
                     next_p[0..=5].copy_from_slice(&old_p[0..=5]);
                 } else if !old_empty && old_cat == new_cat && new_cat == 8 {
@@ -1405,15 +1498,17 @@ impl FwNode {
                 }
                 self.dsp.slots[s].params = next_p;
                 for (idx, &v) in next_p.iter().enumerate() {
-                    let off = base + 8 + idx * 4;
+                    let off = preset_param_offset(s, idx);
                     self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 }
             }
         }
         self.active_preset[base + 4..base + 8].copy_from_slice(&effect_id.to_le_bytes());
         let final_cat = effect_category_from_id(effect_id, s);
-        if final_cat == crate::CAT_AMP_MIX {
-            self.sync_amp_mix_assets();
+        if matches!(old_cat, 3 | 6 | crate::CAT_AMP_MIX)
+            || matches!(final_cat, 3 | 6 | crate::CAT_AMP_MIX)
+        {
+            self.sync_active_nam_and_cab_assets();
         } else if final_cat == 4 {
             self.sync_cab_match_for_amp(s);
         }
@@ -1472,13 +1567,16 @@ impl FwNode {
         }
         self.dsp.slots[s].enabled = enabled;
         self.active_preset[0x84 + s * 0x44] = u8::from(enabled);
+        let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
         if !enabled {
-            let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
             let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
                 || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
             if !trails {
                 self.dsp.clear_slot_state(s);
             }
+        }
+        if matches!(cat, 3 | 6 | crate::CAT_AMP_MIX) {
+            self.sync_active_nam_and_cab_assets();
         }
     }
 
@@ -1884,11 +1982,13 @@ impl FwNode {
                                     map.eval_relative(desc, self.dsp.slots[s].params[p], val)
                                 };
                                 let discrete = is_discrete_unit(desc.unit);
-                                if p == MODEL_PARAM_IDX {
+                                let cat = effect_category_from_id(eid, s);
+                                let cur_m = effect_model_from_id(eid, s);
+                                if is_model_select_param(cat, cur_m, p) {
                                     self.set_slot_param(s, p, target);
-                                } else {
+                                } else if p < MAX_SLOT_PARAMS {
                                     self.dsp.queue_midi_smooth_param(s, p, target, discrete);
-                                    let off = 0x84 + s * 0x44 + 8 + p * 4;
+                                    let off = preset_param_offset(s, p);
                                     self.active_preset[off..off + 4]
                                         .copy_from_slice(&target.to_le_bytes());
                                 }
@@ -2042,13 +2142,15 @@ impl FwNode {
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let preset_copy = self.active_preset;
         self.bank_presets_mut()[slot as usize] = preset_copy;
-        self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
-        self.bank_midi_cfgs_mut()[slot as usize] = self.midi_cfg;
+        let ctrl_copy = self.ctrl_map;
+        self.bank_ctrl_maps_mut()[slot as usize] = ctrl_copy;
+        let midi_copy = self.midi_cfg;
+        self.bank_midi_cfgs_mut()[slot as usize] = midi_copy;
     }
 
     fn find_slot_by_category(&self, cat: usize) -> Option<usize> {
@@ -2227,7 +2329,7 @@ impl FwNode {
             return;
         }
         auto_engage_check(s, self);
-        let p = (assign.param as usize).min(14);
+        let p = (assign.param as usize).min(MAX_SLOT_PARAMS - 1);
         let lo = assign.min_val.min(100) as f32;
         let hi = assign.max_val.min(100) as f32;
         let norm_pct = (lo + (hi - lo) * shaped_norm) / 100.0;
@@ -2240,7 +2342,7 @@ impl FwNode {
             lo + (hi - lo) * shaped_norm
         };
         self.dsp.slots[s].params[p] = val;
-        let off = 0x84 + s * 0x44 + 8 + p * 4;
+        let off = preset_param_offset(s, p);
         self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
 
@@ -2442,13 +2544,15 @@ impl FwNode {
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
                 self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
                 self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-                    .copy_from_slice(&PRESET_SCHEMA_V7.to_le_bytes());
+                    .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
                 self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
                     .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
                 let preset_copy = self.active_preset;
                 self.bank_presets_mut()[slot as usize] = preset_copy;
-                self.bank_ctrl_maps[slot as usize] = self.ctrl_map;
-                self.bank_midi_cfgs_mut()[slot as usize] = self.midi_cfg;
+                let ctrl_copy = self.ctrl_map;
+                self.bank_ctrl_maps_mut()[slot as usize] = ctrl_copy;
+                let midi_copy = self.midi_cfg;
+                self.bank_midi_cfgs_mut()[slot as usize] = midi_copy;
                 self.mark_preset_saved();
                 self.dirty_save_slot = Some(slot);
                 emit_ack(tag, true, &mut emit_sysex);
@@ -2470,13 +2574,16 @@ impl FwNode {
                 let base = 0x84 + s * 0x44;
                 self.active_preset[base] = u8::from(en);
                 self.dsp.slots[s].enabled = en;
+                let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
                 if !en {
-                    let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
                     let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
                         || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
                     if !trails {
                         self.dsp.clear_slot_state(s);
                     }
+                }
+                if matches!(cat, 3 | 6 | crate::CAT_AMP_MIX) {
+                    self.sync_active_nam_and_cab_assets();
                 }
                 self.save_active_to_bank_if_auto();
                 let _ = self
@@ -2499,13 +2606,18 @@ impl FwNode {
             }
             CMD_FX_PARAM if body.len() >= 14 => {
                 let s = (body[12] as usize).min(BLOCK_COUNT - 1);
-                let p = (body[13] as usize).min(14);
+                let raw_p = body[13] as usize;
+                let p = raw_p.min(MODEL_SELECT_PARAM_IDX);
                 let raw_val = f32::from_le_bytes([body[8], body[9], body[10], body[11]]);
                 let val = if raw_val.is_finite() { raw_val } else { 0.0 };
                 self.set_slot_param(s, p, val);
                 if !crate::is_effect_empty(self.dsp.slots[s].effect_id) {
                     self.save_active_to_bank_if_auto();
-                    let applied = self.dsp.slots[s].params[p];
+                    let applied = if p < MAX_SLOT_PARAMS {
+                        self.dsp.slots[s].params[p]
+                    } else {
+                        effect_model_from_id(self.dsp.slots[s].effect_id, s) as f32
+                    };
                     let mut pkt = [0u8; 6];
                     pkt[0] = s as u8;
                     pkt[1] = p as u8;
@@ -2592,7 +2704,11 @@ impl FwNode {
                         let target = self.bulk.target;
                         let (st, should_reply) = match target {
                             BulkTarget::CabIr | BulkTarget::Nam => {
-                                self.bulk.receive_chunk(offset, data, req_ack, &mut self.bulk_asset_buf)
+                                #[cfg(target_os = "none")]
+                                let asset_buf = unsafe { &mut *SDRAM_BULK_ASSET_BUF.0.get() };
+                                #[cfg(not(target_os = "none"))]
+                                let asset_buf = &mut self.bulk_asset_buf;
+                                self.bulk.receive_chunk(offset, data, req_ack, asset_buf)
                             }
                             BulkTarget::OtaApp => {
                                 #[cfg(target_os = "none")]
@@ -2632,7 +2748,11 @@ impl FwNode {
                         let total = self.bulk.total_len as usize;
                         let check_res = match target {
                             BulkTarget::CabIr | BulkTarget::Nam => {
-                                self.bulk.begin_commit(&self.bulk_asset_buf)
+                                #[cfg(target_os = "none")]
+                                let asset_buf = unsafe { &*SDRAM_BULK_ASSET_BUF.0.get() };
+                                #[cfg(not(target_os = "none"))]
+                                let asset_buf = &self.bulk_asset_buf;
+                                self.bulk.begin_commit(asset_buf)
                             }
                             BulkTarget::OtaApp => {
                                 #[cfg(target_os = "none")]
@@ -2665,7 +2785,11 @@ impl FwNode {
                                     };
                                     let mut rec_copy = [0u8; BULK_ASSET_MAX_LEN];
                                     let take = total.min(BULK_ASSET_MAX_LEN);
-                                    rec_copy[..take].copy_from_slice(&self.bulk_asset_buf[..take]);
+                                    #[cfg(target_os = "none")]
+                                    let asset_buf = unsafe { &*SDRAM_BULK_ASSET_BUF.0.get() };
+                                    #[cfg(not(target_os = "none"))]
+                                    let asset_buf = &self.bulk_asset_buf;
+                                    rec_copy[..take].copy_from_slice(&asset_buf[..take]);
                                     if !self.apply_import_record_body(rec_cmd, &rec_copy[..take]) {
                                         self.bulk.fail_flash(BulkError::InvalidArgs);
                                     } else if self.hw_deferred_bulk_flash {
@@ -2833,7 +2957,7 @@ impl FwNode {
                     if let Some(m) = PresetControlMap::decode(&body[1..]) {
                         self.ctrl_map = m;
                         let slot = normalize_preset_slot(self.active_slot);
-                        self.bank_ctrl_maps[slot as usize] = m;
+                        self.bank_ctrl_maps_mut()[slot as usize] = m;
                     }
                 }
                 let mut reply = [0u8; PresetControlMap::WIRE_LEN];
@@ -2850,8 +2974,13 @@ impl FwNode {
                     }
                     1 => {
                         self.dsp.reset_defaults();
+                        self.loaded_nam_slot = None;
+                        self.loaded_nam_b_slot = None;
+                        self.loaded_cab_slot = None;
                         self.ctrl_map = PresetControlMap::default();
-                        self.bank_ctrl_maps = [PresetControlMap::default(); BANK_CACHE_SLOTS];
+                        for cm in self.bank_ctrl_maps_mut().iter_mut() {
+                            *cm = PresetControlMap::default();
+                        }
                         self.midi_cfg = PresetMidiConfig::defaults();
                         for cfg in self.bank_midi_cfgs_mut().iter_mut() {
                             *cfg = PresetMidiConfig::defaults();
@@ -3212,9 +3341,10 @@ impl FwNode {
         }
         let idx = slot as usize;
         let loaded = self.bank_presets_mut()[idx];
+        let loaded_ctrl_map = self.bank_ctrl_maps_mut()[idx];
         let loaded_midi_cfg = self.bank_midi_cfgs_mut()[idx];
         self.active_preset = loaded;
-        self.ctrl_map = self.bank_ctrl_maps[idx];
+        self.ctrl_map = loaded_ctrl_map;
         self.midi_cfg = loaded_midi_cfg;
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
@@ -3313,6 +3443,16 @@ impl FwSysExReceiver {
     /// Returns `true` when a raw SysEx frame triggers a preset load or heavy NAM/IR transition
     /// that must execute in the lock-free `MutedLoading` state with audio IRQs enabled.
     pub fn peek_is_preset_switch(sysex: &[u8]) -> bool {
+        Self::sysex_needs_muted_switch_inner(None, sysex)
+    }
+
+    /// Inspects active slot categories/effect IDs dynamically (supports free-slot NAM/CAB/AmpMix placement)
+    /// and returns `true` ONLY when handling this SysEx packet will load heavy NAM/IR assets or switch presets.
+    pub fn sysex_needs_muted_switch_for_node(node: &FwNode, sysex: &[u8]) -> bool {
+        Self::sysex_needs_muted_switch_inner(Some(node), sysex)
+    }
+
+    fn sysex_needs_muted_switch_inner(node_opt: Option<&FwNode>, sysex: &[u8]) -> bool {
         if sysex.len() < 10
             || sysex[0] != 0xF0
             || sysex[1] != 0x7F
@@ -3343,75 +3483,8 @@ impl FwSysExReceiver {
             }
             hdr[i] = (hi << 4) | lo;
         }
-        let cmd = ((hdr[5] as u32) << 16) | ((hdr[7] as u32) << 8) | (hdr[6] as u32);
-        match cmd {
-            CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
-            CMD_FX_POWER => take_n >= 14 && matches!(hdr[12], 3 | 6 | 12),
-            CMD_FX_SELECT => take_n >= 17 && matches!(hdr[16], 3 | 6 | 12),
-            CMD_FX_PARAM => {
-                if take_n < 22 {
-                    return false;
-                }
-                let slot = hdr[20];
-                let p_idx = hdr[21];
-                (slot == 3 && (p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8))
-                    || (slot == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX as u8)
-                    || (slot == 12 && (p_idx == 0 || p_idx == 6))
-            }
-            CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
-            CMD_CUSTOM_BULK_XFER => take_n >= 13 && matches!(hdr[12], BULK_OP_START | BULK_OP_COMMIT),
-            _ => false,
-        }
-    }
-
-    /// Inspects active slot categories/effect IDs dynamically (supports free-slot NAM/CAB/AmpMix placement)
-    /// and returns `true` ONLY when handling this SysEx packet will load heavy NAM/IR assets or switch presets.
-    pub fn sysex_needs_muted_switch_for_node(node: &FwNode, sysex: &[u8]) -> bool {
-        if sysex.len() < 34 || sysex[0] != 0xF0 || sysex[1] != 0x7F || sysex[2] != 0x15 {
-            return false;
-        }
-        let nibs = &sysex[7..sysex.len() - 1];
-        if nibs.len() < 16 {
-            return false;
-        }
-        let mut hdr = [0u8; 24];
-        let take_n = (nibs.len() / 2).min(24);
-        for i in 0..take_n {
-            let hi = nibs[i * 2];
-            let lo = nibs[i * 2 + 1];
-            if hi > 0x0F || lo > 0x0F {
-                return false;
-            }
-            hdr[i] = (hi << 4) | lo;
-        }
-        if take_n < 12 {
-            return false;
-        }
-        let total_len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
-        let offset = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
-        let payload_len = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
-        let cmd = ((hdr[5] as u32) << 16) | ((hdr[7] as u32) << 8) | (hdr[6] as u32);
         let slot_is_heavy = |slot: usize| -> bool {
-            if slot >= BLOCK_COUNT {
-                return false;
-            }
-            let eid = node.dsp.slots[slot].effect_id;
-            if crate::is_effect_empty(eid) {
-                return false;
-            }
-            let cat = effect_category_from_id(eid, slot);
-            cat == 3 || cat == 6 || cat == crate::CAT_AMP_MIX
-        };
-        match cmd {
-            CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
-            CMD_FX_POWER => take_n >= 14 && slot_is_heavy(hdr[12] as usize),
-            CMD_FX_SELECT => take_n >= 17 && slot_is_heavy(hdr[16] as usize),
-            CMD_FX_PARAM => {
-                if take_n < 22 {
-                    return false;
-                }
-                let slot = hdr[20] as usize;
-                let p_idx = hdr[21];
+            if let Some(node) = node_opt {
                 if slot >= BLOCK_COUNT {
                     return false;
                 }
@@ -3419,20 +3492,61 @@ impl FwSysExReceiver {
                 if crate::is_effect_empty(eid) {
                     return false;
                 }
-                let cat = effect_category_from_id(eid, slot);
-                match cat {
-                    3 => p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8,
-                    6 => p_idx == CAB_IR_SLOT_PARAM_IDX as u8,
-                    12 => p_idx == 0 || p_idx == 6,
-                    _ => false,
+                matches!(effect_category_from_id(eid, slot), 3 | 6 | crate::CAT_AMP_MIX)
+            } else {
+                matches!(slot, 3 | 6 | 12)
+            }
+        };
+        let cmd = ((hdr[5] as u32) << 16) | ((hdr[7] as u32) << 8) | (hdr[6] as u32);
+        match cmd {
+            CMD_PRESET_READ => take_n >= 15 && hdr[14] == 0,
+            CMD_FX_POWER => take_n >= 14 && slot_is_heavy(hdr[12] as usize),
+            CMD_FX_SELECT => {
+                if take_n < 17 {
+                    return false;
+                }
+                let slot = hdr[16] as usize;
+                let new_fx_id = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                let incoming_heavy = !crate::is_effect_empty(new_fx_id)
+                    && matches!(effect_category_from_id(new_fx_id, slot), 3 | 6 | crate::CAT_AMP_MIX);
+                slot_is_heavy(slot) || incoming_heavy
+            }
+            CMD_FX_PARAM => {
+                if take_n < 22 {
+                    return false;
+                }
+                let slot = hdr[20] as usize;
+                let p_idx = hdr[21];
+                if let Some(node) = node_opt {
+                    if slot >= BLOCK_COUNT {
+                        return false;
+                    }
+                    let eid = node.dsp.slots[slot].effect_id;
+                    if crate::is_effect_empty(eid) {
+                        return false;
+                    }
+                    match effect_category_from_id(eid, slot) {
+                        3 => p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8,
+                        6 => p_idx == CAB_IR_SLOT_PARAM_IDX as u8,
+                        12 => p_idx == 0 || p_idx == 6,
+                        _ => false,
+                    }
+                } else {
+                    (slot == 3 && (p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8))
+                        || (slot == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX as u8)
+                        || (slot == 12 && (p_idx == 0 || p_idx == 6))
                 }
             }
             CMD_CUSTOM_MIDI_STOMP if take_n >= 14 && hdr[12] == 4 => {
-                let idx = (hdr[13] as usize).min(STOMP_SLOT_COUNT - 1);
-                node.midi_cfg.stomps[idx].targets.iter().any(|t| {
-                    matches!(t.kind, 7 | 8)
-                        || (matches!(t.kind, 1 | 2 | 3) && slot_is_heavy(t.slot as usize))
-                })
+                if let Some(node) = node_opt {
+                    let idx = (hdr[13] as usize).min(STOMP_SLOT_COUNT - 1);
+                    node.midi_cfg.stomps[idx].targets.iter().any(|t| {
+                        matches!(t.kind, 7 | 8)
+                            || (matches!(t.kind, 1 | 2 | 3) && slot_is_heavy(t.slot as usize))
+                    })
+                } else {
+                    false
+                }
             }
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
             CMD_CUSTOM_BULK_XFER => take_n >= 13 && matches!(hdr[12], BULK_OP_START | BULK_OP_COMMIT),

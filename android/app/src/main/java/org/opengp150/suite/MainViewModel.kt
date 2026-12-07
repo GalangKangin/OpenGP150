@@ -598,8 +598,12 @@ class MainViewModel : ViewModel() {
         } else {
             Math.round(value * 10f) / 10f
         }
-        val nextParams = mod.params.copyOf()
-        nextParams[paramIdx] = clean
+        val nextParams = FloatArray(BlockCatalog.MAX_SLOT_PARAMS) { idx ->
+            mod.params.getOrElse(idx) { 0f }
+        }
+        if (paramIdx in nextParams.indices) {
+            nextParams[paramIdx] = clean
+        }
         val updatedRaw = preset.modules.map { if (it.slot == slot) it.copy(params = nextParams) else it }
         val cat = BlockCatalog.categoryFromId(slot, mod.effectId)
         val ampModel = BlockCatalog.modelFromId(slot, mod.effectId)

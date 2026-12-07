@@ -413,7 +413,7 @@ impl EffectsDb {
     }
 }
 
-pub fn default_params_for(effect: &EffectDef) -> [f32; 15] {
+pub fn default_params_for(effect: &EffectDef) -> [f32; opengp150_core::MAX_SLOT_PARAMS] {
     opengp150_core::default_params_for_effect(effect.id, 11)
 }
 
@@ -421,7 +421,7 @@ pub fn default_params_for(effect: &EffectDef) -> [f32; 15] {
 pub struct ModuleState {
     pub enabled: bool,
     pub effect_id: u32,
-    pub params: [f32; 15],
+    pub params: [f32; opengp150_core::MAX_SLOT_PARAMS],
 }
 
 #[derive(Debug, Clone)]
@@ -479,9 +479,9 @@ impl Preset {
             let base = 0x84 + i * 0x44;
             let enabled = raw[base] != 0 || raw[base + 1] != 0;
             let effect_id = u32::from_le_bytes(raw[base + 4..base + 8].try_into().unwrap());
-            let mut params = [0.0f32; 15];
-            for p in 0..15 {
-                let off = base + 8 + p * 4;
+            let mut params = [0.0f32; opengp150_core::MAX_SLOT_PARAMS];
+            for p in 0..opengp150_core::MAX_SLOT_PARAMS {
+                let off = opengp150_core::preset_param_offset(i, p);
                 params[p] = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
             }
             ModuleState {
@@ -510,7 +510,7 @@ impl Preset {
         out[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         out[12..14].copy_from_slice(&self.device_id.to_le_bytes());
         out[opengp150_core::PRESET_SCHEMA_OFFSET..opengp150_core::PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V7.to_le_bytes());
+            .copy_from_slice(&opengp150_core::PRESET_SCHEMA_V8.to_le_bytes());
 
         let mut name_buf = [0u8; 16];
         let bytes = self.name.as_bytes();
@@ -527,8 +527,8 @@ impl Preset {
             out[base] = u8::from(m.enabled);
             out[base + 1] = 0;
             out[base + 4..base + 8].copy_from_slice(&m.effect_id.to_le_bytes());
-            for p in 0..15 {
-                let off = base + 8 + p * 4;
+            for p in 0..opengp150_core::MAX_SLOT_PARAMS {
+                let off = opengp150_core::preset_param_offset(i, p);
                 out[off..off + 4].copy_from_slice(&m.params[p].to_le_bytes());
             }
         }

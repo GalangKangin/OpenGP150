@@ -243,7 +243,8 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
     let slot_en = (n.flags & 2) != 0;
     let cab_dedup = (n.flags & 4) != 0;
     let eff_mhz = if n.cpu_mhz > 0 { n.cpu_mhz as f32 } else { 600.0 };
-    let budget = eff_mhz * (1_000_000.0 / 750.0);
+    let budget = (eff_mhz * 1_000_000.0 * opengp150_core::AUDIO_BLOCK_SAMPLES as f32)
+        / (opengp150_core::SAMPLE_RATE as f32);
     let nam_pct = (n.nam_cycles as f32) * (100.0 / budget);
     let cab_pct = (n.cab_cycles as f32) * (100.0 / budget);
     let isr_pct = (n.isr_cycles as f32) * (100.0 / budget);
@@ -251,7 +252,7 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
     println!(
         "NamDiag: loaded={} active={} slot={} (blk_en={slot_en}) shape={}chx{}L act={} route={route} | \
          frames={} pkL={:.4} pkR={:.4} dc={:.5} wt_crc=0x{:08X} | overrun_skips={} rec={rec} fpscr_fz={fz} | \
-         nam_cyc={} ({nam_pct:.1}%) cab_cyc={} ({cab_pct:.1}% dedup={cab_dedup}) isr_cyc={} ({isr_pct:.1}%) isr_peak={} ({peak_pct:.1}%) cpu={cpu_pct:.1}% clk={}MHz temp={}C | \
+         nam_cyc={} ({nam_pct:.1}%) cab_cyc={} ({cab_pct:.1}% dedup={cab_dedup}) isr_cyc={}/{} ({isr_pct:.1}%) isr_peak={} ({peak_pct:.1}%) cpu={cpu_pct:.1}% clk={}MHz temp={}C | \
          sub_cyc: wb={} ir_b={} eq={} rvb={} dly={} mod={} other={} | bt_corr(m1,0,p1)=({},{},{}) valid={}",
         n.nam_loaded,
         n.nam_active,
@@ -268,6 +269,7 @@ fn print_nam_diag(n: &CustomNamDiag, rec: u8, cpu_pct: f32) {
         n.nam_cycles,
         n.cab_cycles,
         n.isr_cycles,
+        budget as u32,
         n.isr_peak_cycles,
         n.cpu_mhz,
         n.die_temp_c,

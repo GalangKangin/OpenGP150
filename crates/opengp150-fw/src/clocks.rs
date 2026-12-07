@@ -12,6 +12,7 @@ use crate::hal::{
 };
 
 static CURRENT_CPU_HZ: AtomicU32 = AtomicU32::new(600_000_000);
+static DISPLAY_BUDGET_CYCLES: AtomicU32 = AtomicU32::new(960_000);
 static CURRENT_IPG_HZ: AtomicU32 = AtomicU32::new(150_000_000);
 static TEMPMON_ROOM_CNT: AtomicU32 = AtomicU32::new(1600);
 static TEMPMON_HOT_CNT: AtomicU32 = AtomicU32::new(1150);
@@ -314,7 +315,33 @@ pub fn current_ipg_hz() -> u32 {
 
 #[inline(always)]
 pub fn current_block_budget_cycles() -> u32 {
-    current_cpu_hz() / 750
+    ((current_cpu_hz() as u64 * opengp150_core::AUDIO_BLOCK_SAMPLES as u64)
+        / opengp150_core::SAMPLE_RATE as u64) as u32
+}
+
+#[inline(always)]
+pub fn current_display_budget_cycles() -> u32 {
+    DISPLAY_BUDGET_CYCLES.load(Ordering::Relaxed)
+}
+
+/// Updates the steady-state display budget denominator from the selected `cpu_mode` ceiling
+/// (`528/600/720/792 MHz`) so background DVFS frequency scaling never makes DSP % jump backwards.
+pub fn set_display_budget_for_mode(cpu_mode: u8, thermal_cap_mhz: u16) -> u32 {
+    let ceil_mhz = match cpu_mode {
+        1 => 528u16,
+        2 => 600u16,
+        3 => 720u16,
+        4 => 792u16,
+        _ => 720u16, // AUTO mode scales seamlessly up to 720 MHz ceiling
+    };
+    let mut eff_mhz = ceil_mhz.min(thermal_cap_mhz).clamp(528, 792);
+    if eff_mhz > 600 && (unsafe { mmio_read32(CCM_CBCDR) } & (1 << 6)) == 0 {
+        eff_mhz = 600;
+    }
+    let budget = (((eff_mhz as u64 * 1_000_000) * opengp150_core::AUDIO_BLOCK_SAMPLES as u64)
+        / opengp150_core::SAMPLE_RATE as u64) as u32;
+    DISPLAY_BUDGET_CYCLES.store(budget.max(1), Ordering::Release);
+    budget.max(1)
 }
 
 /// Switches Cortex-M7F ARM clock glitch-free between verified OPPs (`528, 600, 720, 792 MHz`),

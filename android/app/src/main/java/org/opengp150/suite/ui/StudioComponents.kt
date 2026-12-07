@@ -176,7 +176,7 @@ object KnobMath {
                             (((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
                         )
                     }
-                    idx == 3 && (g.eqBandTypes and 2) == 0 -> {
+                    idx == g.eqBands.lastIndex && (g.eqBandTypes and 2) == 0 -> {
                         val tsa = 2.0 * sqrt(a) * alpha
                         val inv = 1.0 / ((a + 1.0) - (a - 1.0) * c + tsa)
                         floatArrayOf(
@@ -210,52 +210,95 @@ object KnobMath {
             return if (v.isFinite()) v else def
         }
         return when (modelIdx) {
-            3 -> {
-                val loCut = safe(0, 20f).coerceIn(20f, 500f)
-                val loGain = safe(1, 0f).coerceIn(-12f, 12f)
-                val loFreq = safe(2, 120f).coerceIn(40f, 400f)
-                val m1Gain = safe(3, 0f).coerceIn(-12f, 12f)
-                val m1Freq = safe(4, 500f).coerceIn(150f, 2500f)
-                val m1Q = safe(5, 1.4f).coerceIn(0.3f, 10f)
-                val m2Gain = safe(6, 0f).coerceIn(-12f, 12f)
-                val m2Freq = safe(7, 2200f).coerceIn(600f, 8000f)
-                val m2Q = safe(8, 1.4f).coerceIn(0.3f, 10f)
-                val hiGain = safe(9, 0f).coerceIn(-12f, 12f)
-                val hiFreq = safe(10, 6000f).coerceIn(2000f, 16000f)
-                val hiCut = safe(11, 20000f).coerceIn(1000f, 20000f)
-                GlobalSettings(
-                    eqEnabled = true,
-                    eqLowCutHz = if (loCut > 22f) loCut.roundToInt() else 0,
-                    eqHighCutHz = if (hiCut < 19500f) hiCut.roundToInt() else 0,
-                    eqBandTypes = 0,
-                    eqBands = listOf(
-                        GlobalEqBand(loFreq.roundToInt(), (loGain * 10f).roundToInt(), 7),
-                        GlobalEqBand(m1Freq.roundToInt(), (m1Gain * 10f).roundToInt(), (m1Q * 10f).roundToInt()),
-                        GlobalEqBand(m2Freq.roundToInt(), (m2Gain * 10f).roundToInt(), (m2Q * 10f).roundToInt()),
-                        GlobalEqBand(hiFreq.roundToInt(), (hiGain * 10f).roundToInt(), 7),
-                    ),
-                )
-            }
-            0 -> {
-                val tight = safe(3, 0f) >= 0.5f
-                val kLo = safe(0, 50f).coerceIn(0f, 100f) * 0.01f
-                val kMid = safe(1, 50f).coerceIn(0f, 100f) * 0.01f
-                val kHi = safe(2, 50f).coerceIn(0f, 100f) * 0.01f
-                GlobalSettings(
-                    eqEnabled = true,
-                    eqLowCutHz = 0,
-                    eqHighCutHz = 0,
-                    eqBandTypes = 0,
-                    eqBands = listOf(
-                        GlobalEqBand(if (tight) 160 else 250, ((kLo - 0.5f) * 240f).roundToInt().coerceIn(-120, 120), 7),
-                        GlobalEqBand(if (tight) 720 else 900, ((kMid - 0.5f) * 240f).roundToInt().coerceIn(-120, 120), 10),
-                        GlobalEqBand(1600, 0, 14),
-                        GlobalEqBand(if (tight) 3200 else 2200, ((kHi - 0.5f) * 240f).roundToInt().coerceIn(-120, 120), 7),
-                    ),
-                )
-            }
+            BlockCatalog.EQ_PARA5 -> GlobalSettings(
+                eqEnabled = true,
+                eqLowCutHz = if (safe(0, 20f) > 22f) safe(0, 20f).coerceIn(20f, 500f).roundToInt() else 0,
+                eqHighCutHz = if (safe(16, 20000f) < 19500f) safe(16, 20000f).coerceIn(2000f, 20000f).roundToInt() else 0,
+                eqBandTypes = 0,
+                eqBands = listOf(
+                    GlobalEqBand(safe(1, 100f).coerceIn(30f, 400f).roundToInt(), (safe(2, 0f).coerceIn(-15f, 15f) * 10f).roundToInt(), (safe(3, 0.7f).coerceIn(0.3f, 10f) * 10f).roundToInt()),
+                    GlobalEqBand(safe(4, 320f).coerceIn(100f, 1200f).roundToInt(), (safe(5, 0f).coerceIn(-15f, 15f) * 10f).roundToInt(), (safe(6, 1.4f).coerceIn(0.3f, 10f) * 10f).roundToInt()),
+                    GlobalEqBand(safe(7, 1000f).coerceIn(250f, 4000f).roundToInt(), (safe(8, 0f).coerceIn(-15f, 15f) * 10f).roundToInt(), (safe(9, 1.4f).coerceIn(0.3f, 10f) * 10f).roundToInt()),
+                    GlobalEqBand(safe(10, 3200f).coerceIn(800f, 8000f).roundToInt(), (safe(11, 0f).coerceIn(-15f, 15f) * 10f).roundToInt(), (safe(12, 1.4f).coerceIn(0.3f, 10f) * 10f).roundToInt()),
+                    GlobalEqBand(safe(13, 8000f).coerceIn(2000f, 16000f).roundToInt(), (safe(14, 0f).coerceIn(-15f, 15f) * 10f).roundToInt(), (safe(15, 0.7f).coerceIn(0.3f, 10f) * 10f).roundToInt()),
+                ),
+            )
             else -> null
         }
+    }
+
+    fun evalPeq5MagDb(params: FloatArray, freqHz: Double, sr: Double = 48000.0): Float {
+        fun safe(idx: Int, def: Float): Double {
+            val v = params.getOrElse(idx) { def }
+            return if (v.isFinite()) v.toDouble() else def.toDouble()
+        }
+        val loCut = safe(0, 20f).coerceIn(20.0, 500.0)
+        val hiCut = safe(16, 20000f).coerceIn(2000.0, 20000.0)
+        val lvlDb = safe(17, 0f).coerceIn(-15.0, 15.0)
+        var accDb = lvlDb
+        if (loCut > 22.0) {
+            val r = (freqHz / loCut).coerceAtLeast(1e-4)
+            accDb += (10.0 * kotlin.math.log10((r * r * r * r) / (1.0 + r * r * r * r))).coerceIn(-36.0, 0.0)
+        }
+        if (hiCut < 19500.0) {
+            val r = (freqHz / hiCut).coerceAtLeast(1e-4)
+            accDb += (10.0 * kotlin.math.log10(1.0 / (1.0 + r * r * r * r))).coerceIn(-36.0, 0.0)
+        }
+        val ranges = arrayOf(
+            30.0..400.0 to 100.0,
+            100.0..1200.0 to 320.0,
+            250.0..4000.0 to 1000.0,
+            800.0..8000.0 to 3200.0,
+            2000.0..16000.0 to 8000.0,
+        )
+        for (bi in 0 until 5) {
+            val (rng, defF) = ranges[bi]
+            val f0 = safe(1 + bi * 3, defF.toFloat()).coerceIn(rng.start, rng.endInclusive)
+            val gDb = safe(2 + bi * 3, 0f).coerceIn(-15.0, 15.0)
+            val q = safe(3 + bi * 3, if (bi == 0 || bi == 4) 0.7f else 1.4f).coerceIn(0.3, 10.0)
+            if (kotlin.math.abs(gDb) <= 0.05) continue
+            val w0 = 2.0 * PI * f0.coerceIn(25.0, sr * 0.43) / sr
+            val c = cos(w0)
+            val s = sin(w0)
+            val a = 10.0.pow(gDb / 40.0)
+            val alpha = s / (2.0 * q)
+            val coeffs = when {
+                bi == 0 && q <= 0.75 -> {
+                    val tsa = 2.0 * sqrt(a) * alpha
+                    val inv = 1.0 / ((a + 1.0) + (a - 1.0) * c + tsa)
+                    floatArrayOf(
+                        (a * ((a + 1.0) - (a - 1.0) * c + tsa) * inv).toFloat(),
+                        (2.0 * a * ((a - 1.0) - (a + 1.0) * c) * inv).toFloat(),
+                        (a * ((a + 1.0) - (a - 1.0) * c - tsa) * inv).toFloat(),
+                        (-2.0 * ((a - 1.0) + (a + 1.0) * c) * inv).toFloat(),
+                        (((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
+                    )
+                }
+                bi == 4 && q <= 0.75 -> {
+                    val tsa = 2.0 * sqrt(a) * alpha
+                    val inv = 1.0 / ((a + 1.0) - (a - 1.0) * c + tsa)
+                    floatArrayOf(
+                        (a * ((a + 1.0) + (a - 1.0) * c + tsa) * inv).toFloat(),
+                        (-2.0 * a * ((a - 1.0) + (a + 1.0) * c) * inv).toFloat(),
+                        (a * ((a + 1.0) + (a - 1.0) * c - tsa) * inv).toFloat(),
+                        (2.0 * ((a - 1.0) - (a + 1.0) * c) * inv).toFloat(),
+                        (((a + 1.0) - (a - 1.0) * c - tsa) * inv).toFloat(),
+                    )
+                }
+                else -> {
+                    val inv = 1.0 / (1.0 + alpha / a)
+                    floatArrayOf(
+                        ((1.0 + alpha * a) * inv).toFloat(),
+                        (-2.0 * c * inv).toFloat(),
+                        ((1.0 - alpha * a) * inv).toFloat(),
+                        (-2.0 * c * inv).toFloat(),
+                        ((1.0 - alpha / a) * inv).toFloat(),
+                    )
+                }
+            }
+            accDb += biquadMagDb(coeffs, 2.0 * PI * freqHz / sr)
+        }
+        return accDb.toFloat().coerceIn(-15f, 15f)
     }
 }
 
@@ -716,10 +759,12 @@ fun StudioEqVisualizer(
         Color(0xFFE8C547),
         Color(0xFF43D158),
         Color(0xFF29B6F6),
+        Color(0xFFAB47BC),
         Color(0xFFFF7043),
     )
     var activeDragBand by remember { mutableStateOf<Int?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val dbSpan = if (eqSettings.eqBands.size >= 5) 15f else 12f
 
     Surface(
         color = StudioColors.Canvas,
@@ -744,7 +789,7 @@ fun StudioEqVisualizer(
                                 if (skipBandIndex == idx) return@forEachIndexed
                                 val tx = (log10(b.freqHz.coerceIn(20, 20000) / 20.0) / 3.0).toFloat()
                                 val bx = tx * w
-                                val by = ((12f - (b.gainDb10 * 0.1f)) / 24f) * h
+                                val by = ((dbSpan - (b.gainDb10 * 0.1f)) / (2f * dbSpan)) * h
                                 val d = hypot(startOffset.x - bx, startOffset.y - by)
                                 if (d < bestDist) {
                                     bestDist = d
@@ -770,8 +815,8 @@ fun StudioEqVisualizer(
                             val tx = (change.position.x / w).coerceIn(0f, 1f)
                             val ty = (change.position.y / h).coerceIn(0f, 1f)
                             val hz = (20.0 * 1000.0.pow(tx.toDouble())).toFloat().coerceIn(20f, 20000f)
-                            val db = ((12f - ty * 24f) * 2f).roundToInt() * 0.5f
-                            onBandDrag(bi, hz, db.coerceIn(-12f, 12f), false)
+                            val db = ((dbSpan - ty * (2f * dbSpan)) * 10f).roundToInt() * 0.1f
+                            onBandDrag(bi, hz, db.coerceIn(-dbSpan, dbSpan), false)
                         },
                     )
                 },
@@ -804,7 +849,7 @@ fun StudioEqVisualizer(
                 val hz = 20.0 * 1000.0.pow(t.toDouble())
                 val db = KnobMath.evalEqMagDb(eqSettings, hz)
                 val x = t * size.width
-                val y = ((12f - db) / 24f) * size.height
+                val y = ((dbSpan - db) / (2f * dbSpan)) * size.height
                 if (i == 0) {
                     curvePath.moveTo(x, y)
                     fillPath.moveTo(x, midY)
@@ -825,8 +870,8 @@ fun StudioEqVisualizer(
                 if (skipBandIndex == idx) return@forEachIndexed
                 val tx = (log10(b.freqHz.coerceIn(20, 20000) / 20.0) / 3.0).toFloat()
                 val bx = tx * size.width
-                val by = ((12f - (b.gainDb10 * 0.1f)) / 24f) * size.height
-                val nCol = if (enabled) bandColors[idx % 4] else StudioColors.Muted
+                val by = ((dbSpan - (b.gainDb10 * 0.1f)) / (2f * dbSpan)) * size.height
+                val nCol = if (enabled) bandColors[idx % bandColors.size] else StudioColors.Muted
                 drawCircle(color = StudioColors.Canvas, radius = 8.dp.toPx(), center = Offset(bx, by))
                 drawCircle(color = nCol, radius = 8.dp.toPx(), center = Offset(bx, by), style = Stroke(width = 2.dp.toPx()))
                 drawCircle(color = nCol, radius = 3.dp.toPx(), center = Offset(bx, by))

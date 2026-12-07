@@ -546,9 +546,9 @@ fun RigScreen(vm: MainViewModel) {
                     }
                     if (!isEmpty) {
                         val specs = BlockCatalog.paramSpecs(mod.slot, mod.effectId)
-                        if (cat == 7 && (modelIdx == 4 || modelIdx == 5)) {
+                        if (cat == BlockCatalog.CAT_EQ && (modelIdx == BlockCatalog.EQ_GTR7 || modelIdx == BlockCatalog.EQ_BASS7)) {
                             var selBand by remember(mod.effectId) { mutableIntStateOf(0) }
-                            val tags = if (modelIdx == 5) {
+                            val tags = if (modelIdx == BlockCatalog.EQ_BASS7) {
                                 listOf("50", "120", "400", "500", "800", "4.5k", "10k", "Lvl")
                             } else {
                                 listOf("100", "200", "400", "800", "1.6k", "3.2k", "6.4k", "Lvl")
@@ -600,30 +600,26 @@ fun RigScreen(vm: MainViewModel) {
                             specs.firstOrNull { it.idx == selBand }?.let { bandSpec ->
                                 BlockParamRow(vm = vm, slot = mod.slot, cat = cat, mod = mod, spec = bandSpec, disabled = false)
                             }
-                        } else if (cat == 7 && (modelIdx == 0 || modelIdx == 3)) {
+                        } else if (cat == BlockCatalog.CAT_EQ && modelIdx == BlockCatalog.EQ_PARA5) {
                             val blockCol = BlockCatalog.slotColor(mod.slot, mod.effectId)
-                            KnobMath.peqBlockAsGlobalSettings(modelIdx, mod.params)?.let { peqG ->
+                            var peqTab by remember(mod.slot) { mutableIntStateOf(0) }
+                            val peqG = KnobMath.peqBlockAsGlobalSettings(modelIdx, mod.params)
+                            if (peqG != null) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        if (modelIdx == 3) "PARAMETRIC EQ CURVE (20 Hz – 20 kHz)" else "3-BAND EQ CURVE",
+                                        "5-BAND PARAMETRIC EQ (20 Hz – 20 kHz)",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = blockCol,
                                     )
                                     OutlinedButton(
                                         onClick = {
-                                            if (modelIdx == 3) {
-                                                listOf(0 to 20f, 1 to 0f, 3 to 0f, 6 to 0f, 9 to 0f, 11 to 20000f, 12 to 0f).forEach { (pi, dv) ->
-                                                    vm.updateBlockParam(mod.slot, pi, dv, commit = true, step = 0.5f)
-                                                }
-                                            } else {
-                                                listOf(0, 1, 2).forEach { pi ->
-                                                    vm.updateBlockParam(mod.slot, pi, 50f, commit = true, step = 1f)
-                                                }
+                                            listOf(0 to 20f, 2 to 0f, 5 to 0f, 8 to 0f, 11 to 0f, 14 to 0f, 16 to 20000f, 17 to 0f).forEach { (pi, dv) ->
+                                                vm.updateBlockParam(mod.slot, pi, dv, commit = true, step = 0.1f)
                                             }
                                         },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -635,27 +631,46 @@ fun RigScreen(vm: MainViewModel) {
                                     eqSettings = peqG,
                                     enabled = mod.enabled,
                                     accentColor = blockCol,
-                                    bandLabels = listOf("LO", "M1", "M2", "HI"),
-                                    skipBandIndex = if (modelIdx == 0) 2 else null,
+                                    bandLabels = listOf("B1", "B2", "B3", "B4", "B5"),
                                     onBandDrag = { bi, hz, db, commit ->
-                                        if (modelIdx == 3) {
-                                            val (fIdx, gIdx, fLo, fHi) = when (bi) {
-                                                0 -> listOf(2, 1, 40, 400)
-                                                1 -> listOf(4, 3, 150, 2500)
-                                                2 -> listOf(7, 6, 600, 8000)
-                                                else -> listOf(10, 9, 2000, 16000)
-                                            }
-                                            vm.updateBlockParam(mod.slot, fIdx, hz.coerceIn(fLo.toFloat(), fHi.toFloat()), commit = commit, step = 5f)
-                                            vm.updateBlockParam(mod.slot, gIdx, db.coerceIn(-12f, 12f), commit = commit, step = 0.5f)
-                                        } else {
-                                            val pIdx = when (bi) { 0 -> 0; 1 -> 1; else -> 2 }
-                                            val pct = (((db / 12f) + 1f) * 50f).coerceIn(0f, 100f)
-                                            vm.updateBlockParam(mod.slot, pIdx, pct, commit = commit, step = 1f)
+                                        val (fLo, fHi) = when (bi) {
+                                            0 -> 30f to 400f
+                                            1 -> 100f to 1200f
+                                            2 -> 250f to 4000f
+                                            3 -> 800f to 8000f
+                                            else -> 2000f to 16000f
                                         }
+                                        peqTab = bi
+                                        vm.updateBlockParam(mod.slot, 1 + bi * 3, hz.coerceIn(fLo, fHi), commit = commit, step = 5f)
+                                        vm.updateBlockParam(mod.slot, 2 + bi * 3, db.coerceIn(-15f, 15f), commit = commit, step = 0.1f)
                                     },
                                 )
-                                Spacer(Modifier.height(8.dp))
+                                Spacer(Modifier.height(6.dp))
                             }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf("B1 Low", "B2 LoMid", "B3 Mid", "B4 HiMid", "B5 High", "Cuts/Lvl").forEachIndexed { idx, lbl ->
+                                    FilterChip(
+                                        selected = peqTab == idx,
+                                        onClick = { peqTab = idx },
+                                        label = { Text(lbl, maxLines = 1) },
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            val tabIdxs = when (peqTab) {
+                                0 -> listOf(1, 2, 3)
+                                1 -> listOf(4, 5, 6)
+                                2 -> listOf(7, 8, 9)
+                                3 -> listOf(10, 11, 12)
+                                4 -> listOf(13, 14, 15)
+                                else -> listOf(0, 16, 17)
+                            }
+                            val tabSpecs = tabIdxs.mapNotNull { pi -> specs.firstOrNull { it.idx == pi } }
+                            StudioParamGrid(vm = vm, mod = mod, cat = cat, specs = tabSpecs)
+                        } else if (cat == BlockCatalog.CAT_EQ) {
                             StudioParamGrid(vm = vm, mod = mod, cat = cat, specs = specs)
                         } else if (cat == 8 && modelIdx == 7) {
                             val curMode = mod.params.getOrElse(2) { 0f }.roundToInt().coerceIn(0, 15)

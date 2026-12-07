@@ -478,6 +478,7 @@ mod bare_metal {
     static AUDIO_LAST_OVERRUN_MS: AtomicU32 = AtomicU32::new(0);
     static AUDIO_HAD_OVERRUN: AtomicBool = AtomicBool::new(false);
     static AUDIO_RESYNC_REQ: AtomicBool = AtomicBool::new(false);
+    static CPU_METER_RESEED: AtomicBool = AtomicBool::new(false);
     /// Lock-free 3-state audio switch machine:
     /// `0 = Running`, `1 = FadingOut` (384 smp), `2 = MutedLoading` (ISR outputs 0s, never touches `FW_NODE`),
     /// `3 = FadingIn` (384 smp).
@@ -759,20 +760,18 @@ mod bare_metal {
             let cyc_used = hal::dwt_cyccnt().wrapping_sub(cyc_start);
             let budget_cyc = clocks::current_block_budget_cycles().max(1);
             node.dsp.update_dynamic_ir_budget_for(cyc_used, budget_cyc);
-            node.dsp.isr_cycles = if node.dsp.isr_cycles == 0 {
+            let reseed = CPU_METER_RESEED.swap(false, Ordering::AcqRel);
+            node.dsp.isr_cycles = if reseed || node.dsp.isr_cycles == 0 {
                 cyc_used
             } else {
-                (node.dsp.isr_cycles * 7 + cyc_used) >> 3
+                (node.dsp.isr_cycles * 15 + cyc_used) >> 4
             };
             if cyc_used > node.dsp.isr_peak_cycles {
                 node.dsp.isr_peak_cycles = cyc_used;
             }
-            let block_pct = (((cyc_used as f32) * 100.0) / (budget_cyc as f32)).min(99.9);
-            node.dsp.measured_cpu_pct = if node.dsp.measured_cpu_pct <= 0.0 {
-                block_pct
-            } else {
-                node.dsp.measured_cpu_pct * 0.875 + block_pct * 0.125
-            };
+            let disp_budget = clocks::current_display_budget_cycles().max(1);
+            node.dsp.measured_cpu_pct =
+                (((node.dsp.isr_cycles as f32) * 100.0) / (disp_budget as f32)).clamp(0.0, 99.9);
             if cyc_used > (budget_cyc * 97) / 100 {
                 let streak = AUDIO_OVERRUN_STREAK.load(Ordering::Relaxed).saturating_add(1);
                 if streak >= 2 {
@@ -891,6 +890,7 @@ mod bare_metal {
             AUDIO_OVERRUN_SKIP.store(0, Ordering::Relaxed);
             node.dsp.overrun_skips = 0;
             node.dsp.isr_peak_cycles = 0;
+            CPU_METER_RESEED.store(true, Ordering::Release);
             SWITCH_FADE_POS.store(0, Ordering::Release);
             // 3) Publish `FadingIn` (`Release`) so ISR starts new preset cleanly on the next block boundary.
             SWITCH_STATE.store(SW_FADING_IN, Ordering::Release);
@@ -1693,7 +1693,7 @@ mod bare_metal {
                 let cpu_pct = node.dsp.measured_cpu_pct.clamp(0.0, 100.0) as u8;
                 let warn = if node.dsp.measured_cpu_pct >= 88.0 || ov_hold {
                     2u8
-                } else if node.dsp.measured_cpu_pct >= 75.0 {
+                } else if node.dsp.measured_cpu_pct >= 70.0 {
                     1u8
                 } else {
                     0u8
@@ -1764,7 +1764,12 @@ mod bare_metal {
                     model_lbl,
                     {
                         let mut bp = node.dsp.slots[sel].params;
-                        if opengp150_core::model_count(sel_c) > 1 {
+                        if opengp150_core::model_count(sel_c) > 1
+                            && !(sel_c == opengp150_core::CAT_EQ
+                                && opengp150_core::EqModel::from_usize(
+                                    opengp150_core::effect_model_from_id(sel_eid, sel),
+                                ) == opengp150_core::EqModel::Para5Band)
+                        {
                             bp[opengp150_core::MODEL_PARAM_IDX] =
                                 opengp150_core::effect_model_from_id(sel_eid, sel) as f32;
                         }
@@ -1915,15 +1920,25 @@ mod bare_metal {
         {
             return;
         }
-        let p_idx = (desc.param_idx as usize).min(14);
-        let cur = node.dsp.slots[slot].params[p_idx];
+        let is_model = desc.unit == opengp150_core::ParamUnit::ModelIndex
+            || desc.param_idx as usize >= opengp150_core::MAX_SLOT_PARAMS;
+        let p_idx = if is_model {
+            opengp150_core::MODEL_SELECT_PARAM_IDX
+        } else {
+            (desc.param_idx as usize).min(opengp150_core::MAX_SLOT_PARAMS - 1)
+        };
+        let cur = if is_model {
+            opengp150_core::effect_model_from_id(eid, slot) as f32
+        } else {
+            node.dsp.slots[slot].params[p_idx]
+        };
         let next = opengp150_core::step_param_value_with_mode(
             desc,
             cur,
             delta,
             node.global.fine_param_step,
         );
-        node.set_slot_param(slot, p_idx, next);
+        node.set_slot_param(slot, desc.param_idx as usize, next);
     }
 
     fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
@@ -2237,6 +2252,7 @@ mod bare_metal {
             clocks::configure_wfi_run_mode();
             clocks::tempmon_init();
             clocks::gate_unused_peripherals();
+            let _ = clocks::set_display_budget_for_mode(node.global.cpu_mode, 792);
             node.dsp.cpu_mhz = clocks::current_cpu_mhz();
             node.dsp.die_temp_c = clocks::tempmon_read_celsius();
 
@@ -2365,6 +2381,7 @@ mod bare_metal {
             let mut resync_cooldown_until_ms: u32 = 0;
             let mut overload_recovery_armed = false;
             let mut last_dsp_warn: u8 = 0;
+            let mut last_cpu_bar_px: u8 = 0;
             let mut edit_press_ms: Option<u32> = None;
             let mut edit_hold_triggered = false;
             let mut dvfs_target_mhz: u16 = clocks::current_cpu_mhz();
@@ -3159,7 +3176,13 @@ mod bare_metal {
                                 let descs = effect_param_descs(eid, sel);
                                 let sel_cat = opengp150_core::effect_category_from_id(eid, sel);
                                 let sel_m = opengp150_core::effect_model_from_id(eid, sel);
-                                let is_3row = (sel_cat == 7 && matches!(sel_m, 0 | 3 | 4 | 5))
+                                let is_3row = (sel_cat == opengp150_core::CAT_EQ
+                                    && matches!(
+                                        opengp150_core::EqModel::from_usize(sel_m),
+                                        opengp150_core::EqModel::Para5Band
+                                            | opengp150_core::EqModel::Gtr7Band
+                                            | opengp150_core::EqModel::Bass7Band
+                                    ))
                                     || (sel_cat == 6
                                         && with_irq_off(|| {
                                             node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
@@ -4129,13 +4152,16 @@ mod bare_metal {
                         let cur_cpu = with_irq_off(|| node.dsp.measured_cpu_pct);
                         let cur_warn = if cur_cpu >= 88.0 || ov_hold {
                             2u8
-                        } else if cur_cpu >= 75.0 {
+                        } else if cur_cpu >= 70.0 {
                             1u8
                         } else {
                             0u8
                         };
-                        if cur_warn != last_dsp_warn {
+                        let cur_cpu_px = (((cur_cpu.clamp(0.0, 100.0) * 24.0) / 100.0) + 0.5) as u8;
+                        let cur_cpu_px = cur_cpu_px.clamp(1, 24);
+                        if cur_warn != last_dsp_warn || cur_cpu_px != last_cpu_bar_px {
                             last_dsp_warn = cur_warn;
+                            last_cpu_bar_px = cur_cpu_px;
                             ui_dirty = true;
                         }
                         with_irq_off(|| {
@@ -4341,6 +4367,18 @@ mod bare_metal {
                     } else if die_c <= 70 {
                         dvfs_thermal_cap = 792;
                     }
+                    let disp_budget =
+                        clocks::set_display_budget_for_mode(cur_mode, dvfs_thermal_cap);
+                    if mode_changed {
+                        with_irq_off(|| {
+                            if node.dsp.isr_cycles > 0 {
+                                node.dsp.measured_cpu_pct = (((node.dsp.isr_cycles as f32) * 100.0)
+                                    / (disp_budget as f32))
+                                    .clamp(0.0, 99.9);
+                            }
+                        });
+                        ui_dirty = true;
+                    }
                     let cur_mhz = clocks::current_cpu_mhz();
                     dvfs_target_mhz = match cur_mode {
                         1 => 528,
@@ -4408,7 +4446,14 @@ mod bare_metal {
                         with_irq_off(|| {
                             clocks::set_arm_clock(dvfs_target_mhz);
                             node.dsp.cpu_mhz = clocks::current_cpu_mhz();
+                            if node.dsp.isr_cycles > 0 {
+                                let disp_budget = clocks::current_display_budget_cycles().max(1);
+                                node.dsp.measured_cpu_pct =
+                                    (((node.dsp.isr_cycles as f32) * 100.0) / (disp_budget as f32))
+                                        .clamp(0.0, 99.9);
+                            }
                         });
+                        ui_dirty = true;
                         did_work = true;
                     }
                 }

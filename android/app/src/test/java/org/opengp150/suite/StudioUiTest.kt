@@ -57,17 +57,38 @@ class StudioUiTest {
 
     @Test
     fun peqCurveMathAndChainOrderWirePayload() {
-        val params = FloatArray(15)
+        val bc = org.opengp150.suite.protocol.BlockCatalog
+        assertEquals(0, bc.EQ_PARA5)
+        assertEquals(1, bc.EQ_GTR7)
+        assertEquals(2, bc.EQ_BASS7)
+        val eqModels = bc.categoryModels(bc.CAT_EQ)
+        assertEquals(5, eqModels.size)
+        assertFalse(eqModels.any { it.contains("Mix", ignoreCase = true) })
+        assertTrue(eqModels[bc.EQ_GTR7].contains("7G"))
+        assertTrue(eqModels[bc.EQ_BASS7].contains("7B"))
+        assertEquals(18, bc.paramSpecs(7, bc.effectIdForModel(7, bc.EQ_PARA5)).size)
+
+        val params = FloatArray(bc.MAX_SLOT_PARAMS)
         params[0] = 120f
-        params[3] = 6f
-        params[4] = 800f
-        params[5] = 1.4f
-        params[11] = 4000f
-        val g = KnobMath.peqBlockAsGlobalSettings(3, params)
+        params[1] = 100f
+        params[3] = 0.7f
+        params[4] = 320f
+        params[6] = 1.4f
+        params[7] = 800f
+        params[8] = 6f
+        params[9] = 1.4f
+        params[10] = 3200f
+        params[12] = 1.4f
+        params[13] = 8000f
+        params[14] = -4f
+        params[15] = 0.7f
+        params[16] = 4000f
+        val g = KnobMath.peqBlockAsGlobalSettings(bc.EQ_PARA5, params)
         assertNotNull(g)
-        assertTrue(KnobMath.evalEqMagDb(g!!, 40.0) < -6f)
-        assertTrue(KnobMath.evalEqMagDb(g, 800.0) > 4.5f)
-        assertTrue(KnobMath.evalEqMagDb(g, 12000.0) < -6f)
+        assertEquals(5, g!!.eqBands.size)
+        assertTrue(KnobMath.evalPeq5MagDb(params, 40.0) < -6f)
+        assertTrue(KnobMath.evalPeq5MagDb(params, 800.0) > 4.5f)
+        assertTrue(KnobMath.evalPeq5MagDb(params, 12000.0) < -6f)
 
         val wire = CmdBuilders.chainOrder(IntArray(12) { it })
         assertEquals(16, wire.size)

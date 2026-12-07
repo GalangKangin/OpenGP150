@@ -16,8 +16,16 @@ data class ParamSpec(
 
 object BlockCatalog {
     const val EFFECT_ID_EMPTY: Long = 0xE4FF0000L
+    const val CAT_EQ: Int = 7
     const val CAT_AMP_MIX: Int = 12
     const val CATEGORY_COUNT: Int = 13
+    const val MAX_SLOT_PARAMS: Int = 18
+
+    const val EQ_PARA5: Int = 0
+    const val EQ_GTR7: Int = 1
+    const val EQ_BASS7: Int = 2
+    const val EQ_TILT: Int = 3
+    const val EQ_MID_BOOST: Int = 4
 
     val SLOT_NAMES = listOf(
         "PRE", "WAH", "DST", "NAM", "AMP", "NR",
@@ -150,8 +158,8 @@ object BlockCatalog {
         5 -> listOf("Noise Gate", "Studio Expander")
         6 -> listOf("Whitebox Cab / IR")
         7 -> listOf(
-            "3-Band EQ", "Tilt EQ", "Mid Boost EQ", "4-Band Parametric",
-            "Sculpt 7G (Guitar 7-Band)", "LowSculpt 7B (Bass 7-Band)"
+            "5-Band Parametric EQ", "Sculpt 7G (Guitar 7-Band)",
+            "LowSculpt 7B (Bass 7-Band)", "Tilt EQ", "Mid Boost EQ"
         )
         8 -> listOf(
             "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
@@ -281,22 +289,27 @@ object BlockCatalog {
                 ParamSpec(2, "Hi Cut", 2000f, 20000f, 100f, "Hz"),
             )
             7 -> when (model) {
-                3 -> listOf(
+                EQ_PARA5 -> listOf(
                     ParamSpec(0, "Lo Cut", 20f, 500f, 5f, "Hz"),
-                    ParamSpec(1, "Lo Gain", -12f, 12f, 0.1f, "dB"),
-                    ParamSpec(2, "Lo Freq", 40f, 400f, 5f, "Hz"),
-                    ParamSpec(3, "M1 Gain", -12f, 12f, 0.1f, "dB"),
-                    ParamSpec(4, "M1 Freq", 150f, 2500f, 10f, "Hz"),
-                    ParamSpec(5, "Mid1 Q", 0.3f, 10f, 0.1f, ""),
-                    ParamSpec(6, "M2 Gain", -12f, 12f, 0.1f, "dB"),
-                    ParamSpec(7, "M2 Freq", 600f, 8000f, 50f, "Hz"),
-                    ParamSpec(8, "Mid2 Q", 0.3f, 10f, 0.1f, ""),
-                    ParamSpec(9, "Hi Gain", -12f, 12f, 0.1f, "dB"),
-                    ParamSpec(10, "Hi Freq", 2000f, 16000f, 100f, "Hz"),
-                    ParamSpec(11, "Hi Cut", 1000f, 20000f, 100f, "Hz"),
-                    ParamSpec(12, "Level", -12f, 12f, 0.1f, "dB"),
+                    ParamSpec(1, "B1 Freq", 30f, 400f, 5f, "Hz"),
+                    ParamSpec(2, "B1 Gain", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(3, "B1 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(4, "B2 Freq", 100f, 1200f, 10f, "Hz"),
+                    ParamSpec(5, "B2 Gain", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(6, "B2 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(7, "B3 Freq", 250f, 4000f, 20f, "Hz"),
+                    ParamSpec(8, "B3 Gain", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(9, "B3 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(10, "B4 Freq", 800f, 8000f, 50f, "Hz"),
+                    ParamSpec(11, "B4 Gain", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(12, "B4 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(13, "B5 Freq", 2000f, 16000f, 100f, "Hz"),
+                    ParamSpec(14, "B5 Gain", -15f, 15f, 0.1f, "dB"),
+                    ParamSpec(15, "B5 Q", 0.3f, 10f, 0.1f, ""),
+                    ParamSpec(16, "Hi Cut", 2000f, 20000f, 100f, "Hz"),
+                    ParamSpec(17, "Level", -15f, 15f, 0.1f, "dB"),
                 )
-                4 -> listOf(
+                EQ_GTR7 -> listOf(
                     ParamSpec(0, "100Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(1, "200Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(2, "400Hz", -15f, 15f, 0.1f, "dB"),
@@ -306,7 +319,7 @@ object BlockCatalog {
                     ParamSpec(6, "6.4k", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(7, "Level", -15f, 15f, 0.1f, "dB"),
                 )
-                5 -> listOf(
+                EQ_BASS7 -> listOf(
                     ParamSpec(0, "50Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(1, "120Hz", -15f, 15f, 0.1f, "dB"),
                     ParamSpec(2, "400Hz", -15f, 15f, 0.1f, "dB"),

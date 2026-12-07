@@ -114,6 +114,42 @@ class ProtocolTest {
     }
 
     @Test
+    fun presetSnapshotDecodes18ParamTail() {
+        val raw = ByteArray(ProtocolConst.PRESET_LEN)
+        raw[0] = 0x11
+        raw[1] = 0x30
+        raw[4] = 5
+        raw[8] = 0x10
+        raw[9] = 0x30
+        val eid = BlockCatalog.effectIdForModel(7, BlockCatalog.EQ_PARA5)
+        val base7 = 0x84 + 7 * 0x44
+        raw[base7] = 1
+        raw[base7 + 4] = (eid and 0xFF).toByte()
+        raw[base7 + 5] = ((eid ushr 8) and 0xFF).toByte()
+        raw[base7 + 6] = ((eid ushr 16) and 0xFF).toByte()
+        raw[base7 + 7] = ((eid ushr 24) and 0xFF).toByte()
+        fun putF32(off: Int, v: Float) {
+            val bits = java.lang.Float.floatToRawIntBits(v)
+            raw[off] = (bits and 0xFF).toByte()
+            raw[off + 1] = ((bits ushr 8) and 0xFF).toByte()
+            raw[off + 2] = ((bits ushr 16) and 0xFF).toByte()
+            raw[off + 3] = ((bits ushr 24) and 0xFF).toByte()
+        }
+        putF32(base7 + 8 + 14 * 4, -6.5f)
+        putF32(0x3B4 + 7 * 12 + 0, 2.2f)
+        putF32(0x3B4 + 7 * 12 + 4, 8500f)
+        putF32(0x3B4 + 7 * 12 + 8, 3.5f)
+        val decoded = PresetSnapshot.decode(raw)
+        assertNotNull(decoded)
+        val p7 = decoded!!.modules[7].params
+        assertEquals(18, p7.size)
+        assertEquals(-6.5f, p7[14], 1e-4f)
+        assertEquals(2.2f, p7[15], 1e-4f)
+        assertEquals(8500f, p7[16], 1e-4f)
+        assertEquals(3.5f, p7[17], 1e-4f)
+    }
+
+    @Test
     fun sysexCommandFramingAndUsbPacketPackingRoundtrip() {
         val frames = SysExFramer.buildCommandFrames(
             sub = 3,

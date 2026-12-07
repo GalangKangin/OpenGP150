@@ -475,6 +475,7 @@ pub struct OpenGp150App {
     drag_chain_pos: Option<usize>,
     amp_mix_tab: u8,
     cab_mic_tab: u8,
+    peq_band_tab: u8,
     cab_drag_mic: Option<u8>,
 }
 
@@ -600,6 +601,7 @@ impl Default for OpenGp150App {
             drag_chain_pos: None,
             amp_mix_tab: 0,
             cab_mic_tab: 0,
+            peq_band_tab: 0,
             cab_drag_mic: None,
             ble_devices: Vec::new(),
             selected_ble: None,
@@ -1377,6 +1379,14 @@ impl OpenGp150App {
                         self.tuner = t;
                     }
                 }
+                if hw_state_changed
+                    || (self.sync_tick % 4 == 0)
+                    || matches!(self.workspace_view, WorkspaceView::System)
+                {
+                    if let Ok(nd) = link.read_nam_diag() {
+                        self.custom_nam_diag = Some(nd);
+                    }
+                }
                 if !ui_busy && self.sync_tick % 5 == 0 {
                     if let Ok(d) = link.get_drum() {
                         self.drum = d;
@@ -1520,9 +1530,19 @@ impl OpenGp150App {
         self.push_undo();
         self.last_ui_edit_at = Some(std::time::Instant::now());
         self.preset.modules[slot_idx].effect_id = fx.id;
-        let params = default_params_for(fx);
-        self.preset.modules[slot_idx].params = params;
+        let mut params = default_params_for(fx);
         let cat = effect_category_from_id(fx.id, slot_idx);
+        if cat == 3 && params[opengp150_core::NAM_SLOT_PARAM_IDX] < 0.5 {
+            if let Some(idx) = self
+                .nam_slot_names
+                .iter()
+                .position(|(occ, name)| *occ && !name.trim().is_empty())
+                .or_else(|| self.nam_slot_names.iter().position(|(occ, _)| *occ))
+            {
+                params[opengp150_core::NAM_SLOT_PARAM_IDX] = (idx + 1) as f32;
+            }
+        }
+        self.preset.modules[slot_idx].params = params;
         if cat == 4 {
             self.sync_local_cab_match(slot_idx);
         }
@@ -1539,7 +1559,7 @@ impl OpenGp150App {
             } else {
                 let has_model_param = opengp150_core::model_count(cat) > 1;
                 for (p_idx, &val) in params.iter().enumerate() {
-                    if has_model_param && p_idx == opengp150_core::MODEL_PARAM_IDX {
+                    if has_model_param && opengp150_core::is_model_select_param(cat, opengp150_core::effect_model_from_id(fx.id, slot_idx), p_idx) {
                         continue;
                     }
                     let _ = link.set_fx_param(slot_idx as u8, fx.id, p_idx as u8, val);
@@ -1555,7 +1575,7 @@ impl OpenGp150App {
         self.last_ui_edit_at = Some(std::time::Instant::now());
         self.preset_dirty = true;
         let fx_id = self.preset.modules[slot_idx].effect_id;
-        if (param_idx as usize) < 15 {
+        if (param_idx as usize) < opengp150_core::MAX_SLOT_PARAMS {
             self.preset.modules[slot_idx].params[param_idx as usize] = value;
         }
         let payload = build_fx_param(slot_idx as u8, fx_id, param_idx, value);
@@ -1642,7 +1662,7 @@ impl OpenGp150App {
         self.fx_search.clear();
         self.preset.modules[slot_idx].enabled = false;
         self.preset.modules[slot_idx].effect_id = opengp150_core::EFFECT_ID_EMPTY;
-        self.preset.modules[slot_idx].params = [0.0; 15];
+        self.preset.modules[slot_idx].params = [0.0; opengp150_core::MAX_SLOT_PARAMS];
         if let Some(link) = self.link.as_mut() {
             let _ = link.select_fx(slot_idx as u8, opengp150_core::EFFECT_ID_EMPTY);
             let _ = link.set_fx_power(slot_idx as u8, false);
@@ -2163,9 +2183,9 @@ impl OpenGp150App {
                         }
 
                         let cpu_pct = tel.dsp_load_pct.clamp(0.0, 100.0);
-                        let cpu_col = if cpu_pct >= 85.0 {
+                        let cpu_col = if cpu_pct >= 88.0 {
                             pal.danger
-                        } else if cpu_pct >= 65.0 {
+                        } else if cpu_pct >= 70.0 {
                             pal.warn
                         } else {
                             pal.ok
@@ -2194,9 +2214,20 @@ impl OpenGp150App {
                                 format!("CPU {:.0}%", cpu_pct)
                             },
                             egui::FontId::proportional(10.5),
-                            if cpu_pct >= 85.0 { pal.danger } else { pal.text },
+                            if cpu_pct >= 88.0 { pal.danger } else { pal.text },
                         );
-                        c_resp.on_hover_text(format!("Live ARM Cortex-M7F DSP Load: {cpu_pct:.1}%"));
+                        let cpu_hover = if let Some(nd) = self.custom_nam_diag.filter(|nd| nd.cpu_mhz > 0) {
+                            let budget = ((nd.cpu_mhz as u64 * 1_000_000 * opengp150_core::AUDIO_BLOCK_SAMPLES as u64)
+                                / opengp150_core::SAMPLE_RATE as u64)
+                                .max(1);
+                            format!(
+                                "Live ARM Cortex-M7F DSP Load: {cpu_pct:.1}% @ {} MHz ({}/{} cyc)",
+                                nd.cpu_mhz, nd.isr_cycles, budget
+                            )
+                        } else {
+                            format!("Live ARM Cortex-M7F DSP Load: {cpu_pct:.1}%")
+                        };
+                        c_resp.on_hover_text(cpu_hover);
 
                         if tel.battery_pct <= 100 || tel.battery_pct == 255 {
                             let calibrating = tel.battery_pct == 255;
@@ -3752,6 +3783,7 @@ impl OpenGp150App {
 
                             let mut amix_tab = self.amp_mix_tab;
                             let mut cmic_tab = self.cab_mic_tab;
+                            let mut peq_tab = self.peq_band_tab;
                             let mut cab_drag_mic = self.cab_drag_mic;
                             let fine_step = self.global.fine_param_step;
                             let midi_learn_ref = &self.midi_learn;
@@ -3848,7 +3880,13 @@ impl OpenGp150App {
                                 ui.add_space(6.0);
                             }
 
-                            if cat == 7 && (model_idx == 4 || model_idx == 5) {
+                            let eq_model = opengp150_core::EqModel::from_usize(model_idx);
+                            if cat == opengp150_core::CAT_EQ
+                                && matches!(
+                                    eq_model,
+                                    opengp150_core::EqModel::Gtr7Band | opengp150_core::EqModel::Bass7Band
+                                )
+                            {
                                 Frame::new()
                                     .fill(pal.card_alt)
                                     .corner_radius(CornerRadius::same(8))
@@ -3857,10 +3895,10 @@ impl OpenGp150App {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(if model_idx == 5 {
-                                                    "BASS 7-BAND GRAPHIC EQ (50 Hz – 10 kHz)"
+                                                RichText::new(if eq_model == opengp150_core::EqModel::Bass7Band {
+                                                    "LOWSCULPT 7B — BASS 7-BAND GRAPHIC EQ (50 Hz – 10 kHz)"
                                                 } else {
-                                                    "GUITAR 7-BAND GRAPHIC EQ (100 Hz – 6.4 kHz)"
+                                                    "SCULPT 7G — GUITAR 7-BAND GRAPHIC EQ (100 Hz – 6.4 kHz)"
                                                 })
                                                 .strong()
                                                 .color(slot_col),
@@ -3894,7 +3932,7 @@ impl OpenGp150App {
                                                             let resp = ui.add(
                                                                 egui::Slider::new(vref, -15.0..=15.0)
                                                                     .vertical()
-                                                                    .step_by(0.5)
+                                                                    .step_by(0.1)
                                                                     .show_value(false),
                                                             );
                                                             let nv = *vref;
@@ -3924,208 +3962,254 @@ impl OpenGp150App {
                                             });
                                     });
                                 ui.add_space(8.0);
-                            } else if cat == 7 && (model_idx == 0 || model_idx == 3) {
-                                // Interactive Studio Parametric / 3-Band EQ Curve Visualizer (synced to knobs)
-                                if let Some(eq_g) = opengp150_core::dsp::peq_block_as_global_eq(
-                                    model_idx,
-                                    mod_params,
-                                ) {
-                                    Frame::new()
-                                        .fill(pal.card_alt)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(if model_idx == 3 {
-                                                        "4-BAND PARAMETRIC EQ RESPONSE (20 Hz – 20 kHz)"
-                                                    } else {
-                                                        "3-BAND EQ RESPONSE (20 Hz – 20 kHz)"
-                                                    })
+                            } else if cat == opengp150_core::CAT_EQ
+                                && eq_model == opengp150_core::EqModel::Para5Band
+                            {
+                                // Interactive Studio 5-Band Parametric EQ Curve Visualizer (20 Hz - 20 kHz)
+                                Frame::new()
+                                    .fill(pal.card_alt)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("5-BAND PARAMETRIC EQ RESPONSE (20 Hz – 20 kHz)")
                                                     .strong()
                                                     .color(slot_col),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if ui.small_button("Flat (0 dB)").clicked() {
-                                                            if model_idx == 3 {
-                                                                for (pi, defv) in [
-                                                                    (0u8, 20.0f32),
-                                                                    (1, 0.0),
-                                                                    (3, 0.0),
-                                                                    (6, 0.0),
-                                                                    (9, 0.0),
-                                                                    (11, 20000.0),
-                                                                    (12, 0.0),
-                                                                ] {
-                                                                    mod_params[pi as usize] = defv;
-                                                                    pending_updates.push((pi, defv));
-                                                                }
-                                                            } else {
-                                                                for pi in [0u8, 1, 2] {
-                                                                    mod_params[pi as usize] = 50.0;
-                                                                    pending_updates.push((pi, 50.0));
-                                                                }
-                                                            }
-                                                            any_param_changed = true;
-                                                        }
-                                                        if model_idx == 3 {
-                                                            ui.colored_label(
-                                                                pal.muted,
-                                                                RichText::new("Drag nodes: Freq/Gain · Wheel: Q").small(),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-                                            let plot_w = ui.available_width().max(320.0);
-                                            let (plot_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(plot_w, 152.0),
-                                                Sense::hover(),
                                             );
-                                            let mut curve_eq = eq_g;
-                                            curve_eq.eq_enabled = mod_state.enabled;
-                                            let eq_col = if mod_state.enabled {
-                                                slot_col
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Flat (0 dB)").clicked() {
+                                                        for (pi, defv) in [
+                                                            (0u8, 20.0f32),
+                                                            (2, 0.0),
+                                                            (5, 0.0),
+                                                            (8, 0.0),
+                                                            (11, 0.0),
+                                                            (14, 0.0),
+                                                            (16, 20000.0),
+                                                            (17, 0.0),
+                                                        ] {
+                                                            mod_params[pi as usize] = defv;
+                                                            pending_updates.push((pi, defv));
+                                                        }
+                                                        any_param_changed = true;
+                                                    }
+                                                    ui.colored_label(
+                                                        pal.muted,
+                                                        RichText::new("Drag B1..B5 nodes: Freq/Gain · Wheel: Q").small(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        let plot_w = ui.available_width().max(320.0);
+                                        let (plot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(plot_w, 168.0),
+                                            Sense::hover(),
+                                        );
+                                        let painter = ui.painter_at(plot_rect);
+                                        painter.rect_filled(plot_rect, 6.0, pal.canvas);
+                                        painter.rect_stroke(
+                                            plot_rect,
+                                            6.0,
+                                            Stroke::new(1.0_f32, pal.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let inner = plot_rect.shrink2(Vec2::new(10.0, 12.0));
+                                        let db_to_y = |db: f32| -> f32 {
+                                            let t = ((15.0 - db.clamp(-15.0, 15.0)) / 30.0)
+                                                .clamp(0.0, 1.0);
+                                            inner.top() + t * inner.height()
+                                        };
+                                        let freq_to_x = |hz: f32| -> f32 {
+                                            let t = ((hz.max(20.0).log10() - 20.0_f32.log10())
+                                                / (20000.0_f32.log10() - 20.0_f32.log10()))
+                                            .clamp(0.0, 1.0);
+                                            inner.left() + t * inner.width()
+                                        };
+                                        for grid_db in [-10.0f32, -5.0, 0.0, 5.0, 10.0] {
+                                            let gy = db_to_y(grid_db);
+                                            let stroke = if grid_db.abs() < 0.1 {
+                                                Stroke::new(1.1_f32, pal.wire.gamma_multiply(0.55))
+                                            } else {
+                                                Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))
+                                            };
+                                            painter.line_segment(
+                                                [Pos2::new(inner.left(), gy), Pos2::new(inner.right(), gy)],
+                                                stroke,
+                                            );
+                                        }
+                                        for (gf, lbl) in [
+                                            (50.0f32, "50"),
+                                            (100.0, "100"),
+                                            (250.0, "250"),
+                                            (500.0, "500"),
+                                            (1000.0, "1k"),
+                                            (2000.0, "2k"),
+                                            (4000.0, "4k"),
+                                            (8000.0, "8k"),
+                                            (16000.0, "16k"),
+                                        ] {
+                                            let gx = freq_to_x(gf);
+                                            painter.line_segment(
+                                                [Pos2::new(gx, inner.top()), Pos2::new(gx, inner.bottom())],
+                                                Stroke::new(1.0_f32, pal.border.gamma_multiply(0.55)),
+                                            );
+                                            painter.text(
+                                                Pos2::new(gx, inner.bottom() + 6.0),
+                                                Align2::CENTER_CENTER,
+                                                lbl,
+                                                egui::FontId::monospace(8.5),
+                                                pal.muted,
+                                            );
+                                        }
+                                        let eq_col = if mod_state.enabled { slot_col } else { pal.muted };
+                                        let steps = 128usize;
+                                        let mut pts = Vec::with_capacity(steps);
+                                        for i in 0..steps {
+                                            let t = i as f32 / (steps - 1) as f32;
+                                            let hz = 20.0 * 1000.0_f32.powf(t);
+                                            let db = opengp150_core::dsp::peq5_response_db(
+                                                mod_params,
+                                                hz,
+                                                48_000.0,
+                                            );
+                                            pts.push(Pos2::new(inner.left() + t * inner.width(), db_to_y(db)));
+                                        }
+                                        painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, eq_col)));
+
+                                        const BAND_COLORS: [Color32; 5] = [
+                                            Color32::from_rgb(232, 197, 71),
+                                            Color32::from_rgb(67, 209, 88),
+                                            Color32::from_rgb(41, 182, 246),
+                                            Color32::from_rgb(171, 71, 188),
+                                            Color32::from_rgb(255, 112, 67),
+                                        ];
+                                        const BAND_TAGS: [&str; 5] = ["B1", "B2", "B3", "B4", "B5"];
+                                        const BAND_RANGES: [(f32, f32); 5] = [
+                                            (30.0, 400.0),
+                                            (100.0, 1200.0),
+                                            (250.0, 4000.0),
+                                            (800.0, 8000.0),
+                                            (2000.0, 16000.0),
+                                        ];
+                                        for bi in 0..5usize {
+                                            let f_idx = (1 + bi * 3) as u8;
+                                            let g_idx = (2 + bi * 3) as u8;
+                                            let q_idx = (3 + bi * 3) as u8;
+                                            let (flo, fhi) = BAND_RANGES[bi];
+                                            let fhz = mod_params[f_idx as usize].clamp(flo, fhi);
+                                            let gdb = mod_params[g_idx as usize].clamp(-15.0, 15.0);
+                                            let cx = freq_to_x(fhz);
+                                            let cy = db_to_y(gdb);
+                                            let hrect = Rect::from_center_size(
+                                                Pos2::new(cx, cy),
+                                                Vec2::splat(22.0),
+                                            );
+                                            let resp = ui.interact(
+                                                hrect,
+                                                ui.id().with(("peq5_node", slot_idx, bi)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            if resp.clicked() || resp.drag_started() {
+                                                peq_tab = bi as u8;
+                                            }
+                                            if resp.dragged()
+                                                && let Some(pos) = resp.interact_pointer_pos()
+                                            {
+                                                peq_tab = bi as u8;
+                                                let tx = ((pos.x - inner.left()) / inner.width())
+                                                    .clamp(0.0, 1.0);
+                                                let ty = ((pos.y - inner.top()) / inner.height())
+                                                    .clamp(0.0, 1.0);
+                                                let nf = (20.0_f32 * (1000.0_f32).powf(tx))
+                                                    .round()
+                                                    .clamp(flo, fhi);
+                                                let ng = (((15.0 - ty * 30.0) * 10.0).round() * 0.1)
+                                                    .clamp(-15.0, 15.0);
+                                                mod_params[f_idx as usize] = nf;
+                                                mod_params[g_idx as usize] = ng;
+                                                any_param_changed = true;
+                                                live_drag_updates.push((f_idx, nf));
+                                                live_drag_updates.push((g_idx, ng));
+                                            }
+                                            if resp.drag_stopped() {
+                                                pending_updates.push((f_idx, mod_params[f_idx as usize]));
+                                                pending_updates.push((g_idx, mod_params[g_idx as usize]));
+                                                any_param_changed = true;
+                                            }
+                                            if resp.hovered() {
+                                                let sy = ui.input(|i| i.smooth_scroll_delta.y);
+                                                if sy.abs() > 0.2 {
+                                                    let cur_q = mod_params[q_idx as usize];
+                                                    let nq = ((cur_q + sy.signum() * 0.1) * 10.0)
+                                                        .round()
+                                                        / 10.0;
+                                                    let nq = nq.clamp(0.3, 10.0);
+                                                    if (nq - cur_q).abs() > 1e-4 {
+                                                        mod_params[q_idx as usize] = nq;
+                                                        pending_updates.push((q_idx, nq));
+                                                        any_param_changed = true;
+                                                    }
+                                                }
+                                            }
+                                            let is_sel_b = peq_tab as usize == bi;
+                                            let col = if mod_state.enabled {
+                                                BAND_COLORS[bi]
                                             } else {
                                                 pal.muted
                                             };
-                                            let inner = draw_eq_response_bg_and_curve(
-                                                &ui.painter_at(plot_rect),
-                                                plot_rect,
-                                                pal,
-                                                &curve_eq,
-                                                eq_col,
+                                            let nr = if is_sel_b { 7.5 } else { 6.0 };
+                                            painter.circle_filled(Pos2::new(cx, cy), nr, pal.bg);
+                                            painter.circle_stroke(
+                                                Pos2::new(cx, cy),
+                                                nr,
+                                                Stroke::new(if is_sel_b { 2.4_f32 } else { 1.8_f32 }, col),
                                             );
-                                            let p = ui.painter_at(plot_rect);
-                                            let db_to_y = |db: f32| -> f32 {
-                                                let t = ((12.0 - db.clamp(-12.0, 12.0)) / 24.0)
-                                                    .clamp(0.0, 1.0);
-                                                inner.top() + t * inner.height()
-                                            };
-                                            let freq_to_x = |hz: f32| -> f32 {
-                                                let t = ((hz.max(20.0).log10() - 20.0_f32.log10())
-                                                    / (20000.0_f32.log10() - 20.0_f32.log10()))
-                                                .clamp(0.0, 1.0);
-                                                inner.left() + t * inner.width()
-                                            };
-                                            const BAND_COLORS: [Color32; 4] = [
-                                                Color32::from_rgb(232, 197, 71),
-                                                Color32::from_rgb(67, 209, 88),
-                                                Color32::from_rgb(41, 182, 246),
-                                                Color32::from_rgb(255, 112, 67),
-                                            ];
-                                            const BAND_TAGS: [&str; 4] = ["LO", "M1", "M2", "HI"];
-                                            for bi in 0..4usize {
-                                                if model_idx == 0 && bi == 2 {
-                                                    continue;
-                                                }
-                                                let b = eq_g.eq_bands[bi];
-                                                let cx = freq_to_x(b.freq_hz as f32);
-                                                let cy = db_to_y(b.gain_db10 as f32 * 0.1);
-                                                let hrect = Rect::from_center_size(
-                                                    Pos2::new(cx, cy),
-                                                    Vec2::splat(22.0),
-                                                );
-                                                let resp = ui.interact(
-                                                    hrect,
-                                                    ui.id().with(("peq_blk_node", slot_idx, model_idx, bi)),
-                                                    Sense::drag(),
-                                                );
-                                                if model_idx == 3 {
-                                                    let (f_idx, g_idx, q_idx, flo, fhi) = match bi {
-                                                        0 => (2u8, 1u8, None, 40.0f32, 400.0f32),
-                                                        1 => (4u8, 3u8, Some(5u8), 150.0f32, 2500.0f32),
-                                                        2 => (7u8, 6u8, Some(8u8), 600.0f32, 8000.0f32),
-                                                        _ => (10u8, 9u8, None, 2000.0f32, 16000.0f32),
-                                                    };
-                                                    if resp.dragged()
-                                                        && let Some(pos) = resp.interact_pointer_pos()
-                                                    {
-                                                        let tx = ((pos.x - inner.left()) / inner.width())
-                                                            .clamp(0.0, 1.0);
-                                                        let ty = ((pos.y - inner.top()) / inner.height())
-                                                            .clamp(0.0, 1.0);
-                                                        let nf = (20.0_f32 * (1000.0_f32).powf(tx))
-                                                            .round()
-                                                            .clamp(flo, fhi);
-                                                        let ng = (((12.0 - ty * 24.0) * 2.0).round() * 0.5)
-                                                            .clamp(-12.0, 12.0);
-                                                        mod_params[f_idx as usize] = nf;
-                                                        mod_params[g_idx as usize] = ng;
-                                                        any_param_changed = true;
-                                                        live_drag_updates.push((f_idx, nf));
-                                                        live_drag_updates.push((g_idx, ng));
-                                                    }
-                                                    if resp.drag_stopped() {
-                                                        pending_updates.push((f_idx, mod_params[f_idx as usize]));
-                                                        pending_updates.push((g_idx, mod_params[g_idx as usize]));
-                                                        any_param_changed = true;
-                                                    }
-                                                    if let Some(qi) = q_idx
-                                                        && resp.hovered()
-                                                    {
-                                                        let sy = ui.input(|i| i.smooth_scroll_delta.y);
-                                                        if sy.abs() > 0.2 {
-                                                            let cur_q = mod_params[qi as usize];
-                                                            let nq = ((cur_q + sy.signum() * 0.1) * 10.0)
-                                                                .round()
-                                                                / 10.0;
-                                                            let nq = nq.clamp(0.3, 10.0);
-                                                            if (nq - cur_q).abs() > 1e-4 {
-                                                                mod_params[qi as usize] = nq;
-                                                                pending_updates.push((qi, nq));
-                                                                any_param_changed = true;
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    let p_idx = match bi {
-                                                        0 => 0u8,
-                                                        1 => 1u8,
-                                                        _ => 2u8,
-                                                    };
-                                                    if resp.dragged()
-                                                        && let Some(pos) = resp.interact_pointer_pos()
-                                                    {
-                                                        let ty = ((pos.y - inner.top()) / inner.height())
-                                                            .clamp(0.0, 1.0);
-                                                        let val_pct = ((1.0 - ty) * 100.0).round().clamp(0.0, 100.0);
-                                                        mod_params[p_idx as usize] = val_pct;
-                                                        any_param_changed = true;
-                                                        live_drag_updates.push((p_idx, val_pct));
-                                                    }
-                                                    if resp.drag_stopped() {
-                                                        pending_updates.push((p_idx, mod_params[p_idx as usize]));
-                                                        any_param_changed = true;
-                                                    }
-                                                }
-                                                let col = if mod_state.enabled {
-                                                    BAND_COLORS[bi]
-                                                } else {
-                                                    pal.muted
-                                                };
-                                                p.circle_filled(Pos2::new(cx, cy), 6.5, pal.bg);
-                                                p.circle_stroke(Pos2::new(cx, cy), 6.5, Stroke::new(2.0_f32, col));
-                                                p.circle_filled(Pos2::new(cx, cy), 2.5, col);
-                                                p.text(
-                                                    Pos2::new(cx, cy - 12.0),
-                                                    Align2::CENTER_CENTER,
-                                                    if model_idx == 0 && bi == 3 {
-                                                        "HI"
-                                                    } else {
-                                                        BAND_TAGS[bi]
-                                                    },
-                                                    egui::FontId::monospace(9.5),
-                                                    col,
-                                                );
-                                            }
-                                        });
-                                    ui.add_space(8.0);
-                                }
+                                            painter.circle_filled(Pos2::new(cx, cy), 2.5, col);
+                                            painter.text(
+                                                Pos2::new(cx, cy - 12.0),
+                                                Align2::CENTER_CENTER,
+                                                BAND_TAGS[bi],
+                                                egui::FontId::monospace(9.5),
+                                                col,
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                                // Structured non-staircase band selector + fixed-grid parameter deck
+                                ui.horizontal_wrapped(|ui| {
+                                    for (ti, lbl) in [
+                                        (0u8, "Band 1 (Low)"),
+                                        (1, "Band 2 (Lo-Mid)"),
+                                        (2, "Band 3 (Mid)"),
+                                        (3, "Band 4 (Hi-Mid)"),
+                                        (4, "Band 5 (High)"),
+                                        (5, "Cuts & Level"),
+                                    ] {
+                                        if ui.selectable_label(peq_tab == ti, lbl).clicked() {
+                                            peq_tab = ti;
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                let tab_idxs: Vec<u8> = match peq_tab {
+                                    0 => vec![1, 2, 3],
+                                    1 => vec![4, 5, 6],
+                                    2 => vec![7, 8, 9],
+                                    3 => vec![10, 11, 12],
+                                    4 => vec![13, 14, 15],
+                                    _ => vec![0, 16, 17],
+                                };
+                                let peq_cards: Vec<&ParamDef> = tab_idxs
+                                    .iter()
+                                    .filter_map(|&pi| fx.params.iter().find(|p| p.index == pi))
+                                    .collect();
+                                emit_cards!(ui, &peq_cards);
+                                ui.add_space(4.0);
                             } else if cat == 8 && model_idx == 7 {
                                 let prev_p = mod_params[1];
                                 ui.horizontal(|ui| {
@@ -4154,11 +4238,12 @@ impl OpenGp150App {
                                 ui.add_space(6.0);
                             }
 
-                            if cat == 7 && (model_idx == 4 || model_idx == 5) {
-                                if let Some(model_p) = fx.params.iter().find(|p| p.index == 14) {
-                                    let row_slice = [model_p];
-                                    emit_cards!(ui, &row_slice);
-                                }
+                            if cat == opengp150_core::CAT_EQ
+                                && (eq_model == opengp150_core::EqModel::Para5Band
+                                    || eq_model == opengp150_core::EqModel::Gtr7Band
+                                    || eq_model == opengp150_core::EqModel::Bass7Band)
+                            {
+                                // Graphics/tabbed deck above already rendered parameters; emit nothing duplicate.
                             } else if cat == opengp150_core::CAT_AMP_MIX {
                                 Frame::new()
                                     .fill(pal.card_alt)
@@ -4351,6 +4436,7 @@ impl OpenGp150App {
                             }
                             self.amp_mix_tab = amix_tab;
                             self.cab_mic_tab = cmic_tab;
+                            self.peq_band_tab = peq_tab;
                             self.cab_drag_mic = cab_drag_mic;
                         });
                     if cat == 4 && any_param_changed {
@@ -5727,7 +5813,14 @@ impl OpenGp150App {
                 let clk_info = self
                     .custom_nam_diag
                     .filter(|nd| nd.cpu_mhz > 0)
-                    .map(|nd| format!(" @ {} MHz | {}°C", nd.cpu_mhz, nd.die_temp_c))
+                    .map(|nd| {
+                        let budget = ((nd.cpu_mhz as u64 * 1_000_000 * opengp150_core::AUDIO_BLOCK_SAMPLES as u64)
+                            / opengp150_core::SAMPLE_RATE as u64) as u32;
+                        format!(
+                            " @ {} MHz ({}/{} cyc) | {}°C",
+                            nd.cpu_mhz, nd.isr_cycles, budget, nd.die_temp_c
+                        )
+                    })
                     .unwrap_or_default();
                 ui.add(
                     egui::ProgressBar::new((tel.dsp_load_pct / 100.0).clamp(0.0, 1.0)).text(format!(
@@ -5757,19 +5850,26 @@ impl OpenGp150App {
                     ui.end_row();
                 }
                 if let Some(nd) = self.custom_nam_diag {
-                    ui.label("NAM Runtime Diag");
+                    let eff_hz = if nd.cpu_mhz > 0 { nd.cpu_mhz as u64 * 1_000_000 } else { 600_000_000 };
+                    let budget = ((eff_hz * opengp150_core::AUDIO_BLOCK_SAMPLES as u64)
+                        / opengp150_core::SAMPLE_RATE as u64)
+                        .max(1);
+                    let pct = (nd.isr_cycles as f32 * 100.0) / (budget as f32);
+                    ui.label("DWT Cycle Breakdown");
                     ui.monospace(format!(
-                        "loaded={} active={} slot={} ({}chx{}L) frames={} skips={} pkL={:.3} pkR={:.3} cyc={}",
-                        nd.nam_loaded,
-                        nd.nam_active,
-                        nd.nam_slot,
-                        nd.nam_channels,
-                        nd.nam_layers,
-                        nd.nam_frames,
+                        "clk={}MHz total={}/{} ({pct:.1}%) pk={} skips={} | nam={} wb={} cab={} eq={} mod={} dly={} rvb={}",
+                        nd.cpu_mhz,
+                        nd.isr_cycles,
+                        budget,
+                        nd.isr_peak_cycles,
                         nd.overrun_skips,
-                        nd.nam_peak_l,
-                        nd.nam_peak_r,
-                        nd.nam_cycles
+                        nd.nam_cycles,
+                        nd.wb_cycles,
+                        nd.cab_cycles,
+                        nd.eq_cycles,
+                        nd.mod_cycles,
+                        nd.delay_cycles,
+                        nd.reverb_cycles,
                     ));
                     ui.end_row();
                 }
@@ -9658,7 +9758,7 @@ fn emit_slot_param_rows(
     cab_names: &[String],
     nam_names: &[String],
     ampmix_models: &[String],
-    mod_params: &mut [f32; 15],
+    mod_params: &mut [f32; opengp150_core::MAX_SLOT_PARAMS],
     any_param_changed: &mut bool,
     live_drag_updates: &mut Vec<(u8, f32)>,
     pending_updates: &mut Vec<(u8, f32)>,
@@ -9677,7 +9777,7 @@ fn emit_slot_param_rows(
                     .layout(egui::Layout::top_down(egui::Align::Center)),
                 |ui| {
                     let idx = p.index as usize;
-                    if idx >= 15 {
+                    if idx >= opengp150_core::MAX_SLOT_PARAMS {
                         return;
                     }
                     let mut dyn_param: Option<ParamDef> = None;
@@ -9783,7 +9883,7 @@ fn emit_slot_param_rows(
 #[allow(clippy::too_many_arguments)]
 fn render_cab_dual_mic_panel(
     ui: &mut Ui,
-    mod_params: &mut [f32; 15],
+    mod_params: &mut [f32; opengp150_core::MAX_SLOT_PARAMS],
     active_amp: Option<(
         opengp150_core::whitebox::BuiltinAmpId,
         opengp150_core::whitebox::ReactiveCabLoad,

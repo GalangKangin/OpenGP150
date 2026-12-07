@@ -2297,7 +2297,7 @@ impl WhiteboxEngine {
         }
     }
 
-    pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32], slot_params: &[f32; 15]) {
+    pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32], slot_params: &[f32]) {
         self.process_stereo_routed(left, right, slot_params, 0);
     }
 
@@ -2305,7 +2305,7 @@ impl WhiteboxEngine {
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
-        slot_params: &[f32; 15],
+        slot_params: &[f32],
         route: u8,
     ) {
         if self.sample_rate == 0 {
@@ -2367,7 +2367,7 @@ impl WhiteboxEngine {
         amp_idx: usize,
         ch: usize,
         sample: f32,
-        p: &[f32; 15],
+        p: &[f32],
     ) -> f32 {
         let mut s = [sample];
         self.process_builtin_channel_block(0, amp_idx, ch & 1, &mut s, p);
@@ -2389,7 +2389,7 @@ impl WhiteboxEngine {
         amp_idx: usize,
         ch: usize,
         buf: &mut [f32],
-        p: &[f32; 15],
+        p: &[f32],
     ) {
         if buf.is_empty() {
             return;
@@ -3142,7 +3142,7 @@ impl WhiteboxEngine {
         amp_idx: usize,
         left: &mut [f32],
         right: &mut [f32],
-        slot_params: &[f32; 15],
+        slot_params: &[f32],
         route: u8,
     ) {
         self.process_builtin_stereo_bank(0, amp_idx, left, right, slot_params, route);
@@ -3157,7 +3157,7 @@ impl WhiteboxEngine {
         amp_idx: usize,
         left: &mut [f32],
         right: &mut [f32],
-        slot_params: &[f32; 15],
+        slot_params: &[f32],
         route: u8,
     ) {
         if self.sample_rate == 0 {

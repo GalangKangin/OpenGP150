@@ -544,7 +544,10 @@ data class PresetSnapshot(
                 val base = 0x84 + s * 0x44
                 val en = body[base].toInt() != 0
                 val eid = leU32(body, base + 4)
-                val p = FloatArray(15) { k -> leF32(body, base + 8 + k * 4) }
+                val p = FloatArray(BlockCatalog.MAX_SLOT_PARAMS) { k ->
+                    if (k < 15) leF32(body, base + 8 + k * 4)
+                    else leF32(body, 0x3B4 + s * 12 + (k - 15) * 4)
+                }
                 ModuleSnapshot(s, en, eid, p)
             }
             return PresetSnapshot(slot, name, order, routes, mods)
