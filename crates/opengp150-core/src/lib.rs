@@ -1488,6 +1488,10 @@ pub const MODEL_PARAM_IDX: usize = 14;
 pub const CAB_IR_SLOT_PARAM_IDX: usize = 3;
 /// CAB block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; active for Built-in Cab & User IR).
 pub const CAB_MODE_PARAM_IDX: usize = 15;
+/// MOD block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; default `1` = Stereo).
+pub const MOD_STEREO_PARAM_IDX: usize = 15;
+/// RVB block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; default `1` = Stereo).
+pub const RVB_STEREO_PARAM_IDX: usize = 15;
 /// NAM block parameter index selecting the NAM model slot (`0` = built-in, `1..=NAM_BANK` = user).
 pub const NAM_SLOT_PARAM_IDX: usize = 6;
 /// NAM block parameter index selecting dedicated musical Gain (`0.0..=10.0`, default `5.0` = unity).
@@ -2186,7 +2190,7 @@ const PARAMS_EQ_BASS7: [BlockParamDesc; 9] = [
     pdesc(7, "Level", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
+const PARAMS_MOD_CHORUS: [BlockParamDesc; 9] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 1.1, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Depth", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2194,9 +2198,10 @@ const PARAMS_MOD_CHORUS: [BlockParamDesc; 8] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 9000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 120.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 6.0, 1.0, 0.0, ParamUnit::ChorusMode, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_DETUNE: [BlockParamDesc; 8] = [
+const PARAMS_MOD_DETUNE: [BlockParamDesc; 9] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 0.5, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Detune", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2204,9 +2209,10 @@ const PARAMS_MOD_DETUNE: [BlockParamDesc; 8] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 180.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::DetuneMode, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_OPTTRM: [BlockParamDesc; 8] = [
+const PARAMS_MOD_OPTTRM: [BlockParamDesc; 9] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 3.5, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Depth", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2214,18 +2220,20 @@ const PARAMS_MOD_OPTTRM: [BlockParamDesc; 8] = [
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Wave", 0.0, 2.0, 1.0, 0.0, ParamUnit::TremWave, ParamTaper::Linear),
     pdesc(8, "Circuit", 0.0, 1.0, 1.0, 0.0, ParamUnit::TremMode, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_HRMTRM: [BlockParamDesc; 7] = [
+const PARAMS_MOD_HRMTRM: [BlockParamDesc; 8] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 3.5, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Depth", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Wave", 0.0, 2.0, 1.0, 0.0, ParamUnit::TremWave, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_FLANGE: [BlockParamDesc; 9] = [
+const PARAMS_MOD_FLANGE: [BlockParamDesc; 10] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 0.45, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Depth", 0.0, 100.0, 1.0, 65.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2234,9 +2242,10 @@ const PARAMS_MOD_FLANGE: [BlockParamDesc; 9] = [
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 8000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 2.0, 1.0, 1.0, ParamUnit::FlangeMode, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_PHASER: [BlockParamDesc; 9] = [
+const PARAMS_MOD_PHASER: [BlockParamDesc; 10] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Rate", 0.05, 10.0, 0.05, 0.7, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Depth", 0.0, 100.0, 1.0, 70.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2245,23 +2254,26 @@ const PARAMS_MOD_PHASER: [BlockParamDesc; 9] = [
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 90.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Stages", 0.0, 2.0, 1.0, 0.0, ParamUnit::PhaserStage, ParamTaper::Linear),
     pdesc(8, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::PhaserVoice, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_ROTARY: [BlockParamDesc; 7] = [
+const PARAMS_MOD_ROTARY: [BlockParamDesc; 8] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "FastHz", 0.05, 10.0, 0.1, 5.8, ParamUnit::Hz, ParamTaper::Log),
     pdesc(2, "Depth", 0.0, 100.0, 1.0, 75.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Tone", 800.0, 20000.0, 200.0, 7500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Spread", 0.0, 180.0, 5.0, 120.0, ParamUnit::Degrees, ParamTaper::Linear),
     pdesc(7, "Speed", 0.0, 2.0, 1.0, 0.0, ParamUnit::RotarySpeed, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_WHAMMY: [BlockParamDesc; 6] = [
+const PARAMS_MOD_WHAMMY: [BlockParamDesc; 7] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Pedal", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Mode", 0.0, 15.0, 1.0, 0.0, ParamUnit::WhammyMode, ParamTaper::Linear),
     pdesc(3, "Feel", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyFeel, ParamTaper::Linear),
     pdesc(4, "Heel/Toe", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyDir, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_DLY_DIGI: [BlockParamDesc; 13] = [
@@ -2338,7 +2350,7 @@ const PARAMS_DLY_STEREO: [BlockParamDesc; 11] = [
     pdesc(10, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_RVB_STD: [BlockParamDesc; 12] = [
+const PARAMS_RVB_STD: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 28.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Decay", 100.0, 20000.0, 50.0, 1800.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(2, "PreDly", 0.0, 250.0, 1.0, 20.0, ParamUnit::Ms, ParamTaper::Linear),
@@ -2350,9 +2362,10 @@ const PARAMS_RVB_STD: [BlockParamDesc; 12] = [
     pdesc(8, "Hi Cut", 1000.0, 20000.0, 250.0, 9000.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(9, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(10, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::RvbVoice, ParamTaper::Linear),
+    pdesc(RVB_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_RVB_SPRING: [BlockParamDesc; 13] = [
+const PARAMS_RVB_SPRING: [BlockParamDesc; 14] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 32.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Decay", 100.0, 20000.0, 50.0, 1400.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(2, "PreDly", 0.0, 250.0, 1.0, 8.0, ParamUnit::Ms, ParamTaper::Linear),
@@ -2365,9 +2378,10 @@ const PARAMS_RVB_SPRING: [BlockParamDesc; 13] = [
     pdesc(9, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(10, "Drip", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(11, "Tank", 0.0, 1.0, 1.0, 0.0, ParamUnit::SpringTank, ParamTaper::Linear),
+    pdesc(RVB_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_RVB_SHIMMER: [BlockParamDesc; 13] = [
+const PARAMS_RVB_SHIMMER: [BlockParamDesc; 14] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 36.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Decay", 100.0, 20000.0, 50.0, 5500.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(2, "PreDly", 0.0, 250.0, 1.0, 35.0, ParamUnit::Ms, ParamTaper::Linear),
@@ -2380,6 +2394,7 @@ const PARAMS_RVB_SHIMMER: [BlockParamDesc; 13] = [
     pdesc(9, "Trails", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(10, "Shimmer", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(11, "Interval", 0.0, 2.0, 1.0, 0.0, ParamUnit::ShimmerInt, ParamTaper::Linear),
+    pdesc(RVB_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_VOL: [BlockParamDesc; 3] = [

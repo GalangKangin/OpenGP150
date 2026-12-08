@@ -4641,6 +4641,24 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
                     let (lm, rm) = run_dynamic_burst(&mut eng_min, 128);
                     let (lx, rx) = run_dynamic_burst(&mut eng_max, 128);
                     (lm, rm, lx, rx)
+                } else if desc.unit == opengp150_core::ParamUnit::CabMode {
+                    let run_asym = |eng: &mut DspEngine| -> (Vec<f32>, Vec<f32>) {
+                        let mut ol = Vec::with_capacity(blocks * 64);
+                        let mut or = Vec::with_capacity(blocks * 64);
+                        for b in 0..blocks {
+                            let (mut l, mut r) = gen_chord_block(b, amp);
+                            for s in &mut r {
+                                *s *= 0.25;
+                            }
+                            eng.process_stereo_block(&mut l, &mut r);
+                            ol.extend_from_slice(&l);
+                            or.extend_from_slice(&r);
+                        }
+                        (ol, or)
+                    };
+                    let (lm, rm) = run_asym(&mut eng_min);
+                    let (lx, rx) = run_asym(&mut eng_max);
+                    (lm, rm, lx, rx)
                 } else {
                     let (lm, rm, _) = run_blocks(&mut eng_min, blocks, amp);
                     let (lx, rx, _) = run_blocks(&mut eng_max, blocks, amp);
@@ -7330,7 +7348,7 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
         )
     };
 
-    let render_model = |cat: usize, model: usize, params: [f32; opengp150_core::MAX_SLOT_PARAMS]| -> (Vec<f32>, Vec<f32>) {
+    let render_model = |cat: usize, model: usize, params: [f32; opengp150_core::MAX_SLOT_PARAMS], asym: bool| -> (Vec<f32>, Vec<f32>) {
         let mut eng = DspEngine::new();
         for s in 0..12 {
             eng.slots[s].enabled = false;
@@ -7370,7 +7388,7 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                         + (2.0 * std::f32::consts::PI * 1450.0 * t).sin() * 0.35
                         + (2.0 * std::f32::consts::PI * 3400.0 * t).sin() * 0.25);
                 l[i] = x;
-                r[i] = x;
+                r[i] = if asym { x * 0.25 } else { x };
             }
             eng.process_stereo_block(&mut l, &mut r);
             for i in 0..64 {
@@ -7447,8 +7465,9 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                     continue;
                 }
 
-                let (la, ra) = render_model(cat, model_idx, p_a);
-                let (lb, rb) = render_model(cat, model_idx, p_b);
+                let asym = d.unit == ParamUnit::CabMode;
+                let (la, ra) = render_model(cat, model_idx, p_a, asym);
+                let (lb, rb) = render_model(cat, model_idx, p_b, asym);
                 let mut diff_sq = 0.0f64;
                 for i in 0..la.len() {
                     let dl = (la[i] - lb[i]) as f64;
@@ -7611,6 +7630,77 @@ fn exp_auto_engage_preserves_effect_id_and_respects_invert() {
             1
         );
     }
+}
+
+#[test]
+fn exp_menu_draft_does_not_overwrite_intermediate_params_until_apply() {
+    use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
+    use opengp150_core::{default_effect_id_for_category, effect_id_for_model};
+
+    let mut node = FwNode::new();
+    node.init_defaults();
+    node.set_slot_effect_id(1, default_effect_id_for_category(1)); // Wah
+    node.set_slot_effect_id(4, default_effect_id_for_category(4)); // Amp
+    node.set_slot_effect_id(8, effect_id_for_model(8, 7)); // Red Bend Pitch Whammy
+    node.set_slot_effect_id(9, default_effect_id_for_category(9)); // Delay
+    node.set_slot_effect_id(11, default_effect_id_for_category(11)); // Vol
+
+    for &slot in &[1usize, 4, 8, 9, 11] {
+        node.dsp.slots[slot].enabled = true;
+    }
+
+    node.set_slot_param(1, 0, 50.0); // Wah Pos
+    node.set_slot_param(4, 0, 6.5);  // Amp Gain
+    node.set_slot_param(8, 1, 0.0);  // Whammy Pedal
+    node.set_slot_param(9, 0, 25.0); // Delay Mix
+    node.set_slot_param(11, 0, 80.0); // Vol Block
+    node.global.output_vol = 42;
+    node.global.exp_source = 0; // Built-in EXP1
+    node.global.exp_target = 1; // Starts on Wah Pos
+    node.global.exp_curve = 0;
+    node.global.exp_invert = false;
+    node.global.exp_auto_engage = 0;
+
+    let mut draft = ExpMenuDraft::new();
+    draft.begin(&node.global);
+
+    // Scroll one click at a time from Wah Pos (1) -> Vol Blk (2) -> Out Vol (3) -> Amp Gain (4) -> Delay Mix (5) -> Off (6) -> Whammy (7).
+    for expected_tgt in 2u8..=7u8 {
+        assert!(draft.step_item(2, 1));
+        assert!(draft.dirty);
+        assert_eq!(draft.draft.exp_target, expected_tgt);
+        // Live global & ALL intermediate parameters must stay untouched while scrolling!
+        assert_eq!(node.global.exp_target, 1);
+        assert_eq!(node.global.output_vol, 42);
+        assert!((node.dsp.slots[1].params[0] - 50.0).abs() < 1e-4);
+        assert!((node.dsp.slots[4].params[0] - 6.5).abs() < 1e-4);
+        assert!((node.dsp.slots[8].params[1] - 0.0).abs() < 1e-4);
+        assert!((node.dsp.slots[9].params[0] - 25.0).abs() < 1e-4);
+        assert!((node.dsp.slots[11].params[0] - 80.0).abs() < 1e-4);
+    }
+
+    // Cancel check: discarding a dirty draft leaves node.global & all parameters intact.
+    let mut cancelled = draft;
+    assert!(cancelled.step_item(2, 1)); // wraps to Preset (0)
+    cancelled.cancel(&node.global);
+    assert!(!cancelled.dirty);
+    assert_eq!(cancelled.draft.exp_target, 1);
+    assert_eq!(node.global.exp_target, 1);
+    assert!((node.dsp.slots[4].params[0] - 6.5).abs() < 1e-4);
+
+    // Commit staged Whammy (7) at 100% pedal: applies ONLY to Whammy, leaving Amp Gain & others intact.
+    let (changed, pins_changed, applied_pedal) = draft.commit_into(&mut node, 100, 0);
+    assert!(changed);
+    assert!(!pins_changed);
+    assert!(applied_pedal);
+    assert!(!draft.dirty);
+    assert_eq!(node.global.exp_target, 7);
+    assert!((node.dsp.slots[8].params[1] - 100.0).abs() < 1e-4);
+    assert_eq!(node.global.output_vol, 42);
+    assert!((node.dsp.slots[1].params[0] - 50.0).abs() < 1e-4);
+    assert!((node.dsp.slots[4].params[0] - 6.5).abs() < 1e-4);
+    assert!((node.dsp.slots[9].params[0] - 25.0).abs() < 1e-4);
+    assert!((node.dsp.slots[11].params[0] - 80.0).abs() < 1e-4);
 }
 
 #[test]
@@ -9336,6 +9426,203 @@ fn pass1_pitch_whammy_sweep_and_isolation() {
         }
         assert!(energy > 0.5, "Whammy mode {mode} output silent");
     }
+}
+
+#[test]
+fn whammy_wsola_pitch_accuracy_and_spectral_purity() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
+
+    fn run_whammy_dft(
+        mode: f32,
+        pedal_pct: f32,
+        smooth: f32,
+        freqs_hz: &[f32],
+    ) -> (Vec<f32>, f32) {
+        let mut dsp = Box::new(DspEngine::zeroed());
+        dsp.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            dsp.slots[s].enabled = s == 8;
+        }
+        let eid = effect_id_for_model(8, 7); // Red Bend Pitch Whammy
+        dsp.slots[8].effect_id = eid;
+        dsp.slots[8].params = default_params_for_effect(eid, 8);
+        dsp.slots[8].params[0] = 100.0; // Mix 100% wet
+        dsp.slots[8].params[1] = pedal_pct;
+        dsp.slots[8].params[2] = mode;
+        dsp.slots[8].params[3] = smooth;
+        dsp.slots[8].params[4] = 0.0; // Normal Toe-up
+
+        const WARMUP: usize = 4096;
+        const N: usize = 4096;
+        let amp = 0.25 / (freqs_hz.len() as f32).sqrt();
+        let mut captured = Vec::with_capacity(N);
+        let mut in_sq = 0.0f64;
+
+        let total_blocks = (WARMUP + N) / 64;
+        for blk in 0..total_blocks {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let n = blk * 64 + i;
+                let t = n as f32 / 48_000.0;
+                let mut s = 0.0f32;
+                for &f in freqs_hz {
+                    s += amp * (std::f32::consts::TAU * f * t).sin();
+                }
+                l[i] = s;
+                r[i] = s;
+                if n >= WARMUP {
+                    in_sq += (s as f64) * (s as f64);
+                }
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if blk * 64 >= WARMUP {
+                captured.extend_from_slice(&l);
+            }
+        }
+        let in_rms = (in_sq / N as f64).sqrt() as f32;
+        (captured, in_rms)
+    }
+
+    fn dft_power_bins(samples: &[f32]) -> Vec<f64> {
+        let n = samples.len();
+        let half = n / 2;
+        let mut power = vec![0.0f64; half];
+        for (k, p) in power.iter_mut().enumerate().skip(1) {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            let step = std::f64::consts::TAU * k as f64 / n as f64;
+            for (idx, &x) in samples.iter().enumerate() {
+                let w = 0.5 - 0.5 * (std::f64::consts::TAU * idx as f64 / (n - 1) as f64).cos();
+                let ang = step * idx as f64;
+                let v = (x as f64) * w;
+                re += v * ang.cos();
+                im -= v * ang.sin();
+            }
+            *p = re * re + im * im;
+        }
+        power
+    }
+
+    fn peak_freq_and_snr(samples: &[f32], sr: f64) -> (f64, f64) {
+        let n = samples.len();
+        let power = dft_power_bins(samples);
+        let mut peak_k = 2usize;
+        let mut peak_val = 0.0f64;
+        for (k, &v) in power.iter().enumerate().skip(2) {
+            if v > peak_val {
+                peak_val = v;
+                peak_k = k;
+            }
+        }
+        let lo = peak_k.saturating_sub(3).max(2);
+        let hi = (peak_k + 3).min(power.len() - 1);
+        let mut sig = 0.0f64;
+        let mut noise = 0.0f64;
+        for (k, &v) in power.iter().enumerate().skip(2) {
+            if k >= lo && k <= hi {
+                sig += v;
+            } else {
+                noise += v;
+            }
+        }
+        // Parabolic peak interpolation in log power around peak_k
+        let mut frac = 0.0f64;
+        if peak_k > 2 && peak_k + 1 < power.len() {
+            let a = power[peak_k - 1].max(1e-24).ln();
+            let b = power[peak_k].max(1e-24).ln();
+            let c = power[peak_k + 1].max(1e-24).ln();
+            let denom = 2.0 * (a - 2.0 * b + c);
+            if denom.abs() > 1e-12 {
+                frac = ((a - c) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        let freq = (peak_k as f64 + frac) * sr / n as f64;
+        let snr_db = 10.0 * (sig / noise.max(1e-18)).log10();
+        (freq, snr_db)
+    }
+
+    // 1. Single-note pitch accuracy & absence of AM/comb splice warble across +/-2 Oct and Dive Bomb -3 Oct
+    let cases = [
+        (1.0f32, 220.0f32, 440.0f64, 18.0f64, "+1 Oct"),
+        (0.0f32, 220.0f32, 880.0f64, 16.0f64, "+2 Oct"),
+        (7.0f32, 440.0f32, 220.0f64, 18.0f64, "-1 Oct"),
+        (8.0f32, 440.0f32, 110.0f64, 15.0f64, "-2 Oct"),
+        (9.0f32, 880.0f32, 110.0f64, 14.0f64, "Dive Bomb -3 Oct"),
+    ];
+    for (mode, in_hz, exp_hz, min_snr_db, label) in cases {
+        let (out, _) = run_whammy_dft(mode, 100.0, 0.0, &[in_hz]);
+        let (meas_hz, snr_db) = peak_freq_and_snr(&out, 48_000.0);
+        let rel_err = (meas_hz - exp_hz).abs() / exp_hz;
+        assert!(
+            rel_err <= 0.015,
+            "Whammy {label} pitch mismatch: got {meas_hz:.2} Hz, expected {exp_hz:.2} Hz (err {:.2}%)",
+            rel_err * 100.0
+        );
+        assert!(
+            snr_db >= min_snr_db,
+            "Whammy {label} spectral purity too low (splice/comb artifacting): SNR = {snr_db:.2} dB < {min_snr_db:.1} dB"
+        );
+    }
+
+    // 2. Pre-shift anti-aliasing check: 9 kHz input shifted +2 Oct (alias @ 12 kHz without LPF)
+    let (aa_out, aa_in_rms) = run_whammy_dft(0.0, 100.0, 0.0, &[9_000.0]);
+    let aa_out_rms = (aa_out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+        / aa_out.len() as f64)
+        .sqrt() as f32;
+    let aa_atten_db = 20.0 * (aa_out_rms / aa_in_rms.max(1e-9)).log10();
+    assert!(
+        aa_atten_db <= -14.0,
+        "Whammy +2 Oct failed pre-shift anti-aliasing attenuation on 9 kHz tone: {aa_atten_db:.2} dB"
+    );
+
+    // 3. Polyphonic Smooth chord test (220 Hz + 330 Hz -> 440 Hz + 660 Hz in +1 Oct Smooth)
+    let (chord_out, _) = run_whammy_dft(1.0, 100.0, 1.0, &[220.0, 330.0]);
+    let chord_pwr = dft_power_bins(&chord_out);
+    let band_pwr = |target_hz: f64| -> f64 {
+        let c = (target_hz * chord_out.len() as f64 / 48_000.0).round() as usize;
+        chord_pwr[c.saturating_sub(3)..=(c + 3).min(chord_pwr.len() - 1)]
+            .iter()
+            .sum()
+    };
+    let p_440 = band_pwr(440.0);
+    let p_660 = band_pwr(660.0);
+    let total_pwr: f64 = chord_pwr.iter().skip(2).sum();
+    let chord_snr_db = 10.0 * ((p_440 + p_660) / (total_pwr - p_440 - p_660).max(1e-18)).log10();
+    assert!(p_440 > 0.0 && p_660 > 0.0, "Smooth chord peaks missing");
+    assert!(
+        chord_snr_db >= 14.0 && (p_440 / p_660).max(p_660 / p_440) < 4.0,
+        "Smooth polyphonic +1 Oct chord clarity failed: SNR={chord_snr_db:.2} dB, p440={p_440:.2}, p660={p_660:.2}"
+    );
+
+    // 4. Harmonic-rich Low-A2 guitar waveform (110 + 220 + 330 + 440 Hz -> 440 + 880 + 1320 + 1760 Hz in +2 Oct Classic)
+    let (gtr_out, _) = run_whammy_dft(0.0, 100.0, 0.0, &[110.0, 220.0, 330.0, 440.0]);
+    let gtr_pwr = dft_power_bins(&gtr_out);
+    let gtr_band = |target_hz: f64| -> f64 {
+        let c = (target_hz * gtr_out.len() as f64 / 48_000.0).round() as usize;
+        gtr_pwr[c.saturating_sub(3)..=(c + 3).min(gtr_pwr.len() - 1)]
+            .iter()
+            .sum()
+    };
+    let sig_harm = gtr_band(440.0) + gtr_band(880.0) + gtr_band(1320.0) + gtr_band(1760.0);
+    let total_gtr: f64 = gtr_pwr.iter().skip(2).sum();
+    let gtr_snr_db = 10.0 * (sig_harm / (total_gtr - sig_harm).max(1e-18)).log10();
+    assert!(
+        gtr_snr_db >= 14.0 && gtr_band(440.0) > 0.0 && gtr_band(880.0) > 0.0,
+        "Whammy +2 Oct harmonic-rich guitar clarity failed: SNR = {gtr_snr_db:.2} dB"
+    );
+
+    // 5. Heel-down (0% pedal) passes clean dry signal without pitch shift or comb artifacts
+    let (heel_out, heel_in_rms) = run_whammy_dft(0.0, 0.0, 0.0, &[220.0]);
+    let (heel_hz, heel_snr) = peak_freq_and_snr(&heel_out, 48_000.0);
+    let heel_out_rms = (heel_out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+        / heel_out.len() as f64)
+        .sqrt() as f32;
+    assert!(
+        (heel_hz - 220.0).abs() <= 2.0 && heel_snr >= 35.0 && (heel_out_rms - heel_in_rms).abs() < 0.02,
+        "Whammy heel-down dry pass failed: freq={heel_hz:.2} Hz, SNR={heel_snr:.2} dB, rms={heel_out_rms:.4}/{heel_in_rms:.4}"
+    );
 }
 
 #[test]
@@ -11534,6 +11821,161 @@ fn cab_mono_vs_stereo_mode_builtin_and_user_ir() {
         );
     }
 }
+
+#[test]
+fn mod_and_reverb_mono_vs_stereo_mode_toggle() {
+    use opengp150_core::{
+        BLOCK_COUNT, MOD_STEREO_PARAM_IDX, RVB_STEREO_PARAM_IDX, default_params_for_effect,
+        effect_id_for_model, model_count,
+    };
+
+    for m in 0..model_count(8) {
+        let eid = effect_id_for_model(8, m);
+        let p = default_params_for_effect(eid, 8);
+        assert!(
+            (p[MOD_STEREO_PARAM_IDX] - 1.0).abs() < 1e-6,
+            "MOD model {m} default Out Mode should be Stereo (1.0), got {}",
+            p[MOD_STEREO_PARAM_IDX]
+        );
+    }
+    for m in 0..model_count(10) {
+        let eid = effect_id_for_model(10, m);
+        let p = default_params_for_effect(eid, 10);
+        assert!(
+            (p[RVB_STEREO_PARAM_IDX] - 1.0).abs() < 1e-6,
+            "RVB model {m} default Out Mode should be Stereo (1.0), got {}",
+            p[RVB_STEREO_PARAM_IDX]
+        );
+    }
+
+    let run_single_slot = |slot: usize, cat: usize, model: usize, stereo: bool| -> (f32, f32) {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = s == slot;
+            eng.routes[s] = 0;
+        }
+        eng.slots[slot].effect_id = effect_id_for_model(cat, model);
+        eng.slots[slot].params = default_params_for_effect(eng.slots[slot].effect_id, slot);
+        let idx = if cat == 8 {
+            MOD_STEREO_PARAM_IDX
+        } else {
+            RVB_STEREO_PARAM_IDX
+        };
+        eng.slots[slot].params[idx] = if stereo { 1.0 } else { 0.0 };
+        if cat == 8 && model != 7 {
+            eng.slots[slot].params[0] = 60.0;
+            eng.slots[slot].params[2] = 65.0;
+            eng.slots[slot].params[6] = 120.0;
+        } else if cat == 8 && model == 7 {
+            eng.slots[slot].params[0] = 100.0;
+            eng.slots[slot].params[1] = 100.0;
+        } else if cat == 10 {
+            eng.slots[slot].params[0] = 50.0;
+            eng.slots[slot].params[2] = 5.0;
+        }
+
+        let mut max_diff = 0.0f32;
+        let mut max_energy = 0.0f32;
+        for b in 0..64usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32;
+                let s = 0.35 * (t * 0.08).sin() + 0.18 * (t * 0.19).cos();
+                l[i] = s;
+                r[i] = s;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            if b >= 16 {
+                for i in 0..64 {
+                    max_diff = max_diff.max((l[i] - r[i]).abs());
+                    max_energy = max_energy.max(l[i].abs()).max(r[i].abs());
+                }
+            }
+        }
+        (max_diff, max_energy)
+    };
+
+    for &m in &[0usize, 3, 4, 7] {
+        let (mono_diff, mono_pk) = run_single_slot(8, 8, m, false);
+        assert!(mono_pk > 0.05, "MOD model {m} Mono output too quiet: {mono_pk}");
+        assert!(
+            mono_diff < 1e-6,
+            "MOD model {m} Mono mode must output L==R on mono input (diff={mono_diff})"
+        );
+        if m != 7 {
+            let (st_diff, st_pk) = run_single_slot(8, 8, m, true);
+            assert!(st_pk > 0.05, "MOD model {m} Stereo output too quiet: {st_pk}");
+            assert!(
+                st_diff > 1e-3,
+                "MOD model {m} Stereo mode should produce stereo separation (diff={st_diff})"
+            );
+        }
+    }
+
+    for &m in &[0usize, 4] {
+        let (mono_diff, mono_pk) = run_single_slot(10, 10, m, false);
+        assert!(mono_pk > 0.05, "RVB model {m} Mono output too quiet: {mono_pk}");
+        assert!(
+            mono_diff < 1e-6,
+            "RVB model {m} Mono mode must output L==R on mono input (diff={mono_diff})"
+        );
+        let (st_diff, st_pk) = run_single_slot(10, 10, m, true);
+        assert!(st_pk > 0.05, "RVB model {m} Stereo output too quiet: {st_pk}");
+        assert!(
+            st_diff > 1e-3,
+            "RVB model {m} Stereo mode should produce stereo separation (diff={st_diff})"
+        );
+    }
+
+    // Whammy asymmetric stereo input (L=signal, R=0): Mono sums to L==R; Stereo keeps 0 bleed into R
+    {
+        let mut eng_m = Box::new(DspEngine::zeroed());
+        let mut eng_s = Box::new(DspEngine::zeroed());
+        for (eng, st) in [(&mut eng_m, 0.0f32), (&mut eng_s, 1.0f32)] {
+            eng.reset_defaults();
+            for s in 0..BLOCK_COUNT {
+                eng.slots[s].enabled = s == 8;
+                eng.routes[s] = 0;
+            }
+            eng.slots[8].effect_id = effect_id_for_model(8, 7);
+            eng.slots[8].params = default_params_for_effect(eng.slots[8].effect_id, 8);
+            eng.slots[8].params[0] = 100.0;
+            eng.slots[8].params[1] = 100.0;
+            eng.slots[8].params[MOD_STEREO_PARAM_IDX] = st;
+        }
+        let mut m_diff = 0.0f32;
+        let mut m_pk = 0.0f32;
+        let mut s_l_pk = 0.0f32;
+        let mut s_r_bleed = 0.0f32;
+        for b in 0..48usize {
+            let mut l1 = [0.0f32; 64];
+            let mut r1 = [0.0f32; 64];
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32;
+                l1[i] = 0.35 * (t * 0.08).sin() + 0.18 * (t * 0.19).cos();
+            }
+            let (mut l2, mut r2) = (l1, r1);
+            eng_m.process_stereo_block(&mut l1, &mut r1);
+            eng_s.process_stereo_block(&mut l2, &mut r2);
+            if b >= 16 {
+                for i in 0..64 {
+                    m_diff = m_diff.max((l1[i] - r1[i]).abs());
+                    m_pk = m_pk.max(l1[i].abs());
+                    s_l_pk = s_l_pk.max(l2[i].abs());
+                    s_r_bleed = s_r_bleed.max(r2[i].abs());
+                }
+            }
+        }
+        assert!(m_pk > 0.05 && m_diff < 1e-6, "Whammy Mono asym failed: pk={m_pk} diff={m_diff}");
+        assert!(
+            s_l_pk > 0.05 && s_r_bleed < 1e-6,
+            "Whammy Stereo asym failed: l_pk={s_l_pk} bleed={s_r_bleed}"
+        );
+    }
+}
+
 
 
 

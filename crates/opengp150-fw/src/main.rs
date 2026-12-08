@@ -1499,6 +1499,7 @@ mod bare_metal {
         exp2_pct: u8,
         exp_cal_step: u8,
         exp_cal_target: u8,
+        exp_draft: opengp150_core::fw_node::ExpMenuDraft,
         save_banner: bool,
         bt_active: bool,
         save_prev_page: lpspi::UiPage,
@@ -1822,6 +1823,11 @@ mod bare_metal {
                 )
             })
         };
+        let ui_global = if panel.page == lpspi::UiPage::ExpMenu && panel.exp_cal_step == 0 {
+            panel.exp_draft.draft
+        } else {
+            global
+        };
         let ui = lpspi::LcdUiState {
             slot,
             preset_name: &mut name_copy,
@@ -1851,7 +1857,7 @@ mod bare_metal {
             param_cursor: panel.param_cursor,
             param_scroll: panel.param_scroll,
             param_editing: panel.param_editing,
-            global: &global,
+            global: &ui_global,
             global_cursor: panel.global_cursor,
             global_eq_cursor: panel.global_eq_cursor,
             exp_cursor: panel.exp_cursor,
@@ -1861,6 +1867,7 @@ mod bare_metal {
             exp2_raw,
             exp_cal_step: panel.exp_cal_step,
             exp_cal_target: panel.exp_cal_target,
+            exp_draft_dirty: panel.exp_draft.dirty,
             save_banner: panel.save_banner,
             bt_active: panel.bt_active,
             save_name: &panel.save_name,
@@ -2052,77 +2059,85 @@ mod bare_metal {
         true
     }
 
-    fn adjust_exp_menu_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
-        if delta == 0 {
-            return false;
-        }
-        let d = delta as i32;
-        let g = &mut node.global;
-        match item_idx {
-            0 => {
-                g.exp_source = (g.exp_source as i32 + d).rem_euclid(3) as u8;
-                if g.exp_source != 0 {
-                    g.ext_jack_mode = 1;
-                }
-                unsafe { apply_global_hw_pins(g) };
-            }
-            1 => {
-                g.ext_jack_mode = (g.ext_jack_mode as i32 + d).rem_euclid(3) as u8;
-                if g.ext_jack_mode != 1 {
-                    g.exp_source = 0;
-                }
-                unsafe { apply_global_hw_pins(g) };
-            }
-            2 => g.exp_target = (g.exp_target as i32 + d).rem_euclid(8) as u8,
-            3 => g.exp_cal_min = (g.exp_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
-            4 => g.exp_cal_max = (g.exp_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
-            6 => g.exp2_target = (g.exp2_target as i32 + d).rem_euclid(8) as u8,
-            7 => g.exp2_cal_min = (g.exp2_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
-            8 => g.exp2_cal_max = (g.exp2_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
-            10 => g.exp_curve = (g.exp_curve as i32 + d).rem_euclid(4) as u8,
-            11 => g.exp_invert = !g.exp_invert,
-            12 => g.exp_auto_engage = (g.exp_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
-            _ => return false,
-        }
-        true
-    }
-
-    unsafe fn apply_exp_panel_step(
-        node: &mut FwNode,
+    fn stage_exp_panel_step(
         panel: &mut PanelUiState,
         item_idx: usize,
         delta: i8,
         exp1_raw: u16,
         exp2_raw: u16,
     ) -> bool {
+        if !panel.exp_draft.step_item(item_idx, delta) {
+            return false;
+        }
+        panel.exp_pct = compute_exp_pct(
+            exp1_raw,
+            panel.exp_draft.draft.exp_cal_min,
+            panel.exp_draft.draft.exp_cal_max,
+        );
+        panel.exp2_pct = compute_exp_pct(
+            exp2_raw,
+            panel.exp_draft.draft.exp2_cal_min,
+            panel.exp_draft.draft.exp2_cal_max,
+        );
+        true
+    }
+
+    unsafe fn commit_exp_panel_draft(
+        node: &mut FwNode,
+        panel: &mut PanelUiState,
+        exp1_raw: u16,
+        exp2_raw: u16,
+    ) -> bool {
         unsafe {
             with_irq_off(|| {
-                if !adjust_exp_menu_item(node, item_idx, delta) {
-                    return false;
-                }
                 let pct1 = compute_exp_pct(
                     exp1_raw,
-                    node.global.exp_cal_min,
-                    node.global.exp_cal_max,
+                    panel.exp_draft.draft.exp_cal_min,
+                    panel.exp_draft.draft.exp_cal_max,
                 );
                 let pct2 = compute_exp_pct(
                     exp2_raw,
-                    node.global.exp2_cal_min,
-                    node.global.exp2_cal_max,
+                    panel.exp_draft.draft.exp2_cal_min,
+                    panel.exp_draft.draft.exp2_cal_max,
                 );
                 panel.exp_pct = pct1;
                 panel.exp2_pct = pct2;
-                if matches!(item_idx, 0 | 2 | 3 | 4 | 10 | 11 | 12) && node.global.exp_source != 1 {
-                    node.apply_exp_pedal(0, pct1);
+                let (changed, pins_changed, _) = panel.exp_draft.commit_into(node, pct1, pct2);
+                if pins_changed {
+                    apply_global_hw_pins(&node.global);
                 }
-                if matches!(item_idx, 0 | 1 | 6 | 7 | 8 | 10 | 11 | 12)
-                    && node.global.ext_jack_mode == 1
-                    && node.global.exp_source != 0
-                {
-                    node.apply_exp_pedal(2, pct2);
-                }
-                true
+                changed
             })
+        }
+    }
+
+    unsafe fn handle_exp_confirm_button(
+        node: &mut FwNode,
+        panel: &mut PanelUiState,
+        exp1_raw: u16,
+        exp2_raw: u16,
+    ) -> bool {
+        let cur = panel.exp_cursor as usize;
+        if cur == 5 {
+            panel.exp_cal_target = 0;
+            panel.exp_cal_step = 1;
+            panel.param_editing = false;
+            panel.exp_draft.cancel(&unsafe { with_irq_off(|| node.global) });
+            false
+        } else if cur == 9 {
+            panel.exp_cal_target = 1;
+            panel.exp_cal_step = 1;
+            panel.param_editing = false;
+            panel.exp_draft.cancel(&unsafe { with_irq_off(|| node.global) });
+            false
+        } else if panel.param_editing {
+            panel.param_editing = false;
+            unsafe { commit_exp_panel_draft(node, panel, exp1_raw, exp2_raw) }
+        } else if panel.exp_draft.dirty {
+            unsafe { commit_exp_panel_draft(node, panel, exp1_raw, exp2_raw) }
+        } else {
+            panel.param_editing = true;
+            false
         }
     }
 
@@ -2322,6 +2337,11 @@ mod bare_metal {
                 ),
                 exp_cal_step: 0,
                 exp_cal_target: 0,
+                exp_draft: {
+                    let mut d = opengp150_core::fw_node::ExpMenuDraft::new();
+                    d.begin(&node.global);
+                    d
+                },
                 save_banner: false,
                 bt_active: false,
                 save_prev_page: lpspi::UiPage::Home,
@@ -2956,16 +2976,23 @@ mod bare_metal {
                             node.exp1_raw = exp_smoothed;
                         });
                     }
+                    let in_exp_menu_staging = panel.page == lpspi::UiPage::ExpMenu
+                        && (panel.param_editing || panel.exp_draft.dirty);
+                    let exp_cfg = if panel.page == lpspi::UiPage::ExpMenu && panel.exp_cal_step == 0 {
+                        panel.exp_draft.draft
+                    } else {
+                        with_irq_off(|| node.global)
+                    };
                     if exp_smoothed.abs_diff(last_exp_raw) > exp_deadband {
                         last_exp_raw = exp_smoothed;
                         let pct = compute_exp_pct(
                             exp_smoothed,
-                            node.global.exp_cal_min,
-                            node.global.exp_cal_max,
+                            exp_cfg.exp_cal_min,
+                            exp_cfg.exp_cal_max,
                         );
                         if pct != panel.exp_pct {
                             panel.exp_pct = pct;
-                            if node.global.exp_source != 1 {
+                            if !in_exp_menu_staging && node.global.exp_source != 1 {
                                 with_irq_off(|| node.apply_exp_pedal(0, pct));
                             }
                             ui_dirty = true;
@@ -2989,18 +3016,21 @@ mod bare_metal {
                             node.exp2_raw = diag_exp2;
                         });
                     }
-                    if node.global.ext_jack_mode == 1
+                    if exp_cfg.ext_jack_mode == 1
                         && exp2_smoothed.abs_diff(last_exp2_raw) > exp_deadband
                     {
                         last_exp2_raw = exp2_smoothed;
                         let pct2 = compute_exp_pct(
                             exp2_smoothed,
-                            node.global.exp2_cal_min,
-                            node.global.exp2_cal_max,
+                            exp_cfg.exp2_cal_min,
+                            exp_cfg.exp2_cal_max,
                         );
                         if pct2 != panel.exp2_pct {
                             panel.exp2_pct = pct2;
-                            if node.global.exp_source != 0 {
+                            if !in_exp_menu_staging
+                                && node.global.ext_jack_mode == 1
+                                && node.global.exp_source != 0
+                            {
                                 with_irq_off(|| node.apply_exp_pedal(2, pct2));
                             }
                             ui_dirty = true;
@@ -3125,16 +3155,13 @@ mod bare_metal {
                                 if panel.exp_cal_step == 0 {
                                     if panel.param_editing {
                                         let cur_item = panel.exp_cursor as usize;
-                                        if apply_exp_panel_step(
-                                            node,
+                                        let _ = stage_exp_panel_step(
                                             &mut panel,
                                             cur_item,
                                             d_para,
                                             exp_smoothed,
                                             exp2_smoothed,
-                                        ) {
-                                            global_save_due_ms = Some(now_ms.wrapping_add(800));
-                                        }
+                                        );
                                     } else {
                                         panel.exp_cursor = ((panel.exp_cursor as i16 + d_para as i16)
                                             .rem_euclid(lpspi::EXP_MENU_ITEMS as i16))
@@ -3331,17 +3358,14 @@ mod bare_metal {
                                     let scroll = cur.saturating_sub(4);
                                     for (k, &dk) in knob_deltas.iter().enumerate() {
                                         let item_idx = scroll + k;
-                                        if dk != 0
-                                            && apply_exp_panel_step(
-                                                node,
+                                        if dk != 0 {
+                                            let _ = stage_exp_panel_step(
                                                 &mut panel,
                                                 item_idx,
                                                 dk,
                                                 exp_smoothed,
                                                 exp2_smoothed,
-                                            )
-                                        {
-                                            global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                            );
                                         }
                                     }
                                 }
@@ -3622,6 +3646,19 @@ mod bare_metal {
                                     with_irq_off(|| {
                                         node.active_slot = panel.save_orig_slot;
                                     });
+                                } else if panel.page == lpspi::UiPage::ExpMenu && panel.exp_cal_step == 0 {
+                                    if panel.param_editing {
+                                        panel.exp_draft.cancel(&with_irq_off(|| node.global));
+                                    } else if panel.exp_draft.dirty
+                                        && commit_exp_panel_draft(
+                                            node,
+                                            &mut panel,
+                                            exp_smoothed,
+                                            exp2_smoothed,
+                                        )
+                                    {
+                                        global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                    }
                                 }
                                 panel.page = if matches!(
                                     panel.page,
@@ -3694,6 +3731,7 @@ mod bare_metal {
                                         }
                                     });
                                     panel.exp_cal_step = 0;
+                                    panel.exp_draft.begin(&with_irq_off(|| node.global));
                                     if cal_tgt == 0 {
                                         panel.exp_pct = pct;
                                     } else {
@@ -3729,6 +3767,17 @@ mod bare_metal {
                                         panel.param_editing = false;
                                         full_clear_next = true;
                                     } else {
+                                        if panel.page == lpspi::UiPage::ExpMenu && panel.exp_draft.dirty {
+                                            if commit_exp_panel_draft(
+                                                node,
+                                                &mut panel,
+                                                exp_smoothed,
+                                                exp2_smoothed,
+                                            ) {
+                                                global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                            }
+                                            panel.param_editing = false;
+                                        }
                                         panel.save_prev_page = match panel.page {
                                             lpspi::UiPage::BlockParams => lpspi::UiPage::BlockParams,
                                             lpspi::UiPage::EditChain => lpspi::UiPage::EditChain,
@@ -3781,6 +3830,7 @@ mod bare_metal {
                                                 }
                                                 12 => {
                                                     panel.page = lpspi::UiPage::ExpMenu;
+                                                    panel.exp_draft.begin(&with_irq_off(|| node.global));
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
@@ -3798,20 +3848,13 @@ mod bare_metal {
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::ExpMenu => {
-                                            match panel.exp_cursor as usize {
-                                                5 => {
-                                                    panel.exp_cal_target = 0;
-                                                    panel.exp_cal_step = 1;
-                                                    panel.param_editing = false;
-                                                }
-                                                9 => {
-                                                    panel.exp_cal_target = 1;
-                                                    panel.exp_cal_step = 1;
-                                                    panel.param_editing = false;
-                                                }
-                                                _ => {
-                                                    panel.param_editing = !panel.param_editing;
-                                                }
+                                            if handle_exp_confirm_button(
+                                                node,
+                                                &mut panel,
+                                                exp_smoothed,
+                                                exp2_smoothed,
+                                            ) {
+                                                global_save_due_ms = Some(now_ms.wrapping_add(800));
                                             }
                                             ui_dirty = true;
                                         }
@@ -3831,10 +3874,24 @@ mod bare_metal {
                                         && panel.exp_cal_step != 0
                                     {
                                         panel.exp_cal_step = 0;
+                                        panel.exp_draft.begin(&with_irq_off(|| node.global));
+                                    } else if panel.page == lpspi::UiPage::ExpMenu && panel.param_editing {
+                                        panel.exp_draft.cancel(&with_irq_off(|| node.global));
+                                        panel.param_editing = false;
                                     } else if matches!(
                                         panel.page,
                                         lpspi::UiPage::ExpMenu | lpspi::UiPage::GlobalEqMenu
                                     ) {
+                                        if panel.page == lpspi::UiPage::ExpMenu && panel.exp_draft.dirty {
+                                            if commit_exp_panel_draft(
+                                                node,
+                                                &mut panel,
+                                                exp_smoothed,
+                                                exp2_smoothed,
+                                            ) {
+                                                global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                            }
+                                        }
                                         panel.page = lpspi::UiPage::GlobalMenu;
                                         panel.param_editing = false;
                                         full_clear_next = true;
@@ -3896,6 +3953,7 @@ mod bare_metal {
                                                 full_clear_next = true;
                                             } else if cur == 12 {
                                                 panel.page = lpspi::UiPage::ExpMenu;
+                                                panel.exp_draft.begin(&with_irq_off(|| node.global));
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
                                             } else if cur == 22 {
@@ -3922,28 +3980,13 @@ mod bare_metal {
                                             }
                                         }
                                         lpspi::UiPage::ExpMenu => {
-                                            let cur = panel.exp_cursor as usize;
-                                            if cur == 5 {
-                                                panel.exp_cal_target = 0;
-                                                panel.exp_cal_step = 1;
-                                                panel.param_editing = false;
-                                            } else if cur == 9 {
-                                                panel.exp_cal_target = 1;
-                                                panel.exp_cal_step = 1;
-                                                panel.param_editing = false;
-                                            } else if matches!(cur, 0 | 1 | 2 | 6 | 10 | 11) {
-                                                if apply_exp_panel_step(
-                                                    node,
-                                                    &mut panel,
-                                                    cur,
-                                                    1,
-                                                    exp_smoothed,
-                                                    exp2_smoothed,
-                                                ) {
-                                                    global_save_due_ms = Some(now_ms.wrapping_add(800));
-                                                }
-                                            } else {
-                                                panel.param_editing = !panel.param_editing;
+                                            if handle_exp_confirm_button(
+                                                node,
+                                                &mut panel,
+                                                exp_smoothed,
+                                                exp2_smoothed,
+                                            ) {
+                                                global_save_due_ms = Some(now_ms.wrapping_add(800));
                                             }
                                         }
                                         lpspi::UiPage::SavePrompt => {

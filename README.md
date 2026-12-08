@@ -1,9 +1,9 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/badge/Release-v0.4.1--alpha--hotfix.3-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.0--alpha-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Alpha `0.4.1-alpha-hotfix.3` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Alpha `0.5.0-alpha` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ 528–792 MHz `AUTO` DVFS).
 
@@ -101,17 +101,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.0-alpha.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.0-alpha.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.0-alpha.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.0-alpha.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.4.1-alpha-hotfix.3.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.0-alpha.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite

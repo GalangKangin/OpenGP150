@@ -856,11 +856,6 @@ pub unsafe fn save_preset_with_midi_to_flash(
     false
 }
 
-/// Persists preset bank slot (`1..=99`) and its control map in dedicated 4 KB sector `0x00F0_1000 + slot*4K`.
-pub unsafe fn save_preset_to_flash(bank_idx: usize, preset: &[u8], ctrl_map: &[u8]) -> bool {
-    unsafe { save_preset_with_midi_to_flash(bank_idx, preset, ctrl_map, None) }
-}
-
 /// Loads persisted preset, control map, and optional self-CRC-checked `PresetMidiConfig` for `bank_idx` (`1..=99`).
 pub unsafe fn load_preset_with_midi_from_flash(
     bank_idx: usize,
@@ -903,15 +898,6 @@ pub unsafe fn load_preset_with_midi_from_flash(
         m_out.fill(0);
     }
     true
-}
-
-/// Loads persisted preset & control map for `bank_idx` (`1..=99`) if CRC matches.
-pub unsafe fn load_preset_from_flash(
-    bank_idx: usize,
-    preset: &mut [u8],
-    ctrl_map: &mut [u8],
-) -> bool {
-    unsafe { load_preset_with_midi_from_flash(bank_idx, preset, ctrl_map, None) }
 }
 
 /// Persists user Cab IR bank slot (`0..CAB_IR_BANK`) into dedicated 4 KB sector (`cab_slot_flash_addr`).

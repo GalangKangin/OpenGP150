@@ -923,6 +923,7 @@ pub struct LcdUiState<'a> {
     pub exp2_raw: u16,
     pub exp_cal_step: u8,
     pub exp_cal_target: u8,
+    pub exp_draft_dirty: bool,
     pub save_banner: bool,
     pub bt_active: bool,
     pub save_name: &'a [u8; 16],
@@ -1136,6 +1137,7 @@ struct CachedUiState {
     exp2_raw: u16,
     exp_cal_step: u8,
     exp_cal_target: u8,
+    exp_draft_dirty: bool,
     save_banner: bool,
     bt_active: bool,
     save_name: [u8; 16],
@@ -1726,6 +1728,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         exp2_raw: state.exp2_raw,
         exp_cal_step: state.exp_cal_step,
         exp_cal_target: state.exp_cal_target,
+        exp_draft_dirty: state.exp_draft_dirty,
         save_banner: state.save_banner,
         bt_active: state.bt_active,
         save_name: *state.save_name,
@@ -3236,14 +3239,17 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 if redraw_all
                     || cal_mode_changed
                     || state.param_editing != prev.param_editing
+                    || state.exp_draft_dirty != prev.exp_draft_dirty
                     || in_cal != was_in_cal
                 {
                     let (hint, col): (&[u8; 32], u16) = if in_cal {
                         (b"EXP CALIBRATION  BACK:Cancel    ", AMBER)
                     } else if state.param_editing {
-                        (b"EDITING VALUE  (PARA/KNOB, Push)", AMBER)
+                        (b"EDITING (Push:Apply BACK:Undo)  ", AMBER)
+                    } else if state.exp_draft_dirty {
+                        (b"PENDING (Push:Apply BACK:Apply) ", AMBER)
                     } else {
-                        (b"EXP PEDAL (PARA:Sel Push:Open)  ", MUTED)
+                        (b"EXP PEDAL (PARA:Sel Push:Edit)  ", MUTED)
                     };
                     lcd_draw_bytes(14, 43, hint, col, CARD_BG, 1);
                 }
@@ -3443,8 +3449,11 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             lcd_draw_bytes(38, y + 8, name, WHITE, row_bg, 2);
                         }
 
-                        if row_bg_changed || !exp_item_eq(idx, g, &prev.global) {
-                            let val_col = if idx == 5 || idx == 9 {
+                        if row_bg_changed
+                            || (is_cur && state.exp_draft_dirty != prev.exp_draft_dirty)
+                            || !exp_item_eq(idx, g, &prev.global)
+                        {
+                            let val_col = if idx == 5 || idx == 9 || (is_cur && (state.param_editing || state.exp_draft_dirty)) {
                                 AMBER
                             } else if is_cur {
                                 CYAN

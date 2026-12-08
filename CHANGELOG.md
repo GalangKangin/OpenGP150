@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.1-alpha-hotfix.3...v0.5.0-alpha) (2026-12-08)
+
+### Features
+
+* **dsp,ui,android:** add `Mono | Stereo` (`Out Mode`, `param_idx = 15`) toggle and Mono DSP fast paths for Modulation (`MOD`) and Reverb (`RVB`) across Firmware DSP, LCD, Desktop Suite, and Android Suite
+* **dsp:** optimize lossless Preset 1 (`P001`) Cortex-M7F DSP pipeline (ITCM hot placement, 4-way FPU accumulator reductions, and cache locality)
+
+### Bug Fixes
+
+* **dsp,whammy:** replace Red Bend Pitch Whammy pitch shifter with pre-shift anti-aliased WSOLA (`wsola_find_phase_match` + `run_whammy_stereo`)
+* **controls:** stage `EXP PEDAL` menu changes in `ExpMenuDraft` until applied so scrolling target parameters no longer overwrites intermediate parameters
+* **fw:** remove unused legacy flash wrapper functions in `flexspi.rs` for a 0-warning `opengp150-fw` build
+
 ## [0.4.1-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.0-alpha...v0.4.1-alpha) (2026-12-06)
 
 

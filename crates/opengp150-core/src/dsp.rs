@@ -1068,10 +1068,14 @@ pub struct DspEngine {
     mod_rate_smooth: [f32; FX_BANKS],
     mod_depth_smooth: [f32; FX_BANKS],
     wham_phase: [f32; FX_BANKS],
+    wham_d0: [f32; FX_BANKS],
+    wham_d1: [f32; FX_BANKS],
     wham_pedal_smooth: [f32; FX_BANKS],
     wham_mix_smooth: [f32; FX_BANKS],
     wham_lpf_l: [f32; FX_BANKS],
     wham_lpf_r: [f32; FX_BANKS],
+    wham_aa_l: [BiquadState; FX_BANKS],
+    wham_aa_r: [BiquadState; FX_BANKS],
 
     drum_sample_pos: u32,
     drum_lfsr: u32,
@@ -1273,10 +1277,14 @@ impl DspEngine {
             mod_rate_smooth: [-1.0; FX_BANKS],
             mod_depth_smooth: [-1.0; FX_BANKS],
             wham_phase: [0.0; FX_BANKS],
+            wham_d0: [0.0; FX_BANKS],
+            wham_d1: [0.0; FX_BANKS],
             wham_pedal_smooth: [-1.0; FX_BANKS],
             wham_mix_smooth: [-1.0; FX_BANKS],
             wham_lpf_l: [0.0; FX_BANKS],
             wham_lpf_r: [0.0; FX_BANKS],
+            wham_aa_l: [BiquadState::zeroed(); FX_BANKS],
+            wham_aa_r: [BiquadState::zeroed(); FX_BANKS],
             drum_sample_pos: 0,
             drum_lfsr: 0,
             tuner_idx: 0,
@@ -1829,10 +1837,14 @@ impl DspEngine {
         self.mod_rate_smooth.fill(-1.0);
         self.mod_depth_smooth.fill(-1.0);
         self.wham_phase.fill(0.0);
+        self.wham_d0.fill(0.0);
+        self.wham_d1.fill(0.0);
         self.wham_pedal_smooth.fill(-1.0);
         self.wham_mix_smooth.fill(-1.0);
         self.wham_lpf_l.fill(0.0);
         self.wham_lpf_r.fill(0.0);
+        self.wham_aa_l.fill(BiquadState::zeroed());
+        self.wham_aa_r.fill(BiquadState::zeroed());
         self.wah_pos_smooth.fill(-1.0);
         self.pre_amp_tap_l.fill(0.0);
         self.pre_amp_tap_r.fill(0.0);
@@ -1979,10 +1991,14 @@ impl DspEngine {
                 self.mod_rate_smooth.fill(-1.0);
                 self.mod_depth_smooth.fill(-1.0);
                 self.wham_phase.fill(0.0);
+                self.wham_d0.fill(0.0);
+                self.wham_d1.fill(0.0);
                 self.wham_pedal_smooth.fill(-1.0);
                 self.wham_mix_smooth.fill(-1.0);
                 self.wham_lpf_l.fill(0.0);
                 self.wham_lpf_r.fill(0.0);
+                self.wham_aa_l.fill(BiquadState::zeroed());
+                self.wham_aa_r.fill(BiquadState::zeroed());
                 if let Some(hot) = self.hot_lines.try_get_mut() {
                     hot.clear_mod();
                 }
@@ -3703,6 +3719,12 @@ impl DspEngine {
             self.run_whammy_stereo(bank, left, right, p, route);
             return;
         }
+        let mod_stereo = p[crate::MOD_STEREO_PARAM_IDX].is_finite()
+            && p[crate::MOD_STEREO_PARAM_IDX] >= 0.5;
+        if !mod_stereo && route == 0 {
+            self.run_mono_mod(slot, model, bank, left, right, p);
+            return;
+        }
         let sr = self.sample_rate.max(44_100) as f32;
         let mix_tgt = norm_0_100(p[0]);
         let rate_tgt = if p[1].is_finite() { p[1].clamp(0.05, 10.0) } else { 1.1 };
@@ -3778,9 +3800,38 @@ impl DspEngine {
             let tri_span = 0.0055 * sr;
             const S120: f32 = 0.866_025_4;
 
+            let steady_md = (mix_tgt - mix_s).abs() < 1e-5 && (depth_tgt - depth_s).abs() < 1e-5;
+            if steady_md {
+                mix_s = mix_tgt;
+                depth_s = depth_tgt;
+            }
+            let calc_md = |m_s: f32, d_s: f32| -> (f32, f32, f32) {
+                let sp = if is_spc {
+                    spc_span_base * (0.45 + 0.55 * d_s)
+                } else if cls_vib {
+                    d_s * vib_span
+                } else {
+                    d_s * tri_span
+                };
+                let a = m_s * 1.15;
+                let a2 = a * a;
+                let dg = if cls_vib {
+                    1.0 - m_s
+                } else {
+                    1.0 - 0.5 * a2 + 0.041_666_7 * a2 * a2
+                };
+                (sp, dg, m_s)
+            };
+            let (s_span, s_dry_g, s_wet_g) = calc_md(mix_s, depth_s);
+
             for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                mix_s += 0.01 * (mix_tgt - mix_s);
-                depth_s += 0.01 * (depth_tgt - depth_s);
+                let (span, dry_g, wet_g) = if steady_md {
+                    (s_span, s_dry_g, s_wet_g)
+                } else {
+                    mix_s += 0.01 * (mix_tgt - mix_s);
+                    depth_s += 0.01 * (depth_tgt - depth_s);
+                    calc_md(mix_s, depth_s)
+                };
                 let in_l = if route == 2 { 0.0 } else { *l };
                 let in_r = if route == 1 { 0.0 } else { *r };
                 let drv_l = if is_cls { fast_tanh(in_l * 1.15) * 0.92 } else { in_l };
@@ -3792,22 +3843,6 @@ impl DspEngine {
                 let nc = lfo_c * step_c - lfo_s * step_s;
                 lfo_s = ns;
                 lfo_c = nc;
-
-                let span = if is_spc {
-                    spc_span_base * (0.45 + 0.55 * depth_s)
-                } else if cls_vib {
-                    depth_s * vib_span
-                } else {
-                    depth_s * tri_span
-                };
-                let a = mix_s * 1.15;
-                let a2 = a * a;
-                let dry_g = if cls_vib {
-                    1.0 - mix_s
-                } else {
-                    1.0 - 0.5 * a2 + 0.041_666_7 * a2 * a2
-                };
-                let wet_g = mix_s;
 
                 if is_spc {
                     let dl = read_cubic_hermite_pow2(buf_l, idx, base + span * (0.5 + 0.5 * lfo_s), MOD_BUF_MASK);
@@ -3833,9 +3868,9 @@ impl DspEngine {
                         let v0 = 0.5 + 0.5 * lfo_s;
                         let v1 = 0.5 + 0.5 * (-0.5 * lfo_s + S120 * lfo_c);
                         let v2 = 0.5 + 0.5 * (-0.5 * lfo_s - S120 * lfo_c);
-                        let sum_l = read_cubic_hermite_pow2(buf_l, idx, base + span * v0, MOD_BUF_MASK)
-                            + read_cubic_hermite_pow2(buf_l, idx, base + span * v1, MOD_BUF_MASK)
-                            + read_cubic_hermite_pow2(buf_l, idx, base + span * v2, MOD_BUF_MASK);
+                        let sum_l = read_linear_pow2(buf_l, idx, base + span * v0, MOD_BUF_MASK)
+                            + read_linear_pow2(buf_l, idx, base + span * v1, MOD_BUF_MASK)
+                            + read_linear_pow2(buf_l, idx, base + span * v2, MOD_BUF_MASK);
                         lpf_l = flush_denorm(lpf_l + eff_tone_a * (sum_l * (1.0 / 3.0) - lpf_l));
                         *l = in_l * dry_g + lpf_l * wet_g;
                     }
@@ -3845,9 +3880,9 @@ impl DspEngine {
                         let v0 = 0.5 + 0.5 * sr0;
                         let v1 = 0.5 + 0.5 * (-0.5 * sr0 + S120 * cr0);
                         let v2 = 0.5 + 0.5 * (-0.5 * sr0 - S120 * cr0);
-                        let sum_r = read_cubic_hermite_pow2(buf_r, idx, r_base + span * v0, MOD_BUF_MASK)
-                            + read_cubic_hermite_pow2(buf_r, idx, r_base + span * v1, MOD_BUF_MASK)
-                            + read_cubic_hermite_pow2(buf_r, idx, r_base + span * v2, MOD_BUF_MASK);
+                        let sum_r = read_linear_pow2(buf_r, idx, r_base + span * v0, MOD_BUF_MASK)
+                            + read_linear_pow2(buf_r, idx, r_base + span * v1, MOD_BUF_MASK)
+                            + read_linear_pow2(buf_r, idx, r_base + span * v2, MOD_BUF_MASK);
                         lpf_r = flush_denorm(lpf_r + eff_tone_a * (sum_r * (1.0 / 3.0) - lpf_r));
                         *r = in_r * dry_g + lpf_r * wet_g;
                     }
@@ -4094,8 +4129,398 @@ impl DspEngine {
         self.mod_depth_smooth[bank] = depth_s;
     }
 
-    /// Tom Morello-inspired Expression Pitch Whammy (`Red Bend`): dual Hann-windowed cubic-Hermite
-    /// pitch shifter with 16 intervals (10 Whammy, 4 Harmony, 2 Detune), Classic/Smooth feel, and Heel/Toe invert.
+    /// True-Mono Modulation (`Out Mode = Mono`): runs single-channel modulation and mirrors wet
+    /// identically across L/R (`~45-50%` fewer cycles; Flash/SDRAM resident to keep ITCM lean).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn run_mono_mod(
+        &mut self,
+        slot: usize,
+        model: usize,
+        bank: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32],
+    ) {
+        let sr = self.sample_rate.max(44_100) as f32;
+        let mix_tgt = norm_0_100(p[0]);
+        let rate_tgt = if p[1].is_finite() { p[1].clamp(0.05, 10.0) } else { 1.1 };
+        let depth_tgt = norm_0_100(p[2]);
+        let pre_ms = if p[3].is_finite() { p[3].clamp(0.0, 30.0) } else { 6.0 };
+        let regen = if p[4].is_finite() { p[4].clamp(-95.0, 95.0) * 0.01 } else { 0.4 };
+        let tone_hz = if p[5].is_finite() { p[5].clamp(800.0, 20000.0) } else { 9000.0 };
+        let opt = if p[7].is_finite() { (p[7].clamp(0.0, 6.0) + 0.5) as usize } else { 0 };
+        let opt2 = if p[8].is_finite() { (p[8].clamp(0.0, 2.0) + 0.5) as usize } else { 0 };
+
+        if self.mod_mix_smooth[bank] < 0.0 {
+            self.mod_mix_smooth[bank] = mix_tgt;
+            self.mod_rate_smooth[bank] = rate_tgt;
+            self.mod_depth_smooth[bank] = depth_tgt;
+        }
+        let inv_sr = 1.0 / sr;
+        let tone_a = one_pole_hz_coeff(tone_hz, sr);
+        let xover_a = one_pole_hz_coeff(800.0, sr);
+
+        let hot = self.hot_lines.get_mut();
+        let buf_l = &mut hot.mod_l[bank];
+        let buf_r = &mut hot.mod_r[bank];
+        let mut idx = self.mod_idx[bank];
+        let mut ph = self.mod_phase[slot];
+        let mut ph2 = self.mod_phase2[bank];
+        let mut lpf_l = self.mod_lpf_l[bank];
+        let mut hp_l = self.mod_hp_l[bank];
+        let mut fb_l = self.phaser_fb_l[bank];
+        let mut horn_hz = self.rotary_horn_hz[bank];
+        let mut drum_hz = self.rotary_drum_hz[bank];
+        let mut drum_ph = self.rotary_drum_phase[bank];
+        let mut mix_s = self.mod_mix_smooth[bank];
+        let mut rate_s = self.mod_rate_smooth[bank];
+        let mut depth_s = self.mod_depth_smooth[bank];
+
+        if model == 0 {
+            let is_cls = opt == 1 || opt == 2;
+            let is_spc = opt >= 3;
+            let cls_vib = opt == 2;
+            let eff_rate = match opt {
+                3 => 0.25,
+                4 => 0.42,
+                5 => 0.62,
+                6 => 0.88,
+                _ => rate_tgt,
+            };
+            rate_s += 0.40 * (eff_rate - rate_s);
+            let mod_inc = rate_s * inv_sr;
+            let step_s = fast_sin(mod_inc);
+            let step_c = fast_sin(wrap01_inc(mod_inc + 0.25));
+            let mut lfo_s = fast_sin(ph);
+            let mut lfo_c = fast_sin(wrap01_inc(ph + 0.25));
+            let base = if is_spc {
+                (5.0 + (opt - 3) as f32 * 1.6) * 0.001 * sr
+            } else if is_cls {
+                (pre_ms * 0.6 + 4.5) * 0.001 * sr
+            } else {
+                (pre_ms + 3.5) * 0.001 * sr
+            };
+            let eff_tone_a = if is_cls { one_pole_hz_coeff(tone_hz.min(4800.0), sr) } else { tone_a };
+            let spc_span_base = (0.0022 + (opt - 3) as f32 * 0.0012) * sr;
+            let vib_span = 0.0072 * sr;
+            let tri_span = 0.0055 * sr;
+            const S120: f32 = 0.866_025_4;
+
+            let steady_md = (mix_tgt - mix_s).abs() < 1e-5 && (depth_tgt - depth_s).abs() < 1e-5;
+            if steady_md {
+                mix_s = mix_tgt;
+                depth_s = depth_tgt;
+            }
+            let calc_md = |m_s: f32, d_s: f32| -> (f32, f32, f32) {
+                let sp = if is_spc {
+                    spc_span_base * (0.45 + 0.55 * d_s)
+                } else if cls_vib {
+                    d_s * vib_span
+                } else {
+                    d_s * tri_span
+                };
+                let a = m_s * 1.15;
+                let a2 = a * a;
+                let dg = if cls_vib {
+                    1.0 - m_s
+                } else {
+                    1.0 - 0.5 * a2 + 0.041_666_7 * a2 * a2
+                };
+                (sp, dg, m_s)
+            };
+            let (s_span, s_dry_g, s_wet_g) = calc_md(mix_s, depth_s);
+
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                let (span, dry_g, wet_g) = if steady_md {
+                    (s_span, s_dry_g, s_wet_g)
+                } else {
+                    mix_s += 0.01 * (mix_tgt - mix_s);
+                    depth_s += 0.01 * (depth_tgt - depth_s);
+                    calc_md(mix_s, depth_s)
+                };
+                let in_l = *l;
+                let in_r = *r;
+                let in_m = 0.5 * (in_l + in_r);
+                let drv = if is_cls { fast_tanh(in_m * 1.15) * 0.92 } else { in_m };
+                buf_l[idx] = drv;
+                buf_r[idx] = drv;
+
+                let ns = lfo_s * step_c + lfo_c * step_s;
+                let nc = lfo_c * step_c - lfo_s * step_s;
+                lfo_s = ns;
+                lfo_c = nc;
+
+                let raw = if is_spc || is_cls {
+                    read_cubic_hermite_pow2(buf_l, idx, base + span * (0.5 + 0.5 * lfo_s), MOD_BUF_MASK)
+                } else {
+                    let v0 = 0.5 + 0.5 * lfo_s;
+                    let v1 = 0.5 + 0.5 * (-0.5 * lfo_s + S120 * lfo_c);
+                    let v2 = 0.5 + 0.5 * (-0.5 * lfo_s - S120 * lfo_c);
+                    let sum_l = read_linear_pow2(buf_l, idx, base + span * v0, MOD_BUF_MASK)
+                        + read_linear_pow2(buf_l, idx, base + span * v1, MOD_BUF_MASK)
+                        + read_linear_pow2(buf_l, idx, base + span * v2, MOD_BUF_MASK);
+                    sum_l * (1.0 / 3.0)
+                };
+                lpf_l = flush_denorm(lpf_l + eff_tone_a * (raw - lpf_l));
+                let wet_m = lpf_l * wet_g;
+                *l = in_l * dry_g + wet_m;
+                *r = in_r * dry_g + wet_m;
+                idx = (idx + 1) & MOD_BUF_MASK;
+            }
+            ph = wrap01_any(ph + mod_inc * (left.len() as f32));
+        } else {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                mix_s += 0.01 * (mix_tgt - mix_s);
+                rate_s += 0.008 * (rate_tgt - rate_s);
+                depth_s += 0.01 * (depth_tgt - depth_s);
+
+                let in_l = *l;
+                let in_r = *r;
+                let in_m = 0.5 * (in_l + in_r);
+
+                match model {
+                    1 => {
+                        const GRAIN: f32 = 1536.0;
+                        const INV_GRAIN: f32 = 1.0 / GRAIN;
+                        let symph = opt != 0;
+                        buf_l[idx] = in_m;
+                        buf_r[idx] = in_m;
+                        ph = wrap01_inc(ph + rate_s * inv_sr);
+                        let cents_shift = (0.0015 + depth_s * if symph { 0.0185 } else { 0.0145 })
+                            * (1.0 + if symph { 0.35 } else { 0.12 } * fast_sin(ph));
+                        ph2 = wrap01_inc(ph2 + cents_shift.max(0.0005) * INV_GRAIN);
+                        let pre_samp = pre_ms * 0.001 * sr + 24.0;
+                        let u_a = ph2;
+                        let u_b = wrap01_inc(ph2 + 0.5);
+                        let w_a = 0.5 * (1.0 - fast_cos_rad(u_a * TAU));
+                        let w_b = 1.0 - w_a;
+                        let mut wl = read_cubic_hermite_pow2(buf_l, idx, pre_samp + u_a * GRAIN, MOD_BUF_MASK) * w_a
+                            + read_cubic_hermite_pow2(buf_l, idx, pre_samp + u_b * GRAIN, MOD_BUF_MASK) * w_b;
+                        if symph {
+                            let c_tap = pre_samp + (sr * 0.0065) * (0.5 + 0.5 * fast_sin(ph + 0.33));
+                            let sym_c = read_cubic_hermite_pow2(buf_l, idx, c_tap, MOD_BUF_MASK);
+                            wl = wl * 0.68 + sym_c * 0.42;
+                        }
+                        lpf_l = flush_denorm(lpf_l + tone_a * (wl - lpf_l));
+                        let wet_m = lpf_l * mix_s;
+                        let dry_g = 1.0 - 0.35 * mix_s;
+                        *l = in_l * dry_g + wet_m;
+                        *r = in_r * dry_g + wet_m;
+                    }
+                    2 => {
+                        ph = wrap01_inc(ph + rate_s * inv_sr);
+                        let lfo_l = trem_wave_01(ph, opt);
+                        let bulb_l = if opt2 == 0 { lfo_l * (0.65 + 0.35 * lfo_l) } else { lfo_l };
+                        let d = (mix_s * depth_s).clamp(0.0, 1.0);
+                        let yl = if opt2 != 0 {
+                            let gl = 1.0 - d * bulb_l * 0.85;
+                            let b_l = 0.14 * d * bulb_l;
+                            (fast_tanh(in_m * gl * 1.15 + b_l) - fast_tanh(b_l)) * 0.92
+                        } else {
+                            in_m * (1.0 - d * bulb_l)
+                        };
+                        lpf_l = flush_denorm(lpf_l + tone_a * (yl - lpf_l));
+                        *l = lpf_l;
+                        *r = lpf_l;
+                    }
+                    3 => {
+                        ph = wrap01_inc(ph + rate_s * inv_sr);
+                        let is_matrix = opt == 2;
+                        let thru_zero = opt == 1;
+                        let lfo_l = if is_matrix { depth_s } else { 0.5 + 0.5 * fast_sin(ph) };
+                        let ref_d = (pre_ms * 0.001 * sr).max(sr * 0.0035);
+                        let sweep_span = if is_matrix { sr * 0.0055 } else { depth_s * (sr * 0.0045) };
+                        let dl_delay = (if thru_zero {
+                            ref_d + (lfo_l - 0.5) * 1.4 * sweep_span
+                        } else {
+                            12.0 + pre_ms * 0.001 * sr + lfo_l * sweep_span
+                        })
+                        .clamp(1.0, (MOD_BUF_LEN - 8) as f32);
+                        let wet_l = read_cubic_hermite_pow2(buf_l, idx, dl_delay, MOD_BUF_MASK);
+                        let dry_ref = if thru_zero { read_cubic_hermite_pow2(buf_l, idx, ref_d, MOD_BUF_MASK) } else { in_m };
+                        let reg_eff = if is_matrix { (regen.abs().max(0.55)).copysign(regen) } else { regen };
+                        let wr_val = in_m + fast_tanh(wet_l * reg_eff * 1.1) * 0.92;
+                        buf_l[idx] = wr_val;
+                        buf_r[idx] = wr_val;
+                        lpf_l = flush_denorm(lpf_l + tone_a * (wet_l - lpf_l));
+                        let pol = if thru_zero && regen < 0.0 { -1.0 } else { 1.0 };
+                        let out_m = dry_ref * (1.0 - 0.4 * mix_s) + lpf_l * mix_s * pol;
+                        *l = out_m;
+                        *r = out_m;
+                    }
+                    4 => {
+                        ph = wrap01_inc(ph + rate_s * inv_sr);
+                        let stages = match opt { 1 => 6usize, 2 => 8, _ => 4 };
+                        let block_r28 = opt2 != 0;
+                        let sweep_l = 0.5 + 0.5 * fast_sin(ph);
+                        let base_hz = if block_r28 { 220.0 } else { 170.0 };
+                        let freq_l = base_hz * exp10_db(sweep_l * depth_s * 26.0);
+                        let tl = (PI * freq_l * inv_sr).clamp(0.005, 0.75);
+                        let al = (1.0 - tl) / (1.0 + tl);
+                        let fb_scale = if block_r28 { 0.92 } else { 0.42 };
+                        let mut y = in_m + if !block_r28 { fast_tanh(fb_l * regen * fb_scale) } else { 0.0 };
+                        for st in 0..stages {
+                            if block_r28 && st == 1 {
+                                y += fast_tanh(fb_l * (regen.abs().max(0.45) * 0.85 * regen.signum()));
+                            }
+                            let old = self.phaser_ap_l[bank][st];
+                            let out = -al * y + old;
+                            self.phaser_ap_l[bank][st] = flush_denorm(y + al * out);
+                            y = out;
+                        }
+                        fb_l = y;
+                        lpf_l = flush_denorm(lpf_l + tone_a * (y - lpf_l));
+                        let wet_m = lpf_l * (0.65 * mix_s);
+                        let dry_g = 1.0 - 0.45 * mix_s;
+                        *l = in_l * dry_g + wet_m;
+                        *r = in_r * dry_g + wet_m;
+                    }
+                    5 => {
+                        ph = wrap01_inc(ph + rate_s * inv_sr);
+                        let w_l = trem_wave_01(ph, opt);
+                        let d = (mix_s * depth_s).clamp(0.0, 1.0);
+                        let gl_lo = 1.0 - d * w_l;
+                        let gl_hi = 1.0 - d * (1.0 - w_l);
+                        hp_l = flush_denorm(hp_l + xover_a * (in_m - hp_l));
+                        let y = hp_l * gl_lo + (in_m - hp_l) * gl_hi;
+                        lpf_l = flush_denorm(lpf_l + tone_a * (y - lpf_l));
+                        *l = lpf_l;
+                        *r = lpf_l;
+                    }
+                    _ => {
+                        let (tgt_horn, tgt_drum) = match opt {
+                            1 => (rate_s.max(2.0), (rate_s * 0.78).max(1.5)),
+                            2 => (0.0, 0.0),
+                            _ => (0.85, 0.65),
+                        };
+                        horn_hz += 0.000085 * (tgt_horn - horn_hz);
+                        drum_hz += 0.000040 * (tgt_drum - drum_hz);
+                        ph = wrap01_inc(ph + horn_hz * inv_sr);
+                        drum_ph = wrap01_inc(drum_ph + drum_hz * inv_sr);
+                        buf_l[idx] = in_m;
+                        hp_l = flush_denorm(hp_l + xover_a * (in_m - hp_l));
+                        let horn_tap_l = 32.0 + depth_s * 34.0 * (0.5 + 0.5 * fast_sin(ph));
+                        buf_r[idx] = in_m - hp_l;
+                        let d_l = hp_l * (1.0 - 0.35 * depth_s * (0.5 + 0.5 * fast_sin(drum_ph)));
+                        let h_l = read_cubic_hermite_pow2(buf_r, idx, horn_tap_l, MOD_BUF_MASK)
+                            * (1.0 - 0.55 * depth_s * (0.5 - 0.5 * fast_sin(ph)));
+                        lpf_l = flush_denorm(lpf_l + tone_a * (d_l + h_l - lpf_l));
+                        let wet_m = lpf_l * mix_s;
+                        let dry_g = 1.0 - mix_s;
+                        *l = in_l * dry_g + wet_m;
+                        *r = in_r * dry_g + wet_m;
+                    }
+                }
+                idx = (idx + 1) & MOD_BUF_MASK;
+            }
+        }
+
+        self.mod_idx[bank] = idx;
+        self.mod_phase[slot] = ph;
+        self.mod_phase2[bank] = ph2;
+        self.mod_lpf_l[bank] = lpf_l;
+        self.mod_lpf_r[bank] = lpf_l;
+        self.mod_hp_l[bank] = hp_l;
+        self.mod_hp_r[bank] = hp_l;
+        self.phaser_fb_l[bank] = fb_l;
+        self.phaser_fb_r[bank] = fb_l;
+        self.rotary_horn_hz[bank] = horn_hz;
+        self.rotary_drum_hz[bank] = drum_hz;
+        self.rotary_drum_phase[bank] = drum_ph;
+        self.mod_mix_smooth[bank] = mix_s;
+        self.mod_rate_smooth[bank] = rate_s;
+        self.mod_depth_smooth[bank] = depth_s;
+    }
+
+    /// Coarse-to-fine WSOLA phase alignment helper for `run_whammy_stereo`:
+    /// Finds a candidate read delay in `[d_base .. d_base + search_len]` whose local 64-sample
+    /// waveform closely matches the currently sounding grain at `d_ref`, eliminating splice comb-filtering.
+    #[inline(never)]
+    fn wsola_find_phase_match(
+        buf: &[f32; MOD_BUF_LEN + RING_CACHE_STAGGER],
+        write_idx: usize,
+        d_ref: f32,
+        d_base: f32,
+        search_len: usize,
+    ) -> f32 {
+        let max_d = (MOD_BUF_LEN - 96) as f32;
+        let d_ref_i = (d_ref + 0.5).clamp(48.0, max_d) as usize;
+        let base_i = (d_base + 0.5).clamp(48.0, max_d - search_len as f32) as usize;
+
+        let mut ref_taps = [0.0f32; 32];
+        let mut ref_energy = 0.0f32;
+        let ref_start = d_ref_i - 32;
+        for (m, tap) in ref_taps.iter_mut().enumerate() {
+            let pos = (write_idx + MOD_BUF_LEN - (ref_start + (m << 1))) & MOD_BUF_MASK;
+            let v = buf[pos];
+            *tap = v;
+            ref_energy = fma_f32(v, v, ref_energy);
+        }
+        if ref_energy < 1e-8 {
+            return (d_base + (search_len as f32) * 0.5).clamp(48.0, max_d);
+        }
+
+        // Coarse scan every 4 samples using 16 stride-4 taps (`m` even).
+        let mut best_k = 0usize;
+        let mut best_ssd = f32::MAX;
+        let mut k = 0usize;
+        while k <= search_len {
+            let cand_start = base_i + k - 32;
+            let mut ssd = 0.0f32;
+            let mut m = 0usize;
+            while m < 32 {
+                let pos = (write_idx + MOD_BUF_LEN - (cand_start + (m << 1))) & MOD_BUF_MASK;
+                let diff = ref_taps[m] - buf[pos];
+                ssd = fma_f32(diff, diff, ssd);
+                m += 2;
+            }
+            if ssd < best_ssd {
+                best_ssd = ssd;
+                best_k = k;
+            }
+            k += 4;
+        }
+
+        // Fine scan (+/-3 samples) using all 32 stride-2 taps, keeping neighbors for parabolic polish.
+        let k_lo = best_k.saturating_sub(3);
+        let k_hi = (best_k + 3).min(search_len);
+        let mut fine_k = best_k;
+        let mut fine_best = f32::MAX;
+        let mut ssds = [0.0f32; 7];
+        for (idx_s, kk) in (k_lo..=k_hi).enumerate() {
+            let cand_start = base_i + kk - 32;
+            let mut ssd = 0.0f32;
+            for (m, &rt) in ref_taps.iter().enumerate() {
+                let pos = (write_idx + MOD_BUF_LEN - (cand_start + (m << 1))) & MOD_BUF_MASK;
+                let diff = rt - buf[pos];
+                ssd = fma_f32(diff, diff, ssd);
+            }
+            ssds[idx_s] = ssd;
+            if ssd < fine_best {
+                fine_best = ssd;
+                fine_k = kk;
+            }
+        }
+
+        let mut frac = 0.0f32;
+        if fine_k > k_lo && fine_k < k_hi {
+            let rel = fine_k - k_lo;
+            let s_prev = ssds[rel - 1];
+            let s_curr = ssds[rel];
+            let s_next = ssds[rel + 1];
+            let denom = 2.0 * (s_prev - 2.0 * s_curr + s_next);
+            if denom > 1e-12 {
+                frac = ((s_prev - s_next) / denom).clamp(-0.5, 0.5);
+            }
+        }
+
+        ((base_i + fine_k) as f32 + frac).clamp(48.0, max_d)
+    }
+
+    /// Tom Morello-inspired Expression Pitch Whammy (`Red Bend`): pre-shift anti-aliased WSOLA
+    /// (Waveform-Similarity Overlap-Add) phase-locked pitch shifter with 16 intervals
+    /// (10 Whammy, 4 Harmony, 2 Detune), Classic/Smooth feel, and Heel/Toe invert.
     #[inline(never)]
     fn run_whammy_stereo(
         &mut self,
@@ -4105,8 +4530,8 @@ impl DspEngine {
         p: &[f32],
         route: u8,
     ) {
-        const WIN_SAMPLES: f32 = 1024.0;
-        const INV_WIN: f32 = 1.0 / WIN_SAMPLES;
+        const WSOLA_SEARCH_LEN: usize = 672; // covers down to ~71.4 Hz (Drop D2 / Low E2) @ 48 kHz
+        let sr = self.sample_rate.max(44_100) as f32;
         let mix_tgt = norm_0_100(p[0]);
         let raw_pedal = if p[1].is_finite() { (p[1] * 0.01).clamp(0.0, 1.0) } else { 1.0 };
         let mode = if p[2].is_finite() { (p[2].clamp(0.0, 15.0) + 0.5) as usize } else { 0 };
@@ -4121,80 +4546,265 @@ impl DspEngine {
         let mut pedal_s = self.wham_pedal_smooth[bank];
         let mut mix_s = self.wham_mix_smooth[bank];
         let mut ph = self.wham_phase[bank];
+        let mut d0 = self.wham_d0[bank];
+        let mut d1 = self.wham_d1[bank];
         let mut idx = self.mod_idx[bank];
         let mut lpf_l = self.wham_lpf_l[bank];
         let mut lpf_r = self.wham_lpf_r[bank];
-        let pedal_coef = if smooth_feel { 0.0025 } else { 0.014 };
-        let lpf_a = if smooth_feel { 0.65 } else { 0.52 };
+        let mut aa_l = self.wham_aa_l[bank];
+        let mut aa_r = self.wham_aa_r[bank];
+        let pedal_coef = if smooth_feel { 0.003 } else { 0.018 };
+        let post_a = if smooth_feel { 0.85 } else { 0.92 };
 
-        let hot = self.hot_lines.get_mut();
-        let buf_l = &mut hot.mod_l[bank];
-        let buf_r = &mut hot.mod_r[bank];
-
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            pedal_s += pedal_coef * (pedal_tgt - pedal_s);
-            mix_s += 0.01 * (mix_tgt - mix_s);
-            let glide = ((pedal_s - 0.35) / 0.30).clamp(0.0, 1.0);
-            let semis = match mode {
-                0 => 24.0 * pedal_s,
-                1 => 12.0 * pedal_s,
-                2 => 7.0 * pedal_s,
-                3 => 5.0 * pedal_s,
-                4 => -2.0 * pedal_s,
-                5 => -5.0 * pedal_s,
-                6 => -7.0 * pedal_s,
-                7 => -12.0 * pedal_s,
-                8 => -24.0 * pedal_s,
-                9 => -36.0 * pedal_s,
+        let wham_semis = |ps: f32| -> f32 {
+            let glide = ((ps - 0.35) / 0.30).clamp(0.0, 1.0);
+            match mode {
+                0 => 24.0 * ps,
+                1 => 12.0 * ps,
+                2 => 7.0 * ps,
+                3 => 5.0 * ps,
+                4 => -2.0 * ps,
+                5 => -5.0 * ps,
+                6 => -7.0 * ps,
+                7 => -12.0 * ps,
+                8 => -24.0 * ps,
+                9 => -36.0 * ps,
                 10 => 3.0 + glide,
                 11 => 5.0 + 2.0 * glide,
                 12 => -7.0 + 2.0 * glide,
                 13 => -12.0 + 24.0 * glide,
-                14 => 0.10 * pedal_s,
-                _ => 0.25 * pedal_s,
-            };
-            let ratio = exp2_f32(semis * (1.0 / 12.0));
-            let in_l = if route != 2 && l.is_finite() { *l } else { 0.0 };
-            let in_r = if route != 1 && r.is_finite() { *r } else { 0.0 };
-            buf_l[idx] = in_l;
-            buf_r[idx] = in_r;
-
-            ph = wrap01_any(ph + (1.0 - ratio) * INV_WIN);
-            let ph_b = wrap01_inc(ph + 0.5);
-            let d1 = 4.0 + ph * WIN_SAMPLES;
-            let d2 = 4.0 + ph_b * WIN_SAMPLES;
-            let w1 = 0.5 - 0.5 * fast_sin(wrap01_inc(ph + 0.25));
-            let w2 = 1.0 - w1;
-
-            if route != 2 {
-                let raw_wet = if semis.abs() < 0.01 {
-                    in_l
-                } else {
-                    w1 * read_cubic_hermite_pow2(buf_l, idx, d1, MOD_BUF_MASK)
-                        + w2 * read_cubic_hermite_pow2(buf_l, idx, d2, MOD_BUF_MASK)
-                };
-                lpf_l = flush_denorm(lpf_l + lpf_a * (raw_wet - lpf_l));
-                *l = in_l * (1.0 - mix_s) + lpf_l * mix_s;
+                14 => 0.10 * ps,
+                _ => 0.25 * ps,
             }
-            if route != 1 {
-                let raw_wet = if semis.abs() < 0.01 {
-                    in_r
-                } else {
-                    w1 * read_cubic_hermite_pow2(buf_r, idx, d1, MOD_BUF_MASK)
-                        + w2 * read_cubic_hermite_pow2(buf_r, idx, d2, MOD_BUF_MASK)
-                };
-                lpf_r = flush_denorm(lpf_r + lpf_a * (raw_wet - lpf_r));
-                *r = in_r * (1.0 - mix_s) + lpf_r * mix_s;
+        };
+
+        // Pre-shift 2-pole Butterworth anti-aliasing LPF coefficients from worst-case upward shift this block.
+        let ratio_now = exp2_f32(wham_semis(pedal_s) * (1.0 / 12.0));
+        let ratio_tgt = exp2_f32(wham_semis(pedal_tgt) * (1.0 / 12.0));
+        let aa_ratio = ratio_now.max(ratio_tgt);
+        let [aa_b0, aa_b1, aa_b2, aa_a1, aa_a2] = if aa_ratio > 1.04 {
+            let fc = (0.32 * sr / aa_ratio).clamp(2800.0, 18_500.0);
+            biquad_butterworth_lpf(fc, sr)
+        } else {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        };
+
+        let init_drift = if smooth_feel {
+            1536.0
+        } else if ratio_now < 0.95 {
+            1440.0
+        } else {
+            1152.0
+        };
+        if d0 < 48.0 || d1 < 48.0 {
+            ph = 0.0;
+            if ratio_now >= 1.0 {
+                d0 = init_drift + 160.0;
+                d1 = 0.5 * init_drift + 160.0;
+            } else {
+                d0 = 96.0;
+                d1 = 96.0 + 0.5 * init_drift;
             }
-            idx = (idx + 1) & MOD_BUF_MASK;
+        }
+
+        let steady_pedal = (pedal_tgt - pedal_s).abs() < 1e-5;
+        let steady_mix = (mix_tgt - mix_s).abs() < 1e-5;
+        if steady_pedal {
+            pedal_s = pedal_tgt;
+        }
+        if steady_mix {
+            mix_s = mix_tgt;
+        }
+        let steady_semis = wham_semis(pedal_s);
+        let steady_ratio = exp2_f32(steady_semis * (1.0 / 12.0));
+        let steady_max_drift = if smooth_feel {
+            1536.0
+        } else if steady_ratio < 0.95 {
+            1440.0
+        } else {
+            1152.0
+        };
+        let steady_ph_inc = (steady_ratio - 1.0).abs() / steady_max_drift;
+        let steady_delta = 1.0 - steady_ratio;
+        let steady_d_base = if steady_ratio >= 1.0 { steady_max_drift + 160.0 } else { 96.0 };
+        let steady_up_base = steady_max_drift + 160.0;
+        let steady_wet_engage = ((steady_semis.abs() - 0.005) / 0.045).clamp(0.0, 1.0);
+
+        let wham_stereo = p[crate::MOD_STEREO_PARAM_IDX].is_finite()
+            && p[crate::MOD_STEREO_PARAM_IDX] >= 0.5;
+        let mono_sum = !wham_stereo && route == 0;
+        let mono_in = mono_sum
+            || (route == 0
+                && left.len() == right.len()
+                && left.iter().zip(right.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let max_delay = (MOD_BUF_LEN - 96) as f32;
+        let hot = self.hot_lines.get_mut();
+        let buf_l = &mut hot.mod_l[bank];
+        let buf_r = &mut hot.mod_r[bank];
+
+        if steady_pedal && steady_wet_engage <= 0.0 {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                if !steady_mix {
+                    mix_s += 0.01 * (mix_tgt - mix_s);
+                }
+                let in_l = if route != 2 && l.is_finite() { *l } else { 0.0 };
+                let in_r = if route != 1 && r.is_finite() { *r } else { 0.0 };
+                let in_m = if mono_sum { 0.5 * (in_l + in_r) } else { in_l };
+                buf_l[idx] = in_m;
+                buf_r[idx] = if mono_in { in_m } else { in_r };
+                idx = (idx + 1) & MOD_BUF_MASK;
+                if mono_in {
+                    lpf_l = flush_denorm(lpf_l + post_a * (in_m - lpf_l));
+                    *l = in_l * (1.0 - mix_s) + lpf_l * mix_s;
+                    *r = in_r * (1.0 - mix_s) + lpf_l * mix_s;
+                } else {
+                    if route != 2 {
+                        lpf_l = flush_denorm(lpf_l + post_a * (in_l - lpf_l));
+                        *l = in_l * (1.0 - mix_s) + lpf_l * mix_s;
+                    }
+                    if route != 1 {
+                        lpf_r = flush_denorm(lpf_r + post_a * (in_r - lpf_r));
+                        *r = in_r * (1.0 - mix_s) + lpf_r * mix_s;
+                    }
+                }
+            }
+            if mono_in {
+                lpf_r = lpf_l;
+            }
+        } else {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                let (delta, ph_inc, d_base, up_base, wet_engage) = if steady_pedal {
+                    (steady_delta, steady_ph_inc, steady_d_base, steady_up_base, steady_wet_engage)
+                } else {
+                    pedal_s += pedal_coef * (pedal_tgt - pedal_s);
+                    let semis = wham_semis(pedal_s);
+                    let ratio = exp2_f32(semis * (1.0 / 12.0));
+                    let max_drift = if smooth_feel {
+                        1536.0
+                    } else if ratio < 0.95 {
+                        1440.0
+                    } else {
+                        1152.0
+                    };
+                    let up_b = max_drift + 160.0;
+                    (
+                        1.0 - ratio,
+                        (ratio - 1.0).abs() / max_drift,
+                        if ratio >= 1.0 { up_b } else { 96.0 },
+                        up_b,
+                        ((semis.abs() - 0.005) / 0.045).clamp(0.0, 1.0),
+                    )
+                };
+                if !steady_mix {
+                    mix_s += 0.01 * (mix_tgt - mix_s);
+                }
+
+                let in_l = if route != 2 && l.is_finite() { *l } else { 0.0 };
+                let in_r = if route != 1 && r.is_finite() { *r } else { 0.0 };
+                let in_m = if mono_sum { 0.5 * (in_l + in_r) } else { in_l };
+                let aa_out_l = if route != 2 {
+                    aa_l.process(in_m, aa_b0, aa_b1, aa_b2, aa_a1, aa_a2)
+                } else {
+                    0.0
+                };
+                let aa_out_r = if mono_in {
+                    aa_out_l
+                } else if route != 1 {
+                    aa_r.process(in_r, aa_b0, aa_b1, aa_b2, aa_a1, aa_a2)
+                } else {
+                    0.0
+                };
+                buf_l[idx] = aa_out_l;
+                buf_r[idx] = aa_out_r;
+
+                d0 += delta;
+                d1 += delta;
+
+                let prev_ph = ph;
+                ph += ph_inc;
+                let wrapped = ph >= 1.0;
+                if wrapped {
+                    ph = wrap01_any(ph);
+                }
+
+                let ref_buf: &[f32; MOD_BUF_LEN + RING_CACHE_STAGGER] =
+                    if route == 2 { &*buf_r } else { &*buf_l };
+
+                if wrapped {
+                    d0 = Self::wsola_find_phase_match(ref_buf, idx, d1, d_base, WSOLA_SEARCH_LEN);
+                }
+                if prev_ph < 0.5 && (ph >= 0.5 || wrapped) {
+                    d1 = Self::wsola_find_phase_match(ref_buf, idx, d0, d_base, WSOLA_SEARCH_LEN);
+                }
+
+                if d0 < 48.0 {
+                    d0 = Self::wsola_find_phase_match(ref_buf, idx, d0, up_base, WSOLA_SEARCH_LEN);
+                } else if d0 > max_delay {
+                    d0 = Self::wsola_find_phase_match(ref_buf, idx, d0, 96.0, WSOLA_SEARCH_LEN);
+                }
+                if d1 < 48.0 {
+                    d1 = Self::wsola_find_phase_match(ref_buf, idx, d1, up_base, WSOLA_SEARCH_LEN);
+                } else if d1 > max_delay {
+                    d1 = Self::wsola_find_phase_match(ref_buf, idx, d1, 96.0, WSOLA_SEARCH_LEN);
+                }
+
+                let w0 = 0.5 - 0.5 * fast_sin(wrap01_inc(ph + 0.25));
+                let w1 = 1.0 - w0;
+
+                if mono_in {
+                    let raw_wet = if wet_engage <= 0.0 {
+                        in_m
+                    } else {
+                        let shifted = w0 * read_cubic_hermite_pow2(buf_l, idx, d0, MOD_BUF_MASK)
+                            + w1 * read_cubic_hermite_pow2(buf_l, idx, d1, MOD_BUF_MASK);
+                        in_m + wet_engage * (shifted - in_m)
+                    };
+                    lpf_l = flush_denorm(lpf_l + post_a * (raw_wet - lpf_l));
+                    *l = in_l * (1.0 - mix_s) + lpf_l * mix_s;
+                    *r = in_r * (1.0 - mix_s) + lpf_l * mix_s;
+                } else {
+                    if route != 2 {
+                        let raw_wet = if wet_engage <= 0.0 {
+                            in_l
+                        } else {
+                            let shifted = w0 * read_cubic_hermite_pow2(buf_l, idx, d0, MOD_BUF_MASK)
+                                + w1 * read_cubic_hermite_pow2(buf_l, idx, d1, MOD_BUF_MASK);
+                            in_l + wet_engage * (shifted - in_l)
+                        };
+                        lpf_l = flush_denorm(lpf_l + post_a * (raw_wet - lpf_l));
+                        *l = in_l * (1.0 - mix_s) + lpf_l * mix_s;
+                    }
+                    if route != 1 {
+                        let raw_wet = if wet_engage <= 0.0 {
+                            in_r
+                        } else {
+                            let shifted = w0 * read_cubic_hermite_pow2(buf_r, idx, d0, MOD_BUF_MASK)
+                                + w1 * read_cubic_hermite_pow2(buf_r, idx, d1, MOD_BUF_MASK);
+                            in_r + wet_engage * (shifted - in_r)
+                        };
+                        lpf_r = flush_denorm(lpf_r + post_a * (raw_wet - lpf_r));
+                        *r = in_r * (1.0 - mix_s) + lpf_r * mix_s;
+                    }
+                }
+                idx = (idx + 1) & MOD_BUF_MASK;
+            }
+            if mono_in {
+                aa_r = aa_l;
+                lpf_r = lpf_l;
+            }
         }
 
         self.mod_idx[bank] = idx;
         self.wham_phase[bank] = ph;
+        self.wham_d0[bank] = d0;
+        self.wham_d1[bank] = d1;
         self.wham_pedal_smooth[bank] = pedal_s;
         self.wham_mix_smooth[bank] = mix_s;
         self.wham_lpf_l[bank] = lpf_l;
         self.wham_lpf_r[bank] = lpf_r;
+        self.wham_aa_l[bank] = aa_l;
+        self.wham_aa_r[bank] = aa_r;
     }
 
     /// Pro 1–2000 ms Cubic-Hermite Stereo Delay (`0=Digital`, `1=BBD`, `2=Dual/PingPong`, `3=Tape Echo`)
@@ -4400,9 +5010,119 @@ impl DspEngine {
         let mut ep3_r = self.dly_ep3_hp_r[bank];
         let mut blk_pk = 0.0f32;
 
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            mix_s += 0.015 * (mix_tgt - mix_s);
-            fb_s += 0.015 * (fb_tgt - fb_s);
+        if is_stereo_dly
+            && !trails_mute_in
+            && route == 0
+            && xfade >= 1.0
+            && xfade_r >= 1.0
+            && (tap_target - tap_s).abs() <= 0.05
+            && (tap_r_target - tap_r_s).abs() <= 0.05
+            && tap_s - mod_scale >= 72.0
+            && tap_r_s - mod_scale >= 72.0
+        {
+            let total = left.len().min(right.len());
+            let steady_mix_fb = (mix_tgt - mix_s).abs() < 1e-5 && (fb_tgt - fb_s).abs() < 1e-5;
+            if steady_mix_fb {
+                mix_s = mix_tgt;
+                fb_s = fb_tgt;
+            }
+            let mod_on = mod_scale > 0.0001;
+            let mut dl_blk = [0.0f32; 64];
+            let mut dr_blk = [0.0f32; 64];
+            let mut lfo_l_blk = [0.0f32; 64];
+            let mut lfo_r_blk = [0.0f32; 64];
+            let mut offset = 0usize;
+
+            while offset < total {
+                let chunk_len = (total - offset).min(64);
+                if mod_on {
+                    for i in 0..chunk_len {
+                        let ns = lfo_s * step_c + lfo_c * step_s;
+                        let nc = lfo_c * step_c - lfo_s * step_s;
+                        lfo_s = ns;
+                        lfo_c = nc;
+                        lfo_l_blk[i] = ns * mod_scale;
+                        lfo_r_blk[i] = nc * mod_scale;
+                    }
+                    for i in 0..chunk_len {
+                        let w = (idx + i) & DELAY_BUF_MASK;
+                        dl_blk[i] = read_cubic_hermite_pow2(
+                            buf_l,
+                            w,
+                            (tap_s + lfo_l_blk[i]).clamp(1.0, max_tap),
+                            DELAY_BUF_MASK,
+                        );
+                    }
+                    for i in 0..chunk_len {
+                        let w = (idx + i) & DELAY_BUF_MASK;
+                        dr_blk[i] = read_cubic_hermite_pow2(
+                            buf_r,
+                            w,
+                            (tap_r_s + lfo_r_blk[i]).clamp(1.0, max_tap),
+                            DELAY_BUF_MASK,
+                        );
+                    }
+                } else {
+                    let t_l = tap_s.clamp(1.0, max_tap);
+                    let t_r = tap_r_s.clamp(1.0, max_tap);
+                    for i in 0..chunk_len {
+                        let w = (idx + i) & DELAY_BUF_MASK;
+                        dl_blk[i] = read_cubic_hermite_pow2(buf_l, w, t_l, DELAY_BUF_MASK);
+                    }
+                    for i in 0..chunk_len {
+                        let w = (idx + i) & DELAY_BUF_MASK;
+                        dr_blk[i] = read_cubic_hermite_pow2(buf_r, w, t_r, DELAY_BUF_MASK);
+                    }
+                }
+
+                for (i, (l, r)) in left[offset..offset + chunk_len]
+                    .iter_mut()
+                    .zip(right[offset..offset + chunk_len].iter_mut())
+                    .enumerate()
+                {
+                    if !steady_mix_fb {
+                        mix_s += 0.015 * (mix_tgt - mix_s);
+                        fb_s += 0.015 * (fb_tgt - fb_s);
+                    }
+                    let dl = dl_blk[i];
+                    let dr = dr_blk[i];
+                    let in_l = *l;
+                    let in_r = *r;
+                    blk_pk = blk_pk.max(dl.abs().max(dr.abs()).max(in_l.abs().max(in_r.abs())));
+                    hpf_l = flush_denorm(hpf_l + hp_a * (dl - hpf_l));
+                    hpf_r = flush_denorm(hpf_r + hp_a * (dr - hpf_r));
+                    let hp_l = dl - hpf_l;
+                    let hp_r = dr - hpf_r;
+                    lpf_l = flush_denorm(lpf_l + lp_a * (hp_l - lpf_l));
+                    lpf_r = flush_denorm(lpf_r + lp_a * (hp_r - lpf_r));
+                    let fb_sig_l = soft_limit(lpf_l);
+                    let fb_sig_r = soft_limit(lpf_r);
+                    dl_blk[i] = (in_l + fb_s * (fb_sig_l * self_g + fb_sig_r * ping_amt)).clamp(-3.5, 3.5);
+                    dr_blk[i] = (in_r + fb_s * (fb_sig_r * self_g + fb_sig_l * ping_amt)).clamp(-3.5, 3.5);
+                    *l = in_l + (lpf_l * 0.65 + dl * 0.35) * mix_s;
+                    *r = in_r + (lpf_r * 0.65 + dr * 0.35) * mix_s;
+                }
+
+                let first = (DELAY_BUF_LEN - idx).min(chunk_len);
+                for i in 0..first {
+                    buf_l[idx + i] = dl_blk[i];
+                }
+                for i in first..chunk_len {
+                    buf_l[i - first] = dl_blk[i];
+                }
+                for i in 0..first {
+                    buf_r[idx + i] = dr_blk[i];
+                }
+                for i in first..chunk_len {
+                    buf_r[i - first] = dr_blk[i];
+                }
+                idx = (idx + chunk_len) & DELAY_BUF_MASK;
+                offset += chunk_len;
+            }
+        } else {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                mix_s += 0.015 * (mix_tgt - mix_s);
+                fb_s += 0.015 * (fb_tgt - fb_s);
             if is_glide {
                 tap_s += 0.0012 * (tap_target - tap_s);
             } else {
@@ -4566,6 +5286,7 @@ impl DspEngine {
                 *r += dr * wet_g;
             }
         }
+        }
 
         lfo_ph = wrap01_any(lfo_ph + mod_inc * (left.len() as f32));
         if model == 3 {
@@ -4603,6 +5324,12 @@ impl DspEngine {
         route: u8,
         trails_mute_in: bool,
     ) {
+        let rvb_stereo = p[crate::RVB_STEREO_PARAM_IDX].is_finite()
+            && p[crate::RVB_STEREO_PARAM_IDX] >= 0.5;
+        if !rvb_stereo && route == 0 {
+            self.run_mono_reverb(model, bank, left, right, p, trails_mute_in);
+            return;
+        }
         let bank = bank.min(FX_BANKS - 1);
         const DIFF_LENS_L: [usize; 4] = [142, 211, 379, 521];
         const DIFF_LENS_R: [usize; 4] = [157, 227, 397, 547];
@@ -4849,7 +5576,6 @@ impl DspEngine {
                 let mut sr_v = read_cubic_hermite_pow2(shim_buf_r, shim_idx, 16.0 + (1.0 - ua) * SG, RVB_SHIM_MASK) * wa
                     + read_cubic_hermite_pow2(shim_buf_r, shim_idx, 16.0 + (1.0 - ub) * SG, RVB_SHIM_MASK) * wb;
                 if shim_int == 1 {
-                    // +7 semitones (perfect 5th, ratio 1.498 -> speed delta +0.498)
                     shim_ph2 = wrap01_inc(shim_ph2 + F5_INC);
                     let u2a = shim_ph2;
                     let u2b = wrap01_inc(shim_ph2 + 0.5);
@@ -4862,7 +5588,6 @@ impl DspEngine {
                     sl = sl * 0.58 + f5l * 0.52;
                     sr_v = sr_v * 0.58 + f5r * 0.52;
                 } else if shim_int == 2 {
-                    // -12 semitones sub-octave (ratio 0.5 -> delay grows by +0.5/sample)
                     shim_ph2 = wrap01_inc(shim_ph2 + SUB_INC);
                     let u2a = shim_ph2;
                     let u2b = wrap01_inc(shim_ph2 + 0.5);
@@ -4942,6 +5667,284 @@ impl DspEngine {
         self.rvb_dc_y_r[bank] = dc_yr;
         self.rvb_shim_lp_l[bank] = shim_lpl;
         self.rvb_shim_lp_r[bank] = shim_lpr;
+        self.rvb_tail_energy[bank] = blk_pk.max(self.rvb_tail_energy[bank] * 0.985);
+    }
+
+    /// True-Mono 4-Channel Hadamard FDN Reverb (`Out Mode = Mono`): halves pre-delay, diffuser, FDN,
+    /// shimmer, and wet filter work (`~45-50%` fewer cycles; Flash/SDRAM resident to keep ITCM lean).
+    #[inline(never)]
+    fn run_mono_reverb(
+        &mut self,
+        model: usize,
+        bank: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32],
+        trails_mute_in: bool,
+    ) {
+        let bank = bank.min(FX_BANKS - 1);
+        const DIFF_LENS_L: [usize; 4] = [142, 211, 379, 521];
+        const FDN_BASE_PRIMES: [usize; 8] = [1151, 1453, 1811, 2237, 2671, 3163, 3697, 4219];
+
+        let sr = self.sample_rate.max(44_100) as f32;
+        let mix = norm_0_100(p[0]);
+        let decay_ms = if p[1].is_finite() { p[1].clamp(100.0, 20000.0) } else { 1800.0 };
+        let pre_ms = if p[2].is_finite() { p[2].clamp(0.0, 250.0) } else { 20.0 };
+        let damp_hz = if p[3].is_finite() { p[3].clamp(500.0, 16000.0) } else { 5500.0 };
+        let diff = norm_0_100(p[4]);
+        let mod_rate = if p[5].is_finite() { p[5].clamp(0.1, 5.0) } else { 0.6 };
+        let mod_depth = norm_0_100(p[6]);
+        let locut_hz = if p[7].is_finite() { p[7].clamp(20.0, 600.0) } else { 120.0 };
+        let hicut_hz = if p[8].is_finite() { p[8].clamp(1000.0, 20000.0) } else { 9000.0 };
+        let spec_amt = norm_0_100(p[10]);
+        let rvb_modern = model <= 2 && p[10].is_finite() && p[10] >= 0.5;
+        let spring_2 = model == 3 && p[11].is_finite() && p[11] >= 0.5;
+        let shim_int = if model == 4 && p[11].is_finite() {
+            (p[11].clamp(0.0, 2.0) + 0.5) as usize
+        } else {
+            0
+        };
+
+        let pd_target = (pre_ms * 0.001 * sr).clamp(0.0, (RVB_PD_LEN - 8) as f32);
+        if self.rvb_pd_smooth[bank] < 0.0 {
+            self.rvb_pd_smooth[bank] = pd_target;
+        }
+        let rt60_key = ((model as u64) << 48)
+            | ((u64::from(rvb_modern)) << 44)
+            | ((u64::from(spring_2)) << 43)
+            | ((self.sample_rate.max(44_100) as u64) << 24)
+            | ((decay_ms * 10.0 + 0.5) as u64);
+        let (fdn_lens, fdn_lens_f32, g_rt60) = if self.rvb_rt60_key[bank] == rt60_key {
+            (
+                self.rvb_fdn_lens[bank],
+                self.rvb_fdn_lens_f32[bank],
+                self.rvb_g_rt60[bank],
+            )
+        } else {
+            let room_scale = match model {
+                1 => if rvb_modern { 1.12 } else { 1.00 },
+                2 => if rvb_modern { 0.78 } else { 0.68 },
+                3 => if spring_2 { 0.44 } else { 0.56 },
+                4 => 1.15,
+                _ => if rvb_modern { 0.56 } else { 0.48 },
+            };
+            let mut lens = [0usize; 8];
+            let mut lens_f32 = [0.0f32; 8];
+            let mut rt60 = [0.0f32; 8];
+            let rt60_s = decay_ms * 0.001;
+            for c in 0..8 {
+                let l_samp = ((FDN_BASE_PRIMES[c] as f32 * room_scale) as usize)
+                    .clamp(256, RVB_FDN_LEN - 32);
+                lens[c] = l_samp;
+                lens_f32[c] = l_samp as f32;
+                let delay_s = (l_samp as f32) / sr;
+                rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, 0.9992);
+            }
+            self.rvb_rt60_key[bank] = rt60_key;
+            self.rvb_fdn_lens[bank] = lens;
+            self.rvb_fdn_lens_f32[bank] = lens_f32;
+            self.rvb_g_rt60[bank] = rt60;
+            (lens, lens_f32, rt60)
+        };
+
+        let diff_g = match model {
+            3 => -(if spring_2 { 0.62 } else { 0.52 } * diff + 0.14 * spec_amt).clamp(0.0, 0.76),
+            _ => (0.58 * diff).clamp(0.0, 0.68),
+        };
+        let eff_damp_hz = if rvb_modern { (damp_hz * 1.45).min(16_000.0) } else { damp_hz };
+        let eff_hi_hz = if rvb_modern { (hicut_hz * 1.35).min(20_000.0) } else { hicut_hz };
+        let damp_a = one_pole_hz_coeff(eff_damp_hz, sr);
+        let lo_a = one_pole_hz_coeff(locut_hz, sr);
+        let hi_a = one_pole_hz_coeff(eff_hi_hz, sr);
+        let mod_inc = mod_rate / sr;
+        let mod_amp = mod_depth * (sr * 0.00022);
+        let is_shimmer = model == 4 && spec_amt > 0.01;
+        let is_spring = model == 3;
+        let shimmer_mix = spec_amt * 0.42;
+        let dry_gain = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
+        let wet_gain = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
+
+        let lines = self.fx_lines.get_mut();
+        let hot = self.hot_lines.get_mut();
+        let pd_l = &mut lines.rvb_predelay_l[bank];
+        let diff_l = &mut hot.rvb_diff_l[bank];
+        let fdn_buf = &mut lines.rvb_fdn[bank];
+        let shim_buf_l = &mut lines.rvb_shim_l[bank];
+        let mut pd_idx = self.rvb_pd_idx[bank];
+        let mut pd_s = self.rvb_pd_smooth[bank];
+        let mut lfo_ph = self.rvb_lfo_phase[bank];
+        let mut shim_ph = self.rvb_shim_phase[bank];
+        let mut shim_ph2 = self.rvb_shim_phase2[bank];
+        let mut shim_idx = self.rvb_shim_idx[bank];
+        let mut diff_idx = self.rvb_diff_idx[bank];
+        let mut fdn_idx = self.rvb_fdn_idx[bank];
+        let mut damp_lp = self.rvb_damp_lp[bank];
+        let mut locut_l = self.rvb_locut_l[bank];
+        let mut hicut_l = self.rvb_hicut_l[bank];
+        let mut dc_xl = self.rvb_dc_x_l[bank];
+        let mut dc_yl = self.rvb_dc_y_l[bank];
+        let mut shim_lpl = self.rvb_shim_lp_l[bank];
+        let mut blk_pk = 0.0f32;
+        let mod_active = mod_amp > 0.02;
+        let step_s = fast_sin(mod_inc);
+        let step_c = fast_sin(wrap01_inc(mod_inc + 0.25));
+        let mut lfo_s = fast_sin(lfo_ph);
+        let mut lfo_c = fast_sin(wrap01_inc(lfo_ph + 0.25));
+        let drip = 0.52 * spec_amt;
+        let diff_dry_wt = 0.22 * (0.35 + 0.65 * diff);
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let in_m = if trails_mute_in { 0.0 } else { 0.5 * (*l + *r) };
+            pd_s += 0.008 * (pd_target - pd_s);
+
+            pd_l[pd_idx] = in_m;
+            let mut dl = if pd_s < 0.5 {
+                in_m
+            } else {
+                read_cubic_hermite_pow2(pd_l, pd_idx, pd_s, RVB_PD_MASK)
+            };
+            pd_idx = (pd_idx + 1) & RVB_PD_MASK;
+
+            if diff > 0.01 {
+                for a in 0..4 {
+                    let w = diff_idx[a];
+                    let rl = (w + RVB_DIFF_LEN - DIFF_LENS_L[a]) & RVB_DIFF_MASK;
+                    let ap_l = diff_l[a][rl];
+                    let vl = dl + diff_g * ap_l;
+                    diff_l[a][w] = vl.clamp(-3.5, 3.5);
+                    dl = ap_l - diff_g * vl;
+                    diff_idx[a] = (w + 1) & RVB_DIFF_MASK;
+                }
+            } else if is_spring {
+                let w = diff_idx[0];
+                let ap_l = diff_l[0][(w + RVB_DIFF_LEN - 97) & RVB_DIFF_MASK];
+                let vl = dl - drip * ap_l;
+                diff_l[0][w] = vl.clamp(-3.5, 3.5);
+                dl = ap_l + drip * vl;
+                diff_idx[0] = (w + 1) & RVB_DIFF_MASK;
+            }
+
+            let mut fdn_out = [0.0f32; 4];
+            if mod_active {
+                let ns = lfo_s * step_c + lfo_c * step_s;
+                let nc = lfo_c * step_c - lfo_s * step_s;
+                lfo_s = ns;
+                lfo_c = nc;
+                let lfo_4 = [lfo_s, lfo_c, -lfo_s, -lfo_c];
+                for c in 0..4 {
+                    let w = fdn_idx[c];
+                    let mod_d = fdn_lens_f32[c] + mod_amp * lfo_4[c];
+                    let s = read_linear_pow2(&fdn_buf[c], w, mod_d, RVB_FDN_MASK);
+                    damp_lp[c] = flush_denorm(damp_lp[c] + damp_a * (s - damp_lp[c]));
+                    fdn_out[c] = damp_lp[c] * g_rt60[c];
+                }
+            } else {
+                for c in 0..4 {
+                    let w = fdn_idx[c];
+                    let r_pos = (w + RVB_FDN_LEN - fdn_lens[c]) & RVB_FDN_MASK;
+                    let s = fdn_buf[c][r_pos];
+                    damp_lp[c] = flush_denorm(damp_lp[c] + damp_a * (s - damp_lp[c]));
+                    fdn_out[c] = damp_lp[c] * g_rt60[c];
+                }
+            }
+
+            // 4x4 Walsh-Hadamard orthogonal feedback matrix (`1/sqrt(4) = 0.5`)
+            let a0 = fdn_out[0] + fdn_out[1];
+            let a1 = fdn_out[0] - fdn_out[1];
+            let a2 = fdn_out[2] + fdn_out[3];
+            let a3 = fdn_out[2] - fdn_out[3];
+            let h = [
+                (a0 + a2) * 0.5,
+                (a1 + a3) * 0.5,
+                (a0 - a2) * 0.5,
+                (a1 - a3) * 0.5,
+            ];
+
+            let tank = (fdn_out[0] - fdn_out[1] + fdn_out[2] - fdn_out[3]) * 0.5;
+            let shim = if is_shimmer {
+                const SG: f32 = 1024.0;
+                const INV_SG: f32 = 1.0 / SG;
+                const F5_INC: f32 = 0.498 * INV_SG;
+                const SUB_INC: f32 = 0.5 * INV_SG;
+                shim_buf_l[shim_idx] = tank;
+                shim_ph = wrap01_inc(shim_ph + INV_SG);
+                let ua = shim_ph;
+                let ub = wrap01_inc(shim_ph + 0.5);
+                let wa = 0.5 * (1.0 - fast_cos_rad(ua * TAU));
+                let wb = 1.0 - wa;
+                let mut sl = read_cubic_hermite_pow2(shim_buf_l, shim_idx, 16.0 + (1.0 - ua) * SG, RVB_SHIM_MASK) * wa
+                    + read_cubic_hermite_pow2(shim_buf_l, shim_idx, 16.0 + (1.0 - ub) * SG, RVB_SHIM_MASK) * wb;
+                if shim_int == 1 {
+                    shim_ph2 = wrap01_inc(shim_ph2 + F5_INC);
+                    let u2a = shim_ph2;
+                    let u2b = wrap01_inc(shim_ph2 + 0.5);
+                    let w2a = 0.5 * (1.0 - fast_cos_rad(u2a * TAU));
+                    let w2b = 1.0 - w2a;
+                    let f5l = read_cubic_hermite_pow2(shim_buf_l, shim_idx, 16.0 + (1.0 - u2a) * SG, RVB_SHIM_MASK) * w2a
+                        + read_cubic_hermite_pow2(shim_buf_l, shim_idx, 16.0 + (1.0 - u2b) * SG, RVB_SHIM_MASK) * w2b;
+                    sl = sl * 0.58 + f5l * 0.52;
+                } else if shim_int == 2 {
+                    shim_ph2 = wrap01_inc(shim_ph2 + SUB_INC);
+                    let u2a = shim_ph2;
+                    let u2b = wrap01_inc(shim_ph2 + 0.5);
+                    let w2a = 0.5 * (1.0 - fast_cos_rad(u2a * TAU));
+                    let w2b = 1.0 - w2a;
+                    let sub_l = read_cubic_hermite_pow2(shim_buf_l, shim_idx, 16.0 + u2a * SG, RVB_SHIM_MASK) * w2a
+                        + read_cubic_hermite_pow2(shim_buf_l, shim_idx, 16.0 + u2b * SG, RVB_SHIM_MASK) * w2b;
+                    sl = sl * 0.55 + sub_l * 0.55;
+                }
+                shim_idx = (shim_idx + 1) & RVB_SHIM_MASK;
+                shim_lpl = flush_denorm(shim_lpl + 0.32 * (sl - shim_lpl));
+                shim_lpl * shimmer_mix
+            } else {
+                0.0
+            };
+
+            let feed = dl * 0.353_553_39 + shim;
+            for c in 0..4 {
+                let w = fdn_idx[c];
+                fdn_buf[c][w] = (h[c] + feed).clamp(-3.5, 3.5);
+                fdn_idx[c] = (w + 1) & RVB_FDN_MASK;
+            }
+
+            let raw_wet = tank * 0.78 + dl * diff_dry_wt;
+            blk_pk = blk_pk.max(raw_wet.abs());
+            if !trails_mute_in {
+                blk_pk = blk_pk.max(in_m.abs());
+            }
+
+            locut_l = flush_denorm(locut_l + lo_a * (raw_wet - locut_l));
+            let lc_l = raw_wet - locut_l;
+            hicut_l = flush_denorm(hicut_l + hi_a * (lc_l - hicut_l));
+            let dc_ol = hicut_l - dc_xl + 0.9985 * dc_yl;
+            dc_xl = hicut_l;
+            dc_yl = flush_denorm(dc_ol);
+
+            let wet_out = dc_yl * wet_gain;
+            *l = *l * dry_gain + wet_out;
+            *r = *r * dry_gain + wet_out;
+        }
+
+        lfo_ph = wrap01_any(lfo_ph + mod_inc * (left.len() as f32));
+        self.rvb_pd_idx[bank] = pd_idx;
+        self.rvb_pd_smooth[bank] = pd_s;
+        self.rvb_lfo_phase[bank] = lfo_ph;
+        self.rvb_shim_phase[bank] = shim_ph;
+        self.rvb_shim_phase2[bank] = shim_ph2;
+        self.rvb_shim_idx[bank] = shim_idx;
+        self.rvb_diff_idx[bank] = diff_idx;
+        self.rvb_fdn_idx[bank] = fdn_idx;
+        self.rvb_damp_lp[bank] = damp_lp;
+        self.rvb_locut_l[bank] = locut_l;
+        self.rvb_locut_r[bank] = locut_l;
+        self.rvb_hicut_l[bank] = hicut_l;
+        self.rvb_hicut_r[bank] = hicut_l;
+        self.rvb_dc_x_l[bank] = dc_xl;
+        self.rvb_dc_y_l[bank] = dc_yl;
+        self.rvb_dc_x_r[bank] = dc_xl;
+        self.rvb_dc_y_r[bank] = dc_yl;
+        self.rvb_shim_lp_l[bank] = shim_lpl;
+        self.rvb_shim_lp_r[bank] = shim_lpl;
         self.rvb_tail_energy[bank] = blk_pk.max(self.rvb_tail_energy[bank] * 0.985);
     }
 

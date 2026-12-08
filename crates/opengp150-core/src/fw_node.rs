@@ -3725,6 +3725,129 @@ impl FwSysExReceiver {
     }
 }
 
+/// Staged draft state for the hardware `EXP PEDAL` menu so scrolling through targets
+/// (e.g. `Wah Pos` -> `AmpGain` -> `Whammy`) never mutates intermediate parameters until applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpMenuDraft {
+    pub draft: GlobalSettings,
+    pub dirty: bool,
+}
+
+impl ExpMenuDraft {
+    pub const fn zeroed() -> Self {
+        Self {
+            draft: GlobalSettings::zeroed(),
+            dirty: false,
+        }
+    }
+
+    pub const fn new() -> Self {
+        Self {
+            draft: GlobalSettings::defaults(),
+            dirty: false,
+        }
+    }
+
+    pub fn begin(&mut self, live: &GlobalSettings) {
+        self.draft = *live;
+        self.dirty = false;
+    }
+
+    pub fn cancel(&mut self, live: &GlobalSettings) {
+        self.draft = *live;
+        self.dirty = false;
+    }
+
+    pub fn step_item(&mut self, item_idx: usize, delta: i8) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let d = delta as i32;
+        let g = &mut self.draft;
+        match item_idx {
+            0 => {
+                g.exp_source = (g.exp_source as i32 + d).rem_euclid(3) as u8;
+                if g.exp_source != 0 {
+                    g.ext_jack_mode = 1;
+                }
+            }
+            1 => {
+                g.ext_jack_mode = (g.ext_jack_mode as i32 + d).rem_euclid(3) as u8;
+                if g.ext_jack_mode != 1 {
+                    g.exp_source = 0;
+                }
+            }
+            2 => g.exp_target = (g.exp_target as i32 + d).rem_euclid(8) as u8,
+            3 => g.exp_cal_min = (g.exp_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
+            4 => g.exp_cal_max = (g.exp_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
+            6 => g.exp2_target = (g.exp2_target as i32 + d).rem_euclid(8) as u8,
+            7 => g.exp2_cal_min = (g.exp2_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
+            8 => g.exp2_cal_max = (g.exp2_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
+            10 => g.exp_curve = (g.exp_curve as i32 + d).rem_euclid(4) as u8,
+            11 => g.exp_invert = !g.exp_invert,
+            12 => g.exp_auto_engage = (g.exp_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Commits staged EXP settings to `node.global`, updating only the newly committed pedal targets.
+    /// Returns `(any_changed, hw_pins_changed, applied_pedal)`.
+    pub fn commit_into(&mut self, node: &mut FwNode, exp1_pct: u8, exp2_pct: u8) -> (bool, bool, bool) {
+        let live = &node.global;
+        let pins_changed = self.draft.exp_source != live.exp_source
+            || self.draft.ext_jack_mode != live.ext_jack_mode;
+        let shared_changed = self.draft.exp_curve != live.exp_curve
+            || self.draft.exp_invert != live.exp_invert
+            || self.draft.exp_auto_engage != live.exp_auto_engage;
+        let exp1_changed = shared_changed
+            || self.draft.exp_source != live.exp_source
+            || self.draft.exp_target != live.exp_target
+            || self.draft.exp_cal_min != live.exp_cal_min
+            || self.draft.exp_cal_max != live.exp_cal_max;
+        let exp2_changed = shared_changed
+            || pins_changed
+            || self.draft.exp2_target != live.exp2_target
+            || self.draft.exp2_cal_min != live.exp2_cal_min
+            || self.draft.exp2_cal_max != live.exp2_cal_max;
+
+        self.dirty = false;
+        if !pins_changed && !exp1_changed && !exp2_changed {
+            return (false, false, false);
+        }
+
+        node.global.exp_source = self.draft.exp_source;
+        node.global.ext_jack_mode = self.draft.ext_jack_mode;
+        node.global.exp_target = self.draft.exp_target;
+        node.global.exp_cal_min = self.draft.exp_cal_min;
+        node.global.exp_cal_max = self.draft.exp_cal_max;
+        node.global.exp2_target = self.draft.exp2_target;
+        node.global.exp2_cal_min = self.draft.exp2_cal_min;
+        node.global.exp2_cal_max = self.draft.exp2_cal_max;
+        node.global.exp_curve = self.draft.exp_curve;
+        node.global.exp_invert = self.draft.exp_invert;
+        node.global.exp_auto_engage = self.draft.exp_auto_engage;
+
+        let mut applied_pedal = false;
+        if exp1_changed && node.global.exp_source != 1 {
+            node.apply_exp_pedal(0, exp1_pct);
+            applied_pedal = true;
+        }
+        if exp2_changed && node.global.ext_jack_mode == 1 && node.global.exp_source != 0 {
+            node.apply_exp_pedal(2, exp2_pct);
+            applied_pedal = true;
+        }
+        (true, pins_changed, applied_pedal)
+    }
+}
+
+impl Default for ExpMenuDraft {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn emit_htfw_ack<F>(seq: u8, ok: bool, emit_sysex: &mut F)
 where
     F: FnMut(&[u8]),
