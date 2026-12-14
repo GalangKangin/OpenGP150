@@ -9,6 +9,7 @@ import org.opengp150.suite.protocol.BulkTarget
 import org.opengp150.suite.protocol.CmdBuilders
 import org.opengp150.suite.protocol.CustomFwInfoSnapshot
 import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.protocol.LooperStatus
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
 import org.opengp150.suite.protocol.MidiLearnState
@@ -53,6 +54,13 @@ interface Gp150Transport {
     suspend fun armMidiLearnStomp(slot: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun cancelMidiLearn(): Pair<MidiLearnState, List<MidiCcParamMap>>?
+    suspend fun getActiveScene(): Int?
+    suspend fun selectScene(sceneIdx: Int): Int?
+    suspend fun copyScene(srcIdx: Int, dstIdx: Int): Int?
+    suspend fun resetScene(sceneIdx: Int): Int?
+    suspend fun getLooperStatus(): LooperStatus?
+    suspend fun looperAction(op: Int): LooperStatus?
+    suspend fun setLooperConfig(levelPct: Int, feedbackPct: Int, postFx: Boolean): LooperStatus?
     suspend fun getMidiDiag(): MidiDiagSnapshot?
     suspend fun getCustomInfo(): CustomFwInfoSnapshot?
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
@@ -181,7 +189,7 @@ class DemoTransport : Gp150Transport {
     }
 
     override suspend fun setFootswitchMode(mode: Int): Pair<Int, List<StompAssign>> {
-        global = global.copy(footswitchMode = mode.coerceIn(0, 1))
+        global = global.copy(footswitchMode = mode.coerceIn(0, 3))
         return global.footswitchMode to midiCfg.stomps
     }
 
@@ -290,6 +298,43 @@ class DemoTransport : Gp150Transport {
                 totalLen = data.size.toLong(),
             ),
         )
+    }
+
+    private var demoScene = 0
+    private var demoLooper = org.opengp150.suite.protocol.LooperStatus()
+
+    override suspend fun getActiveScene(): Int = demoScene
+    override suspend fun selectScene(sceneIdx: Int): Int {
+        demoScene = sceneIdx.coerceIn(0, 3)
+        return demoScene
+    }
+    override suspend fun copyScene(srcIdx: Int, dstIdx: Int): Int = demoScene
+    override suspend fun resetScene(sceneIdx: Int): Int = demoScene
+    override suspend fun getLooperStatus(): org.opengp150.suite.protocol.LooperStatus = demoLooper
+    override suspend fun looperAction(op: Int): org.opengp150.suite.protocol.LooperStatus {
+        val next = when (op) {
+            0 -> when (demoLooper.state) {
+                org.opengp150.suite.protocol.LooperState.EMPTY -> demoLooper.copy(state = org.opengp150.suite.protocol.LooperState.RECORDING, lenMs = 4000L)
+                org.opengp150.suite.protocol.LooperState.RECORDING -> demoLooper.copy(state = org.opengp150.suite.protocol.LooperState.PLAYING, lenMs = 4000L)
+                org.opengp150.suite.protocol.LooperState.PLAYING -> demoLooper.copy(state = org.opengp150.suite.protocol.LooperState.OVERDUBBING, undoAvail = true)
+                org.opengp150.suite.protocol.LooperState.OVERDUBBING -> demoLooper.copy(state = org.opengp150.suite.protocol.LooperState.PLAYING)
+                org.opengp150.suite.protocol.LooperState.STOPPED -> demoLooper.copy(state = org.opengp150.suite.protocol.LooperState.PLAYING)
+            }
+            1 -> if (demoLooper.lenMs > 0L) demoLooper.copy(state = org.opengp150.suite.protocol.LooperState.STOPPED) else demoLooper
+            2 -> demoLooper.copy(undoAvail = false)
+            3 -> org.opengp150.suite.protocol.LooperStatus(postFx = demoLooper.postFx, levelPct = demoLooper.levelPct, feedbackPct = demoLooper.feedbackPct)
+            else -> demoLooper
+        }
+        demoLooper = next
+        return demoLooper
+    }
+    override suspend fun setLooperConfig(levelPct: Int, feedbackPct: Int, postFx: Boolean): org.opengp150.suite.protocol.LooperStatus {
+        demoLooper = demoLooper.copy(
+            levelPct = levelPct.coerceIn(0, 100),
+            feedbackPct = feedbackPct.coerceIn(0, 100),
+            postFx = postFx,
+        )
+        return demoLooper
     }
 
     override fun close() {}

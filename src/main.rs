@@ -47,6 +47,9 @@ fn print_help() {
            opengp150 --ext-jack <0|1|2>       Set EXP/FS jack mode (0=DualFS, 1=ExtEXP, 2=TRSMidi)\n  \
            opengp150 --switch-stress [N]      Run N rapid NAM <-> non-NAM switches & check rec==0\n  \
            opengp150 --bt <on|off>            Enable or disable Bluetooth (Classic A2DP + BLE)\n  \
+           opengp150 --cpu-mode <0..5>        Set CPU mode (0=Auto, 1=Eco, 2=Stock, 3=Boost, 4=Turbo, 5=Extreme 864)\n  \
+           opengp150 --scene <1..4>           Switch active preset scene (S1..S4)\n  \
+           opengp150 --looper <op>            Looper status/rec/stop/undo/clear/pre/post\n  \
            opengp150 --inspect-whitebox <amp|file.amp>\n  \
                                               Inspect built-in schematic amp or .amp whitebox netlist\n  \
            opengp150 --inspect-fw <bin> [dir] Verify HTFW package CRC-16 & optionally unpack regions\n  \
@@ -443,7 +446,12 @@ fn print_midi_diag(md: &opengp150::protocol::MidiDiagSnapshot) {
         md.midi_ch,
         src_name,
         jack_name,
-        if md.footswitch_mode == 0 { "Patch" } else { "Stomp" },
+        match md.footswitch_mode {
+            0 => "Patch",
+            1 => "Stomp",
+            2 => "Scenes",
+            _ => "Hybrid",
+        },
         md.stomp_active_mask,
         md.clock_bpm,
         if md.clock_locked { "lock" } else { "idle" },
@@ -1246,6 +1254,86 @@ fn main() {
                     }
                 };
                 cmd_bt(enabled)
+            }
+            "--cpu-mode" => {
+                let Some(mode) = args.get(1).and_then(|s| s.parse::<u8>().ok()).filter(|&v| v <= 5) else {
+                    eprintln!("--cpu-mode requires <0..5>");
+                    process::exit(2);
+                };
+                match cli_connect().map(TargetLink::Hardware) {
+                    Ok(mut link) => match link.get_global().and_then(|mut g| {
+                        g.cpu_mode = mode;
+                        link.set_global(&g)
+                    }) {
+                        Ok(g) => {
+                            println!("CPU mode -> {} (ok)", g.cpu_mode);
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("CPU mode error: {e}");
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("Connect failed: {e}");
+                        1
+                    }
+                }
+            }
+            "--scene" => {
+                let Some(sc) = args.get(1).and_then(|s| s.parse::<u8>().ok()).filter(|&v| (1..=4).contains(&v)) else {
+                    eprintln!("--scene requires <1..4>");
+                    process::exit(2);
+                };
+                match cli_connect().map(TargetLink::Hardware) {
+                    Ok(mut link) => match link.select_scene(sc - 1) {
+                        Ok(s) => {
+                            println!("Active scene -> S{}", s.active_scene + 1);
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("Scene switch error: {e}");
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("Connect failed: {e}");
+                        1
+                    }
+                }
+            }
+            "--looper" => {
+                let cmd = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+                match cli_connect().map(TargetLink::Hardware) {
+                    Ok(mut link) => {
+                        let res = match cmd.as_str() {
+                            "rec" | "play" | "odub" | "toggle" => link.looper_action(0),
+                            "stop" => link.looper_action(1),
+                            "undo" => link.looper_action(2),
+                            "clear" => link.looper_action(3),
+                            "pre" => link.get_looper_status().and_then(|l| link.set_looper_config(l.level_pct, l.feedback_pct, false)),
+                            "post" => link.get_looper_status().and_then(|l| link.set_looper_config(l.level_pct, l.feedback_pct, true)),
+                            _ => link.get_looper_status(),
+                        };
+                        match res {
+                            Ok(l) => {
+                                println!(
+                                    "Looper: state={:?} post_fx={} pos={}ms len={}ms max={}ms undo={} stereo_hw={} lvl={}% fdbk={}%",
+                                    l.state, l.post_fx, l.pos_ms, l.len_ms, l.max_ms, l.undo_avail, l.stereo_hw, l.level_pct, l.feedback_pct
+                                );
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("Looper cmd error: {e}");
+                                1
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Connect failed: {e}");
+                        1
+                    }
+                }
             }
             "--inspect-whitebox" => {
                 let Some(arg) = args.get(1) else {

@@ -61,7 +61,8 @@ object BlockCatalog {
 
     val STOMP_TARGET_LABELS = listOf(
         "None", "Block Bypass", "Amp Mix A/B", "Block Mode",
-        "Tap Tempo", "Tuner", "Patch/Stomp", "Preset +", "Preset -", "Drum On/Off"
+        "Tap Tempo", "Tuner", "Patch/Stomp", "Preset +", "Preset -", "Drum On/Off",
+        "Scene S1-S4", "Scene +", "Scene -", "Loop Rec/Ply", "Loop Stop"
     )
 
     val STOMP_COLOR_NAMES = listOf(

@@ -84,7 +84,7 @@ data class GlobalSettings(
         out[19] = ((expCalMax ushr 8) and 0xFF).toByte()
         out[20] = usbCharge.coerceIn(0, 2).toByte()
         out[21] = expTarget.coerceIn(0, 7).toByte()
-        out[22] = cpuMode.coerceIn(0, 4).toByte()
+        out[22] = cpuMode.coerceIn(0, 5).toByte()
         out[23] = lcdBrightness.coerceIn(10, 100).toByte()
         out[24] = expSource.coerceIn(0, 2).toByte()
         out[25] = extJackMode.coerceIn(0, 2).toByte()
@@ -98,7 +98,7 @@ data class GlobalSettings(
         out[31] = expCurve.coerceIn(0, 3).toByte()
         out[32] = if (expInvert) 1 else 0
         out[33] = expAutoEngage.coerceIn(0, 100).toByte()
-        out[34] = footswitchMode.coerceIn(0, 1).toByte()
+        out[34] = footswitchMode.coerceIn(0, 3).toByte()
         out[35] = if (midiTxFeedback) 1 else 0
         out[36] = if (midiClockSync) 1 else 0
         out[37] = (if (globalCcVol == 0xFF) 0xFF else globalCcVol and 0x7F).toByte()
@@ -198,7 +198,7 @@ data class GlobalSettings(
                 expCalMin = leU16(bytes, 16),
                 expCalMax = leU16(bytes, 18),
                 expTarget = if (bytes.size > 21) (bytes[21].toInt() and 0xFF).coerceIn(0, 7) else 0,
-                cpuMode = if (bytes.size > 22) (bytes[22].toInt() and 0xFF).coerceIn(0, 4) else 0,
+                cpuMode = if (bytes.size > 22) (bytes[22].toInt() and 0xFF).coerceIn(0, 5) else 0,
                 lcdBrightness = brt,
                 expSource = if (bytes.size > 24) (bytes[24].toInt() and 0xFF).coerceIn(0, 2) else 0,
                 extJackMode = if (bytes.size > 25) (bytes[25].toInt() and 0xFF).coerceIn(0, 2) else 0,
@@ -208,7 +208,7 @@ data class GlobalSettings(
                 expCurve = if (bytes.size > 31) (bytes[31].toInt() and 0xFF).coerceIn(0, 3) else 0,
                 expInvert = bytes.size > 32 && bytes[32].toInt() != 0,
                 expAutoEngage = if (bytes.size > 33) (bytes[33].toInt() and 0xFF).coerceIn(0, 100) else 0,
-                footswitchMode = if (bytes.size > 34) (bytes[34].toInt() and 0xFF).coerceIn(0, 1) else 0,
+                footswitchMode = if (bytes.size > 34) (bytes[34].toInt() and 0xFF).coerceIn(0, 3) else 0,
                 midiTxFeedback = bytes.size <= 35 || bytes[35].toInt() != 0,
                 midiClockSync = bytes.size <= 36 || bytes[36].toInt() != 0,
                 autoSavePreset = bytes.size > 61 && bytes[61].toInt() != 0,
@@ -228,18 +228,18 @@ data class StompTarget(
     val invert: Boolean = false,
 ) {
     fun encodeTo(out: ByteArray, off: Int) {
-        out[off] = kind.coerceIn(0, 9).toByte()
+        out[off] = kind.coerceIn(0, 14).toByte()
         out[off + 1] = slot.coerceIn(0, 11).toByte()
-        out[off + 2] = param.coerceIn(0, 14).toByte()
+        out[off + 2] = param.coerceIn(0, 17).toByte()
         out[off + 3] = if (invert) 1 else 0
     }
 
     companion object {
         const val WIRE_LEN = 4
         fun decode(bytes: ByteArray, off: Int): StompTarget = StompTarget(
-            kind = (bytes[off].toInt() and 0xFF).coerceIn(0, 9),
+            kind = (bytes[off].toInt() and 0xFF).coerceIn(0, 14),
             slot = (bytes[off + 1].toInt() and 0xFF).coerceIn(0, 11),
-            param = (bytes[off + 2].toInt() and 0xFF).coerceIn(0, 14),
+            param = (bytes[off + 2].toInt() and 0xFF).coerceIn(0, 17),
             invert = bytes[off + 3].toInt() != 0,
         )
     }
@@ -304,8 +304,8 @@ data class MidiCcParamMap(
         (ccNum and 0x7F).toByte(),
         (if (ccLsb == 0xFF) 0xFF else ccLsb and 0x7F).toByte(),
         midiCh.coerceIn(0, 16).toByte(),
-        (if (blockSlot >= 0xFE) blockSlot else blockSlot.coerceIn(0, 11)).toByte(),
-        paramIdx.coerceIn(0, 14).toByte(),
+        (if (blockSlot >= SLOT_GLOBAL_PARAM) blockSlot else blockSlot.coerceIn(0, 11)).toByte(),
+        paramIdx.coerceIn(0, 17).toByte(),
         minPct.coerceIn(0, 100).toByte(),
         maxPct.coerceIn(0, 100).toByte(),
         curve.coerceIn(0, 2).toByte(),
@@ -316,6 +316,9 @@ data class MidiCcParamMap(
 
     companion object {
         const val WIRE_LEN = 12
+        const val SLOT_GLOBAL_PARAM = 0xFB
+        const val SLOT_LOOPER_LEVEL = 0xFC
+        const val SLOT_SCENE_SELECT = 0xFD
         const val SLOT_GLOBAL_VOL = 0xFE
         const val SLOT_GLOBAL_INPUT = 0xFF
 
@@ -328,8 +331,8 @@ data class MidiCcParamMap(
                 ccNum = bytes[off + 1].toInt() and 0x7F,
                 ccLsb = if (rawLsb == 0xFF) 0xFF else rawLsb and 0x7F,
                 midiCh = (bytes[off + 3].toInt() and 0xFF).coerceIn(0, 16),
-                blockSlot = if (rawSlot >= SLOT_GLOBAL_VOL) rawSlot else rawSlot.coerceIn(0, 11),
-                paramIdx = (bytes[off + 5].toInt() and 0xFF).coerceIn(0, 14),
+                blockSlot = if (rawSlot >= SLOT_GLOBAL_PARAM) rawSlot else rawSlot.coerceIn(0, 11),
+                paramIdx = (bytes[off + 5].toInt() and 0xFF).coerceIn(0, 17),
                 minPct = (bytes[off + 6].toInt() and 0xFF).coerceIn(0, 100),
                 maxPct = (bytes[off + 7].toInt() and 0xFF).coerceIn(0, 100),
                 curve = (bytes[off + 8].toInt() and 0xFF).coerceIn(0, 2),
@@ -742,5 +745,63 @@ object CmdBuilders {
             out[4 + i] = s.toByte()
         }
         return out
+    }
+}
+
+enum class LooperState(val code: Int, val tag: String) {
+    EMPTY(0, "EMPTY"),
+    RECORDING(1, "REC"),
+    PLAYING(2, "PLAY"),
+    OVERDUBBING(3, "ODUB"),
+    STOPPED(4, "STOP");
+
+    companion object {
+        fun fromCode(v: Int): LooperState = entries.firstOrNull { it.code == v } ?: EMPTY
+    }
+}
+
+data class LooperStatus(
+    val state: LooperState = LooperState.EMPTY,
+    val postFx: Boolean = true,
+    val levelPct: Int = 85,
+    val feedbackPct: Int = 100,
+    val undoAvail: Boolean = false,
+    val stereoHw: Boolean = false,
+    val clip: Boolean = false,
+    val posMs: Long = 0L,
+    val lenMs: Long = 0L,
+    val maxMs: Long = 180_000L,
+) {
+    companion object {
+        const val WIRE_LEN = 20
+
+        fun decode(bytes: ByteArray): LooperStatus? {
+            if (bytes.size < WIRE_LEN) return null
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            return LooperStatus(
+                state = LooperState.fromCode(bytes[0].toInt() and 0xFF),
+                postFx = bytes[1].toInt() != 0,
+                levelPct = (bytes[2].toInt() and 0xFF).coerceIn(0, 100),
+                feedbackPct = (bytes[3].toInt() and 0xFF).coerceIn(0, 100),
+                undoAvail = bytes[4].toInt() != 0,
+                stereoHw = bytes[5].toInt() != 0,
+                clip = bytes[6].toInt() != 0,
+                posMs = bb.getInt(8).toLong() and 0xFFFF_FFFFL,
+                lenMs = bb.getInt(12).toLong() and 0xFFFF_FFFFL,
+                maxMs = (bb.getInt(16).toLong() and 0xFFFF_FFFFL).coerceAtLeast(1000L),
+            )
+        }
+    }
+}
+
+object PresetScenesWire {
+    const val WIRE_LEN = 580
+
+    fun decodeActiveScene(bytes: ByteArray): Int? {
+        if (bytes.size < WIRE_LEN) return null
+        if (bytes[0] != 'O'.code.toByte() || bytes[1] != 'G'.code.toByte() || bytes[2] != 'S'.code.toByte() || bytes[3] != '1'.code.toByte()) {
+            return null
+        }
+        return (bytes[5].toInt() and 0xFF).coerceIn(0, 3)
     }
 }

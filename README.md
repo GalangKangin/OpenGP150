@@ -1,11 +1,11 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/badge/Release-v0.5.0--alpha-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.1-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Alpha `0.5.0-alpha` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.5.1` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
-Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ 528–792 MHz `AUTO` DVFS).
+Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ `528–792 MHz` `AUTO` DVFS & `864 MHz` `EXTREME` mode).
 
 > **Read [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) before flashing physical hardware.**  
 > Always validate images with `opengp150 --verify-fw <bin>` and confirm `SAFE FOR PHYSICAL GP-150 HARDWARE` prior to flashing.
@@ -27,16 +27,18 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 ## Key Features
 
 - **12-Block Real-Time Stereo DSP Engine (`48 kHz`, `64`-sample block):**
-  - Clean-room effect chain with stereo L/R routing (`routes` per slot), **`AMP MIX`** (simultaneous Dual Amp / Dual NAM A+B path), **`5-Band Parametric EQ`** (with live curve visualizer), **`Stereo Delay`** (independent L/R times, cross-feedback & quadrature modulation), glitch-free preset crossfading, standardized `-18 dBFS` RMS gain staging, tuner, drum machine, and expression pedal mapping.
-- **Unified MIDI Engine, 3x4 Stomp Mode & CC Mapper:**
-  - Simultaneous USB-MIDI, BLE MIDI, and TRS MIDI (`LPUART1` on `EXP/FS` jack mode `2`) with 1-click **MIDI Learn**, configurable per-slot Stomp Deck toggles/momentary switches (`FS A/B` and external switches), and clock sync.
+  - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **Gapless Gigging Scenes (`S1..S4`)**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
+  - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), and debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`).
+- **Unified MIDI Engine, Stomp Deck, Footswitches & Help Guide:**
+  - Simultaneous USB-MIDI, BLE MIDI, and TRS MIDI (`LPUART1` on `EXP/FS` jack mode `2`) with 1-click **MIDI Learn** (including **MIDI Learn Scene**), configurable mapping for **Scenes (`S1..S4`, `Scene+`, `Scene-`)**, **Looper (`Rec/Play`, `Stop`, `Level`)**, **Global parameters**, and **all 18 block parameters (`0..=17`)**, plus clock sync.
+  - Context-aware `FS A + FS B` hold (`Main` -> 3-Min Looper, `Stomp Deck` -> cycle `Patch/Stomp/Scenes/Hybrid`), Stomp Deck `EDIT` quick-help popup, and 4-page **`Global -> Help Guide`** manual on the GP-150 LCD.
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
   - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
 - **Whitebox Cab Simulation, Dual Studio Mics & Room Mic (`IR Slot = 0`) + `Mono | Stereo` Mode:**
   - Includes **`Matched Cab`** (automatically tracks the active built-in AMP + `Cab Load`) alongside 7 physical enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), dual blendable studio close-mic characters (`Dyn 57`, `Rib 121`, `Cond 87`, `Dyn 421`) with continuous `Position`, `Distance`, `45° Off-Axis`, & `180° Phase` modeling, **`Mono | Stereo`** cab processing toggle (active for both Whitebox Cab and User IRs), and stereo **Room Mic** depth across built-in Whitebox Cabs.
-- **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support:**
-  - Exact Official NAM Architecture 2 (`A2-Lite`, 23 layers x 3 channels) `.nam`/`.namb` and `SlimmableContainer` import (`OPNM` wire format) alongside `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
+- **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support (Gateway v1.1 / v0.6.1 Parity):**
+  - Full `.nam`/`.namb` (`0.5.x..0.7.0`) `WaveNet` and `SlimmableContainer` (`8-ch` A2-Lite & `3-ch` A2-Nano) import (`OPNM` wire format), **`Sequential` full-rig unpacking**, and mono/stereo **`Linear` `.nam`** & `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
 - **Multi-Platform Controller Suite (USB + Wireless BLE-MIDI) & Virtual Firmware Engine:**
   - Connects to a physical GP-150 over USB-MIDI / USB OTG or wirelessly via **Bluetooth LE MIDI (`GP-150 BLE`)** for wireless preset editing, MIDI control, and NAM/IR uploads — or runs against the built-in Virtual simulator with zero hardware attached.
   - Supports standard Valeton preset/FX/IR/NAM commands plus `OpenGP150` custom diagnostics (`0x330EA..0x330FF`).
@@ -79,8 +81,10 @@ rustup target add thumbv7em-none-eabihf
 ```bash
 cd opengp150
 
-# Run unit & integration tests on host (hardware-only tests are marked #[ignore])
+# Run unit & integration tests on host (0 ignored; physical USB-C hardware tests opt-in via --features hw-tests)
 cargo test -p opengp150-core -p opengp150 --release
+# Optional live hardware suite (with GP-150 connected over USB-C):
+cargo test -p opengp150 --release --features hw-tests -- --test-threads=1
 
 # Build bare-metal ARM Cortex-M7F firmware ELF and recovery payloads
 cargo build --release -p opengp150-fw -p opengp150-recover --target thumbv7em-none-eabihf
@@ -101,17 +105,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.0-alpha.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.1.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.0-alpha.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.1.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.0-alpha.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.0-alpha.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.1.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.1.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.0-alpha.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.1.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite
@@ -133,6 +137,7 @@ cd opengp150/android
 | `opengp150 --midi-diag` | Read live USB/BLE/TRS MIDI & Stomp diagnostics |
 | `opengp150 --send-midi <hex...>` | Send raw USB-MIDI bytes (e.g. `"C0 01"` or `"B0 14 7F"`) |
 | `opengp150 --ext-jack <0\|1\|2>` | Set EXP/FS jack mode (`0=DualFS`, `1=ExtEXP`, `2=TRSMidi`) |
+| `opengp150 --cpu-mode <0..5>` | Set CPU mode (`0=Auto`, `1=Eco`, `2=Stock`, `3=Boost`, `4=Turbo`, `5=Extreme 864 MHz`) |
 | `opengp150 --switch-stress [N]` | Stress-test `N` rapid NAM <-> non-NAM preset switches |
 | `opengp150 --bt <on\|off>` | Enable or disable Bluetooth module |
 | `opengp150 --inspect-whitebox <amp\|file.amp>` | Inspect built-in amp or `.amp` netlist |

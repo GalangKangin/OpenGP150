@@ -372,8 +372,8 @@ pub unsafe fn init_sai1_i2s(
         };
         let word_bits = (31u32 << 24) | (31u32 << 16) | (31u32 << 8); // WNW | W0W | FBT = 31
 
-        // TX (async, channel 0 enabled; FIFO watermark=16 matching stock V1.1.1 `0x14dfa`)
-        mmio_write32(SAI_TCR1, 16);
+        // TX & RX watermarks = 4 (keeps TX/RX DMA phase skew small so audio ISR holds maximum deadline headroom).
+        mmio_write32(SAI_TCR1, 4);
         mmio_write32(SAI_TCR2, tcr2);
         mmio_write32(SAI_TCR3, 1 << 16); // TCE channel 0
         mmio_write32(SAI_TCR4, tcr4);
@@ -381,7 +381,7 @@ pub unsafe fn init_sai1_i2s(
         mmio_write32(SAI_TMR, 0);
 
         // RX (synchronous to TX per `FUN_00021468`: SYNC = 0b01 << 30, 3 RX lines enabled: DATA00=Guitar, DATA01=BT Audio, DATA02=TRRS Headset Mic)
-        mmio_write32(SAI_RCR1, 16);
+        mmio_write32(SAI_RCR1, 4);
         mmio_write32(SAI_RCR2, rcr2);
         mmio_write32(SAI_RCR3, 0x0007_0000); // RCE channels 0, 1, 2 (`0x3039c`)
         mmio_write32(SAI_RCR4, rcr4);

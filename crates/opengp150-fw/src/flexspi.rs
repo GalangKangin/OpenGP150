@@ -704,19 +704,26 @@ pub(crate) unsafe fn verify_span_ip(flash_offset: u32, expected: &[u8]) -> bool 
     true
 }
 
-unsafe fn verify_cab_taps_ip(flash_offset: u32, taps: &[i16]) -> bool {
+unsafe fn verify_cab_taps_pair_ip(flash_offset: u32, taps_l: &[i16], taps_r: &[i16]) -> bool {
     let mut buf = [0u8; 128];
-    for (c_idx, chunk) in taps.chunks(64).enumerate() {
-        let addr = flash_offset + (c_idx as u32) * 128;
-        let blen = chunk.len() * 2;
+    let total = taps_l.len() + taps_r.len();
+    let tap_at = |i: usize| -> i16 {
+        if i < taps_l.len() { taps_l[i] } else { taps_r[i - taps_l.len()] }
+    };
+    let mut off = 0usize;
+    while off < total {
+        let count = (total - off).min(64);
+        let blen = count * 2;
+        let addr = flash_offset + (off as u32) * 2;
         if !unsafe { ip_read(addr, &mut buf[..blen]) } {
             return false;
         }
-        for (i, &t) in chunk.iter().enumerate() {
-            if buf[i * 2..i * 2 + 2] != t.to_le_bytes() {
+        for i in 0..count {
+            if buf[i * 2..i * 2 + 2] != tap_at(off + i).to_le_bytes() {
                 return false;
             }
         }
+        off += count;
     }
     true
 }
@@ -808,17 +815,19 @@ pub unsafe fn load_globals_with_whitebox_from_flash(
 
 /// Persists preset bank slot (`1..=99`), control map, and optional `PresetMidiConfig` (`<= 512 B`)
 /// in dedicated 4 KB sector `0x00F0_1000 + slot*4K`.
-pub unsafe fn save_preset_with_midi_to_flash(
+pub unsafe fn save_preset_with_midi_and_scenes_to_flash(
     bank_idx: usize,
     preset: &[u8],
     ctrl_map: &[u8],
     midi_cfg: Option<&[u8]>,
+    scenes: Option<&[u8]>,
 ) -> bool {
     if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
         || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
         || preset.len() > 2048
         || ctrl_map.len() > 512
         || midi_cfg.is_some_and(|m| m.len() > 512)
+        || scenes.is_some_and(|s| s.len() > 768)
     {
         return false;
     }
@@ -849,6 +858,12 @@ pub unsafe fn save_preset_with_midi_to_flash(
                     && verify_span_ip(sec_addr + 256 + 2048 + 512, m)
             };
         }
+        if ok && let Some(sc) = scenes {
+            ok = unsafe {
+                program_span(sec_addr + 256 + 2048 + 512 + 512, sc)
+                    && verify_span_ip(sec_addr + 256 + 2048 + 512 + 512, sc)
+            };
+        }
         if ok {
             return true;
         }
@@ -857,11 +872,12 @@ pub unsafe fn save_preset_with_midi_to_flash(
 }
 
 /// Loads persisted preset, control map, and optional self-CRC-checked `PresetMidiConfig` for `bank_idx` (`1..=99`).
-pub unsafe fn load_preset_with_midi_from_flash(
+pub unsafe fn load_preset_with_midi_and_scenes_from_flash(
     bank_idx: usize,
     preset: &mut [u8],
     ctrl_map: &mut [u8],
     midi_cfg_out: Option<&mut [u8]>,
+    scenes_out: Option<&mut [u8]>,
 ) -> bool {
     if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
         || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
@@ -897,34 +913,66 @@ pub unsafe fn load_preset_with_midi_from_flash(
     {
         m_out.fill(0);
     }
+    if let Some(sc_out) = scenes_out
+        && sc_out.len() <= 768
+        && !unsafe { ip_read(sec_addr + 256 + 2048 + 512 + 512, sc_out) }
+    {
+        sc_out.fill(0);
+    }
     true
 }
 
-/// Persists user Cab IR bank slot (`0..CAB_IR_BANK`) into dedicated 4 KB sector (`cab_slot_flash_addr`).
+/// Persists user Cab IR bank slot (`0..CAB_IR_BANK`, mono or `STIR` stereo) into dedicated 4 KB sector (`cab_slot_flash_addr`).
 pub unsafe fn save_cab_slot_to_flash(
     bank_idx: usize,
     name: &[u8; 16],
     long_name: &[u8; opengp150_core::SLOT_LONG_NAME_LEN],
     taps: &[i16],
+    taps_r: Option<&[i16]>,
 ) -> bool {
-    let max_taps = opengp150_core::CAB_IR_BANK_TAPS;
     let Some(sec_addr) = opengp150_core::cab_slot_flash_addr(bank_idx) else {
         return false;
     };
-    if taps.is_empty() || taps.len() > max_taps {
-        return false;
-    }
+    let (n, tr_slice, stereo_flag) = match taps_r {
+        Some(tr) => {
+            let n = taps.len().min(tr.len());
+            if n == 0 || n > opengp150_core::CAB_STEREO_IR_TAPS {
+                return false;
+            }
+            (n, &tr[..n], 1u8)
+        }
+        None => {
+            let n = taps.len();
+            if n == 0 || n > opengp150_core::CAB_IR_BANK_TAPS {
+                return false;
+            }
+            (n, &[][..], 0u8)
+        }
+    };
+    let tl_slice = &taps[..n];
     let mut page_hdr = [0u8; 256];
     page_hdr[0..4].copy_from_slice(&SAVE_MAGIC_CAB);
-    page_hdr[4..6].copy_from_slice(&(taps.len() as u16).to_le_bytes());
+    page_hdr[4..6].copy_from_slice(&(n as u16).to_le_bytes());
     page_hdr[8..24].copy_from_slice(name);
+    page_hdr[24] = stereo_flag;
     page_hdr[28..32].copy_from_slice(b"NM48");
     page_hdr[32..80].copy_from_slice(long_name);
     let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..6]) ^ opengp150_core::crc16_modbus(name);
-    for &t in taps {
+    if stereo_flag != 0 {
+        crc ^= 0x5354;
+    }
+    for &t in tl_slice {
+        crc = update_crc16(crc, &t.to_le_bytes());
+    }
+    for &t in tr_slice {
         crc = update_crc16(crc, &t.to_le_bytes());
     }
     page_hdr[6..8].copy_from_slice(&crc.to_le_bytes());
+
+    let total_taps = tl_slice.len() + tr_slice.len();
+    let tap_at = |i: usize| -> i16 {
+        if i < tl_slice.len() { tl_slice[i] } else { tr_slice[i - tl_slice.len()] }
+    };
 
     for _attempt in 0..2 {
         if !unsafe { erase_sector_4k(sec_addr) && program_span(sec_addr, &page_hdr) } {
@@ -932,20 +980,25 @@ pub unsafe fn save_cab_slot_to_flash(
         }
         let mut page = [0u8; FLASH_PAGE_SIZE as usize];
         let mut prog_ok = true;
-        for (p_idx, chunk) in taps.chunks(128).enumerate() {
-            let byte_len = chunk.len() * 2;
-            for (i, &t) in chunk.iter().enumerate() {
-                page[i * 2..i * 2 + 2].copy_from_slice(&t.to_le_bytes());
+        let mut off = 0usize;
+        let mut p_idx = 0u32;
+        while off < total_taps {
+            let count = (total_taps - off).min(128);
+            let byte_len = count * 2;
+            for i in 0..count {
+                page[i * 2..i * 2 + 2].copy_from_slice(&tap_at(off + i).to_le_bytes());
             }
-            let addr = sec_addr + 256 + (p_idx as u32) * FLASH_PAGE_SIZE;
+            let addr = sec_addr + 256 + p_idx * FLASH_PAGE_SIZE;
             if !unsafe { program_page(addr, &page[..byte_len]) } {
                 prog_ok = false;
                 break;
             }
+            off += count;
+            p_idx += 1;
         }
         if prog_ok
             && unsafe { verify_span_ip(sec_addr, &page_hdr[..80]) }
-            && unsafe { verify_cab_taps_ip(sec_addr + 256, taps) }
+            && unsafe { verify_cab_taps_pair_ip(sec_addr + 256, tl_slice, tr_slice) }
         {
             return true;
         }
@@ -953,23 +1006,34 @@ pub unsafe fn save_cab_slot_to_flash(
     false
 }
 
-/// Loads user Cab IR bank slot (`0..CAB_IR_BANK`) into `name`, `long_name`, and `taps_out`, returning tap count if valid.
+/// Loads user Cab IR bank slot (`0..CAB_IR_BANK`, mono or stereo) into `name`, `long_name`, `taps_out`,
+/// and optional `taps_r_out`, returning `(tap_count, is_stereo)` (`tap_count == 0` if empty/invalid).
 pub unsafe fn load_cab_slot_from_flash(
     bank_idx: usize,
     name: &mut [u8; 16],
     long_name: &mut [u8; opengp150_core::SLOT_LONG_NAME_LEN],
     taps_out: &mut [i16],
-) -> usize {
+    taps_r_out: Option<&mut [i16]>,
+) -> (usize, bool) {
     let Some(sec_addr) = opengp150_core::cab_slot_flash_addr(bank_idx) else {
-        return 0;
+        return (0, false);
     };
     let mut page_hdr = [0u8; 80];
     if !unsafe { ip_read(sec_addr, &mut page_hdr) } || page_hdr[0..4] != SAVE_MAGIC_CAB {
-        return 0;
+        return (0, false);
     }
     let tap_count = u16::from_le_bytes([page_hdr[4], page_hdr[5]]) as usize;
-    if tap_count == 0 || tap_count > taps_out.len() || tap_count > opengp150_core::CAB_IR_BANK_TAPS {
-        return 0;
+    let is_stereo = page_hdr[24] == 1;
+    let max_taps = if is_stereo {
+        opengp150_core::CAB_STEREO_IR_TAPS
+    } else {
+        opengp150_core::CAB_IR_BANK_TAPS
+    };
+    if tap_count == 0 || tap_count > taps_out.len() || tap_count > max_taps {
+        return (0, false);
+    }
+    if is_stereo && taps_r_out.as_ref().is_none_or(|r| r.len() < tap_count) {
+        return (0, false);
     }
     let expected = u16::from_le_bytes([page_hdr[6], page_hdr[7]]);
     name.copy_from_slice(&page_hdr[8..24]);
@@ -979,19 +1043,35 @@ pub unsafe fn load_cab_slot_from_flash(
         opengp150_core::sanitize_model_display_name(name, long_name);
     }
     let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..6]) ^ opengp150_core::crc16_modbus(name);
+    if is_stereo {
+        crc ^= 0x5354;
+    }
+    let total_taps = if is_stereo { tap_count * 2 } else { tap_count };
     let mut page = [0u8; FLASH_PAGE_SIZE as usize];
-    for (p_idx, out_chunk) in taps_out[..tap_count].chunks_mut(128).enumerate() {
-        let byte_len = out_chunk.len() * 2;
-        let addr = sec_addr + 256 + (p_idx as u32) * FLASH_PAGE_SIZE;
+    let mut r_opt = taps_r_out;
+    let mut off = 0usize;
+    let mut p_idx = 0u32;
+    while off < total_taps {
+        let count = (total_taps - off).min(128);
+        let byte_len = count * 2;
+        let addr = sec_addr + 256 + p_idx * FLASH_PAGE_SIZE;
         if !unsafe { ip_read(addr, &mut page[..byte_len]) } {
-            return 0;
+            return (0, false);
         }
         crc = update_crc16(crc, &page[..byte_len]);
-        for (i, dst) in out_chunk.iter_mut().enumerate() {
-            *dst = i16::from_le_bytes([page[i * 2], page[i * 2 + 1]]);
+        for i in 0..count {
+            let val = i16::from_le_bytes([page[i * 2], page[i * 2 + 1]]);
+            let idx = off + i;
+            if idx < tap_count {
+                taps_out[idx] = val;
+            } else if let Some(r_slice) = r_opt.as_deref_mut() {
+                r_slice[idx - tap_count] = val;
+            }
         }
+        off += count;
+        p_idx += 1;
     }
-    if crc == expected { tap_count } else { 0 }
+    if crc == expected { (tap_count, is_stereo) } else { (0, false) }
 }
 
 fn update_crc16(mut crc: u16, bytes: &[u8]) -> u16 {

@@ -1611,3 +1611,195 @@ impl BulkTransferEngine {
         self.flash_sector_cursor = 0;
     }
 }
+
+/// Real-time `no_std` stereo I2S conditioner for JieLi (`U12`) Bluetooth Audio RX (`DATA01`):
+/// - Removes any residual I2S DAC/ADC DC offset via a `10 Hz` 1st-order high-pass filter.
+/// - Detects persistent 1-sample L/R I2S frame slips (`lag = -1, 0, +1` over `24` active blocks)
+///   and 180-degree channel polarity inversion (`inv_r` over `48` active blocks) with hysteresis
+///   so normal stereo tracks remain untouched while phasey/off-center links snap back to center.
+#[derive(Debug, Clone, Copy)]
+pub struct BtStereoAligner {
+    dc_x_l: f32,
+    dc_y_l: f32,
+    dc_x_r: f32,
+    dc_y_r: f32,
+    prev_l: f32,
+    prev_r: f32,
+    delay_carry: f32,
+    corr_ema: [f32; 3],
+    lag_state: i8,
+    lag_cand: i8,
+    lag_streak: u8,
+    inv_r: bool,
+    inv_streak: u8,
+    uninv_streak: u8,
+}
+
+impl Default for BtStereoAligner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BtStereoAligner {
+    pub const fn new() -> Self {
+        Self {
+            dc_x_l: 0.0,
+            dc_y_l: 0.0,
+            dc_x_r: 0.0,
+            dc_y_r: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            delay_carry: 0.0,
+            corr_ema: [0.0; 3],
+            lag_state: 0,
+            lag_cand: 0,
+            lag_streak: 0,
+            inv_r: false,
+            inv_streak: 0,
+            uninv_streak: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline(always)]
+    pub const fn lag(&self) -> i8 {
+        self.lag_state
+    }
+
+    #[inline(always)]
+    pub const fn inverted(&self) -> bool {
+        self.inv_r
+    }
+
+    #[inline(never)]
+    pub fn process_block(&mut self, l: &mut [f32], r: &mut [f32]) -> ([i8; 3], bool) {
+        const DC_R: f32 = 0.998_691_4; // ~10 Hz @ 48 kHz
+        let n = l.len().min(r.len());
+        let mut el = 0.0f32;
+        let mut er = 0.0f32;
+        let mut c_m1 = 0.0f32;
+        let mut c_0 = 0.0f32;
+        let mut c_p1 = 0.0f32;
+        let mut pl = self.prev_l;
+        let mut pr = self.prev_r;
+
+        for i in 0..n {
+            let xl = l[i];
+            let xr = r[i];
+            let yl = (xl - self.dc_x_l) + DC_R * self.dc_y_l;
+            let yr = (xr - self.dc_x_r) + DC_R * self.dc_y_r;
+            self.dc_x_l = xl;
+            self.dc_y_l = if yl.is_finite() { yl } else { 0.0 };
+            self.dc_x_r = xr;
+            self.dc_y_r = if yr.is_finite() { yr } else { 0.0 };
+            let dl = self.dc_y_l;
+            let dr = self.dc_y_r;
+            l[i] = dl;
+            r[i] = dr;
+            el += dl * dl;
+            er += dr * dr;
+            c_m1 += dl * pr;
+            c_0 += dl * dr;
+            c_p1 += pl * dr;
+            pl = dl;
+            pr = dr;
+        }
+        self.prev_l = pl;
+        self.prev_r = pr;
+
+        let prod = el * er;
+        let corr_valid = prod > 1.0e-10 && prod.is_finite();
+        if corr_valid {
+            let mut inv_d = f32::from_bits(0x5F37_59DF - (prod.to_bits() >> 1));
+            inv_d *= 1.5 - 0.5 * prod * inv_d * inv_d;
+            inv_d *= 1.5 - 0.5 * prod * inv_d * inv_d;
+            inv_d *= 1.5 - 0.5 * prod * inv_d * inv_d;
+            self.corr_ema[0] = self.corr_ema[0] * 0.85 + (c_m1 * inv_d).clamp(-1.0, 1.0) * 0.15;
+            self.corr_ema[1] = self.corr_ema[1] * 0.85 + (c_0 * inv_d).clamp(-1.0, 1.0) * 0.15;
+            self.corr_ema[2] = self.corr_ema[2] * 0.85 + (c_p1 * inv_d).clamp(-1.0, 1.0) * 0.15;
+
+            let a_m1 = self.corr_ema[0].abs();
+            let a_0 = self.corr_ema[1].abs();
+            let a_p1 = self.corr_ema[2].abs();
+            let cand = if a_m1 > 0.35 && a_m1 > a_0 + 0.008 && a_m1 > a_p1 + 0.020 {
+                -1i8
+            } else if a_p1 > 0.35 && a_p1 > a_0 + 0.008 && a_p1 > a_m1 + 0.020 {
+                1i8
+            } else {
+                0i8
+            };
+            if cand == self.lag_cand {
+                self.lag_streak = self.lag_streak.saturating_add(1);
+                if self.lag_streak >= 24 && self.lag_state != cand {
+                    self.lag_state = cand;
+                    self.delay_carry = 0.0;
+                }
+            } else {
+                self.lag_cand = cand;
+                self.lag_streak = 1;
+            }
+
+            let aligned_corr = match self.lag_state {
+                -1 => self.corr_ema[0],
+                1 => self.corr_ema[2],
+                _ => self.corr_ema[1],
+            };
+            if aligned_corr < -0.45 {
+                self.uninv_streak = 0;
+                self.inv_streak = self.inv_streak.saturating_add(1);
+                if self.inv_streak >= 48 {
+                    self.inv_r = true;
+                }
+            } else if aligned_corr > 0.25 {
+                self.inv_streak = 0;
+                self.uninv_streak = self.uninv_streak.saturating_add(1);
+                if self.uninv_streak >= 48 {
+                    self.inv_r = false;
+                }
+            } else {
+                self.inv_streak = 0;
+                self.uninv_streak = 0;
+            }
+        }
+
+        match self.lag_state {
+            -1 => {
+                // R arrived 1 sample early (`L[n]` matches `R[n-1]`): delay R by 1 sample.
+                let mut carry = self.delay_carry;
+                for sr in r[..n].iter_mut() {
+                    let next = *sr;
+                    *sr = carry;
+                    carry = next;
+                }
+                self.delay_carry = carry;
+            }
+            1 => {
+                // L arrived 1 sample early (`L[n-1]` matches `R[n]`): delay L by 1 sample.
+                let mut carry = self.delay_carry;
+                for sl in l[..n].iter_mut() {
+                    let next = *sl;
+                    *sl = carry;
+                    carry = next;
+                }
+                self.delay_carry = carry;
+            }
+            _ => {
+                self.delay_carry = 0.0;
+            }
+        }
+        if self.inv_r {
+            for sr in r[..n].iter_mut() {
+                *sr = -*sr;
+            }
+        }
+
+        let c0 = (self.corr_ema[0] * 127.0).clamp(-127.0, 127.0) as i8;
+        let c1 = (self.corr_ema[1] * 127.0).clamp(-127.0, 127.0) as i8;
+        let c2 = (self.corr_ema[2] * 127.0).clamp(-127.0, 127.0) as i8;
+        ([c0, c1, c2], corr_valid)
+    }
+}

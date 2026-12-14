@@ -18,16 +18,17 @@ use crate::protocol::{
     CMD_CUSTOM_AUDIO_CFG, CMD_CUSTOM_AUDIO_DIAG, CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_BULK_XFER,
     CMD_CUSTOM_CTRL_MAP, CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST, CMD_CUSTOM_EXT_DIAG,
     CMD_CUSTOM_FACTORY_RESET, CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL,
-    CMD_CUSTOM_INFO, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
-    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES,
-    CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER,
-    CMD_FX_SELECT, CMD_MODE2_FW_BLOCK, CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_FINISH,
-    CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC, CMD_MODE2_FW_VERIFY, CMD_PRESET_READ,
-    CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, ControlFrame, CustomDspTestReport,
-    CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DrumState, FRAME_SIZE_DEFAULT,
-    FwUpdateStatus, GlobalSettings, HTFW_MAX_RETRIES, HTFW_NIBBLE_CHUNK, LibraryKind,
-    MIDI_CC_MAP_COUNT, MODE2_FW_BLOCK_SIZE, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState,
-    OWBX_WIRE_LEN, Packet, Parser, PresetControlMap, RxEvent, STOMP_SLOT_COUNT, StompAssign,
+    CMD_CUSTOM_INFO, CMD_CUSTOM_LOOPER, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG,
+    CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SCENES,
+    CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY, CMD_CUSTOM_TUNER,
+    CMD_CUSTOM_WHITEBOX, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT, CMD_MODE2_FW_BLOCK,
+    CMD_MODE2_FW_CLOSE, CMD_MODE2_FW_FINISH, CMD_MODE2_FW_HEAD, CMD_MODE2_FW_SPEC,
+    CMD_MODE2_FW_VERIFY, CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN,
+    ControlFrame, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry,
+    DrumState, FRAME_SIZE_DEFAULT, FwUpdateStatus, GlobalSettings, HTFW_MAX_RETRIES,
+    HTFW_NIBBLE_CHUNK, LibraryKind, LooperStatus, MIDI_CC_MAP_COUNT, MODE2_FW_BLOCK_SIZE,
+    MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, OWBX_WIRE_LEN, PRESET_SCENES_WIRE_LEN,
+    Packet, Parser, PresetControlMap, PresetScenes, RxEvent, STOMP_SLOT_COUNT, StompAssign,
     TunerState, WhiteboxSpec, ack_sysex, build_chain_order, build_custom_dsp_test, build_fx_param,
     build_fx_power, build_fx_select, build_htfw_region_start, build_mode2_fw_block,
     build_mode2_fw_head, build_mode2_region_spec, build_preset_read, build_preset_rename,
@@ -40,7 +41,7 @@ fn decode_stomp_reply(bytes: &[u8]) -> Option<(u8, [StompAssign; STOMP_SLOT_COUN
     if bytes.len() < 1 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN {
         return None;
     }
-    let fs_mode = bytes[0].min(1);
+    let fs_mode = bytes[0].min(3);
     let mut stomps = [StompAssign::zeroed(); STOMP_SLOT_COUNT];
     for (i, s) in stomps.iter_mut().enumerate() {
         let off = 1 + i * StompAssign::WIRE_LEN;
@@ -1532,7 +1533,7 @@ impl TargetLink {
         &mut self,
         mode: u8,
     ) -> Result<(u8, [StompAssign; STOMP_SLOT_COUNT]), String> {
-        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &[3, mode.min(1)], decode_stomp_reply)
+        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &[3, mode.min(3)], decode_stomp_reply)
     }
 
     pub fn trigger_stomp(
@@ -1593,6 +1594,62 @@ impl TargetLink {
         &mut self,
     ) -> Result<(MidiLearnState, [MidiCcParamMap; MIDI_CC_MAP_COUNT]), String> {
         self.custom_exchange(CMD_CUSTOM_MIDI_CC_MAP, &[3, 0], decode_cc_map_reply)
+    }
+
+    pub fn get_scenes(&mut self) -> Result<PresetScenes, String> {
+        self.custom_exchange(CMD_CUSTOM_SCENES, &[0], PresetScenes::decode)
+    }
+
+    pub fn select_scene(&mut self, scene_idx: u8) -> Result<PresetScenes, String> {
+        self.custom_exchange(
+            CMD_CUSTOM_SCENES,
+            &[1, scene_idx.min(3)],
+            PresetScenes::decode,
+        )
+    }
+
+    pub fn set_scenes(&mut self, scenes: &PresetScenes) -> Result<PresetScenes, String> {
+        let mut req = [0u8; 1 + PRESET_SCENES_WIRE_LEN];
+        req[0] = 2;
+        scenes.encode(&mut req[1..]);
+        self.custom_exchange(CMD_CUSTOM_SCENES, &req, PresetScenes::decode)
+    }
+
+    pub fn copy_scene(&mut self, src: u8, dst: u8) -> Result<PresetScenes, String> {
+        self.custom_exchange(
+            CMD_CUSTOM_SCENES,
+            &[3, src.min(3), dst.min(3)],
+            PresetScenes::decode,
+        )
+    }
+
+    pub fn reset_scene(&mut self, scene_idx: u8) -> Result<PresetScenes, String> {
+        self.custom_exchange(
+            CMD_CUSTOM_SCENES,
+            &[4, scene_idx.min(3)],
+            PresetScenes::decode,
+        )
+    }
+
+    pub fn get_looper_status(&mut self) -> Result<LooperStatus, String> {
+        self.custom_exchange(CMD_CUSTOM_LOOPER, &[0], LooperStatus::decode)
+    }
+
+    pub fn looper_action(&mut self, op: u8) -> Result<LooperStatus, String> {
+        self.custom_exchange(CMD_CUSTOM_LOOPER, &[1, op], LooperStatus::decode)
+    }
+
+    pub fn set_looper_config(
+        &mut self,
+        level_pct: u8,
+        feedback_pct: u8,
+        post_fx: bool,
+    ) -> Result<LooperStatus, String> {
+        self.custom_exchange(
+            CMD_CUSTOM_LOOPER,
+            &[2, level_pct.min(100), feedback_pct.min(100), u8::from(post_fx)],
+            LooperStatus::decode,
+        )
     }
 
     fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {

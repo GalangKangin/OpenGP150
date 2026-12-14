@@ -331,16 +331,17 @@ pub fn take_clock_step_event() -> bool {
 }
 
 /// Updates the steady-state display budget denominator from the selected `cpu_mode` ceiling
-/// (`528/600/720/792 MHz`) so background DVFS frequency scaling never makes DSP % jump backwards.
+/// (`528/600/720/792/864 MHz`) so background DVFS frequency scaling never makes DSP % jump backwards.
 pub fn set_display_budget_for_mode(cpu_mode: u8, thermal_cap_mhz: u16) -> u32 {
     let ceil_mhz = match cpu_mode {
         1 => 528u16,
         2 => 600u16,
         3 => 720u16,
         4 => 792u16,
+        5 => 864u16,
         _ => 792u16, // AUTO mode scales seamlessly across 528..=792 MHz
     };
-    let mut eff_mhz = ceil_mhz.min(thermal_cap_mhz).clamp(528, 792);
+    let mut eff_mhz = ceil_mhz.min(thermal_cap_mhz).clamp(528, 864);
     if eff_mhz > 600 && (unsafe { mmio_read32(CCM_CBCDR) } & (1 << 6)) == 0 {
         eff_mhz = 600;
     }
@@ -350,44 +351,102 @@ pub fn set_display_budget_for_mode(cpu_mode: u8, thermal_cap_mhz: u16) -> u32 {
     budget.max(1)
 }
 
-/// Switches Cortex-M7F ARM clock glitch-free between verified OPPs (`528, 600, 720, 792 MHz`),
+/// Ramps `DCDC_REG3` up (`up == true`) or down (`up == false`) outside critical IRQ-off sections
+/// so `with_irq_off(|| set_arm_clock_fast(target))` never blocks audio/USB interrupts for >1 ms.
+#[unsafe(link_section = ".text.itcm")]
+#[inline(never)]
+pub unsafe fn ramp_dcdc_for_mhz(target_mhz: u16, up: bool) {
+    let mut cfg = opengp150_core::opp_config_for_mhz(target_mhz);
+    unsafe {
+        if cfg.0 > 600 && (mmio_read32(CCM_CBCDR) & (1 << 6)) == 0 {
+            cfg = opengp150_core::opp_config_for_mhz(600);
+        }
+        let dcdc_trg = cfg.4;
+        let orig_trg = DCDC_REG3.read() & 0x1F;
+        let mut cur_trg = orig_trg;
+        if up {
+            while dcdc_trg > cur_trg {
+                cur_trg = (cur_trg + 1).min(dcdc_trg);
+                DCDC_REG3.modify(|v| (v & !0x1F) | cur_trg);
+                dsb();
+                for _ in 0..20_000u32 {
+                    core::hint::spin_loop();
+                }
+                spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
+            }
+            if dcdc_trg > orig_trg {
+                for _ in 0..50_000u32 {
+                    core::hint::spin_loop();
+                }
+            }
+        } else {
+            while dcdc_trg < cur_trg {
+                cur_trg = cur_trg.saturating_sub(2).max(dcdc_trg);
+                DCDC_REG3.modify(|v| (v & !0x1F) | cur_trg);
+                dsb();
+                for _ in 0..4_000u32 {
+                    core::hint::spin_loop();
+                }
+                spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
+            }
+        }
+    }
+}
+
+/// Switches Cortex-M7F ARM clock glitch-free between verified OPPs (`528, 600, 720, 792, 864 MHz`),
 /// adjusting `DCDC_REG3` core voltage safely (raise before speeding up, lower after slowing down).
 /// Must run in ITCM with IRQs disabled.
+#[allow(dead_code)]
 #[unsafe(link_section = ".text.itcm")]
 #[inline(never)]
 pub unsafe fn set_arm_clock(target_mhz: u16) -> u32 {
-    let mut mhz = match target_mhz {
-        0..=564 => 528u16,
-        565..=660 => 600u16,
-        661..=756 => 720u16,
-        _ => 792u16,
-    };
+    unsafe { set_arm_clock_core(target_mhz, true) }
+}
+
+/// Switches Cortex-M7F ARM clock quickly after `ramp_dcdc_for_mhz(target, true)` has already raised
+/// `DCDC_REG3`, deferring any `DCDC_REG3` step-down to `ramp_dcdc_for_mhz(target, false)`.
+#[unsafe(link_section = ".text.itcm")]
+#[inline(never)]
+pub unsafe fn set_arm_clock_fast(target_mhz: u16) -> u32 {
+    unsafe { set_arm_clock_core(target_mhz, false) }
+}
+
+#[unsafe(link_section = ".text.itcm")]
+#[inline(never)]
+unsafe fn set_arm_clock_core(target_mhz: u16, lower_dcdc_now: bool) -> u32 {
+    let (mut mhz, mut div_sel, mut arm_podf, mut ipg_podf, mut dcdc_trg) =
+        opengp150_core::opp_config_for_mhz(target_mhz);
 
     unsafe {
         // Safety guard: only exceed 600 MHz when SEMC SDRAM runs from its independent clock (`PLL2_PFD2`).
         if mhz > 600 && (mmio_read32(CCM_CBCDR) & (1 << 6)) == 0 {
-            mhz = 600;
+            let cfg = opengp150_core::opp_config_for_mhz(600);
+            mhz = cfg.0;
+            div_sel = cfg.1;
+            arm_podf = cfg.2;
+            ipg_podf = cfg.3;
+            dcdc_trg = cfg.4;
         }
         let cur_mhz = current_cpu_mhz();
         if mhz == cur_mhz {
             return current_cpu_hz();
         }
 
-        let (div_sel, arm_podf, ipg_podf, dcdc_trg): (u32, u32, u32, u32) = match mhz {
-            528 => (88, 1, 3, 0x0E),  // VCO 1056 MHz / 2 = 528 MHz @ 1.150 V
-            600 => (100, 1, 3, 0x12), // VCO 1200 MHz / 2 = 600 MHz @ 1.250 V
-            720 => (60, 0, 3, 0x13),  // VCO  720 MHz / 1 = 720 MHz @ 1.275 V
-            _ => (66, 0, 3, 0x15),    // VCO  792 MHz / 1 = 792 MHz @ 1.325 V
-        };
-
-        let cur_trg = DCDC_REG3.read() & 0x1F;
-        if dcdc_trg > cur_trg {
-            DCDC_REG3.modify(|v| (v & !0x1F) | dcdc_trg);
+        let orig_trg = DCDC_REG3.read() & 0x1F;
+        let mut cur_trg = orig_trg;
+        while dcdc_trg > cur_trg {
+            cur_trg = (cur_trg + 1).min(dcdc_trg);
+            DCDC_REG3.modify(|v| (v & !0x1F) | cur_trg);
             dsb();
-            for _ in 0..8_000u32 {
+            for _ in 0..20_000u32 {
                 core::hint::spin_loop();
             }
             spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
+        }
+        if dcdc_trg > orig_trg {
+            for _ in 0..50_000u32 {
+                core::hint::spin_loop();
+            }
         }
 
         // Temporarily switch periph_clk to PERIPH_CLK2 (`PLL3_SW_CLK` 480 MHz / 1) before altering PLL1.
@@ -411,10 +470,16 @@ pub unsafe fn set_arm_clock(target_mhz: u16) -> u32 {
         mmio_modify32(CCM_CBCDR, |v| v & !(1 << 25));
         spin_wait_mask32(CCM_CDHIPR, 1 << 5, false, 100_000);
 
-        if dcdc_trg < cur_trg {
-            DCDC_REG3.modify(|v| (v & !0x1F) | dcdc_trg);
-            dsb();
-            spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
+        if lower_dcdc_now {
+            while dcdc_trg < cur_trg {
+                cur_trg = cur_trg.saturating_sub(2).max(dcdc_trg);
+                DCDC_REG3.modify(|v| (v & !0x1F) | cur_trg);
+                dsb();
+                for _ in 0..4_000u32 {
+                    core::hint::spin_loop();
+                }
+                spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
+            }
         }
 
         let new_cpu_hz = (mhz as u32) * 1_000_000;

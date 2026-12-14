@@ -3,6 +3,7 @@
 
 use crate::dataxfer::{ByteRing, RMT_DSP, RMT_MIDI};
 use crate::dsp::DspEngine;
+use crate::looper::{HardwareLooper, LooperState, LooperStatus, LOOPER_MAX_SAMPLES};
 use crate::midi::{
     MIDI_CC_MAP_COUNT, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, MidiMessage, MidiRouter,
     MidiTransport, PresetMidiConfig, STOMP_SLOT_COUNT, StompAssign, StompTargetKind,
@@ -16,8 +17,9 @@ use crate::{
     CMD_CUSTOM_AUDIO_DIAG, CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_BULK_XFER, CMD_CUSTOM_CTRL_MAP,
     CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST, CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
     CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
-    CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP, CMD_CUSTOM_NAM_DIAG,
-    CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
+    CMD_CUSTOM_LOOPER, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
+    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SCENES, CMD_CUSTOM_SLOT_NAMES,
+    CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
     CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END,
     CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
     CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT,
@@ -26,7 +28,8 @@ use crate::{
     DrumState, FwUpdateStatus, GlobalSettings, MAX_SLOT_PARAMS, MODEL_SELECT_PARAM_IDX,
     PRESET_BPM_OFFSET, PRESET_EXT_PARAMS_OFFSET, PRESET_LEN,
     PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V8, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
-    PRESET_SLOT_MIN, PresetControlMap, SLOT_LONG_NAME_LEN, SLOT_NAMES_WIRE_LEN, TunerState, crc8,
+    PRESET_SLOT_MIN, PresetControlMap, PresetScenes, SCENE_COUNT, SLOT_LONG_NAME_LEN,
+    SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
     CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
     NAM_SLOT_PARAM_IDX,
@@ -78,6 +81,15 @@ static SDRAM_CAB_IR_BANK: SdramCabIrBank =
     SdramCabIrBank(core::cell::UnsafeCell::new([[0i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK]));
 
 #[cfg(target_os = "none")]
+struct SdramCabIrBankR(core::cell::UnsafeCell<[[i16; crate::CAB_STEREO_IR_TAPS]; CAB_IR_BANK]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramCabIrBankR {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_CAB_IR_BANK_R: SdramCabIrBankR =
+    SdramCabIrBankR(core::cell::UnsafeCell::new([[0i16; crate::CAB_STEREO_IR_TAPS]; CAB_IR_BANK]));
+
+#[cfg(target_os = "none")]
 struct SdramNamBank(core::cell::UnsafeCell<[[u8; OPNM_WIRE_LEN]; NAM_BANK]>);
 #[cfg(target_os = "none")]
 unsafe impl Sync for SdramNamBank {}
@@ -103,6 +115,15 @@ unsafe impl Sync for SdramBankCtrlMaps {}
 #[unsafe(link_section = ".sdram_bss")]
 static SDRAM_BANK_CTRL_MAPS: SdramBankCtrlMaps =
     SdramBankCtrlMaps(core::cell::UnsafeCell::new([PresetControlMap::zeroed(); BANK_CACHE_SLOTS]));
+
+#[cfg(target_os = "none")]
+struct SdramBankScenes(core::cell::UnsafeCell<[PresetScenes; BANK_CACHE_SLOTS]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramBankScenes {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_BANK_SCENES: SdramBankScenes =
+    SdramBankScenes(core::cell::UnsafeCell::new([PresetScenes::zeroed(); BANK_CACHE_SLOTS]));
 
 #[cfg(target_os = "none")]
 struct SdramBulkAssetBuf(core::cell::UnsafeCell<[u8; BULK_ASSET_MAX_LEN]>);
@@ -151,7 +172,11 @@ pub struct FwNode {
     /// User Cab IR bank (24-bit WAV taps stored as Q15 `i16`), selectable from the CAB / Amp Mix block.
     #[cfg(not(target_os = "none"))]
     cab_ir_bank: [[i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK],
+    #[cfg(not(target_os = "none"))]
+    cab_ir_bank_r: [[i16; crate::CAB_STEREO_IR_TAPS]; CAB_IR_BANK],
     cab_ir_len: [u16; CAB_IR_BANK],
+    cab_ir_stereo: [bool; CAB_IR_BANK],
+    cab_nam_slot: Option<usize>,
     /// User NAM A2 Lite model bank (`OPNM` wire images), selectable from the NAM / Amp Mix block.
     #[cfg(not(target_os = "none"))]
     nam_bank: [[u8; OPNM_WIRE_LEN]; NAM_BANK],
@@ -195,6 +220,22 @@ pub struct FwNode {
     pub midi_cfg: PresetMidiConfig,
     #[cfg(not(target_os = "none"))]
     bank_midi_cfgs: [PresetMidiConfig; BANK_CACHE_SLOTS],
+    pub active_scenes: PresetScenes,
+    #[cfg(not(target_os = "none"))]
+    bank_scenes: [PresetScenes; BANK_CACHE_SLOTS],
+    pub looper: HardwareLooper,
+    looper_buf_l_ptr: usize,
+    looper_buf_l_len: usize,
+    looper_buf_r_ptr: usize,
+    looper_buf_r_len: usize,
+    looper_undo_l_ptr: usize,
+    looper_undo_l_len: usize,
+    looper_undo_r_ptr: usize,
+    looper_undo_r_len: usize,
+    #[cfg(not(target_os = "none"))]
+    looper_host_buf_l: alloc::vec::Vec<i16>,
+    #[cfg(not(target_os = "none"))]
+    looper_host_undo_l: alloc::vec::Vec<i16>,
     pub midi_router: MidiRouter,
     pub last_tap_ms: u32,
     pub fw_status: FwUpdateStatus,
@@ -255,7 +296,11 @@ impl FwNode {
             cab_long_names: [[0u8; SLOT_LONG_NAME_LEN]; CAB_IR_BANK],
             #[cfg(not(target_os = "none"))]
             cab_ir_bank: [[0i16; CAB_IR_BANK_TAPS]; CAB_IR_BANK],
+            #[cfg(not(target_os = "none"))]
+            cab_ir_bank_r: [[0i16; crate::CAB_STEREO_IR_TAPS]; CAB_IR_BANK],
             cab_ir_len: [0u16; CAB_IR_BANK],
+            cab_ir_stereo: [false; CAB_IR_BANK],
+            cab_nam_slot: None,
             #[cfg(not(target_os = "none"))]
             nam_bank: [[0u8; OPNM_WIRE_LEN]; NAM_BANK],
             nam_bank_ok: [false; NAM_BANK],
@@ -297,6 +342,22 @@ impl FwNode {
             midi_cfg: PresetMidiConfig::zeroed(),
             #[cfg(not(target_os = "none"))]
             bank_midi_cfgs: [PresetMidiConfig::zeroed(); BANK_CACHE_SLOTS],
+            active_scenes: PresetScenes::zeroed(),
+            #[cfg(not(target_os = "none"))]
+            bank_scenes: [PresetScenes::zeroed(); BANK_CACHE_SLOTS],
+            looper: HardwareLooper::new(),
+            looper_buf_l_ptr: 0,
+            looper_buf_l_len: 0,
+            looper_buf_r_ptr: 0,
+            looper_buf_r_len: 0,
+            looper_undo_l_ptr: 0,
+            looper_undo_l_len: 0,
+            looper_undo_r_ptr: 0,
+            looper_undo_r_len: 0,
+            #[cfg(not(target_os = "none"))]
+            looper_host_buf_l: alloc::vec::Vec::new(),
+            #[cfg(not(target_os = "none"))]
+            looper_host_undo_l: alloc::vec::Vec::new(),
             midi_router: MidiRouter::new(),
             last_tap_ms: 0,
             fw_status: FwUpdateStatus::zeroed(),
@@ -396,6 +457,8 @@ impl FwNode {
         self.nam_long_names = [[0u8; SLOT_LONG_NAME_LEN]; NAM_BANK];
         self.cab_long_names = [[0u8; SLOT_LONG_NAME_LEN]; CAB_IR_BANK];
         self.cab_ir_len.fill(0);
+        self.cab_ir_stereo.fill(false);
+        self.cab_nam_slot = None;
         self.nam_bank_ok.fill(false);
         self.loaded_cab_slot = None;
         self.loaded_nam_slot = None;
@@ -406,6 +469,8 @@ impl FwNode {
         self.dirty_factory_reset = None;
         self.bt_enabled_req = None;
         self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
+        let base_scenes = PresetScenes::from_preset_bytes(&self.active_preset);
+        self.active_scenes = base_scenes;
         let active_copy = self.active_preset;
         let bank_presets = self.bank_presets_mut();
         for i in (PRESET_SLOT_MIN as usize)..=(PRESET_SLOT_MAX as usize) {
@@ -419,6 +484,10 @@ impl FwNode {
             }
             bank_presets[i] = tmp;
         }
+        for bs in self.bank_scenes_mut().iter_mut() {
+            *bs = base_scenes;
+        }
+        self.looper.init_defaults();
         self.sync_dsp_from_active();
         self.mark_preset_saved();
     }
@@ -787,6 +856,9 @@ impl FwNode {
         let left = &mut left[..n];
         let right = &mut right[..n];
         self.dsp.apply_input_gain(left, right, &self.global);
+        if !self.looper.post_fx && !matches!(self.looper.state, LooperState::Empty | LooperState::Stopped) {
+            self.looper_process_audio_block(left, right);
+        }
         if !self.global.eq_post && self.global.eq_enabled {
             self.dsp.apply_global_pre_eq_stereo(left, right, &self.global);
         }
@@ -796,6 +868,9 @@ impl FwNode {
         }
         self.dsp.process_stereo_block(left, right);
         self.dsp.global_bypass = prev_bypass;
+        if self.looper.post_fx && !matches!(self.looper.state, LooperState::Empty | LooperState::Stopped) {
+            self.looper_process_audio_block(left, right);
+        }
         if self.tuner.enabled {
             #[cfg(not(target_os = "none"))]
             if (self.dsp.blocks_processed & 15) == 0
@@ -880,6 +955,309 @@ impl FwNode {
         }
     }
 
+    #[inline]
+    pub fn bank_scenes_ref(&self) -> &[PresetScenes; BANK_CACHE_SLOTS] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &*SDRAM_BANK_SCENES.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &self.bank_scenes
+        }
+    }
+
+    #[inline]
+    pub fn bank_scenes_mut(&mut self) -> &mut [PresetScenes; BANK_CACHE_SLOTS] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_BANK_SCENES.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.bank_scenes
+        }
+    }
+
+    /// Attaches external SDRAM (or test) backing slices for the 3-minute hardware looper.
+    pub unsafe fn attach_looper_buffers(
+        &mut self,
+        buf_l: &'static mut [i16],
+        buf_r: Option<&'static mut [i16]>,
+        undo_l: Option<&'static mut [i16]>,
+        undo_r: Option<&'static mut [i16]>,
+    ) {
+        self.looper_buf_l_ptr = buf_l.as_mut_ptr() as usize;
+        self.looper_buf_l_len = buf_l.len().min(LOOPER_MAX_SAMPLES);
+        if let Some(br) = buf_r {
+            self.looper_buf_r_ptr = br.as_mut_ptr() as usize;
+            self.looper_buf_r_len = br.len().min(LOOPER_MAX_SAMPLES);
+            self.looper.stereo_hw = self.looper_buf_r_len >= self.looper_buf_l_len;
+        } else {
+            self.looper_buf_r_ptr = 0;
+            self.looper_buf_r_len = 0;
+            self.looper.stereo_hw = false;
+        }
+        if let Some(ul) = undo_l {
+            self.looper_undo_l_ptr = ul.as_mut_ptr() as usize;
+            self.looper_undo_l_len = ul.len().min(LOOPER_MAX_SAMPLES);
+        } else {
+            self.looper_undo_l_ptr = 0;
+            self.looper_undo_l_len = 0;
+        }
+        if let Some(ur) = undo_r {
+            self.looper_undo_r_ptr = ur.as_mut_ptr() as usize;
+            self.looper_undo_r_len = ur.len().min(LOOPER_MAX_SAMPLES);
+        } else {
+            self.looper_undo_r_ptr = 0;
+            self.looper_undo_r_len = 0;
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub fn ensure_host_looper_buf(&mut self, samples: usize) {
+        let cap = samples.clamp(48_000, LOOPER_MAX_SAMPLES);
+        if self.looper_buf_l_ptr == 0 && self.looper_host_buf_l.len() < cap {
+            self.looper_host_buf_l.resize(cap, 0);
+            self.looper_host_undo_l.resize(cap.min(45 * 48_000), 0);
+        }
+    }
+
+    fn looper_with_slices<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut HardwareLooper,
+            &mut [i16],
+            Option<&mut [i16]>,
+            Option<&mut [i16]>,
+            Option<&mut [i16]>,
+        ) -> R,
+    ) -> Option<R> {
+        if self.looper_buf_l_ptr != 0 && self.looper_buf_l_len > 0 {
+            unsafe {
+                let bl = core::slice::from_raw_parts_mut(
+                    self.looper_buf_l_ptr as *mut i16,
+                    self.looper_buf_l_len,
+                );
+                let br = if self.looper_buf_r_ptr != 0 && self.looper_buf_r_len > 0 {
+                    Some(core::slice::from_raw_parts_mut(
+                        self.looper_buf_r_ptr as *mut i16,
+                        self.looper_buf_r_len,
+                    ))
+                } else {
+                    None
+                };
+                let ul = if self.looper_undo_l_ptr != 0 && self.looper_undo_l_len > 0 {
+                    Some(core::slice::from_raw_parts_mut(
+                        self.looper_undo_l_ptr as *mut i16,
+                        self.looper_undo_l_len,
+                    ))
+                } else {
+                    None
+                };
+                let ur = if self.looper_undo_r_ptr != 0 && self.looper_undo_r_len > 0 {
+                    Some(core::slice::from_raw_parts_mut(
+                        self.looper_undo_r_ptr as *mut i16,
+                        self.looper_undo_r_len,
+                    ))
+                } else {
+                    None
+                };
+                Some(f(&mut self.looper, bl, br, ul, ur))
+            }
+        } else {
+            #[cfg(not(target_os = "none"))]
+            {
+                if self.looper_host_buf_l.is_empty() {
+                    return None;
+                }
+                let bl = &mut self.looper_host_buf_l[..];
+                let ul = if self.looper_host_undo_l.is_empty() {
+                    None
+                } else {
+                    Some(&mut self.looper_host_undo_l[..])
+                };
+                Some(f(&mut self.looper, bl, None, ul, None))
+            }
+            #[cfg(target_os = "none")]
+            {
+                None
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn looper_process_audio_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.looper_with_slices(|lp, bl, br, _, _| lp.process_block(left, right, bl, br));
+    }
+
+    /// Executes a hardware looper action: `0=Rec/Play/Odub, 1=Stop, 2=Undo, 3=Clear, 4=Play, 5=Rec, 6=Odub`.
+    pub fn looper_action(&mut self, op: u8) {
+        #[cfg(not(target_os = "none"))]
+        if op == 0 || op == 5 {
+            self.ensure_host_looper_buf(LOOPER_MAX_SAMPLES);
+        }
+        let _ = self.looper_with_slices(|lp, bl, br, ul, ur| match op {
+            0 => lp.trigger_rec_play_odub(bl, br, ul, ur),
+            1 => lp.stop(bl, br),
+            2 => {
+                let ul_ref = ul.as_deref();
+                let ur_ref = ur.as_deref();
+                let _ = lp.undo(bl, br, ul_ref, ur_ref);
+            }
+            3 => lp.clear(),
+            4 => {
+                if lp.loop_len > 0 {
+                    lp.pos = 0;
+                    lp.state = LooperState::Playing;
+                }
+            }
+            5 => {
+                lp.pos = 0;
+                lp.loop_len = 0;
+                lp.undo_valid = false;
+                lp.undo_len = 0;
+                lp.state = LooperState::Recording;
+            }
+            6 => {
+                if lp.loop_len > 0 && lp.state != LooperState::Recording {
+                    lp.state = LooperState::Overdubbing;
+                }
+            }
+            _ => {}
+        });
+    }
+
+    pub fn looper_status(&self) -> LooperStatus {
+        let cap = if self.looper_buf_l_len > 0 {
+            self.looper_buf_l_len
+        } else {
+            LOOPER_MAX_SAMPLES
+        };
+        self.looper.status(self.dsp.sample_rate.max(48_000), cap)
+    }
+
+    #[inline]
+    fn record_scene_power(&mut self, s: usize, enabled: bool) {
+        let sc_idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8) as usize;
+        if enabled {
+            self.active_scenes.scenes[sc_idx].bypass_mask |= 1u16 << s;
+        } else {
+            self.active_scenes.scenes[sc_idx].bypass_mask &= !(1u16 << s);
+        }
+    }
+
+    #[inline]
+    fn record_scene_param(&mut self, s: usize, p: usize, val: f32) {
+        let sc_idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8) as usize;
+        if sc_idx > 0 {
+            self.active_scenes.scenes[sc_idx].set_param_override(s as u8, p as u8, val);
+        }
+    }
+
+    /// Switches instantaneously (`<= 1` block, `5 ms` crossfade ramp, preserving Delay/Reverb tails)
+    /// to scene `scene_idx` (`0=S1..3=S4`).
+    pub fn select_scene(&mut self, scene_idx: u8) -> bool {
+        let idx = scene_idx.min((SCENE_COUNT - 1) as u8);
+        self.active_scenes.active_scene = idx;
+        let sc = self.active_scenes.scenes[idx as usize];
+        self.dsp.trigger_scene_ramp();
+
+        let mut need_asset_sync = false;
+        for s in 0..BLOCK_COUNT {
+            let base = 0x84 + s * 0x44;
+            let base_eid = u32::from_le_bytes([
+                self.active_preset[base + 4],
+                self.active_preset[base + 5],
+                self.active_preset[base + 6],
+                self.active_preset[base + 7],
+            ]);
+            if crate::is_effect_empty(base_eid) {
+                self.dsp.slots[s].enabled = false;
+                continue;
+            }
+            let cat = effect_category_from_id(base_eid, s);
+            let target_eid = if sc.slot_model_overrides[s] != 0xFF {
+                effect_id_for_model(cat, sc.slot_model_overrides[s] as usize)
+            } else {
+                base_eid
+            };
+            if self.dsp.slots[s].effect_id != target_eid {
+                self.dsp.slots[s].effect_id = target_eid;
+                let new_m = effect_model_from_id(target_eid, s);
+                if !is_model_select_param(cat, new_m, MODEL_SELECT_PARAM_IDX) {
+                    self.dsp.slots[s].params[MODEL_PARAM_IDX] = new_m as f32;
+                }
+                if matches!(cat, 3 | 4 | 6 | crate::CAT_AMP_MIX) {
+                    need_asset_sync = true;
+                }
+            }
+
+            let target_en = (sc.bypass_mask & (1u16 << s)) != 0;
+            if self.dsp.slots[s].enabled != target_en {
+                self.dsp.slots[s].enabled = target_en;
+                if matches!(cat, 3 | 6 | crate::CAT_AMP_MIX) {
+                    need_asset_sync = true;
+                }
+            }
+
+            let descs = effect_param_descs(target_eid, s);
+            for p in 0..MAX_SLOT_PARAMS {
+                let off = preset_param_offset(s, p);
+                let base_v = f32::from_le_bytes([
+                    self.active_preset[off],
+                    self.active_preset[off + 1],
+                    self.active_preset[off + 2],
+                    self.active_preset[off + 3],
+                ]);
+                let mut val = base_v;
+                let ov_cnt = (sc.override_count as usize).min(crate::SCENE_MAX_OVERRIDES);
+                for ov in &sc.overrides[..ov_cnt] {
+                    if ov.slot_idx as usize == s && ov.param_idx as usize == p {
+                        val = (ov.value_tenths as f32) * 0.1;
+                    }
+                }
+                if val.is_finite() && (self.dsp.slots[s].params[p] - val).abs() > 1e-4 {
+                    let is_disc = descs
+                        .iter()
+                        .find(|d| d.param_idx as usize == p)
+                        .is_some_and(|d| crate::midi::is_discrete_unit(d.unit));
+                    self.dsp.queue_midi_smooth_param(s, p, val, is_disc);
+                    if (cat == 3 && p == NAM_SLOT_PARAM_IDX)
+                        || (cat == 6 && p == CAB_IR_SLOT_PARAM_IDX)
+                        || (cat == crate::CAT_AMP_MIX && (p == 0 || p == 6))
+                    {
+                        need_asset_sync = true;
+                    }
+                }
+            }
+        }
+        if need_asset_sync {
+            self.sync_active_nam_and_cab_assets();
+        }
+        let bank_idx = normalize_preset_slot(self.active_slot) as usize;
+        self.bank_scenes_mut()[bank_idx].active_scene = idx;
+        true
+    }
+
+    pub fn copy_scene(&mut self, src_idx: u8, dst_idx: u8) {
+        let s = (src_idx as usize).min(SCENE_COUNT - 1);
+        let d = (dst_idx as usize).min(SCENE_COUNT - 1);
+        self.active_scenes.scenes[d] = self.active_scenes.scenes[s];
+        if d == self.active_scenes.active_scene as usize {
+            let _ = self.select_scene(d as u8);
+        }
+    }
+
+    pub fn reset_scene(&mut self, idx: u8) {
+        let d = (idx as usize).min(SCENE_COUNT - 1);
+        let base = PresetScenes::from_preset_bytes(&self.active_preset);
+        self.active_scenes.scenes[d] = base.scenes[0];
+        if d == self.active_scenes.active_scene as usize {
+            let _ = self.select_scene(d as u8);
+        }
+    }
+
     pub fn bank_slot_mut(&mut self, idx: usize) -> Option<(&mut [u8; PRESET_LEN], &mut PresetControlMap)> {
         if idx < BANK_CACHE_SLOTS {
             #[cfg(target_os = "none")]
@@ -921,12 +1299,25 @@ impl FwNode {
         let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
         let cur_model = effect_model_from_id(self.dsp.slots[s].effect_id, s);
         let safe_val = if val.is_finite() { val } else { 0.0 };
+        let sc_idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8) as usize;
         if is_model_select_param(cat, cur_model, param_idx) {
             if crate::model_count(cat) > 1 {
                 let id = effect_id_for_model(cat, (safe_val.max(0.0) + 0.5) as usize);
-                self.set_slot_effect_id(s, id);
+                if sc_idx == 0 {
+                    self.set_slot_effect_id(s, id);
+                } else {
+                    self.dsp.slots[s].effect_id = id;
+                    let new_m = effect_model_from_id(id, s);
+                    self.active_scenes.scenes[sc_idx].slot_model_overrides[s] = new_m as u8;
+                    if !is_model_select_param(cat, new_m, MODEL_SELECT_PARAM_IDX) {
+                        self.dsp.slots[s].params[MODEL_PARAM_IDX] = new_m as f32;
+                    }
+                    if matches!(cat, 3 | 6 | crate::CAT_AMP_MIX) {
+                        self.sync_active_nam_and_cab_assets();
+                    }
+                }
                 let new_m = effect_model_from_id(id, s);
-                if !is_model_select_param(cat, new_m, MODEL_SELECT_PARAM_IDX) {
+                if sc_idx == 0 && !is_model_select_param(cat, new_m, MODEL_SELECT_PARAM_IDX) {
                     self.dsp.slots[s].params[MODEL_PARAM_IDX] = new_m as f32;
                     let off = preset_param_offset(s, MODEL_PARAM_IDX);
                     self.active_preset[off..off + 4].copy_from_slice(&(new_m as f32).to_le_bytes());
@@ -939,8 +1330,12 @@ impl FwNode {
         }
         let p = param_idx.min(MAX_SLOT_PARAMS - 1);
         self.dsp.slots[s].params[p] = safe_val;
-        let off = preset_param_offset(s, p);
-        self.active_preset[off..off + 4].copy_from_slice(&safe_val.to_le_bytes());
+        if sc_idx == 0 {
+            let off = preset_param_offset(s, p);
+            self.active_preset[off..off + 4].copy_from_slice(&safe_val.to_le_bytes());
+        } else {
+            self.record_scene_param(s, p, safe_val);
+        }
         if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
             self.select_cab_ir((safe_val.max(0.0) + 0.5) as usize);
         } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
@@ -1066,6 +1461,30 @@ impl FwNode {
     }
 
     #[inline]
+    pub fn cab_ir_bank_r(&self) -> &[[i16; crate::CAB_STEREO_IR_TAPS]; CAB_IR_BANK] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &*SDRAM_CAB_IR_BANK_R.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &self.cab_ir_bank_r
+        }
+    }
+
+    #[inline]
+    pub fn cab_ir_bank_r_mut(&mut self) -> &mut [[i16; crate::CAB_STEREO_IR_TAPS]; CAB_IR_BANK] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_CAB_IR_BANK_R.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.cab_ir_bank_r
+        }
+    }
+
+    #[inline]
     pub fn nam_bank(&self) -> &[[u8; OPNM_WIRE_LEN]; NAM_BANK] {
         #[cfg(target_os = "none")]
         unsafe {
@@ -1092,21 +1511,43 @@ impl FwNode {
     /// Loads IR slot `idx` (`0` = built-in synthesized cab, `1..=CAB_IR_BANK` = user upload).
     #[inline(never)]
     pub fn select_cab_ir(&mut self, idx: usize) {
+        if (1..=CAB_IR_BANK).contains(&idx) && self.cab_nam_slot == Some(idx - 1) && self.dsp.cab_is_nam {
+            self.loaded_cab_slot = Some(idx);
+            return;
+        }
         let has_user = (1..=CAB_IR_BANK).contains(&idx) && self.cab_ir_len[idx - 1] > 0;
         let eff_idx = if has_user { idx } else { 0 };
         if self.loaded_cab_slot == Some(eff_idx) {
             return;
         }
         if has_user {
-            let n = (self.cab_ir_len[idx - 1] as usize).min(CAB_IR_BANK_TAPS);
-            #[cfg(target_os = "none")]
-            {
-                let taps = unsafe { &(&*SDRAM_CAB_IR_BANK.0.get())[idx - 1][..n] };
-                self.dsp.load_cab_ir_i16(taps);
-            }
-            #[cfg(not(target_os = "none"))]
-            {
-                self.dsp.load_cab_ir_i16(&self.cab_ir_bank[idx - 1][..n]);
+            let slot = idx - 1;
+            if self.cab_ir_stereo[slot] {
+                let n = (self.cab_ir_len[slot] as usize).min(crate::CAB_STEREO_IR_TAPS);
+                #[cfg(target_os = "none")]
+                {
+                    let tl = unsafe { &(&*SDRAM_CAB_IR_BANK.0.get())[slot][..n] };
+                    let tr = unsafe { &(&*SDRAM_CAB_IR_BANK_R.0.get())[slot][..n] };
+                    self.dsp.load_cab_ir_stereo_i16(tl, tr);
+                }
+                #[cfg(not(target_os = "none"))]
+                {
+                    self.dsp.load_cab_ir_stereo_i16(
+                        &self.cab_ir_bank[slot][..n],
+                        &self.cab_ir_bank_r[slot][..n],
+                    );
+                }
+            } else {
+                let n = (self.cab_ir_len[slot] as usize).min(CAB_IR_BANK_TAPS);
+                #[cfg(target_os = "none")]
+                {
+                    let taps = unsafe { &(&*SDRAM_CAB_IR_BANK.0.get())[slot][..n] };
+                    self.dsp.load_cab_ir_i16(taps);
+                }
+                #[cfg(not(target_os = "none"))]
+                {
+                    self.dsp.load_cab_ir_i16(&self.cab_ir_bank[slot][..n]);
+                }
             }
         } else {
             self.dsp.load_default_ir();
@@ -1240,6 +1681,25 @@ impl FwNode {
         }
     }
 
+    /// Reads user Cab IR bank slot `bank_idx` with optional stereo right channel taps for flash persistence.
+    pub fn cab_bank_slot_data_stereo(
+        &self,
+        bank_idx: usize,
+    ) -> Option<(&LibSlotMeta, &[i16], Option<&[i16]>)> {
+        if bank_idx < CAB_IR_BANK {
+            let n = (self.cab_ir_len[bank_idx] as usize).min(CAB_IR_BANK_TAPS);
+            let r = if self.cab_ir_stereo[bank_idx] {
+                let rn = n.min(crate::CAB_STEREO_IR_TAPS);
+                Some(&self.cab_ir_bank_r()[bank_idx][..rn])
+            } else {
+                None
+            };
+            Some((&self.cab_slots[bank_idx], &self.cab_ir_bank()[bank_idx][..n], r))
+        } else {
+            None
+        }
+    }
+
     /// Restores user Cab IR bank slot `bank_idx` (`0..CAB_IR_BANK`) from NOR flash.
     pub fn restore_cab_bank_slot(&mut self, bank_idx: usize, name: &[u8; 16], taps: &[i16]) {
         let mut long_name = [0u8; SLOT_LONG_NAME_LEN];
@@ -1290,6 +1750,18 @@ impl FwNode {
         long_name: &[u8; SLOT_LONG_NAME_LEN],
         tap_count: usize,
     ) {
+        self.commit_restored_cab_slot_in_place_stereo(bank_idx, name, long_name, tap_count, false);
+    }
+
+    /// Commits a mono or stereo Cab IR slot read in-place from NOR flash.
+    pub fn commit_restored_cab_slot_in_place_stereo(
+        &mut self,
+        bank_idx: usize,
+        name: &[u8; 16],
+        long_name: &[u8; SLOT_LONG_NAME_LEN],
+        tap_count: usize,
+        is_stereo: bool,
+    ) {
         if bank_idx >= CAB_IR_BANK || tap_count == 0 {
             return;
         }
@@ -1297,6 +1769,7 @@ impl FwNode {
         self.cab_slots[bank_idx].name = *name;
         self.cab_long_names[bank_idx] = *long_name;
         self.cab_ir_len[bank_idx] = tap_count.min(CAB_IR_BANK_TAPS) as u16;
+        self.cab_ir_stereo[bank_idx] = is_stereo;
         self.loaded_cab_slot = None;
     }
 
@@ -1405,10 +1878,38 @@ impl FwNode {
         "Whitebox Cab"
     }
 
-    /// Stores an uploaded IR into bank slot `bank_idx` (24-bit LE `i32` taps) and returns success.
+    /// Stores an uploaded IR (mono 24-bit `i32` taps or `STIR` stereo `1 -> 2` IR) into `bank_idx`.
     fn store_cab_ir(&mut self, bank_idx: usize, payload: &[u8]) -> bool {
         if bank_idx >= CAB_IR_BANK {
             return false;
+        }
+        if payload.len() >= 16 && payload[0..4] == crate::STIR_MAGIC {
+            let raw_taps = u16::from_le_bytes([payload[6], payload[7]]) as usize;
+            let max_fit = ((payload.len() - 16) / 8).min(crate::CAB_STEREO_IR_TAPS);
+            let n = raw_taps.min(max_fit);
+            if n == 0 {
+                return false;
+            }
+            let r_base = 16 + n * 4;
+            {
+                let bank_l = self.cab_ir_bank_mut();
+                for i in 0..n {
+                    let o = 16 + i * 4;
+                    let s = i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+                    bank_l[bank_idx][i] = (s >> 8).clamp(-32768, 32767) as i16;
+                }
+            }
+            {
+                let bank_r = self.cab_ir_bank_r_mut();
+                for i in 0..n {
+                    let o = r_base + i * 4;
+                    let s = i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+                    bank_r[bank_idx][i] = (s >> 8).clamp(-32768, 32767) as i16;
+                }
+            }
+            self.cab_ir_len[bank_idx] = n as u16;
+            self.cab_ir_stereo[bank_idx] = true;
+            return true;
         }
         let n = (payload.len() / 4).min(CAB_IR_BANK_TAPS);
         {
@@ -1420,6 +1921,7 @@ impl FwNode {
             }
         }
         self.cab_ir_len[bank_idx] = n as u16;
+        self.cab_ir_stereo[bank_idx] = false;
         n > 0
     }
 
@@ -1564,10 +2066,14 @@ impl FwNode {
             self.dsp.slots[s].enabled = false;
             self.active_preset[0x84 + s * 0x44] = 0;
             self.active_preset[0x84 + s * 0x44 + 1] = 0;
+            self.record_scene_power(s, false);
             return;
         }
         self.dsp.slots[s].enabled = enabled;
-        self.active_preset[0x84 + s * 0x44] = u8::from(enabled);
+        self.record_scene_power(s, enabled);
+        if self.active_scenes.active_scene == 0 {
+            self.active_preset[0x84 + s * 0x44] = u8::from(enabled);
+        }
         let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
         if !enabled {
             let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
@@ -1604,6 +2110,18 @@ impl FwNode {
                 StompTargetKind::Tuner => self.tuner.enabled ^ t0.invert,
                 StompTargetKind::DrumToggle => self.drum.enabled ^ t0.invert,
                 StompTargetKind::TogglePatchStompMode => (self.global.footswitch_mode == 1) ^ t0.invert,
+                StompTargetKind::SceneSelect => {
+                    (self.active_scenes.active_scene == t0.param.min((crate::SCENE_COUNT - 1) as u8))
+                        ^ t0.invert
+                }
+                StompTargetKind::LooperRecPlay => {
+                    matches!(
+                        self.looper.state,
+                        crate::looper::LooperState::Recording
+                            | crate::looper::LooperState::Playing
+                            | crate::looper::LooperState::Overdubbing
+                    ) ^ t0.invert
+                }
                 _ => ((self.midi_router.stomp_latched >> i) & 1) != 0,
             };
             if on {
@@ -1730,6 +2248,37 @@ impl FwNode {
                 }
                 StompTargetKind::DrumToggle => {
                     self.drum.enabled = want_active ^ t.invert;
+                }
+                StompTargetKind::SceneSelect => {
+                    if pressed || stomp.behavior != 0 {
+                        let _ = self.select_scene(t.param.min((crate::SCENE_COUNT - 1) as u8));
+                        out.dirty_preset = true;
+                    }
+                }
+                StompTargetKind::SceneNext => {
+                    if pressed {
+                        let next = (self.active_scenes.active_scene + 1) % (crate::SCENE_COUNT as u8);
+                        let _ = self.select_scene(next);
+                        out.dirty_preset = true;
+                    }
+                }
+                StompTargetKind::ScenePrev => {
+                    if pressed {
+                        let cnt = crate::SCENE_COUNT as u8;
+                        let prev = (self.active_scenes.active_scene + cnt - 1) % cnt;
+                        let _ = self.select_scene(prev);
+                        out.dirty_preset = true;
+                    }
+                }
+                StompTargetKind::LooperRecPlay => {
+                    if pressed {
+                        self.looper_action(0);
+                    }
+                }
+                StompTargetKind::LooperStop => {
+                    if pressed {
+                        self.looper_action(1);
+                    }
                 }
             }
         }
@@ -1861,7 +2410,7 @@ impl FwNode {
                         cc_lsb: 0xFF,
                         midi_ch: ch1,
                         block_slot,
-                        param_idx: param_idx.min(14),
+                        param_idx: param_idx.min((MAX_SLOT_PARAMS - 1) as u8),
                         min_pct: 0,
                         max_pct: 100,
                         curve: 0,
@@ -1873,7 +2422,7 @@ impl FwNode {
                         mode: 2,
                         slot_or_map: m as u8,
                         block_slot,
-                        param_idx: param_idx.min(14),
+                        param_idx: param_idx.min((MAX_SLOT_PARAMS - 1) as u8),
                         transport,
                         ch: ch1,
                         num: cc & 0x7F,
@@ -1968,6 +2517,79 @@ impl FwNode {
                             (-20.0 + norm * 40.0).clamp(-20.0, 20.0) as i8;
                         out.handled = true;
                         out.dirty_global = true;
+                        out.need_ui_redraw = true;
+                        any_stomp_or_map_handled = true;
+                    } else if map.block_slot == MidiCcParamMap::SLOT_SCENE_SELECT {
+                        let sc = if !is_14bit && val <= 3 && !map.invert && map.min_pct == 0 && map.max_pct == 100 {
+                            val.min((SCENE_COUNT - 1) as u8)
+                        } else {
+                            let norm = map.shape_norm(if is_14bit {
+                                val14 as f32 / 16383.0
+                            } else {
+                                (val & 0x7F) as f32 / 127.0
+                            });
+                            ((norm * ((SCENE_COUNT - 1) as f32) + 0.5) as u8).min((SCENE_COUNT - 1) as u8)
+                        };
+                        let _ = self.select_scene(sc);
+                        out.handled = true;
+                        out.dirty_preset = true;
+                        out.need_ui_redraw = true;
+                        any_stomp_or_map_handled = true;
+                    } else if map.block_slot == MidiCcParamMap::SLOT_LOOPER_LEVEL {
+                        let norm = map.shape_norm(if is_14bit {
+                            val14 as f32 / 16383.0
+                        } else {
+                            (val & 0x7F) as f32 / 127.0
+                        });
+                        self.looper.level_pct = (norm * 100.0 + 0.5) as u8;
+                        out.handled = true;
+                        out.need_ui_redraw = true;
+                        any_stomp_or_map_handled = true;
+                    } else if map.block_slot == MidiCcParamMap::SLOT_GLOBAL_PARAM {
+                        let norm = map.shape_norm(if is_14bit {
+                            val14 as f32 / 16383.0
+                        } else {
+                            (val & 0x7F) as f32 / 127.0
+                        });
+                        match map.param_idx {
+                            0 => {
+                                self.global.output_vol = (norm * 100.0 + 0.5) as u8;
+                                out.dirty_global = true;
+                            }
+                            1 => {
+                                self.global.input_level_db =
+                                    (-20.0 + norm * 40.0).clamp(-20.0, 20.0) as i8;
+                                out.dirty_global = true;
+                            }
+                            2 => {
+                                self.global.bt_vol = (norm * 100.0 + 0.5) as u8;
+                                out.dirty_global = true;
+                            }
+                            3 => {
+                                self.global.usb_audio_vol = (norm * 100.0 + 0.5) as u8;
+                                out.dirty_global = true;
+                            }
+                            4 => {
+                                self.global.usb_rec_vol = (norm * 100.0 + 0.5) as u8;
+                                out.dirty_global = true;
+                            }
+                            5 => {
+                                self.drum.bpm = (40.0 + norm * 200.0 + 0.5).clamp(40.0, 240.0) as u16;
+                            }
+                            6 => {
+                                self.looper.level_pct = (norm * 100.0 + 0.5) as u8;
+                            }
+                            7 => {
+                                self.looper.feedback_pct = (norm * 100.0 + 0.5) as u8;
+                            }
+                            _ => {
+                                let sc = ((norm * ((SCENE_COUNT - 1) as f32) + 0.5) as u8)
+                                    .min((SCENE_COUNT - 1) as u8);
+                                let _ = self.select_scene(sc);
+                                out.dirty_preset = true;
+                            }
+                        }
+                        out.handled = true;
                         out.need_ui_redraw = true;
                         any_stomp_or_map_handled = true;
                     } else {
@@ -2085,7 +2707,7 @@ impl FwNode {
                     && c == self.global.global_cc_stomp_mode
                     && val >= 64
                 {
-                    self.global.footswitch_mode = u8::from(self.global.footswitch_mode == 0);
+                    self.global.footswitch_mode = (self.global.footswitch_mode + 1) % 4;
                     out.handled = true;
                     out.dirty_global = true;
                     out.need_ui_redraw = true;
@@ -2104,6 +2726,32 @@ impl FwNode {
                             self.save_active_to_bank_if_auto();
                             out.handled = true;
                             out.dirty_preset = true;
+                            out.need_ui_redraw = true;
+                        }
+                        60 if val >= 64 => {
+                            self.looper_action(0);
+                            out.handled = true;
+                            out.need_ui_redraw = true;
+                        }
+                        61 if val >= 64 => {
+                            self.looper_action(1);
+                            out.handled = true;
+                            out.need_ui_redraw = true;
+                        }
+                        62 if val >= 64 => {
+                            self.looper_action(2);
+                            out.handled = true;
+                            out.need_ui_redraw = true;
+                        }
+                        63 => {
+                            self.looper.level_pct = ((val as u16) * 100 / 127).min(100) as u8;
+                            out.handled = true;
+                            out.need_ui_redraw = true;
+                        }
+                        69 => {
+                            let sc = val.min((SCENE_COUNT - 1) as u8);
+                            let _ = self.select_scene(sc);
+                            out.handled = true;
                             out.need_ui_redraw = true;
                         }
                         80..=82 if val >= 64 => {
@@ -2152,6 +2800,8 @@ impl FwNode {
         self.bank_ctrl_maps_mut()[slot as usize] = ctrl_copy;
         let midi_copy = self.midi_cfg;
         self.bank_midi_cfgs_mut()[slot as usize] = midi_copy;
+        let scenes_copy = self.active_scenes;
+        self.bank_scenes_mut()[slot as usize] = scenes_copy;
     }
 
     fn find_slot_by_category(&self, cat: usize) -> Option<usize> {
@@ -2371,6 +3021,17 @@ impl FwNode {
             5 => {
                 self.step_preset(1);
             }
+            6 => {
+                let next = (self.active_scenes.active_scene + 1) % 3;
+                let _ = self.select_scene(next);
+            }
+            7 => {
+                let prev = (self.active_scenes.active_scene + 2) % 3;
+                let _ = self.select_scene(prev);
+            }
+            8 => {
+                self.looper_action(0);
+            }
             _ => {}
         }
     }
@@ -2423,9 +3084,17 @@ impl FwNode {
             return false;
         }
         let slot = u16::from_le_bytes([body[4], body[5]]) as usize;
+        let cab_is_opnm = cmd == CMD_UPLOAD_CAB
+            && body.len() >= 28 + OPNM_WIRE_LEN
+            && body[28..32] == crate::nam::OPNM_MAGIC;
         let valid = match cmd {
             CMD_UPLOAD_CAB => {
-                slot < CAB_IR_BANK && body.len() > 28 && self.store_cab_ir(slot, &body[28..])
+                if cab_is_opnm {
+                    slot < CAB_IR_BANK
+                        && self.dsp.load_cab_nam_opnm(&body[28..], self.defer_nam_prewarm).is_ok()
+                } else {
+                    slot < CAB_IR_BANK && body.len() > 28 && self.store_cab_ir(slot, &body[28..])
+                }
             }
             CMD_UPLOAD_NAM => {
                 slot < NAM_BANK
@@ -2462,9 +3131,16 @@ impl FwNode {
         if cmd == CMD_UPLOAD_CAB {
             self.cab_long_names[slot] = long_nm;
             self.point_blocks_at(6, CAB_IR_SLOT_PARAM_IDX, (slot + 1) as f32);
-            self.dsp.load_cab_ir_i32(&body[28..]);
+            if cab_is_opnm {
+                self.cab_nam_slot = Some(slot);
+                self.cab_ir_stereo[slot] = false;
+                self.cab_ir_len[slot] = 0;
+            } else {
+                self.cab_nam_slot = None;
+                self.dsp.load_cab_ir_i32(&body[28..]);
+                self.dirty_cab_mask |= 1u16 << slot;
+            }
             self.loaded_cab_slot = Some(slot + 1);
-            self.dirty_cab_mask |= 1u16 << slot;
         } else if cmd == CMD_UPLOAD_NAM {
             self.nam_long_names[slot] = long_nm;
             self.nam_bank_mut()[slot].copy_from_slice(&body[28..28 + OPNM_WIRE_LEN]);
@@ -2554,6 +3230,8 @@ impl FwNode {
                 self.bank_ctrl_maps_mut()[slot as usize] = ctrl_copy;
                 let midi_copy = self.midi_cfg;
                 self.bank_midi_cfgs_mut()[slot as usize] = midi_copy;
+                let scenes_copy = self.active_scenes;
+                self.bank_scenes_mut()[slot as usize] = scenes_copy;
                 self.mark_preset_saved();
                 self.dirty_save_slot = Some(slot);
                 emit_ack(tag, true, &mut emit_sysex);
@@ -2572,20 +3250,7 @@ impl FwNode {
             CMD_FX_POWER if body.len() >= 6 => {
                 let s = (body[4] as usize).min(BLOCK_COUNT - 1);
                 let en = !crate::is_effect_empty(self.dsp.slots[s].effect_id) && body[5] != 0;
-                let base = 0x84 + s * 0x44;
-                self.active_preset[base] = u8::from(en);
-                self.dsp.slots[s].enabled = en;
-                let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
-                if !en {
-                    let trails = (cat == 9 && self.dsp.slots[s].params[10] >= 0.5)
-                        || (cat == 10 && self.dsp.slots[s].params[9] >= 0.5);
-                    if !trails {
-                        self.dsp.clear_slot_state(s);
-                    }
-                }
-                if matches!(cat, 3 | 6 | crate::CAT_AMP_MIX) {
-                    self.sync_active_nam_and_cab_assets();
-                }
+                self.set_slot_power(s, en);
                 self.save_active_to_bank_if_auto();
                 let _ = self
                     .spi_tx_ring
@@ -3089,7 +3754,7 @@ impl FwNode {
                         }
                     }
                     2 if body.len() >= 2 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN => {
-                        self.global.footswitch_mode = body[1].min(1);
+                        self.global.footswitch_mode = body[1].min(3);
                         let mut off = 2usize;
                         for s in &mut self.midi_cfg.stomps {
                             if let Some(st) = StompAssign::decode(&body[off..off + StompAssign::WIRE_LEN]) {
@@ -3100,7 +3765,7 @@ impl FwNode {
                         self.save_active_to_bank();
                     }
                     3 if body.len() >= 2 => {
-                        self.global.footswitch_mode = body[1].min(1);
+                        self.global.footswitch_mode = body[1].min(3);
                     }
                     4 if body.len() >= 3 => {
                         let idx = (body[1] as usize).min(STOMP_SLOT_COUNT - 1);
@@ -3110,12 +3775,56 @@ impl FwNode {
                     _ => {}
                 }
                 let mut reply = [0u8; 1 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN];
-                reply[0] = self.global.footswitch_mode.min(1);
+                reply[0] = self.global.footswitch_mode.min(3);
                 for (i, s) in self.midi_cfg.stomps.iter().enumerate() {
                     let off = 1 + i * StompAssign::WIRE_LEN;
                     s.encode(&mut reply[off..off + StompAssign::WIRE_LEN]);
                 }
                 self.emit_packet(3, CMD_CUSTOM_MIDI_STOMP, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_SCENES => {
+                match body.first().copied().unwrap_or(0) {
+                    1 if body.len() >= 2 => {
+                        let _ = self.select_scene(body[1]);
+                    }
+                    2 if body.len() >= 1 + crate::PRESET_SCENES_WIRE_LEN => {
+                        if let Some(ps) = PresetScenes::decode(&body[1..]) {
+                            self.active_scenes = ps;
+                            let bank_idx = normalize_preset_slot(self.active_slot) as usize;
+                            self.bank_scenes_mut()[bank_idx] = ps;
+                            let _ = self.select_scene(ps.active_scene);
+                            self.save_active_to_bank_if_auto();
+                        }
+                    }
+                    3 if body.len() >= 3 => {
+                        self.copy_scene(body[1], body[2]);
+                        self.save_active_to_bank_if_auto();
+                    }
+                    4 if body.len() >= 2 => {
+                        self.reset_scene(body[1]);
+                        self.save_active_to_bank_if_auto();
+                    }
+                    _ => {}
+                }
+                let mut reply = [0u8; crate::PRESET_SCENES_WIRE_LEN];
+                self.active_scenes.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_SCENES, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_LOOPER => {
+                match body.first().copied().unwrap_or(0) {
+                    1 if body.len() >= 2 => {
+                        self.looper_action(body[1]);
+                    }
+                    2 if body.len() >= 4 => {
+                        self.looper.level_pct = body[1].min(100);
+                        self.looper.feedback_pct = body[2].min(100);
+                        self.looper.post_fx = body[3] != 0;
+                    }
+                    _ => {}
+                }
+                let mut reply = [0u8; LooperStatus::WIRE_LEN];
+                self.looper_status().encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_LOOPER, &reply, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_MIDI_CC_MAP => {
                 match body.first().copied().unwrap_or(0) {
@@ -3147,7 +3856,7 @@ impl FwNode {
                             self.midi_router.learn = MidiLearnState::ArmedParam {
                                 map_idx: body[2].min((MIDI_CC_MAP_COUNT - 1) as u8),
                                 block_slot: body[3],
-                                param_idx: body[4].min(14),
+                                param_idx: body[4].min((MAX_SLOT_PARAMS - 1) as u8),
                             };
                         }
                         _ => {}
@@ -3344,13 +4053,19 @@ impl FwNode {
         let loaded = self.bank_presets_mut()[idx];
         let loaded_ctrl_map = self.bank_ctrl_maps_mut()[idx];
         let loaded_midi_cfg = self.bank_midi_cfgs_mut()[idx];
+        let loaded_scenes = self.bank_scenes_mut()[idx];
         self.active_preset = loaded;
         self.ctrl_map = loaded_ctrl_map;
         self.midi_cfg = loaded_midi_cfg;
+        self.active_scenes = loaded_scenes;
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.dsp.clear_fx_states();
         self.sync_dsp_from_active();
+        if self.active_scenes.active_scene > 0 {
+            let act = self.active_scenes.active_scene;
+            let _ = self.select_scene(act);
+        }
         if !self.defer_nam_prewarm && self.dsp.preset_uses_nam() && self.dsp.nam.loaded && !self.dsp.nam.prewarmed {
             self.dsp.nam.prewarm_a2_lite();
         }

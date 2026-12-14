@@ -393,7 +393,8 @@ pub unsafe fn lpspi1_service(
         if bt.is_idle_off() && idle_high && now_ms.wrapping_sub(last_kick) < 20 {
             return got_rx;
         }
-        if !bt.has_pending_tx() && idle_high && now_ms == last_kick {
+        let idle_poll_ms = if bt.ble_connected { 5 } else { 10 };
+        if !bt.has_pending_tx() && idle_high && now_ms.wrapping_sub(last_kick) < idle_poll_ms {
             return got_rx;
         }
 
@@ -876,10 +877,12 @@ pub enum UiPage {
     GlobalEqMenu,
     ExpMenu,
     StompGig,
+    Looper,
+    HelpGuide,
     SavePrompt,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 23;
+pub const GLOBAL_MENU_ITEMS: usize = 25;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 13;
 
@@ -941,6 +944,11 @@ pub struct LcdUiState<'a> {
     pub midi_cfg: &'a opengp150_core::midi::PresetMidiConfig,
     /// Active OTA firmware update progress (`0..=100`, where `100` means verified & rebooting).
     pub ota_pct: Option<u8>,
+    pub active_scene: u8,
+    pub looper: opengp150_core::looper::LooperStatus,
+    pub cpu_guard_banner: bool,
+    pub stomp_help_open: bool,
+    pub help_page: u8,
 }
 
 /// Dims an RGB565 color to ~37% brightness for bypassed block styling.
@@ -1153,6 +1161,11 @@ struct CachedUiState {
     clock_bpm: u16,
     stomp_cfg_hash: u16,
     ota_pct: Option<u8>,
+    active_scene: u8,
+    looper: opengp150_core::looper::LooperStatus,
+    cpu_guard_banner: bool,
+    stomp_help_open: bool,
+    help_page: u8,
 }
 
 fn stomp_cfg_digest(cfg: &opengp150_core::midi::PresetMidiConfig) -> u16 {
@@ -1744,6 +1757,11 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         clock_bpm: state.clock_bpm,
         stomp_cfg_hash: stomp_cfg_digest(state.midi_cfg),
         ota_pct: state.ota_pct,
+        active_scene: state.active_scene,
+        looper: state.looper,
+        cpu_guard_banner: state.cpu_guard_banner,
+        stomp_help_open: state.stomp_help_open,
+        help_page: state.help_page,
     };
 
     unsafe {
@@ -1786,6 +1804,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
         // Right (184..314): BT | USB | CPU mini bar | Battery icon + %
         if redraw_all
             || state.save_banner != prev.save_banner
+            || state.cpu_guard_banner != prev.cpu_guard_banner
             || state.preset_dirty != prev.preset_dirty
             || page_changed
             || (state.page == UiPage::Home && (state.slot != prev.slot || preset_name != prev.preset_name))
@@ -1793,6 +1812,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
             lcd_draw_rect(4, 4, 178, 18, TOP_BG);
             if state.save_banner {
                 lcd_draw_bytes(6, 6, b"SAVED FLASH!", GREEN, TOP_BG, 2);
+            } else if state.cpu_guard_banner {
+                lcd_draw_bytes(6, 6, b"EXT->TRB GRD", AMBER, TOP_BG, 2);
             } else if state.page == UiPage::Home {
                 let mut slot_buf = [b'P', b'0', b'0', b'1', b' '];
                 format_u16_pad(
@@ -1826,6 +1847,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     UiPage::GlobalEqMenu => b"GLOBAL EQ   ",
                     UiPage::ExpMenu => b"EXP PEDAL   ",
                     UiPage::StompGig => b"STOMP DECK  ",
+                    UiPage::Looper => b"LOOPER 180s ",
+                    UiPage::HelpGuide => b"HELP GUIDE  ",
                     UiPage::SavePrompt => b"SAVE PRESET ",
                 };
                 lcd_draw_bytes(6, 6, title, CYAN, TOP_BG, 2);
@@ -2108,12 +2131,13 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     || sel_empty != prev_sel_empty
                     || state.selected_effect_id != prev.selected_effect_id
                     || *state.selected_model_label != prev.selected_model_label
+                    || state.active_scene != prev.active_scene
                 {
                     lcd_draw_rect(8, 136, 304, 27, CARD_BG);
                     draw_box_outline(8, 136, 304, 27, 1, BORDER);
                     lcd_draw_rect(8, 136, 4, 27, sel_accent);
                     if sel_empty {
-                        lcd_draw_bytes(18, 143, b"Empty Slot        ", MUTED, CARD_BG, 2);
+                        lcd_draw_bytes(18, 143, b"Empty Slot    ", MUTED, CARD_BG, 2);
                         lcd_draw_bytes(246, 146, b"[EMPTY]", EMPTY_COL, CARD_BG, 1);
                     } else {
                         let lbl_str = opengp150_core::decode_cstr(state.selected_model_label).trim();
@@ -2122,7 +2146,7 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             opengp150_core::effect_model_from_id(state.selected_effect_id, sel),
                         ).1;
                         let full_name = if !lbl_str.is_empty() { lbl_str } else { fallback };
-                        let mut m_buf = [b' '; 18];
+                        let mut m_buf = [b' '; 14];
                         copy_label(&mut m_buf, full_name.as_bytes());
                         lcd_draw_bytes(18, 143, &m_buf, WHITE, CARD_BG, 2);
                         let mut st = *b"[ON ] L+R";
@@ -2131,6 +2155,18 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                         }
                         st[6..9].copy_from_slice(route_badge_3(sel_route));
                         lcd_draw_bytes(246, 146, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
+                    }
+                    let scene_colors = [CYAN, AMBER, AMP_MIX_COL, GREEN];
+                    let act = state.active_scene.min(3) as usize;
+                    for si in 0..3usize {
+                        let sc_idx = if si == 2 && act == 3 { 3 } else { si };
+                        let is_act = sc_idx == act;
+                        let sx = 188 + (si as u16) * 19;
+                        let s_bg = if is_act { scene_colors[sc_idx] } else { TOP_BG };
+                        let s_fg = if is_act { BG } else { MUTED };
+                        let tag = [b'S', b'1' + (sc_idx as u8)];
+                        lcd_draw_rect(sx, 143, 17, 13, s_bg);
+                        lcd_draw_bytes(sx + 3, 146, &tag, s_fg, s_bg, 1);
                     }
                 }
 
@@ -2325,8 +2361,12 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     {
                         let (badge, bfg, bbg) = if state.midi_learn_active {
                             (*b"LEARN!", BG, AMBER)
-                        } else if state.global.footswitch_mode != 0 {
+                        } else if state.global.footswitch_mode == 1 {
                             (*b"[STMP]", GREEN, TOP_BG)
+                        } else if state.global.footswitch_mode == 2 {
+                            (*b"[SCEN]", CYAN, TOP_BG)
+                        } else if state.global.footswitch_mode == 3 {
+                            (*b"[HYBR]", AMBER, TOP_BG)
                         } else if state.clock_bpm >= 40 {
                             let mut cb = *b"CK:000";
                             format_u16_pad(state.clock_bpm.min(999), &mut cb[3..6], 3);
@@ -3109,10 +3149,16 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             1 => *b"ECO 528 ",
                             2 => *b"STK 600 ",
                             3 => *b"BST 720 ",
-                            _ => *b"TRB 792 ",
+                            4 => *b"TRB 792 ",
+                            _ => *b"EXT 864 ",
                         }),
                         16 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
-                        17 => (b"FS Mode   ", if g.footswitch_mode == 0 { *b"Patch   " } else { *b"Stomp   " }),
+                        17 => (b"FS Mode   ", match g.footswitch_mode {
+                            0 => *b"Patch   ",
+                            1 => *b"Stomp   ",
+                            2 => *b"Scenes  ",
+                            _ => *b"Hybrid  ",
+                        }),
                         18 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
                         19 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
                         20 => (b"Auto Save ", fmt_bool_8(g.auto_save_preset)),
@@ -3120,6 +3166,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             b"Knob Step ",
                             if g.fine_param_step { *b"Fine 0.1" } else { *b"Norm 1.0" },
                         ),
+                        22 => (b"Looper    ", *b"OPEN >  "),
+                        23 => (b"Help Guide", *b"OPEN >  "),
                         _ => (b"DFU Mode  ", *b"REBOOT >"),
                     };
 
@@ -3484,10 +3532,14 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     lcd_draw_bytes(40, 32, &preset_name[..10], WHITE, TOP_BG, 1);
                     if state.midi_learn_active {
                         lcd_draw_bytes(112, 32, b"MIDI LEARN: PRESS!", BG, AMBER, 1);
-                    } else if state.global.footswitch_mode != 0 {
-                        lcd_draw_bytes(112, 32, b"[STOMP MODE]      ", GREEN, TOP_BG, 1);
                     } else {
-                        lcd_draw_bytes(112, 32, b"[PATCH MODE]      ", MUTED, TOP_BG, 1);
+                        let (mode_txt, mode_col): (&[u8; 18], u16) = match state.global.footswitch_mode {
+                            1 => (b"[STOMP MODE]      ", GREEN),
+                            2 => (b"[SCENES S1-S4]    ", AMBER),
+                            3 => (b"[HYBRID MODE]     ", CYAN),
+                            _ => (b"[PATCH MODE]      ", MUTED),
+                        };
+                        lcd_draw_bytes(112, 32, mode_txt, mode_col, TOP_BG, 1);
                     }
                     let mut clk_buf = *b"CLK:---";
                     if state.clock_bpm >= 40 {
@@ -3588,6 +3640,14 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                             7 => copy_label(&mut mid, b"PRESET +"),
                             8 => copy_label(&mut mid, b"PRESET -"),
                             9 => copy_label(&mut mid, b"DRUMS"),
+                            10 => {
+                                copy_label(&mut mid, b"SCENE S1");
+                                mid[7] = b'1' + t0.param.min(3);
+                            }
+                            11 => copy_label(&mut mid, b"SCENE +"),
+                            12 => copy_label(&mut mid, b"SCENE -"),
+                            13 => copy_label(&mut mid, b"LOOP REC"),
+                            14 => copy_label(&mut mid, b"LOOP STP"),
                             _ => copy_label(&mut mid, b"Unmapped"),
                         }
                     }
@@ -3629,11 +3689,171 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     lcd_draw_bytes(
                         8,
                         224,
-                        b"FSA+B(Hold):Mode  PARA:Rig  BACK:Home",
+                        b"FSA+B(Hold):Mode  EDIT:Help  BACK:Home",
                         MUTED,
                         BG,
                         1,
                     );
+                }
+                if state.stomp_help_open && (redraw_all || !prev.stomp_help_open) {
+                    lcd_draw_rect(14, 36, 292, 180, CARD_BG);
+                    draw_box_outline(14, 36, 292, 180, 1, CYAN);
+                    lcd_draw_bytes(24, 44, b"STOMP DECK GUIDE", AMBER, CARD_BG, 2);
+                    lcd_draw_bytes(24, 68,  b"FSA+B Hold : Cycle Footswitch Mode", WHITE, CARD_BG, 1);
+                    lcd_draw_bytes(24, 82,  b"             Patch/Stomp/Scenes/Hybrid", CYAN, CARD_BG, 1);
+                    lcd_draw_bytes(24, 98,  b"FSA+B Tap  : Tuner On / Off", WHITE, CARD_BG, 1);
+                    lcd_draw_bytes(24, 114, b"Scenes     : FSA=Prev Scn  FSB=Next Scn", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(24, 130, b"Hybrid     : FSA=Next Pst  FSB=Next Scn", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(24, 146, b"Home Screen: Hold FSA+B opens Looper", AMBER, CARD_BG, 1);
+                    lcd_draw_bytes(24, 162, b"MIDI       : Map Scenes/Stomps in Suite", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(24, 180, b"PARA: Rig Blocks   EDIT/BACK: Close", GREEN, CARD_BG, 1);
+                }
+            }
+            UiPage::Looper => {
+                use opengp150_core::looper::LooperState;
+                let lp = state.looper;
+                let plp = prev.looper;
+                if redraw_all {
+                    lcd_draw_rect(8, 34, 304, 184, CARD_BG);
+                    draw_box_outline(8, 34, 304, 184, 1, BORDER);
+                    lcd_draw_bytes(16, 44, b"SDRAM HARDWARE LOOPER", CYAN, CARD_BG, 2);
+                    lcd_draw_bytes(16, 178, b"K1:Route  K2:Level  K3:Feedback", AMBER, CARD_BG, 1);
+                    lcd_draw_bytes(16, 194, b"FSA:Rec/Play/Odub  FSB:Stop/Hold:Clr", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(16, 224, b"PARA:Undo   FSA+B(Hold)/BACK:Home", MUTED, BG, 1);
+                }
+                if redraw_all || lp.state != plp.state || lp.stereo_hw != plp.stereo_hw {
+                    let (tag, bg_c) = match lp.state {
+                        LooperState::Recording => (*b" REC  ", RED),
+                        LooperState::Playing => (*b" PLAY ", GREEN),
+                        LooperState::Overdubbing => (*b" ODUB ", AMBER),
+                        LooperState::Stopped => (*b" STOP ", MUTED),
+                        LooperState::Empty => (*b"EMPTY ", EMPTY_COL),
+                    };
+                    lcd_draw_rect(16, 72, 92, 26, bg_c);
+                    lcd_draw_bytes(22, 78, &tag, BG, bg_c, 2);
+                    let ch_lbl = if lp.stereo_hw { b"180s ST" } else { b"180s MN" };
+                    lcd_draw_bytes(246, 78, ch_lbl, MUTED, CARD_BG, 1);
+                }
+                if redraw_all
+                    || lp.pos_ms / 100 != plp.pos_ms / 100
+                    || lp.len_ms / 100 != plp.len_ms / 100
+                    || lp.state != plp.state
+                {
+                    let fmt_mmss = |ms: u32, dst: &mut [u8; 5]| {
+                        let secs = ms / 1000;
+                        let m = (secs / 60).min(99) as u16;
+                        let s = (secs % 60) as u16;
+                        format_u16_pad(m, &mut dst[0..2], 2);
+                        dst[2] = b':';
+                        format_u16_pad(s, &mut dst[3..5], 2);
+                    };
+                    let mut tbuf = *b"00:00 / 00:00";
+                    let mut p = [b'0'; 5];
+                    let mut l = [b'0'; 5];
+                    fmt_mmss(lp.pos_ms, &mut p);
+                    fmt_mmss(if lp.len_ms > 0 { lp.len_ms } else { lp.max_ms }, &mut l);
+                    tbuf[0..5].copy_from_slice(&p);
+                    tbuf[8..13].copy_from_slice(&l);
+                    lcd_draw_bytes(118, 78, &tbuf, WHITE, CARD_BG, 2);
+
+                    let denom = if lp.state == LooperState::Recording {
+                        lp.max_ms.max(1)
+                    } else {
+                        lp.len_ms.max(1)
+                    };
+                    let bar_w = (((lp.pos_ms.min(denom) as u64) * 280) / (denom as u64)).clamp(0, 280) as u16;
+                    let fill_col = match lp.state {
+                        LooperState::Recording => RED,
+                        LooperState::Overdubbing => AMBER,
+                        LooperState::Playing => GREEN,
+                        _ => CYAN,
+                    };
+                    draw_box_outline(16, 108, 284, 14, 1, BORDER);
+                    draw_h_bar(18, 110, 280, 10, bar_w, fill_col, BG);
+                }
+                if redraw_all
+                    || lp.post_fx != plp.post_fx
+                    || lp.level_pct != plp.level_pct
+                    || lp.feedback_pct != plp.feedback_pct
+                {
+                    lcd_draw_rect(16, 134, 288, 28, CARD_BG);
+                    let rt = if lp.post_fx { b"PostFX" } else { b"Pre-FX" };
+                    lcd_draw_bytes(16, 140, rt, CYAN, CARD_BG, 2);
+                    let mut lv = *b"LVL:000%";
+                    format_u16_pad(lp.level_pct as u16, &mut lv[4..7], 3);
+                    lcd_draw_bytes(106, 140, &lv, WHITE, CARD_BG, 2);
+                    let mut fb = *b"FB:000%";
+                    format_u16_pad(lp.feedback_pct as u16, &mut fb[3..6], 3);
+                    lcd_draw_bytes(216, 140, &fb, GREEN, CARD_BG, 2);
+                }
+            }
+            UiPage::HelpGuide => {
+                if redraw_all || state.help_page != prev.help_page {
+                    let p = state.help_page.min(3);
+                    lcd_draw_rect(8, 34, 304, 184, CARD_BG);
+                    draw_box_outline(8, 34, 304, 184, 1, CYAN);
+                    let (ttl, lines): ([u8; 22], [&[u8]; 8]) = match p {
+                        1 => (
+                            *b"2/4 STOMP DECK & SCENE",
+                            [
+                                b"Open Stomp Deck : Press BACK on Home",
+                                b"Cycle FS Mode   : Hold FSA+B in Stomp",
+                                b"  Patch  : Tap A=Pst- / B=Pst+",
+                                b"  Stomp  : Run Stomp Slots 1-2 & MIDI",
+                                b"  Scenes : A=Prev Scn / B=Next Scn",
+                                b"  Hybrid : A=Next Pst / B=Next Scene",
+                                b"Gapless Scenes  : Zero drop + keeps tails",
+                                b"Suite App       : Edit S1-S4 & 12 Maps",
+                            ],
+                        ),
+                        2 => (
+                            *b"3/4 3-MIN SDRAM LOOPER",
+                            [
+                                b"Open Looper: Hold FSA+B on Home screen",
+                                b"             or Global Menu -> Looper",
+                                b"Exit Looper: Hold FSA+B or press BACK",
+                                b"FS A Tap   : Record -> Play -> Overdub",
+                                b"FS B Tap   : Stop   | FSB Hold: Clear",
+                                b"PARA Push  : Undo last overdub (45s)",
+                                b"K1 / K2 / K3: Pre/PostFX / Level / FB",
+                                b"MIDI CCs   : 60=Rec 61=Stp 62=Und 63=Lv",
+                            ],
+                        ),
+                        3 => (
+                            *b"4/4 MIDI, EXP & SYSTEM",
+                            [
+                                b"Scenes MIDI : CC#69 (0..3) or Stomp",
+                                b"Any Param   : 12 CC Maps + Learn in App",
+                                b"EXP Pedal   : Global->EXP (draft + SAVE)",
+                                b"EQ Curve    : Global->Global EQ (K1..K3)",
+                                b"BT Audio    : Auto stereo/phase aligned",
+                                b"CPU Mode    : Auto / Eco / Turbo / 864",
+                                b"  EXT 864   : Session-only (safe boot)",
+                                b"USB Update  : Global->DFU + Suite Verify",
+                            ],
+                        ),
+                        _ => (
+                            *b"1/4 MAIN & FOOTSWITCH ",
+                            [
+                                b"PARA Turn   : Select Block on Chain",
+                                b"PARA Push   : Open Block Parameters",
+                                b"K1 / K2 / K3: Quick Edit 1st 3 Params",
+                                b"EDIT Tap    : Toggle Selected Block",
+                                b"EDIT Hold   : Chain Order / Model Edit",
+                                b"FSA / FSB   : Step Preset- / Preset+",
+                                b"FSA+B Tap   : Toggle Chromatic Tuner",
+                                b"FSA+B Hold  : Open Looper (on Home)",
+                            ],
+                        ),
+                    };
+                    lcd_draw_bytes(16, 42, &ttl, AMBER, CARD_BG, 2);
+                    for (li, line) in lines.iter().enumerate() {
+                        let ly = 68 + (li as u16) * 17;
+                        let col = if li < 2 { CYAN } else { WHITE };
+                        lcd_draw_bytes(16, ly, line, col, CARD_BG, 1);
+                    }
+                    lcd_draw_rect(8, 220, 304, 18, BG);
+                    lcd_draw_bytes(16, 224, b"PARA/K1/EDIT:Next Page   BACK:Global", GREEN, BG, 1);
                 }
             }
             UiPage::SavePrompt => {

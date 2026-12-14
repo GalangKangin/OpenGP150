@@ -27,17 +27,17 @@ use crate::model::{
     CATEGORY_SHORT_NAMES, EffectDef, EffectsDb, ModuleState, PRESET_LEN, ParamDef, ParamUnit,
     Preset, SLOT_SHORT_NAMES, SlotEntry, default_params_for, effects_db,
     export_whitebox_json, export_whitebox_netlist_text, inspect_builtin_whitebox,
-    inspect_custom_whitebox, parse_whitebox_netlist_text, prepare_ir_wav, prepare_nam_a2_lite,
-    prepare_whitebox_effect,
+    inspect_custom_whitebox, parse_sequential_nam, parse_whitebox_netlist_text, prepare_cab_nam,
+    prepare_ir_wav, prepare_nam_a2_lite, prepare_whitebox_effect, SequentialRig,
 };
 use crate::protocol::{
     AudioEngineConfig, CMD_CHAIN_ORDER, CMD_CUSTOM_SLOT_ROUTES, CMD_FX_PARAM, CMD_FX_POWER,
     CMD_FX_SELECT, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag,
-    CustomTelemetry, DrumState, FwUpdateStatus, GlobalSettings, LibraryKind, MIDI_CC_MAP_COUNT,
-    MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, OWBX_WIRE_LEN, PresetControlMap,
-    PresetMidiConfig, STOMP_SLOT_COUNT, StompAssign, StompTargetKind, TunerState, WhiteboxSpec,
-    WhiteboxTopology, build_chain_order, build_fx_param, build_fx_power, build_fx_select, frames,
-    to_sysex,
+    CustomTelemetry, DrumState, FwUpdateStatus, GlobalSettings, LibraryKind, LooperState,
+    LooperStatus, MIDI_CC_MAP_COUNT, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState,
+    OWBX_WIRE_LEN, PresetControlMap, PresetMidiConfig, PresetScenes, SCENE_COUNT,
+    STOMP_SLOT_COUNT, StompAssign, StompTargetKind, TunerState, WhiteboxSpec, WhiteboxTopology,
+    build_chain_order, build_fx_param, build_fx_power, build_fx_select, frames, to_sysex,
 };
 
 enum FwFlashEvent {
@@ -65,6 +65,10 @@ enum LibUploadPost {
     Panel,
     /// Whitebox "Save to Alt Slot".
     Whitebox,
+    /// Sequential Stage 0 (NAM) finished -> chain Stage 1 (CAB).
+    SequentialNam,
+    /// Sequential Stage 1 (CAB) finished -> enable CAB & report status.
+    SequentialCab,
 }
 
 struct LibUploadJob {
@@ -416,6 +420,8 @@ pub struct OpenGp150App {
     upload_name: String,
     upload_file_path: Option<PathBuf>,
     upload_payload: Option<Vec<u8>>,
+    pending_sequential: Option<SequentialRig>,
+    pending_seq_cab: Option<(u16, String, Vec<u8>, bool)>,
 
     custom_info: Option<CustomFwInfo>,
     custom_telemetry: Option<CustomTelemetry>,
@@ -429,6 +435,8 @@ pub struct OpenGp150App {
     whitebox_text_err: Option<String>,
     whitebox_inspect_choice: usize,
     global: GlobalSettings,
+    scenes: PresetScenes,
+    looper: LooperStatus,
     tuner: TunerState,
     drum: DrumState,
     ctrl_map: PresetControlMap,
@@ -545,6 +553,8 @@ impl Default for OpenGp150App {
             upload_name: "CustomIR".to_string(),
             upload_file_path: None,
             upload_payload: None,
+            pending_sequential: None,
+            pending_seq_cab: None,
             custom_info: None,
             custom_telemetry: None,
             custom_nam_diag: None,
@@ -557,6 +567,8 @@ impl Default for OpenGp150App {
             whitebox_text_err: None,
             whitebox_inspect_choice: 0,
             global: GlobalSettings::defaults(),
+            scenes: PresetScenes::default(),
+            looper: LooperStatus::default(),
             tuner: TunerState::default(),
             drum: DrumState::default(),
             ctrl_map: PresetControlMap::default(),
@@ -729,12 +741,16 @@ impl OpenGp150App {
         if let Some(link) = self.link.as_mut() {
             match link.read_preset(Some(slot)) {
                 Ok(p) => {
+                    let sc = link.get_scenes().ok();
                     self.name_draft = p.name.clone();
                     self.preset = p;
                     self.cache_current_preset_name();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     self.preset_dirty = false;
+                    if let Some(sc) = sc {
+                        self.scenes = sc;
+                    }
                     self.status_msg = format!("Loaded preset P{slot:03}.");
                 }
                 Err(e) => self.status_msg = format!("Load preset P{slot:03} error: {e}"),
@@ -882,6 +898,12 @@ impl OpenGp150App {
             if let Ok((nams, cabs)) = target.read_slot_long_names() {
                 self.nam_slot_names = nams;
                 self.cab_slot_names = cabs;
+            }
+            if let Ok(sc) = target.get_scenes() {
+                self.scenes = sc;
+            }
+            if let Ok(lp) = target.get_looper_status() {
+                self.looper = lp;
             }
         } else {
             self.custom_telemetry = None;
@@ -1125,6 +1147,9 @@ impl OpenGp150App {
             }
             if let Ok(ed) = link.read_ext_diag() {
                 self.custom_ext_diag = Some(ed);
+            }
+            if let Ok(lp) = link.get_looper_status() {
+                self.looper = lp;
             }
         }
         if info_became_available && matches!(self.ota_state, crate::ota::OtaCheckState::Disconnected) {
@@ -1418,16 +1443,21 @@ impl OpenGp150App {
     /// upload it to the slot chosen in the block's slot selector (or the first free one) and activate it.
     fn import_block_asset(&mut self, slot_idx: usize, cat: usize) {
         let (kind, slot_param, bank, exts): (LibraryKind, usize, usize, &[&str]) = if cat == 6 {
-            (LibraryKind::CabIr, 3, CAB_IR_BANK, &["wav"])
+            (LibraryKind::CabIr, 3, CAB_IR_BANK, &["wav", "nam", "opnm"])
         } else {
             (LibraryKind::Nam, 6, NAM_BANK, &["nam", "namb", "opnm"])
         };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter(if cat == 6 { "Cabinet IR" } else { "NAM model" }, exts)
+            .add_filter(if cat == 6 { "Cabinet IR / .nam" } else { "NAM model" }, exts)
             .pick_file()
         else {
             return;
         };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let stem: String = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1450,7 +1480,11 @@ impl OpenGp150App {
             } else {
                 48_000
             };
-            prepare_ir_wav(&raw, rate)
+            if ext == "nam" || ext == "opnm" {
+                prepare_cab_nam(&raw, rate).map(|(b, _)| b)
+            } else {
+                prepare_ir_wav(&raw, rate)
+            }
         } else {
             prepare_nam_a2_lite(&raw).map(|(b, _)| b)
         };
@@ -2917,7 +2951,161 @@ impl OpenGp150App {
                     self.preset.order.swap(a, b);
                     self.send_chain_order();
                 }
-                ui.add_space(8.0);
+
+                // Gapless Gigging Scenes (S1..S4) + 3-Min Hardware Looper strip
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("SCENES").strong().small().color(pal.muted));
+                    let cur_scene = self.scenes.active_scene.min((SCENE_COUNT - 1) as u8);
+                    for s_idx in 0..(SCENE_COUNT as u8) {
+                        let active = cur_scene == s_idx;
+                        let lbl = format!("S{}", s_idx + 1);
+                        let sc_col = match s_idx {
+                            0 => pal.accent,
+                            1 => pal.warn,
+                            2 => pal.danger,
+                            _ => pal.ok,
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).strong().small().color(if active {
+                                Color32::BLACK
+                            } else {
+                                sc_col
+                            }),
+                        )
+                        .fill(if active { sc_col } else { pal.card_alt })
+                        .min_size(Vec2::new(28.0, 20.0));
+                        if ui.add(btn).clicked() {
+                            if let Some(link) = self.link.as_mut() {
+                                if let Ok(sc) = link.select_scene(s_idx) {
+                                    self.scenes = sc;
+                                    if let Ok(p) = link.read_preset(None) {
+                                        self.preset = p;
+                                    }
+                                    self.status_msg = format!("Switched to Scene S{}.", s_idx + 1);
+                                }
+                            } else {
+                                self.scenes.active_scene = s_idx;
+                            }
+                        }
+                    }
+                    if ui
+                        .small_button("Copy->")
+                        .on_hover_text("Copy active scene into next scene slot")
+                        .clicked()
+                    {
+                        let next = (cur_scene + 1) % (SCENE_COUNT as u8);
+                        if let Some(link) = self.link.as_mut()
+                            && let Ok(sc) = link.copy_scene(cur_scene, next)
+                        {
+                            self.scenes = sc;
+                            self.status_msg = format!("Copied S{} -> S{}.", cur_scene + 1, next + 1);
+                        }
+                    }
+                    if ui
+                        .small_button("Reset")
+                        .on_hover_text("Reset active scene to base preset state")
+                        .clicked()
+                        && let Some(link) = self.link.as_mut()
+                        && let Ok(sc) = link.reset_scene(cur_scene)
+                    {
+                        self.scenes = sc;
+                        if let Ok(p) = link.read_preset(None) {
+                            self.preset = p;
+                        }
+                        self.status_msg = format!("Reset Scene S{}.", cur_scene + 1);
+                    }
+                    if ui
+                        .small_button("MIDI Learn Scene")
+                        .on_hover_text("Bind any MIDI CC (0..3 or scaled sweep) to switch S1..S4")
+                        .clicked()
+                    {
+                        self.arm_param_midi_learn(MidiCcParamMap::SLOT_SCENE_SELECT, 0);
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("LOOPER").strong().small().color(pal.muted));
+                    let lp = self.looper;
+                    let (st_txt, st_col) = match lp.state {
+                        LooperState::Empty => ("EMPTY", pal.muted),
+                        LooperState::Recording => ("REC", pal.danger),
+                        LooperState::Playing => ("PLAY", pal.ok),
+                        LooperState::Overdubbing => ("ODUB", pal.warn),
+                        LooperState::Stopped => ("STOP", pal.text),
+                    };
+                    ui.colored_label(st_col, RichText::new(st_txt).strong().small());
+                    let pos_s = lp.pos_ms / 1000;
+                    let len_s = lp.len_ms / 1000;
+                    let max_s = (lp.max_ms / 1000).max(180);
+                    let denom_s = if len_s > 0 { len_s } else { max_s };
+                    ui.monospace(
+                        RichText::new(format!(
+                            "{:02}:{:02}/{:02}:{:02}",
+                            pos_s / 60,
+                            pos_s % 60,
+                            denom_s / 60,
+                            denom_s % 60
+                        ))
+                        .small(),
+                    );
+                    let prog = if lp.len_ms > 0 {
+                        (lp.pos_ms as f32 / lp.len_ms as f32).clamp(0.0, 1.0)
+                    } else if lp.state == LooperState::Recording {
+                        (lp.pos_ms as f32 / lp.max_ms.max(1) as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add_sized(Vec2::new(64.0, 12.0), egui::ProgressBar::new(prog));
+                    for (op, lbl) in [(0u8, "Rec/Play"), (1u8, "Stop"), (2u8, "Undo"), (3u8, "Clear")] {
+                        let en = op != 2 || lp.undo_avail;
+                        if ui
+                            .add_enabled(en, egui::Button::new(RichText::new(lbl).small()))
+                            .clicked()
+                            && let Some(link) = self.link.as_mut()
+                            && let Ok(next_lp) = link.looper_action(op)
+                        {
+                            self.looper = next_lp;
+                        }
+                    }
+                    let mut cfg_dirty = false;
+                    let mut post_fx = lp.post_fx;
+                    let mut lvl = lp.level_pct;
+                    let mut fdbk = lp.feedback_pct;
+                    if ui
+                        .selectable_label(!post_fx, RichText::new("Pre-FX").small())
+                        .clicked()
+                    {
+                        post_fx = false;
+                        cfg_dirty = true;
+                    }
+                    if ui
+                        .selectable_label(post_fx, RichText::new("Post-FX").small())
+                        .clicked()
+                    {
+                        post_fx = true;
+                        cfg_dirty = true;
+                    }
+                    ui.label(RichText::new("Lvl").small().color(pal.muted));
+                    cfg_dirty |= ui
+                        .add(egui::DragValue::new(&mut lvl).range(0..=100).suffix("%"))
+                        .changed();
+                    ui.label(RichText::new("Fdbk").small().color(pal.muted));
+                    cfg_dirty |= ui
+                        .add(egui::DragValue::new(&mut fdbk).range(0..=100).suffix("%"))
+                        .changed();
+                    if cfg_dirty {
+                        if let Some(link) = self.link.as_mut() {
+                            if let Ok(next_lp) = link.set_looper_config(lvl, fdbk, post_fx) {
+                                self.looper = next_lp;
+                            }
+                        } else {
+                            self.looper.post_fx = post_fx;
+                            self.looper.level_pct = lvl;
+                            self.looper.feedback_pct = fdbk;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
 
                 // Geometry calculation for pure-black signal chain canvas
                 let canvas_h = if is_dual { 188.0 } else { 118.0 };
@@ -3667,7 +3855,7 @@ impl OpenGp150App {
                         );
                     }
                     if !is_empty && (cat == 3 || cat == 6) {
-                        let label = if cat == 6 { "Import IR (.wav)..." } else { "Import NAM (.nam)..." };
+                        let label = if cat == 6 { "Import IR / .nam..." } else { "Import NAM (.nam)..." };
                         if ui.button(label).clicked() {
                             self.import_block_asset(slot_idx, cat);
                         }
@@ -4574,6 +4762,9 @@ impl OpenGp150App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let blk = match block_slot {
+                                MidiCcParamMap::SLOT_GLOBAL_PARAM => "Global Param",
+                                MidiCcParamMap::SLOT_LOOPER_LEVEL => "Looper Level",
+                                MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
                                 MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
                                 MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
                                 s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("Block"),
@@ -4783,17 +4974,18 @@ impl OpenGp150App {
                     );
                     ui.add_space(12.0);
                     let mut mode_req = None;
-                    if ui
-                        .selectable_label(self.global.footswitch_mode == 0, "Patch Mode (Preset -/+)")
-                        .clicked()
-                    {
-                        mode_req = Some(0u8);
-                    }
-                    if ui
-                        .selectable_label(self.global.footswitch_mode == 1, "Stomp Mode (FS A/B Stomp)")
-                        .clicked()
-                    {
-                        mode_req = Some(1u8);
+                    for (mode_id, mode_lbl) in [
+                        (0u8, "Patch Mode (Preset -/+)"),
+                        (1u8, "Stomp Mode (FS A/B Stomp)"),
+                        (2u8, "Scenes Mode (FS A/B S1-S3)"),
+                        (3u8, "Hybrid Mode (Tap + Hold)"),
+                    ] {
+                        if ui
+                            .selectable_label(self.global.footswitch_mode == mode_id, mode_lbl)
+                            .clicked()
+                        {
+                            mode_req = Some(mode_id);
+                        }
                     }
                     if let Some(m) = mode_req {
                         self.global.footswitch_mode = m;
@@ -5050,7 +5242,7 @@ impl OpenGp150App {
                                 egui::ComboBox::from_id_salt(("stomp_tgt_kind", s_idx, ti))
                                     .selected_text(kind_now.label())
                                     .show_ui(ui, |ui| {
-                                        for kv in 0..=9u8 {
+                                        for kv in 0..=14u8 {
                                             ui.selectable_value(
                                                 &mut tgt.kind,
                                                 kv,
@@ -5075,7 +5267,21 @@ impl OpenGp150App {
                                 }
                                 if tgt.kind == 3 {
                                     ui.label("Param#:");
-                                    ui.add(egui::DragValue::new(&mut tgt.param).range(0..=14));
+                                    ui.add(egui::DragValue::new(&mut tgt.param).range(0..=17));
+                                } else if tgt.kind == 10 {
+                                    let sc_now = tgt.param.min(3);
+                                    ui.label("Scene:");
+                                    egui::ComboBox::from_id_salt(("stomp_tgt_scn", s_idx, ti))
+                                        .selected_text(format!("S{}", sc_now + 1))
+                                        .show_ui(ui, |ui| {
+                                            for sv in 0..4u8 {
+                                                ui.selectable_value(
+                                                    &mut tgt.param,
+                                                    sv,
+                                                    format!("Scene S{}", sv + 1),
+                                                );
+                                            }
+                                        });
                                 }
                                 if tgt.kind != 0 {
                                     ui.checkbox(&mut tgt.invert, "Invert Polarity");
@@ -5239,17 +5445,35 @@ impl OpenGp150App {
                                     }
                                     ui.add(egui::DragValue::new(&mut m.midi_ch).range(0..=16));
                                     let blk_name = match m.block_slot {
+                                        MidiCcParamMap::SLOT_GLOBAL_PARAM => "Global Param",
+                                        MidiCcParamMap::SLOT_LOOPER_LEVEL => "Looper Level",
+                                        MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
                                         MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
                                         MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
                                         s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("BLK"),
                                     };
                                     egui::ComboBox::from_id_salt(("cc_blk", i))
-                                        .width(88.0)
+                                        .width(96.0)
                                         .selected_text(blk_name)
                                         .show_ui(ui, |ui| {
                                             for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
                                                 ui.selectable_value(&mut m.block_slot, si as u8, *sn);
                                             }
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_SCENE_SELECT,
+                                                "Scene S1-S4",
+                                            );
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_LOOPER_LEVEL,
+                                                "Looper Level",
+                                            );
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_GLOBAL_PARAM,
+                                                "Global Param",
+                                            );
                                             ui.selectable_value(
                                                 &mut m.block_slot,
                                                 MidiCcParamMap::SLOT_GLOBAL_VOL,
@@ -5261,15 +5485,42 @@ impl OpenGp150App {
                                                 "Input Gain",
                                             );
                                         });
-                                    let is_global_target = m.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL
-                                        || m.block_slot == MidiCcParamMap::SLOT_GLOBAL_INPUT;
-                                    if is_global_target {
-                                        let g_lbl = if m.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL {
-                                            "Master Vol"
-                                        } else {
-                                            "Input Gain"
+                                    let is_fixed_target = matches!(
+                                        m.block_slot,
+                                        MidiCcParamMap::SLOT_GLOBAL_VOL
+                                            | MidiCcParamMap::SLOT_GLOBAL_INPUT
+                                            | MidiCcParamMap::SLOT_SCENE_SELECT
+                                            | MidiCcParamMap::SLOT_LOOPER_LEVEL
+                                    );
+                                    if is_fixed_target {
+                                        let g_lbl = match m.block_slot {
+                                            MidiCcParamMap::SLOT_GLOBAL_VOL => "Master Vol",
+                                            MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
+                                            MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
+                                            _ => "Looper Level",
                                         };
                                         ui.label(RichText::new(g_lbl).small().color(pal.muted));
+                                    } else if m.block_slot == MidiCcParamMap::SLOT_GLOBAL_PARAM {
+                                        const G_NAMES: [&str; 9] = [
+                                            "0: Master Vol",
+                                            "1: Input Gain",
+                                            "2: BT Vol",
+                                            "3: USB Play",
+                                            "4: USB Rec",
+                                            "5: Drum BPM",
+                                            "6: Looper Lvl",
+                                            "7: Looper FB",
+                                            "8: Scene S1-S4",
+                                        ];
+                                        let gp = (m.param_idx as usize).min(G_NAMES.len() - 1);
+                                        egui::ComboBox::from_id_salt(("cc_gprm", i))
+                                            .width(116.0)
+                                            .selected_text(G_NAMES[gp])
+                                            .show_ui(ui, |ui| {
+                                                for (gi, gn) in G_NAMES.iter().enumerate() {
+                                                    ui.selectable_value(&mut m.param_idx, gi as u8, *gn);
+                                                }
+                                            });
                                     } else {
                                         let bslot = (m.block_slot as usize).min(11);
                                         let eid = self.preset.modules[bslot].effect_id;
@@ -5288,7 +5539,7 @@ impl OpenGp150App {
                                             .selected_text(param_lbl)
                                             .show_ui(ui, |ui| {
                                                 if descs.is_empty() {
-                                                    for pi in 0..15u8 {
+                                                    for pi in 0..18u8 {
                                                         ui.selectable_value(
                                                             &mut m.param_idx,
                                                             pi,
@@ -5452,33 +5703,32 @@ impl OpenGp150App {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    let target_rate = if self.audio_cfg.sample_rate == 44_100
+                        || self.preset.cab_precision_is_44k()
+                    {
+                        44_100
+                    } else {
+                        48_000
+                    };
+                    self.pending_sequential = None;
                     let bytes = fs::read(&path);
                     match bytes {
-                        Ok(raw) if ext == "wav" => {
-                            let target_rate = if self.audio_cfg.sample_rate == 44_100
-                                || self.preset.cab_precision_is_44k()
-                            {
-                                44_100
-                            } else {
-                                48_000
-                            };
-                            match prepare_ir_wav(&raw, target_rate) {
-                                Ok(ir_buf) => {
-                                    self.lib_kind = LibraryKind::CabIr;
-                                    self.upload_name = stem;
-                                    self.upload_file_path = Some(path);
-                                    let curve = compute_ir_preview_curve(&ir_buf);
-                                    let idx = (self.upload_slot as usize).min(CAB_IR_BANK - 1);
-                                    self.cab_ir_previews[idx] = Some(curve);
-                                    self.upload_payload = Some(ir_buf);
-                                    self.status_msg = format!(
-                                        "Prepared minimum-phase 2048-sample Cab IR at {target_rate} Hz (active FW window: {}).",
-                                        self.audio_cfg.ir_taps
-                                    );
-                                }
-                                Err(e) => self.status_msg = format!("WAV IR error: {e}"),
+                        Ok(raw) if ext == "wav" => match prepare_ir_wav(&raw, target_rate) {
+                            Ok(ir_buf) => {
+                                self.lib_kind = LibraryKind::CabIr;
+                                self.upload_name = stem;
+                                self.upload_file_path = Some(path);
+                                let curve = compute_ir_preview_curve(&ir_buf);
+                                let idx = (self.upload_slot as usize).min(CAB_IR_BANK - 1);
+                                self.cab_ir_previews[idx] = Some(curve);
+                                self.upload_payload = Some(ir_buf);
+                                self.status_msg = format!(
+                                    "Prepared minimum-phase 2048-sample Cab IR at {target_rate} Hz (active FW window: {}).",
+                                    self.audio_cfg.ir_taps
+                                );
                             }
-                        }
+                            Err(e) => self.status_msg = format!("WAV IR error: {e}"),
+                        },
                         Ok(raw) if matches!(ext.as_str(), "wbx" | "json" | "amp" | "txt") => {
                             match prepare_whitebox_effect(&raw) {
                                 Ok(wb_buf) => {
@@ -5491,24 +5741,76 @@ impl OpenGp150App {
                                 Err(e) => self.status_msg = format!("Whitebox load error: {e}"),
                             }
                         }
-                        Ok(raw) => match prepare_nam_a2_lite(&raw) {
-                            Ok((opnm, info)) => {
+                        Ok(raw) => match parse_sequential_nam(&raw, target_rate) {
+                            Ok(Some(seq)) => {
+                                let layers = seq.layer_count;
                                 self.lib_kind = LibraryKind::Nam;
                                 self.upload_name = stem;
                                 self.upload_file_path = Some(path);
-                                self.upload_payload = Some(opnm);
+                                self.upload_payload = None;
+                                self.pending_sequential = Some(seq);
                                 self.status_msg = format!(
-                                    "Compiled {} [{}] -> OPNM v2 ({}ch x {}L, {} B, ESR {:.4}, ~{:.1}% M7F CPU).",
-                                    info.architecture,
-                                    info.mode,
-                                    info.channels,
-                                    info.layers,
-                                    info.payload_bytes,
-                                    info.esr,
-                                    info.estimated_cpu_pct
+                                    "Sequential · {layers} Layers detected. Click Load Full Rig or Extract Layers."
                                 );
                             }
-                            Err(e) => self.status_msg = format!("NAM A2 Lite error: {e}"),
+                            Ok(None) => {
+                                let is_linear = serde_json::from_slice::<serde_json::Value>(&raw)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("architecture")
+                                            .and_then(|a| a.as_str())
+                                            .map(|s| s.eq_ignore_ascii_case("Linear"))
+                                    })
+                                    .unwrap_or(false);
+                                if self.lib_kind == LibraryKind::CabIr || is_linear {
+                                    match prepare_cab_nam(&raw, target_rate) {
+                                        Ok((cab_buf, info)) => {
+                                            self.lib_kind = LibraryKind::CabIr;
+                                            self.upload_name = stem;
+                                            self.upload_file_path = Some(path);
+                                            if !info.is_opnm
+                                                && info.out_channels == 1
+                                                && cab_buf.len() >= 8192
+                                            {
+                                                let idx = (self.upload_slot as usize)
+                                                    .min(CAB_IR_BANK - 1);
+                                                self.cab_ir_previews[idx] =
+                                                    Some(compute_ir_preview_curve(&cab_buf));
+                                            }
+                                            self.upload_payload = Some(cab_buf);
+                                            self.status_msg = format!(
+                                                "Prepared {} ({} ch, {} taps @ {} Hz) for CAB.",
+                                                info.architecture,
+                                                info.out_channels,
+                                                info.taps,
+                                                target_rate
+                                            );
+                                        }
+                                        Err(e) => self.status_msg = format!("CAB .nam error: {e}"),
+                                    }
+                                } else {
+                                    match prepare_nam_a2_lite(&raw) {
+                                        Ok((opnm, info)) => {
+                                            self.lib_kind = LibraryKind::Nam;
+                                            self.upload_name = stem;
+                                            self.upload_file_path = Some(path);
+                                            self.upload_payload = Some(opnm);
+                                            self.status_msg = format!(
+                                                "Compiled {} [{}] -> OPNM ({}ch x {}L, {} B, ESR {:.4}, ~{:.1}% M7F CPU).",
+                                                info.architecture,
+                                                info.mode,
+                                                info.channels,
+                                                info.layers,
+                                                info.payload_bytes,
+                                                info.esr,
+                                                info.estimated_cpu_pct
+                                            );
+                                        }
+                                        Err(e) => self.status_msg = format!("NAM A2 Lite error: {e}"),
+                                    }
+                                }
+                            }
+                            Err(e) => self.status_msg = format!("Sequential .nam error: {e}"),
                         },
                         Err(e) => self.status_msg = format!("Read error: {e}"),
                     }
@@ -5543,6 +5845,78 @@ impl OpenGp150App {
                 }
             });
         });
+
+        if let Some(seq) = self.pending_sequential.clone() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::from_rgb(130, 210, 255),
+                    RichText::new(format!("Sequential · {} Layers", seq.layer_count)).strong(),
+                );
+                if ui.button("Load Full Rig").clicked() {
+                    let nam_slot = (self.upload_slot as usize).min(NAM_BANK - 1) as u16;
+                    let cab_slot = (self
+                        .preset
+                        .modules
+                        .get(6)
+                        .map(|m| m.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX].round() as usize)
+                        .and_then(|v| (1..=CAB_IR_BANK).contains(&v).then_some(v - 1))
+                        .unwrap_or(0)) as u16;
+                    let nam_nm = self.upload_name.clone();
+                    let cab_nm = format!("{}_Cab", self.upload_name);
+                    let is_stereo = seq.stage1_summary.out_channels == 2;
+                    if self.link.is_some() {
+                        self.pending_seq_cab =
+                            Some((cab_slot, cab_nm, seq.stage1_cab.clone(), is_stereo));
+                        self.start_lib_upload(
+                            LibraryKind::Nam,
+                            nam_slot,
+                            nam_nm,
+                            seq.stage0_opnm.clone(),
+                            LibUploadPost::SequentialNam,
+                        );
+                    } else {
+                        self.preset.modules[3].enabled = true;
+                        self.preset.modules[3].params[opengp150_core::NAM_SLOT_PARAM_IDX] =
+                            (nam_slot + 1) as f32;
+                        self.preset.modules[6].enabled = true;
+                        self.preset.modules[6].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX] =
+                            (cab_slot + 1) as f32;
+                        if is_stereo {
+                            self.preset.modules[6].params[opengp150_core::CAB_MODE_PARAM_IDX] = 1.0;
+                        }
+                        if let Some(s) = self.nam_slot_names.get_mut(nam_slot as usize) {
+                            *s = (true, nam_nm);
+                        }
+                        if let Some(s) = self.cab_slot_names.get_mut(cab_slot as usize) {
+                            *s = (true, cab_nm);
+                        }
+                        self.preset_dirty = true;
+                        self.status_msg =
+                            "Loaded Sequential Rig: A2-Lite -> NAM, Cab -> CAB (demo).".to_string();
+                    }
+                }
+                if ui.button("Extract Layers").clicked()
+                    && let Some(dir) = self.upload_file_path.as_ref().and_then(|p| p.parent())
+                {
+                    let stem = &self.upload_name;
+                    let p0 = dir.join(format!("{stem}_stage0_amp.nam"));
+                    let p1 = dir.join(format!("{stem}_stage1_cab.nam"));
+                    match (fs::write(&p0, &seq.stage0_json), fs::write(&p1, &seq.stage1_json)) {
+                        (Ok(()), Ok(())) => {
+                            self.status_msg = format!(
+                                "Extracted Sequential layers to {} & {}",
+                                p0.display(),
+                                p1.display()
+                            );
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            self.status_msg = format!("Layer extract failed: {e}");
+                        }
+                    }
+                }
+            });
+        }
 
         ui.add_space(4.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -7036,6 +7410,24 @@ impl OpenGp150App {
                 let kind_code = u8::from(kind == LibraryKind::CabIr);
                 let _ = link.write_slot_long_name(kind_code, slot as u8, &name);
             }
+            if post == LibUploadPost::SequentialCab {
+                let cab_eid = self.preset.modules[6].effect_id;
+                let _ = link.set_fx_power(6, true);
+                let _ = link.set_fx_param(
+                    6,
+                    cab_eid,
+                    opengp150_core::CAB_IR_SLOT_PARAM_IDX as u8,
+                    (slot + 1) as f32,
+                );
+                if self.pending_seq_cab.take().is_some_and(|(_, _, _, st)| st) {
+                    let _ = link.set_fx_param(
+                        6,
+                        cab_eid,
+                        opengp150_core::CAB_MODE_PARAM_IDX as u8,
+                        1.0,
+                    );
+                }
+            }
             if post != LibUploadPost::Whitebox
                 && let Ok(entries) = link.read_library_slots(kind)
             {
@@ -7047,7 +7439,7 @@ impl OpenGp150App {
                 self.target_slot = normalize_preset_slot(p.slot);
                 self.name_draft = p.name.clone();
                 self.preset = p;
-                if post == LibUploadPost::BlockImport {
+                if matches!(post, LibUploadPost::BlockImport | LibUploadPost::SequentialCab) {
                     self.cache_current_preset_name();
                 }
             }
@@ -7059,6 +7451,19 @@ impl OpenGp150App {
         if let Some(s) = self.lib_slots.get_mut(slot as usize) {
             s.occupied = true;
             s.name = name.clone();
+        }
+        if post == LibUploadPost::SequentialNam
+            && let Some((cab_slot, cab_nm, cab_payload, is_stereo)) = self.pending_seq_cab.clone()
+        {
+            self.pending_seq_cab = Some((cab_slot, cab_nm.clone(), Vec::new(), is_stereo));
+            self.start_lib_upload(
+                LibraryKind::CabIr,
+                cab_slot,
+                cab_nm,
+                cab_payload,
+                LibUploadPost::SequentialCab,
+            );
+            return;
         }
         self.status_msg = match post {
             LibUploadPost::BlockImport => format!(
@@ -7073,6 +7478,9 @@ impl OpenGp150App {
                 slot + 1
             ),
             LibUploadPost::Whitebox => format!("Saved Whitebox '{name}' to Alt slot {slot}."),
+            LibUploadPost::SequentialNam | LibUploadPost::SequentialCab => {
+                "Loaded Sequential Rig: A2-Lite -> NAM, Cab -> CAB".to_string()
+            }
         };
     }
 
@@ -7590,12 +7998,16 @@ impl OpenGp150App {
 
                             ui.label("Footswitch Mode:");
                             ui.horizontal(|ui| {
-                                changed |= ui
-                                    .selectable_value(&mut self.global.footswitch_mode, 0, "Patch")
-                                    .changed();
-                                changed |= ui
-                                    .selectable_value(&mut self.global.footswitch_mode, 1, "Stomp")
-                                    .changed();
+                                for (m, lbl) in [
+                                    (0u8, "Patch"),
+                                    (1u8, "Stomp"),
+                                    (2u8, "Scenes"),
+                                    (3u8, "Hybrid"),
+                                ] {
+                                    changed |= ui
+                                        .selectable_value(&mut self.global.footswitch_mode, m, lbl)
+                                        .changed();
+                                }
                             });
                             ui.label("MIDI Sync & TX:");
                             ui.horizontal_wrapped(|ui| {
@@ -7764,12 +8176,13 @@ impl OpenGp150App {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("CPU Power Mode:");
-                        const CPU_MODES: [(u8, &str); 5] = [
+                        const CPU_MODES: [(u8, &str); 6] = [
                             (0, "Auto (528-792)"),
                             (1, "Eco 528"),
                             (2, "Stock 600"),
                             (3, "Boost 720"),
                             (4, "Turbo 792"),
+                            (5, "Extreme 864"),
                         ];
                         for (m, lbl) in CPU_MODES {
                             if ui.selectable_label(self.global.cpu_mode == m, lbl).clicked() {

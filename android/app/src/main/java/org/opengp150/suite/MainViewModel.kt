@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -20,6 +21,7 @@ import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.BulkTarget
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.HtfwValidator
+import org.opengp150.suite.protocol.LooperStatus
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
 import org.opengp150.suite.protocol.MidiLearnState
@@ -132,6 +134,12 @@ class MainViewModel : ViewModel() {
         private set
     var cabSlots by mutableStateOf(List(10) { it to "(Empty)" })
         private set
+    var pendingSequentialRig by mutableStateOf<Pair<String, org.opengp150.suite.protocol.AssetPrep.SequentialRig>?>(null)
+        private set
+    var activeScene by mutableIntStateOf(0)
+        private set
+    var looper by mutableStateOf(LooperStatus())
+        private set
 
     init {
         viewModelScope.launch {
@@ -219,6 +227,9 @@ class MainViewModel : ViewModel() {
                             refreshPresetAndMidi()
                         }
                     }
+                }
+                if (connectionKind != TransportKind.DEMO) {
+                    transport.getLooperStatus()?.let { looper = it }
                 }
             }
         }
@@ -354,6 +365,8 @@ class MainViewModel : ViewModel() {
             refreshPresetAndMidi()
             transport.getGlobal()?.let { global = it }
             transport.getTuner()?.let { tuner = it }
+            transport.getActiveScene()?.let { activeScene = it }
+            transport.getLooperStatus()?.let { looper = it }
             namSlots = transport.getLibrarySlots(isNam = true)
             cabSlots = transport.getLibrarySlots(isNam = false)
             startPresetNameScan()
@@ -429,6 +442,7 @@ class MainViewModel : ViewModel() {
             if (activeTab == 1 || activeTab == 2) {
                 refreshPresetAndMidi(fetchPreset = false)
             }
+            transport.getActiveScene()?.let { activeScene = it }
         }
     }
 
@@ -452,6 +466,7 @@ class MainViewModel : ViewModel() {
             if (activeTab == 1 || activeTab == 2) {
                 refreshPresetAndMidi(fetchPreset = false)
             }
+            transport.getActiveScene()?.let { activeScene = it }
         }
     }
 
@@ -672,12 +687,59 @@ class MainViewModel : ViewModel() {
     }
 
     fun setFootswitchMode(mode: Int) {
-        global = global.copy(footswitchMode = mode.coerceIn(0, 1))
+        global = global.copy(footswitchMode = mode.coerceIn(0, 3))
         viewModelScope.launch {
             transport.setFootswitchMode(mode)?.let { (fm, list) ->
                 global = global.copy(footswitchMode = fm)
                 stomps = list
             }
+        }
+    }
+
+    fun selectScene(sceneIdx: Int) {
+        val idx = sceneIdx.coerceIn(0, 3)
+        activeScene = idx
+        viewModelScope.launch {
+            transport.selectScene(idx)?.let { activeScene = it }
+            transport.readPreset(null)?.let {
+                preset = it
+                presetNames = presetNames + (it.slot to it.name)
+            }
+        }
+    }
+
+    fun copySceneToNext() {
+        val next = (activeScene + 1) % 4
+        viewModelScope.launch {
+            transport.copyScene(activeScene, next)?.let { activeScene = it }
+        }
+    }
+
+    fun resetActiveScene() {
+        val idx = activeScene
+        viewModelScope.launch {
+            transport.resetScene(idx)?.let { activeScene = it }
+            transport.readPreset(null)?.let {
+                preset = it
+                presetNames = presetNames + (it.slot to it.name)
+            }
+        }
+    }
+
+    fun looperAction(op: Int) {
+        viewModelScope.launch {
+            transport.looperAction(op)?.let { looper = it }
+        }
+    }
+
+    fun updateLooperConfig(levelPct: Int, feedbackPct: Int, postFx: Boolean) {
+        looper = looper.copy(
+            levelPct = levelPct.coerceIn(0, 100),
+            feedbackPct = feedbackPct.coerceIn(0, 100),
+            postFx = postFx,
+        )
+        viewModelScope.launch {
+            transport.setLooperConfig(levelPct, feedbackPct, postFx)?.let { looper = it }
         }
     }
 
@@ -770,11 +832,57 @@ class MainViewModel : ViewModel() {
                     Charsets.UTF_8,
                 ).trimEnd('\u0000').ifEmpty { fileName.substringBeforeLast('.') }
 
+                val lowerName = fileName.lowercase()
+                if (isNam || lowerName.endsWith(".nam")) {
+                    val seqRes = withContext(Dispatchers.Default) {
+                        org.opengp150.suite.protocol.AssetPrep.parseSequentialNam(rawBytes, 48000)
+                    }
+                    val seq = seqRes.getOrNull()
+                    if (seq != null) {
+                        pendingSequentialRig = cleanName to seq
+                        val cabSlot = ((preset.modules.getOrNull(6)?.params?.getOrNull(3)?.roundToInt() ?: 1) - 1)
+                            .coerceIn(0, 9)
+                        val ok0 = transport.uploadLibraryAsset(true, slot, cleanName, seq.stage0Opnm) { pct, msg ->
+                            uploadProgress = (pct * 0.5f).coerceIn(0f, 1f)
+                            uploadStage = "NAM: $msg"
+                        }
+                        if (!ok0) {
+                            statusText = "Sequential Stage 0 failed: ${transport.lastErrorMessage() ?: "retry"}"
+                            return@launch
+                        }
+                        val ok1 = transport.uploadLibraryAsset(false, cabSlot, "${cleanName}_Cab", seq.stage1Cab) { pct, msg ->
+                            uploadProgress = (0.5f + pct * 0.5f).coerceIn(0f, 1f)
+                            uploadStage = "CAB: $msg"
+                        }
+                        if (!ok1) {
+                            statusText = "Sequential Stage 1 failed: ${transport.lastErrorMessage() ?: "retry"}"
+                            return@launch
+                        }
+                        val cabEid = preset.modules.getOrNull(6)?.effectId ?: BlockCatalog.effectIdForModel(6, 0)
+                        transport.setBlockPower(6, true)
+                        transport.setBlockParam(6, cabEid, 3, (cabSlot + 1).toFloat())
+                        if (seq.stage1Summary.outChannels == 2) {
+                            transport.setBlockParam(6, cabEid, 15, 1f)
+                        }
+                        namSlots = transport.getLibrarySlots(true)
+                        cabSlots = transport.getLibrarySlots(false)
+                        transport.readPreset(null)?.let { preset = it; presetDirty = false }
+                        statusText = "Loaded Sequential Rig: A2-Lite -> NAM, Cab -> CAB"
+                        return@launch
+                    }
+                    if (seqRes.isFailure) {
+                        statusText = "Sequential import failed for $fileName: ${seqRes.exceptionOrNull()?.message ?: "invalid"}"
+                        return@launch
+                    }
+                }
+
                 uploadProgress = 0.03f
                 uploadStage = if (isNam) "Compiling NAM '$cleanName'..." else "Preparing 2048-tap IR '$cleanName'..."
                 val compiledRes = withContext(Dispatchers.Default) {
                     if (isNam) {
                         org.opengp150.suite.protocol.AssetPrep.prepareNamA2Lite(rawBytes)
+                    } else if (lowerName.endsWith(".nam") || lowerName.endsWith(".opnm")) {
+                        org.opengp150.suite.protocol.AssetPrep.prepareCabNam(rawBytes, 48000).map { it.first }
                     } else {
                         org.opengp150.suite.protocol.AssetPrep.prepareIrWav(rawBytes, 48000)
                     }

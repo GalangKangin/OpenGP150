@@ -82,6 +82,7 @@ import org.opengp150.suite.MainViewModel
 import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.GlobalEqBand
 import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.protocol.LooperState
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiLearnState
 import org.opengp150.suite.protocol.ParamSpec
@@ -282,9 +283,122 @@ fun RigScreen(vm: MainViewModel) {
                 }
             }
         }
+        Spacer(Modifier.height(6.dp))
+        // Gapless Scenes (S1..S4) + 3-Minute Hardware Looper strip
+        Surface(
+            color = StudioColors.CardDark,
+            border = BorderStroke(1.dp, StudioColors.Border),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("SCENES", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = StudioColors.Muted)
+                    val sceneColors = listOf(StudioColors.Accent, StudioColors.Amber, StudioColors.Red, StudioColors.Green)
+                    for (sIdx in 0..3) {
+                        val active = vm.activeScene == sIdx
+                        val col = sceneColors[sIdx]
+                        Button(
+                            onClick = { vm.selectScene(sIdx) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (active) col else StudioColors.CardElevated,
+                                contentColor = if (active) StudioColors.Canvas else col,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) {
+                            Text("S${sIdx + 1}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = { vm.copySceneToNext() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Copy->", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { vm.resetActiveScene() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Reset", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { vm.armLearnParam(MidiCcParamMap.SLOT_SCENE_SELECT, 0) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Learn Scn", style = MaterialTheme.typography.labelSmall) }
+                }
+                Spacer(Modifier.height(6.dp))
+                val lp = vm.looper
+                val lpCol = when (lp.state) {
+                    LooperState.RECORDING -> StudioColors.Red
+                    LooperState.PLAYING -> StudioColors.Green
+                    LooperState.OVERDUBBING -> StudioColors.Amber
+                    LooperState.STOPPED -> StudioColors.Text
+                    LooperState.EMPTY -> StudioColors.Muted
+                }
+                val posS = lp.posMs / 1000L
+                val denomS = (if (lp.lenMs > 0L) lp.lenMs else lp.maxMs).coerceAtLeast(1000L) / 1000L
+                val frac = when {
+                    lp.lenMs > 0L -> (lp.posMs.toFloat() / lp.lenMs.toFloat()).coerceIn(0f, 1f)
+                    lp.state == LooperState.RECORDING -> (lp.posMs.toFloat() / lp.maxMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    else -> 0f
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(lp.state.tag, color = lpCol, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                    Text(
+                        "%02d:%02d/%02d:%02d".format(posS / 60L, posS % 60L, denomS / 60L, denomS % 60L),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioColors.Text,
+                    )
+                    Button(
+                        onClick = { vm.looperAction(0) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Rec/Play", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { vm.looperAction(1) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Stop", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { vm.looperAction(2) },
+                        enabled = lp.undoAvail,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Undo", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { vm.looperAction(3) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("Clear", style = MaterialTheme.typography.labelSmall) }
+                    FilterChip(
+                        selected = !lp.postFx,
+                        onClick = { vm.updateLooperConfig(lp.levelPct, lp.feedbackPct, false) },
+                        label = { Text("Pre-FX", style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = lp.postFx,
+                        onClick = { vm.updateLooperConfig(lp.levelPct, lp.feedbackPct, true) },
+                        label = { Text("Post-FX", style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { frac },
+                    color = lpCol,
+                    trackColor = StudioColors.Canvas,
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(4.dp),
+                )
+            }
+        }
         Spacer(Modifier.height(8.dp))
-
-        // 12-Slot Signal Chain Tiles (tap to select, long-press + drag to reorder)
         var dragFromPos by remember { mutableStateOf<Int?>(null) }
         var dragOffset by remember { mutableStateOf(Offset.Zero) }
         val tileBounds = remember { mutableMapOf<Int, Rect>() }
@@ -1245,8 +1359,8 @@ fun StompDeckScreen(vm: MainViewModel) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             StudioSegmentedControl(
-                options = listOf("Patch Mode", "Stomp Mode"),
-                selectedIndex = vm.global.footswitchMode.coerceIn(0, 1),
+                options = listOf("Patch", "Stomp", "Scenes", "Hybrid"),
+                selectedIndex = vm.global.footswitchMode.coerceIn(0, 3),
                 onSelect = { vm.setFootswitchMode(it) },
                 modifier = Modifier.weight(1f),
             )
@@ -1389,10 +1503,21 @@ fun StompDeckScreen(vm: MainViewModel) {
                             vm.saveStompSlot(sIdx, cur.copy(targets = updated))
                         }) { Text("Cycle Action") }
                         OutlinedButton(onClick = {
-                            val nextSlot = (t0.slot + 1) % 12
-                            val updated = listOf(t0.copy(slot = nextSlot)) + cur.targets.drop(1)
-                            vm.saveStompSlot(sIdx, cur.copy(targets = updated))
-                        }) { Text("Slot: ${BlockCatalog.SLOT_NAMES[t0.slot.coerceIn(0, 11)]}") }
+                            if (t0.kind == 10) {
+                                val nextScn = (t0.param + 1) % 4
+                                val updated = listOf(t0.copy(param = nextScn)) + cur.targets.drop(1)
+                                vm.saveStompSlot(sIdx, cur.copy(targets = updated))
+                            } else {
+                                val nextSlot = (t0.slot + 1) % 12
+                                val updated = listOf(t0.copy(slot = nextSlot)) + cur.targets.drop(1)
+                                vm.saveStompSlot(sIdx, cur.copy(targets = updated))
+                            }
+                        }) {
+                            Text(
+                                if (t0.kind == 10) "Scene: S${(t0.param % 4) + 1}"
+                                else "Slot: ${BlockCatalog.SLOT_NAMES[t0.slot.coerceIn(0, 11)]}"
+                            )
+                        }
                     }
                 }
             }
@@ -1437,40 +1562,87 @@ fun MidiMapperScreen(vm: MainViewModel) {
         }
         items((0 until 12).toList()) { idx ->
             val m = vm.ccMaps[idx]
+            val slotChoices = (0..11).toList() + listOf(
+                MidiCcParamMap.SLOT_SCENE_SELECT,
+                MidiCcParamMap.SLOT_LOOPER_LEVEL,
+                MidiCcParamMap.SLOT_GLOBAL_PARAM,
+                MidiCcParamMap.SLOT_GLOBAL_VOL,
+                MidiCcParamMap.SLOT_GLOBAL_INPUT,
+            )
             val blkName = when (m.blockSlot) {
+                MidiCcParamMap.SLOT_GLOBAL_PARAM -> "Global Prm"
+                MidiCcParamMap.SLOT_LOOPER_LEVEL -> "Looper Lv"
+                MidiCcParamMap.SLOT_SCENE_SELECT -> "Scene S1-S4"
                 MidiCcParamMap.SLOT_GLOBAL_VOL -> "Global Vol"
                 MidiCcParamMap.SLOT_GLOBAL_INPUT -> "Input Gain"
                 else -> BlockCatalog.SLOT_NAMES.getOrElse(m.blockSlot) { "BLK" }
+            }
+            val paramLbl = when (m.blockSlot) {
+                MidiCcParamMap.SLOT_SCENE_SELECT -> "S1-S4"
+                MidiCcParamMap.SLOT_LOOPER_LEVEL -> "Level"
+                MidiCcParamMap.SLOT_GLOBAL_VOL -> "MasterVol"
+                MidiCcParamMap.SLOT_GLOBAL_INPUT -> "InputGain"
+                MidiCcParamMap.SLOT_GLOBAL_PARAM -> listOf(
+                    "MasterVol", "InputGain", "BT Vol", "USB Play",
+                    "USB Rec", "Drum BPM", "Loop Lvl", "Loop FB", "Scene"
+                ).getOrElse(m.paramIdx) { "G#${m.paramIdx}" }
+                else -> "P${m.paramIdx + 1}"
             }
             Card(
                 colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
                 border = BorderStroke(1.dp, StudioColors.Border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(
-                    modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "#${idx + 1}  CC#${m.ccNum} -> $blkName Param ${m.paramIdx + 1}",
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            "Range ${m.minPct}%..${m.maxPct}% | Ch ${if (m.midiCh == 0) "Omni" else m.midiCh} | Curve ${listOf("Lin", "Log", "Exp")[m.curve]}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = StudioColors.Muted,
-                        )
+                Column(Modifier.padding(10.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "#${idx + 1}  CC#${m.ccNum} -> $blkName $paramLbl",
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "Range ${m.minPct}%..${m.maxPct}% | Ch ${if (m.midiCh == 0) "Omni" else m.midiCh} | Curve ${listOf("Lin", "Log", "Exp")[m.curve]}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StudioColors.Muted,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedButton(onClick = { vm.armLearnParam(m.blockSlot, m.paramIdx) }) {
+                                Text("Learn")
+                            }
+                            StudioCompactSwitch(
+                                checked = m.enabled,
+                                onCheckedChange = { vm.saveCcMap(idx, m.copy(enabled = it)) },
+                            )
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { vm.armLearnParam(m.blockSlot, m.paramIdx) }) {
-                            Text("Learn")
-                        }
-                        StudioCompactSwitch(
-                            checked = m.enabled,
-                            onCheckedChange = { vm.saveCcMap(idx, m.copy(enabled = it)) },
-                        )
+                        OutlinedButton(
+                            onClick = {
+                                val ci = slotChoices.indexOf(m.blockSlot).let { if (it < 0) 0 else it }
+                                val nextSlot = slotChoices[(ci + 1) % slotChoices.size]
+                                vm.saveCcMap(idx, m.copy(blockSlot = nextSlot))
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) { Text("Tgt: $blkName", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = {
+                                val pMod = if (m.blockSlot == MidiCcParamMap.SLOT_GLOBAL_PARAM) 9 else 18
+                                vm.saveCcMap(idx, m.copy(paramIdx = (m.paramIdx + 1) % pMod))
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) { Text("Prm: $paramLbl", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { vm.saveCcMap(idx, m.copy(ccNum = (m.ccNum + 1) and 0x7F)) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) { Text("CC+", style = MaterialTheme.typography.labelSmall) }
                     }
                 }
             }
@@ -1553,7 +1725,36 @@ fun VaultScreen(vm: MainViewModel) {
         }
         item {
             Spacer(Modifier.height(6.dp))
-            Text("CABINET IR VAULT (10 SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Green)
+            Text("CABINET IR / .NAM VAULT (10 SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Green)
+        }
+        vm.pendingSequentialRig?.let { (seqName, seqRig) ->
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                    border = BorderStroke(1.dp, StudioColors.Accent),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "$seqName · Sequential · ${seqRig.layerCount} Layers",
+                            color = StudioColors.Accent,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "Stage 0 -> NAM, Stage 1 -> CAB",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioColors.Muted,
+                        )
+                    }
+                }
+            }
         }
         items(vm.cabSlots) { (slot, name) ->
             Card(
@@ -1571,9 +1772,9 @@ fun VaultScreen(vm: MainViewModel) {
                         enabled = vm.uploadProgress == null,
                         onClick = {
                             pendingIsNam = 0; pendingSlot = slot
-                            picker.launch(arrayOf("audio/*", "*/*"))
+                            picker.launch(arrayOf("*/*"))
                         },
-                    ) { Text("Load .wav") }
+                    ) { Text("Load IR/.nam") }
                 }
             }
         }
@@ -1765,6 +1966,20 @@ fun SettingsTunerScreen(
                         FilterChip(
                             selected = g.expTarget == idx,
                             onClick = { vm.updateGlobal(g.copy(expTarget = idx)) },
+                            label = { Text(lbl) },
+                        )
+                    }
+                }
+
+                Text("CPU Power Mode:", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("Auto", "Eco 528", "Stock 600", "Boost 720", "Turbo 792", "Extreme 864").forEachIndexed { idx, lbl ->
+                        FilterChip(
+                            selected = g.cpuMode == idx,
+                            onClick = { vm.updateGlobal(g.copy(cpuMode = idx)) },
                             label = { Text(lbl) },
                         )
                     }

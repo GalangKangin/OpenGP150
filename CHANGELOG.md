@@ -2,6 +2,26 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.0-alpha...v0.5.1) (2026-12-14)
+
+### Features
+
+* **dsp:** upgrade all `DST`, `COMP`, `WAH`, `MOD`, `DLY`, `RVB`, and `NR` effect engines to 1:1 hardware circuit topologies (`720.5 Hz` non-inverting soft-clipper + active gyrator tone & `+20 dB` clean boost taper on Green Skreamer 9/808, ganged clean-blend on Golden Mythos `+22 dB`, reverse `Filter` + slew-limited Alley Rodent, `+18/+24 dB` true boost headroom, 2-stage Opto release, inductor Wah Q narrowing, BBD chorus/delay progressive damping, 2-stage Spring drip, and `<1 ms` Noise Gate)
+* **dsp,ui,android,fw:** add **Gapless Gigging Scenes (`S1..S4`)** with `5 ms` crossfade, MIDI `CC#69`, `OGS1` flash persistence, and `Scenes`/`Hybrid` footswitch modes
+* **looper,sdram,ui,android:** implement **3-Minute (`180 s`) Hardware Looper** in external SEMC SDRAM (`8,640,000` `i16` TPDF-dithered samples, `45 s` undo, `5 ms` seam splice, `Pre-FX | Post-FX` routing, MIDI `CC#60..63`, LCD/Desktop/Android UI)
+* **nam,cab:** upgrade `NamA2LiteEngine` & `CAB`/IR loader to full Gateway v1.1 (`v0.6.1`) compatibility (`0.5.x..0.7.0`, `SlimmableContainer` 8-ch/3-ch, `#300` prewarm, `#301`/`#315` validation, `.nam` Linear/Stereo IRs & `Sequential` rigs)
+* **clocks,pmu:** add Global **`EXTREME` (`864 MHz`)** session-safe CPU mode (`DCDC_REG3 = 1.400 V` stepped ramp + `TEMPMON` `>=85°C`/`>=90°C` & unplugged `<3500 mV` safety guard)
+* **controls,ui,android:** context-aware `FS A + FS B` hold (`Main` -> 3-Min Looper, `Stomp Deck` -> cycle FS Mode), `Stomp Deck` `EDIT` quick-help popup, and paginated 4-page `Global -> Help Guide` on the GP-150 LCD
+* **midi,ui,android:** allow assigning Scenes (`S1..S4`, `Scene+`, `Scene-`), Looper (`Rec/Play`, `Stop`, `Level`), Global params (`0xFB`), and all 18 block parameters (`0..=17`) across Stomp targets & MIDI CC maps with 1-click MIDI Learn Scene
+
+### Bug Fixes
+
+* **pmu,fw:** fix hardware `GPIO1[11]` charger status polarity (`1 = charging, 0 = done`) matched to stock `V1.1.1`, add `2.5 s` clock-step load-sag hold, gate active charging cleanly on PMU charge path, and raise `LPUART1`/`LPUART5` NVIC priority `(1, 0)` to eliminate 4-byte RX FIFO overruns on CH641 PMU & TRS MIDI under heavy DSP load
+* **hal,fw:** explicitly disable unused bootloader MPU regions `9..15` during `system_init()` for clean warm reboots
+* **bt,sai,clocks:** fix Bluetooth A2DP stereo slip/polarity imaging (`BtStereoAligner`), move `DCDC_REG3` DVFS ramping outside `with_irq_off` (`< 30 µs`), lower `SAI_TCR1`/`RCR1` watermarks (`16 -> 4`), stream BT audio through muted preset/FX switches, and throttle idle `lpspi1_service` polls
+* **controls,core:** fix `Norm 1.0` jumping 2 steps from off-grid decimals (`floor_f32`/`ceil_f32`), remove `* 2` Looper knob multiplier (`1%` steps), clamp menu cursors to single steps, and debounce encoders (`FILT = 0x07FF` + `EncoderFilter`)
+* **tests:** gate physical USB-C hardware benchmarks behind `--features hw-tests` so default `cargo test --release` passes cleanly with `0 ignored`
+
 ## [0.5.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.1-alpha-hotfix.3...v0.5.0-alpha) (2026-12-08)
 
 ### Features

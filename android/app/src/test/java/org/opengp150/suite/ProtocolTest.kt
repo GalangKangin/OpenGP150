@@ -392,5 +392,82 @@ class ProtocolTest {
         assertEquals(1, recNam[4].toInt() and 0xFF)
         assertEquals("NM48", String(recNam, 8168, 4, Charsets.US_ASCII))
         assertTrue(String(recNam, 8172, 13, Charsets.US_ASCII) == "JCM800_Crunch")
+
+        // 3. Gateway v1.1 (#301/#315): reject conditioned / gated / zero head_scale / bad weights
+        val condBad = """{"version":"0.7.0","architecture":"WaveNet","config":{"head_scale":1.0,"layers":[{"condition_size":2,"channels":3,"gated":false}]},"weights":[$weightsJson]}""".toByteArray()
+        assertTrue(AssetPrep.prepareNamA2Lite(condBad).isFailure)
+        val gatedBad = """{"version":"0.7.0","architecture":"WaveNet","config":{"head_scale":1.0,"layers":[{"condition_size":1,"channels":3,"gated":true}]},"weights":[$weightsJson]}""".toByteArray()
+        assertTrue(AssetPrep.prepareNamA2Lite(gatedBad).isFailure)
+        val zeroHsBad = """{"version":"0.7.0","architecture":"WaveNet","config":{"head_scale":0.0,"layers":[{"condition_size":1,"channels":3,"gated":false}]},"weights":[$weightsJson]}""".toByteArray()
+        assertTrue(AssetPrep.prepareNamA2Lite(zeroHsBad).isFailure)
+
+        // 4. Gateway v1.1: Mono-to-Stereo Linear .nam -> STIR + Sequential A2-Lite + Linear Cab
+        val linWeights = List(16) { idx -> if (idx == 7 || idx == 15) "0.5" else "0.0" }.joinToString(",")
+        val seqJson = """
+            {
+              "version": "0.6.0",
+              "architecture": "Sequential",
+              "sample_rate": 48000,
+              "config": {
+                "models": [
+                  {
+                    "architecture": "WaveNet",
+                    "config": {"head": {"dilation": 2}, "layers": [{"channels": 3, "condition_size": 1, "gated": false}]},
+                    "weights": [$weightsJson]
+                  },
+                  {
+                    "architecture": "Linear",
+                    "config": {"receptive_field": 8, "bias": false, "in_channels": 1, "out_channels": 2},
+                    "weights": [$linWeights]
+                  }
+                ]
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val seq = AssetPrep.parseSequentialNam(seqJson, 48000).getOrThrow()!!
+        assertEquals(2, seq.layerCount)
+        assertEquals(AssetPrep.OPNM_WIRE_LEN, seq.stage0Opnm.size)
+        assertEquals(2, seq.stage1Summary.outChannels)
+        assertEquals("STIR", String(seq.stage1Cab, 0, 4, Charsets.US_ASCII))
+    }
+
+    @Test
+    fun extremeCpuScenesAndLooperWireContracts() {
+        val g = GlobalSettings(cpuMode = 5, footswitchMode = 3)
+        val wire = g.encode()
+        val dec = GlobalSettings.decode(wire)
+        assertNotNull(dec)
+        assertEquals(5, dec!!.cpuMode)
+        assertEquals(3, dec.footswitchMode)
+
+        val looperBytes = ByteArray(LooperStatus.WIRE_LEN)
+        looperBytes[0] = LooperState.OVERDUBBING.code.toByte()
+        looperBytes[1] = 0 // Pre-FX
+        looperBytes[2] = 90
+        looperBytes[3] = 75
+        looperBytes[4] = 1
+        looperBytes[5] = 0
+        looperBytes[6] = 0
+        java.nio.ByteBuffer.wrap(looperBytes, 8, 12).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(12_345)
+            putInt(45_000)
+            putInt(180_000)
+        }
+        val lp = LooperStatus.decode(looperBytes)
+        assertNotNull(lp)
+        assertEquals(LooperState.OVERDUBBING, lp!!.state)
+        assertFalse(lp.postFx)
+        assertEquals(90, lp.levelPct)
+        assertEquals(75, lp.feedbackPct)
+        assertTrue(lp.undoAvail)
+        assertEquals(12_345L, lp.posMs)
+        assertEquals(45_000L, lp.lenMs)
+        assertEquals(180_000L, lp.maxMs)
+
+        val sceneBytes = ByteArray(PresetScenesWire.WIRE_LEN)
+        "OGS1".toByteArray(Charsets.US_ASCII).copyInto(sceneBytes, 0)
+        sceneBytes[4] = 1
+        sceneBytes[5] = 2 // S3
+        assertEquals(2, PresetScenesWire.decodeActiveScene(sceneBytes))
     }
 }
