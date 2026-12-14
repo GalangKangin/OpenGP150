@@ -2,6 +2,13 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* hotfix 1 for 0.5.1 (NAM OOD guard, CC0 drums, drum menu, tempo isolation, PARA stuck, reboot fixes) ([4a25a0d](https://github.com/GalangKangin/OpenGP150/commit/4a25a0dc0f9eb9188dbba70c793eeea0b32cc8fd))
+
 ## [0.5.1-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.1-hotfix.1) (2026-12-14)
 
 ### Features
