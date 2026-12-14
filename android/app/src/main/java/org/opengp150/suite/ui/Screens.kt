@@ -1921,7 +1921,14 @@ fun SettingsTunerScreen(
                 StudioSegmentedControl(
                     options = listOf("Dual FS", "Ext EXP", "TRS MIDI"),
                     selectedIndex = g.extJackMode.coerceIn(0, 2),
-                    onSelect = { m -> vm.updateGlobal(g.copy(extJackMode = m, expSource = if (m != 1) 0 else g.expSource)) },
+                    onSelect = { m ->
+                        val nextSrc = when {
+                            m != 1 -> 0
+                            g.expSource == 0 -> 2
+                            else -> g.expSource
+                        }
+                        vm.updateGlobal(g.copy(extJackMode = m, expSource = nextSrc))
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -1970,6 +1977,43 @@ fun SettingsTunerScreen(
                         )
                     }
                 }
+
+                if (g.extJackMode == 1) {
+                    Text("EXP Source:", style = MaterialTheme.typography.labelMedium)
+                    StudioSegmentedControl(
+                        options = listOf("Built-In", "Ext EXP", "Both"),
+                        selectedIndex = g.expSource.coerceIn(0, 2),
+                        onSelect = { src -> vm.updateGlobal(g.copy(expSource = src)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("EXP2 (External) Target:", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        BlockCatalog.EXP_TARGETS.forEachIndexed { idx, lbl ->
+                            FilterChip(
+                                selected = g.exp2Target == idx,
+                                onClick = { vm.updateGlobal(g.copy(exp2Target = idx)) },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                }
+
+                Text("EXP1 Auto-Engage: ${if (g.expAutoEngage <= 0) "Off" else "${g.expAutoEngage}%"}")
+                Slider(
+                    value = g.expAutoEngage.toFloat(),
+                    onValueChange = { vm.updateGlobal(g.copy(expAutoEngage = it.roundToInt().coerceIn(0, 95))) },
+                    valueRange = 0f..95f,
+                )
+
+                Text("EXP2 Auto-Engage: ${if (g.exp2AutoEngage <= 0) "Off" else "${g.exp2AutoEngage}%"}")
+                Slider(
+                    value = g.exp2AutoEngage.toFloat(),
+                    onValueChange = { vm.updateGlobal(g.copy(exp2AutoEngage = it.roundToInt().coerceIn(0, 95))) },
+                    valueRange = 0f..95f,
+                )
 
                 Text("CPU Power Mode:", style = MaterialTheme.typography.labelMedium)
                 Row(

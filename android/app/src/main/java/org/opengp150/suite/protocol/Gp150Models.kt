@@ -51,6 +51,7 @@ data class GlobalSettings(
     val expCurve: Int = 0,
     val expInvert: Boolean = false,
     val expAutoEngage: Int = 0,
+    val exp2AutoEngage: Int = 5,
     val footswitchMode: Int = 0,  // 0=Patch, 1=Stomp
     val midiTxFeedback: Boolean = true,
     val midiClockSync: Boolean = true,
@@ -125,6 +126,7 @@ data class GlobalSettings(
         }
         out[61] = if (autoSavePreset) 1 else 0
         out[62] = if (fineParamStep) 1 else 0
+        out[63] = if (exp2AutoEngage <= 0) 0xFF.toByte() else exp2AutoEngage.coerceIn(1, 100).toByte()
         return out
     }
 
@@ -208,6 +210,15 @@ data class GlobalSettings(
                 expCurve = if (bytes.size > 31) (bytes[31].toInt() and 0xFF).coerceIn(0, 3) else 0,
                 expInvert = bytes.size > 32 && bytes[32].toInt() != 0,
                 expAutoEngage = if (bytes.size > 33) (bytes[33].toInt() and 0xFF).coerceIn(0, 100) else 0,
+                exp2AutoEngage = if (bytes.size <= 63) {
+                    5
+                } else {
+                    when (val v = bytes[63].toInt() and 0xFF) {
+                        0 -> 5
+                        0xFF -> 0
+                        else -> v.coerceIn(0, 100)
+                    }
+                },
                 footswitchMode = if (bytes.size > 34) (bytes[34].toInt() and 0xFF).coerceIn(0, 3) else 0,
                 midiTxFeedback = bytes.size <= 35 || bytes[35].toInt() != 0,
                 midiClockSync = bytes.size <= 36 || bytes[36].toInt() != 0,

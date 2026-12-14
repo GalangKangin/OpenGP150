@@ -541,6 +541,9 @@ fn cmd_ext_jack(mode: u8) -> i32 {
     g.ext_jack_mode = mode.min(2);
     if g.ext_jack_mode != 1 {
         g.exp_source = 0;
+    } else if g.exp_source == 0 {
+        // Selecting Ext EXP enables EXP2 immediately alongside built-in EXP1.
+        g.exp_source = 2;
     }
     match link.set_global(&g) {
         Ok(rb) => {

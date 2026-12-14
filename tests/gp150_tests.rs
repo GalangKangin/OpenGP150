@@ -14049,6 +14049,111 @@ fn nam_a2_lite_loud_pluck_ood_guard_and_zero_raw_bleed() {
     }
 }
 
+#[test]
+fn exp2_auto_engage_activates_wah_and_whammy_and_never_bypasses_vol() {
+    use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
+    use opengp150_core::{GlobalSettings, default_effect_id_for_category, effect_id_for_model};
+
+    let def = GlobalSettings::defaults();
+    assert_eq!(def.exp2_auto_engage, 5);
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    def.encode(&mut wire);
+    assert_eq!(wire[63], 5);
+    assert_eq!(GlobalSettings::decode(&wire), Some(def));
+
+    let mut off_g = def;
+    off_g.exp2_auto_engage = 0;
+    off_g.encode(&mut wire);
+    assert_eq!(wire[63], 0xFF);
+    assert_eq!(GlobalSettings::decode(&wire), Some(off_g));
+
+    let mut custom_g = def;
+    custom_g.exp2_auto_engage = 15;
+    custom_g.encode(&mut wire);
+    assert_eq!(GlobalSettings::decode(&wire), Some(custom_g));
+
+    // Legacy 0 in spare byte[63] migrates to 5% EXP2 auto-engage.
+    wire[63] = 0;
+    assert_eq!(GlobalSettings::decode(&wire).unwrap().exp2_auto_engage, 5);
+
+    let mut node = FwNode::new();
+    node.init_defaults();
+    node.set_slot_effect_id(1, default_effect_id_for_category(1)); // Wah
+    node.set_slot_effect_id(8, effect_id_for_model(8, 7)); // Red Bend Whammy
+    node.set_slot_effect_id(11, default_effect_id_for_category(11)); // Vol
+    node.dsp.slots[1].enabled = false;
+    node.dsp.slots[8].enabled = false;
+    node.dsp.slots[11].enabled = true;
+
+    // EXP2 Wah auto-engage (default 5%) activates by pressing pedal without MIDI/Stomp.
+    node.global.exp_auto_engage = 0;
+    node.global.exp2_target = 1; // Wah Pos
+    node.apply_exp_pedal(2, 2);
+    assert!(!node.dsp.slots[1].enabled);
+    node.apply_exp_pedal(2, 12);
+    assert!(node.dsp.slots[1].enabled);
+    node.apply_exp_pedal(2, 1);
+    assert!(!node.dsp.slots[1].enabled);
+
+    // EXP2 Whammy auto-engage activates & bypasses Red Bend.
+    node.global.exp2_target = 7; // Whammy
+    node.apply_exp_pedal(2, 18);
+    assert!(node.dsp.slots[8].enabled);
+    node.apply_exp_pedal(2, 0);
+    assert!(!node.dsp.slots[8].enabled);
+
+    // Volume block must NEVER be auto-bypassed at heel even with auto-engage enabled.
+    node.global.exp_auto_engage = 20;
+    node.global.exp_target = 2; // Vol Blk
+    node.apply_exp_pedal(0, 0);
+    assert!(node.dsp.slots[11].enabled, "Quick Vol target must never auto-bypass");
+    node.global.exp_target = 0; // Preset EXP1-A -> default slot 11 (VOL)
+    node.ctrl_map.exp[0].slot = 11;
+    node.apply_exp_pedal(0, 0);
+    assert!(node.dsp.slots[11].enabled, "Preset VOL slot must never auto-bypass");
+
+    // Selecting Ext EXP in ExpMenuDraft auto-promotes exp_source from BuiltIn (0) to Both (2).
+    let mut draft = ExpMenuDraft::new();
+    let mut live = GlobalSettings::defaults();
+    live.ext_jack_mode = 0;
+    live.exp_source = 0;
+    draft.begin(&live);
+    assert!(draft.step_item(1, 1));
+    assert_eq!(draft.draft.ext_jack_mode, 1);
+    assert_eq!(draft.draft.exp_source, 2);
+}
+
+#[test]
+fn rotary_knob_drag_accumulator_and_input_parser() {
+    use eframe::egui::Vec2;
+    use opengp150::model::ParamUnit;
+    use opengp150::ui::{accumulate_knob_drag_norm, parse_knob_input};
+
+    // 250 tiny 0.5px upward frames (simulating Windows high-Hz mouse) must sweep smoothly without stalling.
+    let mut norm = 0.0_f32;
+    for _ in 0..250 {
+        norm = accumulate_knob_drag_norm(norm, Vec2::new(0.0, -0.5), false);
+    }
+    assert!(norm > 0.80, "expected continuous accumulation > 0.80, got {norm}");
+
+    // Horizontal right drag must also turn the dial clockwise.
+    let h_norm = accumulate_knob_drag_norm(0.25, Vec2::new(20.0, 0.0), false);
+    assert!(h_norm > 0.30, "expected horizontal drag to advance norm, got {h_norm}");
+
+    // Fine drag moves more slowly than normal drag.
+    let fine_norm = accumulate_knob_drag_norm(0.5, Vec2::new(0.0, -15.0), true);
+    let coarse_norm = accumulate_knob_drag_norm(0.5, Vec2::new(0.0, -15.0), false);
+    assert!(fine_norm > 0.5 && fine_norm < coarse_norm);
+
+    // Input parser handles plain, negative dB, k/kHz, s->ms, and clamping/rejection.
+    assert_eq!(parse_knob_input("50", 0.0, 100.0, ParamUnit::Percent), Some(50.0));
+    assert_eq!(parse_knob_input(" -3.5 dB ", -12.0, 12.0, ParamUnit::Db), Some(-3.5));
+    assert_eq!(parse_knob_input("2.5k", 20.0, 20000.0, ParamUnit::Hz), Some(2500.0));
+    assert_eq!(parse_knob_input("1.2s", 1.0, 2000.0, ParamUnit::Ms), Some(1200.0));
+    assert_eq!(parse_knob_input("999", 0.0, 100.0, ParamUnit::Percent), Some(100.0));
+    assert_eq!(parse_knob_input("abc", 0.0, 100.0, ParamUnit::Percent), None);
+}
+
 
 
 

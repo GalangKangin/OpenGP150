@@ -2,6 +2,13 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.1-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.1...v0.5.1-hotfix.2) (2026-12-15)
+
+### Bug Fixes
+
+* **exp,controls,fw,ui,android:** fix External EXP pedal (`EXP2`) Wah/Whammy activation by pressing the pedal (`exp2_auto_engage` default `5%` encoded in `GlobalSettings` spare byte `63`, auto-promoting `exp_source` to `Both` when selecting `Ext EXP`, heel/toe endpoint snap at `0%`/`100%`, Volume block auto-bypass guard, reverse-polarity TRS calibration fix, and LCD/Desktop/Android `EXP2` controls)
+* **ui,android:** fix Windows rotary dial drag stalling (continuous unsnapped drag accumulator supporting vertical + horizontal movement), clean mouse wheel stepping without scrolling parent panels, double-click / click-value inline numeric entry (with unit parsing such as `dB`, `k`/`kHz`, `s`->`ms`, `%`), and right-click / `Alt+Click` reset across Desktop and Android
+
 ## [0.5.1-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.1-hotfix.1) (2026-12-14)
 
 ### Features

@@ -470,4 +470,24 @@ class ProtocolTest {
         sceneBytes[5] = 2 // S3
         assertEquals(2, PresetScenesWire.decodeActiveScene(sceneBytes))
     }
+
+    @Test
+    fun exp2AutoEngageWireRoundtripAndLegacyMigration() {
+        val def = GlobalSettings()
+        assertEquals(5, def.exp2AutoEngage)
+        val wire = def.encode()
+        assertEquals(5, wire[63].toInt() and 0xFF)
+        assertEquals(def, GlobalSettings.decode(wire))
+
+        val off = def.copy(exp2AutoEngage = 0)
+        val offWire = off.encode()
+        assertEquals(0xFF, offWire[63].toInt() and 0xFF)
+        assertEquals(off, GlobalSettings.decode(offWire))
+
+        val custom = def.copy(exp2AutoEngage = 20)
+        assertEquals(custom, GlobalSettings.decode(custom.encode()))
+
+        wire[63] = 0
+        assertEquals(5, GlobalSettings.decode(wire)!!.exp2AutoEngage)
+    }
 }

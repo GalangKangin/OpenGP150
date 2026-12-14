@@ -2771,6 +2771,11 @@ mod bare_metal {
                                 full_clear_next = true;
                             }
                             apply_global_hw_pins(&node.global);
+                            if !(panel.page == lpspi::UiPage::ExpMenu
+                                && (panel.param_editing || panel.exp_draft.dirty))
+                            {
+                                panel.exp_draft.begin(&node.global);
+                            }
                             bt.set_trrs_mic_active(
                                 iomuxc::gpio_read_pin(iomuxc::GPIO1_BASE, 22)
                                     && node.global.hp_mode == 1,
@@ -2967,6 +2972,11 @@ mod bare_metal {
                                     full_clear_next = true;
                                 }
                                 apply_global_hw_pins(&node.global);
+                                if !(panel.page == lpspi::UiPage::ExpMenu
+                                    && (panel.param_editing || panel.exp_draft.dirty))
+                                {
+                                    panel.exp_draft.begin(&node.global);
+                                }
                                 bt.set_trrs_mic_active(
                                     iomuxc::gpio_read_pin(iomuxc::GPIO1_BASE, 22)
                                         && node.global.hp_mode == 1,
@@ -3154,17 +3164,19 @@ mod bare_metal {
                     } else {
                         with_irq_off(|| node.global)
                     };
-                    if exp_smoothed.abs_diff(last_exp_raw) > exp_deadband {
+                    let pct_now = compute_exp_pct(
+                        exp_smoothed,
+                        exp_cfg.exp_cal_min,
+                        exp_cfg.exp_cal_max,
+                    );
+                    let at_exp_end = (pct_now == 0 && panel.exp_pct != 0)
+                        || (pct_now == 100 && panel.exp_pct != 100);
+                    if exp_smoothed.abs_diff(last_exp_raw) > exp_deadband || at_exp_end {
                         last_exp_raw = exp_smoothed;
-                        let pct = compute_exp_pct(
-                            exp_smoothed,
-                            exp_cfg.exp_cal_min,
-                            exp_cfg.exp_cal_max,
-                        );
-                        if pct != panel.exp_pct {
-                            panel.exp_pct = pct;
+                        if pct_now != panel.exp_pct {
+                            panel.exp_pct = pct_now;
                             if !in_exp_menu_staging && node.global.exp_source != 1 {
-                                with_irq_off(|| node.apply_exp_pedal(0, pct));
+                                with_irq_off(|| node.apply_exp_pedal(0, pct_now));
                             }
                             ui_dirty = true;
                         } else if panel.page == lpspi::UiPage::ExpMenu {
@@ -3187,26 +3199,28 @@ mod bare_metal {
                             node.exp2_raw = diag_exp2;
                         });
                     }
-                    if exp_cfg.ext_jack_mode == 1
-                        && exp2_smoothed.abs_diff(last_exp2_raw) > exp_deadband
-                    {
-                        last_exp2_raw = exp2_smoothed;
-                        let pct2 = compute_exp_pct(
+                    if exp_cfg.ext_jack_mode == 1 {
+                        let pct2_now = compute_exp_pct(
                             exp2_smoothed,
                             exp_cfg.exp2_cal_min,
                             exp_cfg.exp2_cal_max,
                         );
-                        if pct2 != panel.exp2_pct {
-                            panel.exp2_pct = pct2;
-                            if !in_exp_menu_staging
-                                && node.global.ext_jack_mode == 1
-                                && node.global.exp_source != 0
-                            {
-                                with_irq_off(|| node.apply_exp_pedal(2, pct2));
+                        let at_exp2_end = (pct2_now == 0 && panel.exp2_pct != 0)
+                            || (pct2_now == 100 && panel.exp2_pct != 100);
+                        if exp2_smoothed.abs_diff(last_exp2_raw) > exp_deadband || at_exp2_end {
+                            last_exp2_raw = exp2_smoothed;
+                            if pct2_now != panel.exp2_pct {
+                                panel.exp2_pct = pct2_now;
+                                if !in_exp_menu_staging
+                                    && node.global.ext_jack_mode == 1
+                                    && node.global.exp_source != 0
+                                {
+                                    with_irq_off(|| node.apply_exp_pedal(2, pct2_now));
+                                }
+                                ui_dirty = true;
+                            } else if panel.page == lpspi::UiPage::ExpMenu {
+                                ui_dirty = true;
                             }
-                            ui_dirty = true;
-                        } else if panel.page == lpspi::UiPage::ExpMenu {
-                            ui_dirty = true;
                         }
                     }
 

@@ -904,7 +904,7 @@ pub enum UiPage {
 
 pub const GLOBAL_MENU_ITEMS: usize = 25;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
-pub const EXP_MENU_ITEMS: usize = 13;
+pub const EXP_MENU_ITEMS: usize = 14;
 pub const DRUM_MENU_ITEMS: usize = 6;
 
 /// Snapshot passed to the ST7789V status UI renderer.
@@ -1410,6 +1410,7 @@ fn exp_item_eq(idx: usize, a: &opengp150_core::GlobalSettings, b: &opengp150_cor
         10 => a.exp_curve == b.exp_curve,
         11 => a.exp_invert == b.exp_invert,
         12 => a.exp_auto_engage == b.exp_auto_engage,
+        13 => a.exp2_auto_engage == b.exp2_auto_engage,
         _ => true,
     }
 }
@@ -1510,6 +1511,7 @@ unsafe fn draw_mini_exp_curve(
     h: u16,
     g: &opengp150_core::GlobalSettings,
     live_pct: u8,
+    auto_thr: u8,
     bg: u16,
     border: u16,
     curve_col: u16,
@@ -1521,8 +1523,8 @@ unsafe fn draw_mini_exp_curve(
         draw_box_outline(x, y, w, h, 1, border);
         let inner_w = (w - 4) as usize;
         let inner_h = (h - 4) as usize;
-        if g.exp_auto_engage > 0 {
-            let tx = x + 2 + (((g.exp_auto_engage.min(100) as usize) * inner_w) / 100) as u16;
+        if auto_thr > 0 {
+            let tx = x + 2 + (((auto_thr.min(100) as usize) * inner_w) / 100) as u16;
             lcd_draw_rect(tx.min(x + w - 2), y + 2, 1, h - 4, thr_col);
         }
         for i in 0..inner_w {
@@ -3358,20 +3360,20 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                     || cal_mode_changed
                     || state.exp_pct != prev.exp_pct
                     || state.exp2_pct != prev.exp2_pct
+                    || g.exp_source != prev.global.exp_source
                     || g.ext_jack_mode != prev.global.ext_jack_mode
                     || g.exp_curve != prev.global.exp_curve
                     || g.exp_invert != prev.global.exp_invert
                     || g.exp_auto_engage != prev.global.exp_auto_engage
+                    || g.exp2_auto_engage != prev.global.exp2_auto_engage
                 {
-                    let mut exp_hdr = *b"E1:000%";
-                    format_u16_pad(state.exp_pct.min(100) as u16, &mut exp_hdr[3..6], 3);
+                    let show_exp2 = g.exp_source == 1 && g.ext_jack_mode == 1;
+                    let mut exp_hdr = if show_exp2 { *b"E2:000%" } else { *b"E1:000%" };
+                    let live_pct = if show_exp2 { state.exp2_pct } else { state.exp_pct };
+                    let auto_thr = if show_exp2 { g.exp2_auto_engage } else { g.exp_auto_engage };
+                    format_u16_pad(live_pct.min(100) as u16, &mut exp_hdr[3..6], 3);
                     lcd_draw_bytes(204, 43, &exp_hdr, CYAN, CARD_BG, 1);
-                    let live_pct = if g.exp_source == 1 && g.ext_jack_mode != 0 {
-                        state.exp2_pct
-                    } else {
-                        state.exp_pct
-                    };
-                    draw_mini_exp_curve(250, 36, 58, 22, g, live_pct, DIM_PILL, BORDER, CYAN, AMBER, GREEN);
+                    draw_mini_exp_curve(250, 36, 58, 22, g, live_pct, auto_thr, DIM_PILL, BORDER, CYAN, AMBER, GREEN);
                 }
 
                 if in_cal {
@@ -3512,7 +3514,8 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                                 },
                             ),
                             11 => (b"EXP Inv   ", fmt_bool_8(g.exp_invert)),
-                            _ => (b"AutoEng   ", fmt_auto_eng_8(g.exp_auto_engage)),
+                            12 => (b"E1 AutoEng", fmt_auto_eng_8(g.exp_auto_engage)),
+                            _ => (b"E2 AutoEng", fmt_auto_eng_8(g.exp2_auto_engage)),
                         };
 
                         if row_bg_changed {

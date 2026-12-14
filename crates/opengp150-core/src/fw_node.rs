@@ -2859,11 +2859,15 @@ impl FwNode {
         );
         let pct_f = (shaped_norm * 100.0).clamp(0.0, 100.0);
         let pct = (pct_f + 0.5) as u8;
-        let auto_thr = self.global.exp_auto_engage.min(100);
+        let auto_thr = match exp_idx {
+            2 => self.global.exp2_auto_engage.min(100),
+            _ => self.global.exp_auto_engage.min(100),
+        };
         let auto_engage_check = |slot: usize, this: &mut Self| {
             if auto_thr > 0
                 && slot < BLOCK_COUNT
                 && !crate::is_effect_empty(this.dsp.slots[slot].effect_id)
+                && effect_category_from_id(this.dsp.slots[slot].effect_id, slot) != 11
             {
                 let want_on = if this.dsp.slots[slot].enabled {
                     pct >= auto_thr.saturating_sub(2)
@@ -2873,6 +2877,14 @@ impl FwNode {
                 if this.dsp.slots[slot].enabled != want_on {
                     this.dsp.slots[slot].enabled = want_on;
                     this.active_preset[0x84 + slot * 0x44] = u8::from(want_on);
+                    if !want_on {
+                        let cat = effect_category_from_id(this.dsp.slots[slot].effect_id, slot);
+                        let trails = (cat == 9 && this.dsp.slots[slot].params[10] >= 0.5)
+                            || (cat == 10 && this.dsp.slots[slot].params[9] >= 0.5);
+                        if !trails {
+                            this.dsp.clear_slot_state(slot);
+                        }
+                    }
                 }
             }
         };
@@ -2895,7 +2907,6 @@ impl FwNode {
                 }
                 2 => {
                     if let Some(s) = self.find_slot_by_category(11) {
-                        auto_engage_check(s, self);
                         let v = pct_f;
                         self.dsp.slots[s].params[0] = v;
                         let off = 0x84 + s * 0x44 + 8;
@@ -4512,6 +4523,9 @@ impl ExpMenuDraft {
                 g.ext_jack_mode = (g.ext_jack_mode as i32 + d).rem_euclid(3) as u8;
                 if g.ext_jack_mode != 1 {
                     g.exp_source = 0;
+                } else if g.exp_source == 0 {
+                    // Selecting Ext EXP enables EXP2 immediately alongside built-in EXP1.
+                    g.exp_source = 2;
                 }
             }
             2 => g.exp_target = (g.exp_target as i32 + d).rem_euclid(8) as u8,
@@ -4523,6 +4537,7 @@ impl ExpMenuDraft {
             10 => g.exp_curve = (g.exp_curve as i32 + d).rem_euclid(4) as u8,
             11 => g.exp_invert = !g.exp_invert,
             12 => g.exp_auto_engage = (g.exp_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
+            13 => g.exp2_auto_engage = (g.exp2_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
             _ => return false,
         }
         self.dirty = true;
@@ -4536,18 +4551,19 @@ impl ExpMenuDraft {
         let pins_changed = self.draft.exp_source != live.exp_source
             || self.draft.ext_jack_mode != live.ext_jack_mode;
         let shared_changed = self.draft.exp_curve != live.exp_curve
-            || self.draft.exp_invert != live.exp_invert
-            || self.draft.exp_auto_engage != live.exp_auto_engage;
+            || self.draft.exp_invert != live.exp_invert;
         let exp1_changed = shared_changed
             || self.draft.exp_source != live.exp_source
             || self.draft.exp_target != live.exp_target
             || self.draft.exp_cal_min != live.exp_cal_min
-            || self.draft.exp_cal_max != live.exp_cal_max;
+            || self.draft.exp_cal_max != live.exp_cal_max
+            || self.draft.exp_auto_engage != live.exp_auto_engage;
         let exp2_changed = shared_changed
             || pins_changed
             || self.draft.exp2_target != live.exp2_target
             || self.draft.exp2_cal_min != live.exp2_cal_min
-            || self.draft.exp2_cal_max != live.exp2_cal_max;
+            || self.draft.exp2_cal_max != live.exp2_cal_max
+            || self.draft.exp2_auto_engage != live.exp2_auto_engage;
 
         self.dirty = false;
         if !pins_changed && !exp1_changed && !exp2_changed {
@@ -4565,6 +4581,7 @@ impl ExpMenuDraft {
         node.global.exp_curve = self.draft.exp_curve;
         node.global.exp_invert = self.draft.exp_invert;
         node.global.exp_auto_engage = self.draft.exp_auto_engage;
+        node.global.exp2_auto_engage = self.draft.exp2_auto_engage;
 
         let mut applied_pedal = false;
         if exp1_changed && node.global.exp_source != 1 {

@@ -1045,6 +1045,7 @@ pub struct GlobalSettings {
     pub exp_curve: u8,           // 0=Linear, 1=Log, 2=Exp, 3=S-Curve
     pub exp_invert: bool,        // true = flip Heel/Toe polarity
     pub exp_auto_engage: u8,     // 0=Off, 1..=100 auto-engage threshold %
+    pub exp2_auto_engage: u8,    // 0=Off, 1..=100 EXP2 auto-engage threshold % (default 5)
     pub footswitch_mode: u8,     // 0=Patch, 1=Stomp, 2=Scenes, 3=Hybrid (Preset/Scene)
     pub midi_tx_feedback: bool,  // Send CC/PC feedback on stomp/preset changes
     pub midi_clock_sync: bool,   // Lock preset/delay BPM to incoming MIDI Clock (0xF8)
@@ -1124,6 +1125,7 @@ impl GlobalSettings {
             exp_curve: 0,
             exp_invert: false,
             exp_auto_engage: 0,
+            exp2_auto_engage: 0,
             footswitch_mode: 0,
             midi_tx_feedback: false,
             midi_clock_sync: false,
@@ -1168,6 +1170,7 @@ impl GlobalSettings {
             exp_curve: 0,
             exp_invert: false,
             exp_auto_engage: 0,
+            exp2_auto_engage: 5,
             footswitch_mode: 0,
             midi_tx_feedback: true,
             midi_clock_sync: true,
@@ -1233,6 +1236,11 @@ impl GlobalSettings {
         }
         out[61] = u8::from(self.auto_save_preset);
         out[62] = u8::from(self.fine_param_step);
+        out[63] = if self.exp2_auto_engage == 0 {
+            0xFF
+        } else {
+            self.exp2_auto_engage.min(100)
+        };
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1328,6 +1336,11 @@ impl GlobalSettings {
             exp_curve: bytes.get(31).copied().unwrap_or(0).min(3),
             exp_invert: bytes.get(32).copied().unwrap_or(0) != 0,
             exp_auto_engage: bytes.get(33).copied().unwrap_or(0).min(100),
+            exp2_auto_engage: match bytes.get(63).copied() {
+                None | Some(0) => 5,
+                Some(0xFF) => 0,
+                Some(v) => v.min(100),
+            },
             footswitch_mode: bytes.get(34).copied().unwrap_or(0).min(3),
             midi_tx_feedback: bytes.get(35).copied().map(|v| v != 0).unwrap_or(true),
             midi_clock_sync: bytes.get(36).copied().map(|v| v != 0).unwrap_or(true),

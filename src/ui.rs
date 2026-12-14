@@ -8033,6 +8033,8 @@ impl OpenGp150App {
                                     {
                                         if m != 1 {
                                             self.global.exp_source = 0;
+                                        } else if self.global.exp_source == 0 {
+                                            self.global.exp_source = 2;
                                         }
                                         changed = true;
                                     }
@@ -8991,14 +8993,20 @@ impl OpenGp150App {
             p.line_segment([Pos2::new(gx, inner.top()), Pos2::new(gx, inner.bottom())], Stroke::new(0.7_f32, pal.border));
             p.line_segment([Pos2::new(inner.left(), gy), Pos2::new(inner.right(), gy)], Stroke::new(0.7_f32, pal.border));
         }
-        if self.global.exp_auto_engage > 0 {
-            let tx = inner.left() + (self.global.exp_auto_engage.min(100) as f32 * 0.01) * inner.width();
+        let show_exp2 = self.exp_cal_target != 0 || self.global.exp_source == 1;
+        let graph_ae = if show_exp2 {
+            self.global.exp2_auto_engage
+        } else {
+            self.global.exp_auto_engage
+        };
+        if graph_ae > 0 {
+            let tx = inner.left() + (graph_ae.min(100) as f32 * 0.01) * inner.width();
             let mut dy = inner.top();
             while dy < inner.bottom() {
                 p.line_segment([Pos2::new(tx, dy), Pos2::new(tx, (dy + 5.0).min(inner.bottom()))], Stroke::new(1.2_f32, pal.ok));
                 dy += 9.0;
             }
-            p.text(Pos2::new((tx + 3.0).min(inner.right() - 28.0), inner.top() + 8.0), Align2::LEFT_CENTER, format!("AE {}%", self.global.exp_auto_engage), egui::FontId::monospace(9.0), pal.ok);
+            p.text(Pos2::new((tx + 3.0).min(inner.right() - 28.0), inner.top() + 8.0), Align2::LEFT_CENTER, format!("AE {}%", graph_ae), egui::FontId::monospace(9.0), pal.ok);
         }
         let mut pts = Vec::with_capacity(64);
         for i in 0..64 {
@@ -9008,14 +9016,18 @@ impl OpenGp150App {
         }
         p.add(egui::Shape::line(pts, Stroke::new(2.2_f32, pal.accent)));
         let ext_diag_adc = self.custom_ext_diag.and_then(|d| {
-            let use_exp2 = self.exp_cal_target != 0 || self.global.exp_source == 1;
-            let r = if use_exp2 && d.exp2_raw <= 4095 { d.exp2_raw } else { d.exp1_raw };
-            (r <= 4095).then_some((r, use_exp2 && d.exp2_raw <= 4095))
+            let r = if show_exp2 && d.exp2_raw <= 4095 { d.exp2_raw } else { d.exp1_raw };
+            (r <= 4095).then_some((r, show_exp2 && d.exp2_raw <= 4095))
         });
         let live_x = if let Some((raw, is_exp2)) = ext_diag_adc {
             let (c_min, c_max) = if is_exp2 { (self.global.exp2_cal_min, self.global.exp2_cal_max) } else { (self.global.exp_cal_min, self.global.exp_cal_max) };
-            let span = (c_max.saturating_sub(c_min)).max(1) as f32;
-            ((raw.saturating_sub(c_min)) as f32 / span).clamp(0.0, 1.0)
+            if c_min <= c_max {
+                let span = (c_max.saturating_sub(c_min)).max(1) as f32;
+                ((raw.saturating_sub(c_min)) as f32 / span).clamp(0.0, 1.0)
+            } else {
+                let span = (c_min - c_max).max(1) as f32;
+                ((c_min.saturating_sub(raw)) as f32 / span).clamp(0.0, 1.0)
+            }
         } else {
             self.exp_preview_pos.clamp(0.0, 1.0)
         };
@@ -9045,10 +9057,19 @@ impl OpenGp150App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Auto-Engage:");
+            ui.label("EXP1 Auto-Engage:")
+                .on_hover_text("Heel-off auto-activation threshold for EXP1 Wah/Whammy (0% = Off)");
             global_changed |= widget_committed(
                 &ui.add(
                     egui::Slider::new(&mut self.global.exp_auto_engage, 0..=95)
+                        .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
+                ),
+            );
+            ui.label("EXP2 Auto-Engage:")
+                .on_hover_text("Heel-off auto-activation threshold for External EXP2 Wah/Whammy (5% default)");
+            global_changed |= widget_committed(
+                &ui.add(
+                    egui::Slider::new(&mut self.global.exp2_auto_engage, 0..=95)
                         .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
                 ),
             );
@@ -9124,9 +9145,19 @@ impl OpenGp150App {
                             ui.colored_label(pal.accent, "Step 2/2: Rock pedal TOE FORWARD");
                             if ui.button("Capture Toe & Save").clicked() {
                                 if self.exp_cal_target == 0 {
-                                    self.global.exp_cal_max = cur_adc.max(self.global.exp_cal_min.saturating_add(16));
+                                    let min_v = self.global.exp_cal_min;
+                                    self.global.exp_cal_max = if cur_adc.abs_diff(min_v) < 16 {
+                                        if min_v <= 4079 { min_v + 16 } else { min_v - 16 }
+                                    } else {
+                                        cur_adc
+                                    };
                                 } else {
-                                    self.global.exp2_cal_max = cur_adc.max(self.global.exp2_cal_min.saturating_add(16));
+                                    let min_v = self.global.exp2_cal_min;
+                                    self.global.exp2_cal_max = if cur_adc.abs_diff(min_v) < 16 {
+                                        if min_v <= 4079 { min_v + 16 } else { min_v - 16 }
+                                    } else {
+                                        cur_adc
+                                    };
                                 }
                                 self.exp_cal_step = 3;
                                 global_changed = true;
@@ -9775,6 +9806,67 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
     .clamp(param.low, param.high)
 }
 
+/// Accumulates continuous normalized knob drag delta across high-Hz mouse frames (supports vertical + horizontal drag).
+pub fn accumulate_knob_drag_norm(cur_norm: f32, drag_delta: Vec2, fine: bool) -> f32 {
+    let sens = if fine { 520.0 } else { 150.0 };
+    let delta = (-drag_delta.y + drag_delta.x * 0.65) / sens;
+    (cur_norm + delta).clamp(0.0, 1.0)
+}
+
+/// Parses typed knob input (including optional unit suffixes like `dB`, `k`/`kHz`, `s`, `ms`, `%`, `:1`) and clamps to `[low, high]`.
+pub fn parse_knob_input(text: &str, low: f32, high: f32, unit: ParamUnit) -> Option<f32> {
+    let mut s = text.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let mut mult = 1.0_f32;
+    if let Some(rest) = s.strip_suffix(":1") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("dbu") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("db") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("khz") {
+        s = rest.trim().to_string();
+        mult = 1000.0;
+    } else if let Some(rest) = s.strip_suffix("hz") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("ms") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix('%') {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix('k') {
+        s = rest.trim().to_string();
+        mult = 1000.0;
+    } else if let Some(rest) = s.strip_suffix('s') {
+        s = rest.trim().to_string();
+        if unit == ParamUnit::Ms {
+            mult = 1000.0;
+        }
+    }
+    let parsed: f32 = s.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    Some((parsed * mult).clamp(low, high))
+}
+
+fn format_knob_edit_seed(value: f32) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    if (value - value.round()).abs() < 1e-4 {
+        let r = value.round();
+        let r = if r == 0.0 { 0.0 } else { r };
+        format!("{r:.0}")
+    } else {
+        format!("{value:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
 fn rotary_knob(
     ui: &mut Ui,
     param: &ParamDef,
@@ -9798,50 +9890,104 @@ fn rotary_knob(
         taper: param.taper,
     };
 
+    let drag_id = resp.id.with("drag_norm");
+    let scroll_id = resp.id.with("scroll_acc");
+    let edit_id = resp.id.with("edit_buf");
+    let edit_init_id = resp.id.with("edit_init");
+    let text_edit_id = resp.id.with("text_input");
+
+    if resp.drag_started() {
+        let seed_n = opengp150_core::param_to_norm(&desc, *value);
+        ui.data_mut(|d| d.insert_temp(drag_id, seed_n));
+    }
     if resp.dragged() {
         let fine = ui.input(|i| i.modifiers.shift);
-        let sens = if fine { 560.0 } else { 145.0 };
-        let delta = -resp.drag_delta().y / sens;
-        let cur_n = opengp150_core::param_to_norm(&desc, *value);
-        let next = opengp150_core::norm_to_param(&desc, (cur_n + delta).clamp(0.0, 1.0));
-        let stepped = snap_knob_param(param, next, fine_step_mode);
+        let cur_n = ui
+            .data(|d| d.get_temp::<f32>(drag_id))
+            .unwrap_or_else(|| opengp150_core::param_to_norm(&desc, *value));
+        let next_n = accumulate_knob_drag_norm(cur_n, resp.drag_delta(), fine);
+        ui.data_mut(|d| d.insert_temp(drag_id, next_n));
+        let next = opengp150_core::norm_to_param(&desc, next_n);
+        let stepped = snap_knob_param(param, next, fine_step_mode || fine);
         if (stepped - *value).abs() > 1e-6 {
             *value = stepped;
         }
     }
-    if resp.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.2 {
-            let dir: i8 = if scroll_y > 0.0 { 1 } else { -1 };
-            let fine = fine_step_mode || ui.input(|i| i.modifiers.shift);
-            let stepped = opengp150_core::step_param_value_with_mode(&desc, *value, dir, fine);
-            if (stepped - *value).abs() > 1e-6 {
-                *value = stepped;
-                committed = true;
-            }
-        }
-    }
     if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<f32>(drag_id));
         committed = true;
     }
-    if resp.double_clicked() {
+
+    let is_editing_text = ui.data(|d| d.get_temp::<String>(edit_id).is_some());
+    if resp.hovered() && !is_editing_text {
+        let (raw_y, smooth_y, shift) =
+            ui.input(|i| (i.raw_scroll_delta.y, i.smooth_scroll_delta.y, i.modifiers.shift));
+        let scroll_y = if raw_y.abs() > 0.01 { raw_y } else { smooth_y };
+        if scroll_y.abs() > 0.1 {
+            let mut acc = ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+            acc += scroll_y;
+            let mut steps = (acc / 12.0).trunc() as i32;
+            if steps == 0 && raw_y.abs() >= 1.0 && acc.abs() >= 1.0 {
+                steps = if raw_y > 0.0 { 1 } else { -1 };
+                acc = 0.0;
+            } else {
+                acc -= (steps as f32) * 12.0;
+            }
+            ui.data_mut(|d| d.insert_temp(scroll_id, acc));
+            if steps != 0 {
+                let fine = fine_step_mode || shift;
+                let dir: i8 = if steps > 0 { 1 } else { -1 };
+                let mut cur = *value;
+                for _ in 0..steps.abs().min(8) {
+                    cur = opengp150_core::step_param_value_with_mode(&desc, cur, dir, fine);
+                }
+                if (cur - *value).abs() > 1e-6 {
+                    *value = cur;
+                    committed = true;
+                }
+            }
+            ui.ctx().input_mut(|i| {
+                i.smooth_scroll_delta.y = 0.0;
+                i.raw_scroll_delta.y = 0.0;
+            });
+        }
+    } else if !resp.hovered() {
+        ui.data_mut(|d| d.remove::<f32>(scroll_id));
+    }
+
+    let reset_clicked = resp.secondary_clicked()
+        || (resp.clicked() && ui.input(|i| i.modifiers.alt || i.modifiers.command));
+    if reset_clicked {
         *value = param.default.clamp(param.low, param.high);
+        ui.data_mut(|d| d.remove::<String>(edit_id));
         committed = true;
+    } else if resp.double_clicked() {
+        ui.data_mut(|d| {
+            d.insert_temp(edit_id, format_knob_edit_seed(*value));
+            d.insert_temp(edit_init_id, true);
+        });
+    }
+
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
     let norm = opengp150_core::param_to_norm(&desc, *value);
     let painter = ui.painter();
     let center = rect.center();
     let radius = 22.0;
+    let active_ring = resp.hovered() || resp.dragged() || is_editing_text;
 
     painter.circle_filled(center, radius - 3.5, pal.canvas);
     painter.circle_stroke(
         center,
         radius - 3.5,
         Stroke::new(
-            1.4_f32,
-            if resp.hovered() || resp.dragged() {
-                accent.linear_multiply(0.85)
+            if resp.dragged() || is_editing_text { 1.8_f32 } else { 1.4_f32 },
+            if active_ring {
+                accent.linear_multiply(0.9)
             } else {
                 pal.border
             },
@@ -9877,11 +10023,71 @@ fn rotary_knob(
     painter.line_segment([center, tip], Stroke::new(2.2_f32, pal.text));
     painter.circle_filled(center, 2.2, pal.muted);
 
-    let mut fmt_buf = [0u8; 16];
-    let n = opengp150_core::format_param_value(&desc, *value, 0, &mut fmt_buf);
-    let val_txt = std::str::from_utf8(&fmt_buf[..n]).unwrap_or("");
-    ui.colored_label(pal.text, RichText::new(val_txt).monospace().small());
-    resp.on_hover_text("Drag: adjust  |  Shift+Drag: fine  |  Double-click: reset");
+    if let Some(mut buf) = ui.data(|d| d.get_temp::<String>(edit_id)) {
+        let needs_init = ui.data(|d| d.get_temp::<bool>(edit_init_id)).unwrap_or(false);
+        let mut out = egui::TextEdit::singleline(&mut buf)
+            .id(text_edit_id)
+            .desired_width(64.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::FontId::monospace(11.0))
+            .show(ui);
+        if needs_init {
+            out.response.request_focus();
+            let char_len = buf.chars().count();
+            out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_len),
+            )));
+            out.state.store(ui.ctx(), out.response.id);
+            ui.data_mut(|d| d.remove::<bool>(edit_init_id));
+        }
+        let enter_pressed = out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc_pressed {
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+        } else if enter_pressed || (!needs_init && out.response.lost_focus()) {
+            if let Some(parsed) = parse_knob_input(&buf, param.low, param.high, param.unit) {
+                let stepped = snap_knob_param(param, parsed, true);
+                if (stepped - *value).abs() > 1e-6 {
+                    *value = stepped;
+                    committed = true;
+                }
+            }
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(edit_id, buf));
+        }
+    } else {
+        let mut fmt_buf = [0u8; 16];
+        let n = opengp150_core::format_param_value(&desc, *value, 0, &mut fmt_buf);
+        let val_txt = std::str::from_utf8(&fmt_buf[..n]).unwrap_or("");
+        let pill_resp = ui.add(
+            egui::Button::new(RichText::new(val_txt).monospace().small().color(pal.text))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(58.0, 16.0)),
+        );
+        if pill_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            ui.painter().rect_stroke(
+                pill_resp.rect,
+                3.0,
+                Stroke::new(1.0_f32, accent.linear_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if pill_resp.clicked() {
+            ui.data_mut(|d| {
+                d.insert_temp(edit_id, format_knob_edit_seed(*value));
+                d.insert_temp(edit_init_id, true);
+            });
+        }
+        pill_resp.on_hover_text("Click to type value");
+    }
+
+    resp.on_hover_text(
+        "Drag (up/down or left/right): adjust  |  Shift: fine  |  Wheel: step\nDouble-click (or click value): type value  |  Right-click / Alt+click: reset",
+    );
     committed
 }
 
