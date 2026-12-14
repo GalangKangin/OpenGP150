@@ -365,7 +365,7 @@ jobs:
           else
             TAG="${{ needs.release-please.outputs.tag_name }}"
           fi
-          if [[ "${TAG}" == *-* ]]; then
+          if [[ "${TAG}" == *-alpha* || "${TAG}" == *-beta* || "${TAG}" == *-rc* ]]; then
             echo "is_prerelease=true" >> "${GITHUB_OUTPUT}"
             echo "make_latest=false" >> "${GITHUB_OUTPUT}"
           else
