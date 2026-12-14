@@ -500,8 +500,13 @@ mod bare_metal {
     static ISR_ALIVE_BLOCKS: AtomicU32 = AtomicU32::new(0);
     static BT_ALIGNER: StaticCell<opengp150_core::bt_proto::BtStereoAligner> =
         StaticCell::new(opengp150_core::bt_proto::BtStereoAligner::new());
+    #[unsafe(link_section = ".ocram_bss")]
+    static DRUM_ENGINE: StaticCell<opengp150_core::drums::DrumEngine> =
+        StaticCell::new(opengp150_core::drums::DrumEngine::new());
+    static DRUM_STATE_PACKED: AtomicU32 = AtomicU32::new(0);
     static BT_CORR_PACKED: AtomicU32 = AtomicU32::new(0);
     static BT_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
+    static USB_PB_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
     static OUT_TRIM_BITS: AtomicU32 = AtomicU32::new(0x3D99_999A); // 0.075f32 (vol=6/80)
 
     #[unsafe(no_mangle)]
@@ -532,9 +537,14 @@ mod bare_metal {
             let adc = DUAL_ADC.borrow_mut();
             let rx = DMA_RX_BUF.borrow_mut();
 
+            let drum_cfg = opengp150_core::DrumState::unpack_u32(
+                DRUM_STATE_PACKED.load(Ordering::Acquire),
+            );
+            let drum_eng = DRUM_ENGINE.borrow_mut();
+
             if sw_state == SW_MUTED_LOADING {
-                // Keep DualAdcInput DC/gain tracker, UAC2 frames, AND active BT stereo playback running
-                // while NEVER touching `FW_NODE`, so preset/NAM switches never drop Bluetooth audio (`rec == 0`).
+                // Keep DualAdcInput DC/gain tracker, UAC2 frames, real-sample drums, AND active BT stereo playback running
+                // while NEVER touching `FW_NODE`, so preset/NAM switches never drop drums or Bluetooth audio (`rec == 0`).
                 let mut dry_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let mut bt_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let mut bt_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
@@ -551,6 +561,9 @@ mod bare_metal {
                         bt_r[i] = (rx[base + 4] as f32) * INV_BT_SCALE;
                     }
                 }
+                let mut drum_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
+                let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+                drum_eng.process_stereo_block(&mut drum_l, &mut drum_r, &drum_cfg);
                 if bt_active {
                     let (corr, corr_valid) = bt_aligner.process_block(&mut bt_l, &mut bt_r);
                     BT_CORR_PACKED.store(
@@ -562,20 +575,27 @@ mod bare_metal {
                         ]),
                         Ordering::Relaxed,
                     );
-                    let bt_mix_gain =
-                        f32::from_bits(BT_GAIN_BITS.load(Ordering::Relaxed))
-                            * f32::from_bits(OUT_TRIM_BITS.load(Ordering::Relaxed));
-                    for i in 0..AUDIO_BLOCK_SAMPLES {
-                        let sl = (soft_limit_dac(bt_l[i] * bt_mix_gain) * DAC_FULL_SCALE) as i32;
-                        let sr = (soft_limit_dac(bt_r[i] * bt_mix_gain) * DAC_FULL_SCALE) as i32;
-                        tx[tx_half + i * 2] = sl;
-                        tx[tx_half + i * 2 + 1] = sr;
-                    }
+                }
+                let out_trim = f32::from_bits(OUT_TRIM_BITS.load(Ordering::Relaxed));
+                let bt_mix_gain = if bt_active {
+                    f32::from_bits(BT_GAIN_BITS.load(Ordering::Relaxed)) * out_trim
                 } else {
-                    tx[tx_half..tx_half + HALF_TX_WORDS].fill(0);
+                    0.0
+                };
+                let usb_mix_gain =
+                    f32::from_bits(USB_PB_GAIN_BITS.load(Ordering::Relaxed)) * out_trim;
+                let mut loop_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
+                let mut loop_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+                for i in 0..AUDIO_BLOCK_SAMPLES {
+                    let ml = drum_l[i] * out_trim + usb_pb_l[i] * usb_mix_gain + bt_l[i] * bt_mix_gain;
+                    let mr = drum_r[i] * out_trim + usb_pb_r[i] * usb_mix_gain + bt_r[i] * bt_mix_gain;
+                    loop_l[i] = ml;
+                    loop_r[i] = mr;
+                    tx[tx_half + i * 2] = (soft_limit_dac(ml) * DAC_FULL_SCALE) as i32;
+                    tx[tx_half + i * 2 + 1] = (soft_limit_dac(mr) * DAC_FULL_SCALE) as i32;
                 }
                 let zeros = [0.0f32; AUDIO_BLOCK_SAMPLES];
-                usb1::uac2_push_capture(&zeros, &zeros, &dry_l, &dry_l, &zeros, &zeros, 0.8);
+                usb1::uac2_push_capture(&zeros, &zeros, &dry_l, &dry_l, &loop_l, &loop_r, 0.8);
                 MUTED_ZERO_BLOCKS.fetch_add(1, Ordering::Release);
                 sai_codec::clear_sai1_errors();
                 hal::dsb();
@@ -588,12 +608,21 @@ mod bare_metal {
                 AUDIO_LAST_OVERRUN_MS.store(TICK_MS.load(Ordering::Relaxed), Ordering::Relaxed);
                 AUDIO_HAD_OVERRUN.store(true, Ordering::Release);
                 AUDIO_RESYNC_REQ.store(true, Ordering::Release);
-                tx[tx_half..tx_half + HALF_TX_WORDS].fill(0);
+                let mut drum_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
+                let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+                drum_eng.process_stereo_block(&mut drum_l, &mut drum_r, &drum_cfg);
+                let out_trim = f32::from_bits(OUT_TRIM_BITS.load(Ordering::Relaxed));
+                for i in 0..AUDIO_BLOCK_SAMPLES {
+                    drum_l[i] *= out_trim;
+                    drum_r[i] *= out_trim;
+                    tx[tx_half + i * 2] = (soft_limit_dac(drum_l[i]) * DAC_FULL_SCALE) as i32;
+                    tx[tx_half + i * 2 + 1] = (soft_limit_dac(drum_r[i]) * DAC_FULL_SCALE) as i32;
+                }
                 let mut dummy_pb_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let mut dummy_pb_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let _ = usb1::uac2_pop_playback(&mut dummy_pb_l, &mut dummy_pb_r);
                 let zeros = [0.0f32; AUDIO_BLOCK_SAMPLES];
-                usb1::uac2_push_capture(&zeros, &zeros, &zeros, &zeros, &zeros, &zeros, 0.0);
+                usb1::uac2_push_capture(&zeros, &zeros, &zeros, &zeros, &drum_l, &drum_r, 0.8);
                 sai_codec::clear_sai1_errors();
                 hal::dsb();
                 return;
@@ -717,12 +746,19 @@ mod bare_metal {
             };
             let out_trim = (node.global.output_vol.min(100) as f32) / 80.0;
             BT_GAIN_BITS.store(bt_gain.to_bits(), Ordering::Relaxed);
+            USB_PB_GAIN_BITS.store(usb_pb_gain.to_bits(), Ordering::Relaxed);
             OUT_TRIM_BITS.store(out_trim.to_bits(), Ordering::Relaxed);
+
+            let mut drum_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
+            let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+            drum_eng.process_stereo_block(&mut drum_l, &mut drum_r, &drum_cfg);
 
             let mut pre_clip = false;
             for i in 0..AUDIO_BLOCK_SAMPLES {
-                let mix_l = wet_l[i] + (usb_pb_l[i] * usb_pb_gain + bt_l[i] * bt_gain) * out_trim;
-                let mix_r = wet_r[i] + (usb_pb_r[i] * usb_pb_gain + bt_r[i] * bt_gain) * out_trim;
+                let mix_l = wet_l[i]
+                    + (drum_l[i] + usb_pb_l[i] * usb_pb_gain + bt_l[i] * bt_gain) * out_trim;
+                let mix_r = wet_r[i]
+                    + (drum_r[i] + usb_pb_r[i] * usb_pb_gain + bt_r[i] * bt_gain) * out_trim;
                 l_blk[i] = mix_l;
                 r_blk[i] = mix_r;
                 if mix_l.abs() >= 0.96 || mix_r.abs() >= 0.96 {
@@ -1558,6 +1594,7 @@ mod bare_metal {
         global_cursor: u8,
         global_eq_cursor: u8,
         exp_cursor: u8,
+        drum_cursor: u8,
         exp_pct: u8,
         exp2_pct: u8,
         exp_cal_step: u8,
@@ -1728,6 +1765,10 @@ mod bare_metal {
             tuner_cents,
             drum_enabled,
             drum_bpm,
+            drum_style,
+            drum_subdivision,
+            drum_volume,
+            drum_sync,
             selected_effect_id,
             selected_model_label,
             block_params,
@@ -1839,6 +1880,10 @@ mod bare_metal {
                     node.tuner.cents,
                     node.drum.enabled,
                     node.drum.bpm.min(255) as u8,
+                    node.drum.style,
+                    node.drum.subdivision,
+                    node.drum.volume,
+                    node.drum.sync,
                     sel_eid,
                     model_lbl,
                     {
@@ -1919,6 +1964,11 @@ mod bare_metal {
             tuner_cents,
             drum_enabled,
             drum_bpm,
+            drum_style,
+            drum_subdivision,
+            drum_volume,
+            drum_sync,
+            drum_cursor: panel.drum_cursor,
             bootloader_mode,
             page: panel.page,
             selected_block: panel.selected_block,
@@ -2414,7 +2464,13 @@ mod bare_metal {
             node.pmu_filt_mv = bat_tracker.filt_mv_u16();
             node.pmu_chg_ma = opengp150_core::pmu::CHG_MA_UNAVAILABLE;
             BT_ALIGNER.borrow_mut().reset();
+            DRUM_ENGINE.borrow_mut().reset(HW_SAMPLE_RATE);
+            DRUM_STATE_PACKED.store(node.drum.pack_u32(), Ordering::Release);
             BT_GAIN_BITS.store(0, Ordering::Release);
+            USB_PB_GAIN_BITS.store(
+                ((node.global.usb_audio_vol.min(100) as f32) * 0.01).to_bits(),
+                Ordering::Release,
+            );
             OUT_TRIM_BITS.store(
                 ((node.global.output_vol.min(100) as f32) / 80.0).to_bits(),
                 Ordering::Release,
@@ -2430,6 +2486,7 @@ mod bare_metal {
                 global_cursor: 0,
                 global_eq_cursor: 0,
                 exp_cursor: 0,
+                drum_cursor: 0,
                 exp_pct: compute_exp_pct(
                     init_adc[1],
                     node.global.exp_cal_min,
@@ -2530,6 +2587,8 @@ mod bare_metal {
             let mut last_cpu_bar_px: u8 = 0;
             let mut edit_press_ms: Option<u32> = None;
             let mut edit_hold_triggered = false;
+            let mut drum_press_ms: Option<u32> = None;
+            let mut drum_hold_triggered = false;
             let mut dvfs_target_mhz: u16 = clocks::current_cpu_mhz();
             let mut dvfs_last_eval_ms: u32 = 0;
             let mut dvfs_down_streak: u16 = 0;
@@ -3174,10 +3233,14 @@ mod bare_metal {
                                     let was_model = descs
                                         .get(panel.param_cursor as usize)
                                         .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
+                                    let cur_p_idx = descs
+                                        .get(panel.param_cursor as usize)
+                                        .map(|d| d.param_idx as usize)
+                                        .unwrap_or(usize::MAX);
                                     let needs_muted = param_needs_muted_switch(
                                         eid,
                                         sel,
-                                        panel.param_cursor as usize,
+                                        cur_p_idx,
                                     );
                                     if needs_muted {
                                         begin_preset_switch(node);
@@ -3287,6 +3350,53 @@ mod bare_metal {
                                 panel.save_name[cur] = step_save_char(panel.save_name[cur], d_para);
                             }
                             lpspi::UiPage::Looper => {}
+                            lpspi::UiPage::DrumMenu => {
+                                if panel.param_editing {
+                                    let packed = with_irq_off(|| {
+                                        match panel.drum_cursor {
+                                            0 => {
+                                                node.drum.enabled = !node.drum.enabled;
+                                                if node.drum.enabled && node.drum.sync {
+                                                    node.dsp.tempo_bpm = node.drum.bpm.clamp(40, 250);
+                                                }
+                                            }
+                                            1 => {
+                                                node.drum.style =
+                                                    ((node.drum.style as i16 + d_para_menu as i16)
+                                                        .rem_euclid(opengp150_core::drums::DRUM_STYLE_COUNT as i16))
+                                                        as u8;
+                                            }
+                                            2 => {
+                                                let next_bpm = (node.drum.bpm as i32 + d_para as i32)
+                                                    .clamp(40, 250)
+                                                    as u16;
+                                                node.set_drum_bpm(next_bpm);
+                                            }
+                                            3 => {
+                                                node.drum.subdivision =
+                                                    ((node.drum.subdivision as i16 + d_para_menu as i16)
+                                                        .rem_euclid(opengp150_core::drums::DRUM_SUBDIV_COUNT as i16))
+                                                        as u8;
+                                            }
+                                            4 => {
+                                                node.drum.volume = (node.drum.volume as i32 + d_para as i32)
+                                                    .clamp(0, 100)
+                                                    as u8;
+                                            }
+                                            _ => {
+                                                node.set_drum_sync(!node.drum.sync);
+                                            }
+                                        }
+                                        node.drum.pack_u32()
+                                    });
+                                    DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                                } else {
+                                    panel.drum_cursor = ((panel.drum_cursor as i16
+                                        + d_para_menu as i16)
+                                        .rem_euclid(lpspi::DRUM_MENU_ITEMS as i16))
+                                        as u8;
+                                }
+                            }
                             lpspi::UiPage::HelpGuide => {
                                 let d = if d_para >= 0 { 1i16 } else { -1i16 };
                                 panel.help_page = ((panel.help_page as i16 + d).rem_euclid(4)) as u8;
@@ -3304,10 +3414,18 @@ mod bare_metal {
                                 let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
                                 let old_eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                                 if !opengp150_core::is_effect_empty(old_eid) {
-                                    let needs_muted = knob_deltas
-                                        .iter()
-                                        .enumerate()
-                                        .any(|(k, &dk)| dk != 0 && param_needs_muted_switch(old_eid, sel, k));
+                                    let home_descs = effect_param_descs(old_eid, sel);
+                                    let needs_muted = knob_deltas.iter().enumerate().any(|(k, &dk)| {
+                                        dk != 0
+                                            && param_needs_muted_switch(
+                                                old_eid,
+                                                sel,
+                                                home_descs
+                                                    .get(k)
+                                                    .map(|d| d.param_idx as usize)
+                                                    .unwrap_or(usize::MAX),
+                                            )
+                                    });
                                     if needs_muted {
                                         begin_preset_switch(node);
                                     }
@@ -3369,7 +3487,15 @@ mod bare_metal {
                                     }
                                 }
                                 let needs_muted = knob_deltas.iter().enumerate().any(|(k, &dk)| {
-                                    dk != 0 && param_needs_muted_switch(eid, sel, scroll + k)
+                                    dk != 0
+                                        && param_needs_muted_switch(
+                                            eid,
+                                            sel,
+                                            descs
+                                                .get(scroll + k)
+                                                .map(|d| d.param_idx as usize)
+                                                .unwrap_or(usize::MAX),
+                                        )
                                 });
                                 if needs_muted {
                                     begin_preset_switch(node);
@@ -3524,6 +3650,27 @@ mod bare_metal {
                                     }
                                 });
                             }
+                            lpspi::UiPage::DrumMenu => {
+                                let packed = with_irq_off(|| {
+                                    if d_k1 != 0 {
+                                        node.drum.style =
+                                            ((node.drum.style as i16 + d_k1.signum() as i16)
+                                                .rem_euclid(opengp150_core::drums::DRUM_STYLE_COUNT as i16))
+                                                as u8;
+                                    }
+                                    if d_k2 != 0 {
+                                        let next_bpm =
+                                            (node.drum.bpm as i32 + d_k2 as i32).clamp(40, 250) as u16;
+                                        node.set_drum_bpm(next_bpm);
+                                    }
+                                    if d_k3 != 0 {
+                                        node.drum.volume =
+                                            (node.drum.volume as i32 + d_k3 as i32).clamp(0, 100) as u8;
+                                    }
+                                    node.drum.pack_u32()
+                                });
+                                DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                            }
                             lpspi::UiPage::HelpGuide => {
                                 if d_k1 != 0 {
                                     let d = if d_k1 >= 0 { 1i16 } else { -1i16 };
@@ -3549,6 +3696,13 @@ mod bare_metal {
                             LooperState::Stopped => controls_uart::LED_FS_B_B,
                             LooperState::Empty => 0,
                         }
+                    } else if panel.page == lpspi::UiPage::DrumMenu {
+                        let fs_a = if node.drum.enabled {
+                            controls_uart::LED_FS_A_G
+                        } else {
+                            0
+                        };
+                        fs_a | controls_uart::LED_FS_B_B
                     } else if node.global.footswitch_mode == 1 {
                         let mask = node.stomp_active_mask();
                         let stomp_led = |idx: usize, g_bit: u8, r_bit: u8| -> u8 {
@@ -3682,6 +3836,20 @@ mod bare_metal {
                             }
                             edit_hold_triggered = false;
                         }
+                        if (falling & controls_uart::SW_DRUM) != 0 {
+                            if drum_press_ms.take().is_some() && !drum_hold_triggered {
+                                let packed = with_irq_off(|| {
+                                    node.drum.enabled = !node.drum.enabled;
+                                    if node.drum.enabled && node.drum.sync {
+                                        node.dsp.tempo_bpm = node.drum.bpm.clamp(40, 250);
+                                    }
+                                    node.drum.pack_u32()
+                                });
+                                DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                                ui_dirty = true;
+                            }
+                            drum_hold_triggered = false;
+                        }
                         if rising != 0 {
                             if (raw_sw & both_fs) == both_fs && (rising & both_fs) != 0 {
                                 fs_pending = 0;
@@ -3795,10 +3963,8 @@ mod bare_metal {
                                 ui_dirty = true;
                             }
                             if (rising & controls_uart::SW_DRUM) != 0 {
-                                with_irq_off(|| {
-                                    node.drum.enabled = !node.drum.enabled;
-                                });
-                                ui_dirty = true;
+                                drum_press_ms = Some(now_ms);
+                                drum_hold_triggered = false;
                             }
                             if (rising & controls_uart::SW_BT) != 0 {
                                 panel.bt_active = !panel.bt_active;
@@ -4044,6 +4210,10 @@ mod bare_metal {
                                             with_irq_off(|| node.looper_action(2));
                                             ui_dirty = true;
                                         }
+                                        lpspi::UiPage::DrumMenu => {
+                                            panel.param_editing = !panel.param_editing;
+                                            ui_dirty = true;
+                                        }
                                         lpspi::UiPage::HelpGuide => {
                                             panel.help_page = (panel.help_page + 1) % 4;
                                             full_clear_next = true;
@@ -4207,6 +4377,31 @@ mod bare_metal {
                                         lpspi::UiPage::Looper => {
                                             with_irq_off(|| node.looper_action(2));
                                         }
+                                        lpspi::UiPage::DrumMenu => {
+                                            match panel.drum_cursor {
+                                                0 => {
+                                                    let packed = with_irq_off(|| {
+                                                        node.drum.enabled = !node.drum.enabled;
+                                                        if node.drum.enabled && node.drum.sync {
+                                                            node.dsp.tempo_bpm =
+                                                                node.drum.bpm.clamp(40, 250);
+                                                        }
+                                                        node.drum.pack_u32()
+                                                    });
+                                                    DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                                                }
+                                                5 => {
+                                                    let packed = with_irq_off(|| {
+                                                        node.set_drum_sync(!node.drum.sync);
+                                                        node.drum.pack_u32()
+                                                    });
+                                                    DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                                                }
+                                                _ => {
+                                                    panel.param_editing = !panel.param_editing;
+                                                }
+                                            }
+                                        }
                                         lpspi::UiPage::HelpGuide => {
                                             panel.help_page = (panel.help_page + 1) % 4;
                                             full_clear_next = true;
@@ -4233,6 +4428,24 @@ mod bare_metal {
                         edit_press_ms = None;
                         panel.page = lpspi::UiPage::EditChain;
                         panel.param_editing = false;
+                        full_clear_next = true;
+                        ui_dirty = true;
+                    }
+
+                    // Long-press DRUM (>= 450 ms) toggles on-device Drum / Metronome / Global BPM menu
+                    if (stable_sw & controls_uart::SW_DRUM) != 0
+                        && !drum_hold_triggered
+                        && drum_press_ms.is_some_and(|t0| now_ms.wrapping_sub(t0) >= 450)
+                    {
+                        drum_hold_triggered = true;
+                        drum_press_ms = None;
+                        panel.page = if panel.page == lpspi::UiPage::DrumMenu {
+                            lpspi::UiPage::Home
+                        } else {
+                            lpspi::UiPage::DrumMenu
+                        };
+                        panel.param_editing = false;
+                        panel.stomp_help_open = false;
                         full_clear_next = true;
                         ui_dirty = true;
                     }
@@ -4313,6 +4526,20 @@ mod bare_metal {
                                 with_irq_off(|| node.looper_action(1));
                                 ui_dirty = true;
                             }
+                        } else if panel.page == lpspi::UiPage::DrumMenu {
+                            let packed = with_irq_off(|| {
+                                if pend == controls_uart::SW_FS_A {
+                                    node.drum.enabled = !node.drum.enabled;
+                                    if node.drum.enabled && node.drum.sync {
+                                        node.dsp.tempo_bpm = node.drum.bpm.clamp(40, 250);
+                                    }
+                                } else {
+                                    node.apply_drum_tap_tempo(now_ms);
+                                }
+                                node.drum.pack_u32()
+                            });
+                            DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                            ui_dirty = true;
                         } else if node.global.footswitch_mode == 2 {
                             // Scenes Mode: FS A = Prev Scene (S1..S3), FS B = Next Scene (S1..S3)
                             let delta = if pend == controls_uart::SW_FS_A { 2u8 } else { 1u8 };
@@ -4850,6 +5077,9 @@ mod bare_metal {
                         did_work = true;
                     }
                 }
+
+                let packed_drum = with_irq_off(|| node.drum.pack_u32());
+                DRUM_STATE_PACKED.store(packed_drum, Ordering::Release);
 
                 if !did_work {
                     core::arch::asm!("wfi", options(nomem, nostack));

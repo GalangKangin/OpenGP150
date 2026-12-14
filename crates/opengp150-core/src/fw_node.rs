@@ -521,20 +521,28 @@ impl FwNode {
         }
     }
 
+    fn preset_saved_bpm(&self) -> u16 {
+        let p_bpm = u16::from_le_bytes([
+            self.active_preset[PRESET_BPM_OFFSET],
+            self.active_preset[PRESET_BPM_OFFSET + 1],
+        ]);
+        if (40..=250).contains(&p_bpm) {
+            p_bpm
+        } else {
+            120
+        }
+    }
+
     pub fn sync_dsp_from_active(&mut self) {
         let legacy_schema = u16::from_le_bytes([
             self.active_preset[PRESET_SCHEMA_OFFSET],
             self.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]) < PRESET_SCHEMA_V3;
         let _ = migrate_legacy_preset_bytes(&mut self.active_preset);
-        let p_bpm = u16::from_le_bytes([
-            self.active_preset[PRESET_BPM_OFFSET],
-            self.active_preset[PRESET_BPM_OFFSET + 1],
-        ]);
-        self.dsp.tempo_bpm = if (40..=250).contains(&p_bpm) {
-            p_bpm
-        } else {
+        self.dsp.tempo_bpm = if self.drum.enabled && self.drum.sync {
             self.drum.bpm.clamp(40, 250)
+        } else {
+            self.preset_saved_bpm()
         };
         for (dst, &src) in self.dsp.routes.iter_mut().zip(self.active_preset[0x6c..0x78].iter()) {
             *dst = src.min(2);
@@ -844,7 +852,15 @@ impl FwNode {
             }
         }
         self.dsp.apply_global_io(samples, &self.global);
-        self.dsp.mix_drum_block(samples, &self.drum);
+        if self.drum.enabled && self.drum.volume > 0 {
+            let mut drum_buf = [0.0f32; 64];
+            let n = samples.len().min(64);
+            self.dsp.mix_drum_block(&mut drum_buf[..n], &self.drum);
+            let out_trim = (self.global.output_vol.min(100) as f32) / 80.0;
+            for i in 0..n {
+                samples[i] = (samples[i] + drum_buf[i] * out_trim).clamp(-1.0, 1.0);
+            }
+        }
         self.dsp.record_final_output_peak(samples, &[]);
     }
 
@@ -887,12 +903,15 @@ impl FwNode {
             }
         }
         self.dsp.apply_global_io_stereo(left, right, &self.global);
+        #[cfg(not(target_os = "none"))]
         if self.drum.enabled && self.drum.volume > 0 {
-            let mut drum_buf = [0.0f32; 64];
-            self.dsp.mix_drum_block(&mut drum_buf[..n], &self.drum);
+            let mut drum_l = [0.0f32; 64];
+            let mut drum_r = [0.0f32; 64];
+            self.dsp.mix_drum_block_stereo(&mut drum_l[..n], &mut drum_r[..n], &self.drum);
+            let out_trim = (self.global.output_vol.min(100) as f32) / 80.0;
             for i in 0..n {
-                let dl = left[i] + drum_buf[i];
-                let dr = right[i] + drum_buf[i];
+                let dl = left[i] + drum_l[i] * out_trim;
+                let dr = right[i] + drum_r[i] * out_trim;
                 if dl.abs() >= 0.995 || dr.abs() >= 0.995 {
                     self.dsp.output_clip = true;
                 }
@@ -2017,46 +2036,44 @@ impl FwNode {
         }
     }
 
-    fn sync_bpm_to_delays(&mut self, bpm: u16) {
+    pub fn sync_bpm_to_delays(&mut self, bpm: u16) {
         let clamped_bpm = bpm.clamp(40, 250);
         self.dsp.tempo_bpm = clamped_bpm;
         self.drum.bpm = clamped_bpm;
-        self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
-            .copy_from_slice(&clamped_bpm.to_le_bytes());
-        let quarter_ms = (60_000.0f32 / (clamped_bpm as f32)).clamp(80.0, 1800.0);
-        for s in 0..BLOCK_COUNT {
-            if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
-                && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 9
-            {
-                self.dsp.queue_midi_smooth_param(s, 2, quarter_ms, false);
-                let off = 0x84 + s * 0x44 + 8 + 2 * 4;
-                self.active_preset[off..off + 4].copy_from_slice(&quarter_ms.to_le_bytes());
-            }
+    }
+
+    pub fn set_drum_bpm(&mut self, bpm: u16) {
+        let clamped = bpm.clamp(40, 250);
+        self.drum.bpm = clamped;
+        if self.drum.sync {
+            self.dsp.tempo_bpm = clamped;
         }
     }
 
-    fn apply_tap_tempo(&mut self, target_slot: usize, now_ms: u32) {
+    pub fn set_drum_sync(&mut self, sync: bool) {
+        self.drum.sync = sync;
+        self.dsp.tempo_bpm = if sync {
+            self.drum.bpm.clamp(40, 250)
+        } else {
+            self.preset_saved_bpm()
+        };
+    }
+
+    pub fn apply_drum_tap_tempo(&mut self, now_ms: u32) {
+        let dt = now_ms.saturating_sub(self.last_tap_ms);
+        self.last_tap_ms = now_ms;
+        if (240..=1500).contains(&dt) {
+            let bpm = ((60_000u32 + dt / 2) / dt).clamp(40, 250) as u16;
+            self.set_drum_bpm(bpm);
+        }
+    }
+
+    pub fn apply_tap_tempo(&mut self, _target_slot: usize, now_ms: u32) {
         let dt = now_ms.saturating_sub(self.last_tap_ms);
         self.last_tap_ms = now_ms;
         if (240..=1500).contains(&dt) {
             let bpm = ((60_000u32 + dt / 2) / dt).clamp(40, 250) as u16;
             self.sync_bpm_to_delays(bpm);
-            return;
-        }
-        // Fallback when tapped standalone without a prior tap window: step target Delay slot ms.
-        let s = target_slot.min(BLOCK_COUNT - 1);
-        if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
-            && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 9
-        {
-            let cur_ms = self.dsp.slots[s].params[2].clamp(1.0, 2000.0);
-            let next_ms = if cur_ms < 180.0 {
-                420.0
-            } else {
-                (cur_ms * 0.85).clamp(80.0, 1800.0)
-            };
-            self.dsp.queue_midi_smooth_param(s, 2, next_ms, false);
-            let off = 0x84 + s * 0x44 + 8 + 2 * 4;
-            self.active_preset[off..off + 4].copy_from_slice(&next_ms.to_le_bytes());
         }
     }
 
@@ -3610,8 +3627,13 @@ impl FwNode {
             CMD_CUSTOM_DRUM => {
                 if body.first() == Some(&1) {
                     if let Some(d) = DrumState::decode(&body[1..]) {
+                        let was_sync = self.drum.sync;
                         self.drum = d;
-                        self.dsp.tempo_bpm = d.bpm.clamp(40, 250);
+                        if d.sync {
+                            self.dsp.tempo_bpm = d.bpm.clamp(40, 250);
+                        } else if was_sync {
+                            self.dsp.tempo_bpm = self.preset_saved_bpm();
+                        }
                     }
                 }
                 let mut reply = [0u8; DrumState::WIRE_LEN];

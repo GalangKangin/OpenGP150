@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.1-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.1-hotfix.1) (2026-12-14)
+
+### Features
+
+* **drums:** real CC0 drum kit (see `CREDITS.md`) with punchy clicky kick, lock-free ISR drum engine, drums follow `MASTER`, `Hold DRUM` opens Drum Menu (style / metronome-only / global BPM), skate-punk style (1/8 hats, kick-snare-kick-kick-snare), and `1/4, 1/8, 1/2, 1/8T, 1/16` subdivisions (Delay `Sync` gains `1/2`)
+
+### Bug Fixes
+
+* **nam:** add bit-exact-below-threshold out-of-distribution input guard on NAM / AMP MIX / CAB NAM so very loud plucks no longer collapse into raw low-end bleed; soft-limit Green Skreamer/Yellow OD output rail
+* **controls:** fix stuck PARA encoder
+* **tempo:** isolate drum/global BPM from time-based effects (no more delay drift after leaving the drum screen), stable tempo across preset switches (no skipped beats)
+* **fw:** warm-reboot black-screen / USB fixes
+
 ## [0.5.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.0-alpha...v0.5.1) (2026-12-14)
 
 ### Features

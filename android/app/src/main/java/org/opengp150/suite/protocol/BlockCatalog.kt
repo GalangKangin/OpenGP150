@@ -359,7 +359,7 @@ object BlockCatalog {
                 ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Feedback", 0f, 95f, 0.1f, "%"),
                 ParamSpec(2, "Time L", 20f, 1500f, 0.1f, "ms"),
-                ParamSpec(3, "Sync", 0f, 5f, 1f, "", true),
+                ParamSpec(3, "Sync", 0f, 6f, 1f, "", true),
                 ParamSpec(4, "Time R", 20f, 1500f, 0.1f, "ms"),
                 ParamSpec(5, "Hi Cut", 1000f, 16000f, 100f, "Hz"),
                 ParamSpec(6, "Mod Rate", 0.1f, 5f, 0.1f, "Hz"),
@@ -370,7 +370,7 @@ object BlockCatalog {
                 ParamSpec(0, "Mix", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Feedback", 0f, 100f, 0.1f, "%"),
                 ParamSpec(2, "Time", 1f, 2000f, 5f, "ms"),
-                ParamSpec(3, "Sync", 0f, 5f, 1f, "", true),
+                ParamSpec(3, "Sync", 0f, 6f, 1f, "", true),
                 ParamSpec(4, "Lo Cut", 20f, 1000f, 10f, "Hz"),
                 ParamSpec(5, "Hi Cut", 800f, 20000f, 100f, "Hz"),
                 ParamSpec(6, "Mod Rate", 0.1f, 6f, 0.1f, "Hz"),
@@ -426,7 +426,7 @@ object BlockCatalog {
             return when {
                 spec.max == 1f && (cat == 6 || cat == 8 || cat == 10) && spec.idx == 15 -> if (i >= 1) "Stereo" else "Mono"
                 spec.max == 1f -> if (i >= 1) "ON" else "OFF"
-                cat == 9 && spec.idx == 3 -> listOf("Off", "1/4", "1/8D", "1/8", "1/4T", "1/16").getOrElse(i) { "#$i" }
+                cat == 9 && spec.idx == 3 -> listOf("Off", "1/4", "1/8D", "1/8", "1/4T", "1/16", "1/2").getOrElse(i) { "#$i" }
                 cat == 6 && spec.idx == 3 -> if (i == 0) "Whitebox Cab" else "User IR #$i"
                 cat == 6 && spec.idx == 6 -> CAB_MODEL_NAMES.getOrElse(i) { "#$i" }
                 cat == 6 && (spec.idx == 7 || spec.idx == 10) -> CAB_MIC_NAMES.getOrElse(i) { "Dyn 57" }

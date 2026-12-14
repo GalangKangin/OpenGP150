@@ -178,7 +178,7 @@ pub unsafe fn init_encoders() {
             let ctrl_addr = base + 0x00;
             let ctrl = mmio_read16(ctrl_addr) & 0x4889; // clear W1C IRQ flags & mode bits (FUN_0000d69c)
             mmio_write16(ctrl_addr, ctrl);
-            mmio_write16(base + 0x02, (7 << 8) | 255); // FILT: FILT_CNT=7 (10 samples), FILT_PER=255 (~12-17us debounce)
+            mmio_write16(base + 0x02, (4 << 8) | 64); // FILT: FILT_CNT=4 (7 samples), FILT_PER=64 (~2.8-3.4us debounce)
             let ctrl2 = mmio_read16(base + 0x1E) & 0xF458; // CTRL2: reset mod/rev/out modes
             mmio_write16(base + 0x1E, ctrl2);
             mmio_write16(base + 0x24, 0xFFFF); // UCOMP = 0xFFFF

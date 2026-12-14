@@ -9,6 +9,8 @@ extern crate alloc;
 pub mod bt_proto;
 pub mod cab_sim;
 pub mod dataxfer;
+pub mod drum_kit_data;
+pub mod drums;
 pub mod dsp;
 pub mod fcb;
 pub mod fw_node;
@@ -1418,6 +1420,7 @@ pub struct DrumState {
     pub style: u8,
     pub volume: u8,
     pub sync: bool,
+    pub subdivision: u8,
 }
 
 impl Default for DrumState {
@@ -1428,6 +1431,7 @@ impl Default for DrumState {
             style: 0,
             volume: 65,
             sync: false,
+            subdivision: 0,
         }
     }
 }
@@ -1442,6 +1446,7 @@ impl DrumState {
             style: 0,
             volume: 0,
             sync: false,
+            subdivision: 0,
         }
     }
 
@@ -1452,6 +1457,7 @@ impl DrumState {
         out[3] = self.style.min(99);
         out[4] = self.volume.min(100);
         out[5] = u8::from(self.sync);
+        out[6] = self.subdivision.min(crate::drums::DRUM_SUBDIV_COUNT - 1);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1464,7 +1470,44 @@ impl DrumState {
             style: bytes[3].min(99),
             volume: bytes[4].min(100),
             sync: bytes[5] != 0,
+            subdivision: bytes[6].min(crate::drums::DRUM_SUBDIV_COUNT - 1),
         })
+    }
+
+    #[inline]
+    pub const fn pack_u32(&self) -> u32 {
+        let sub = if self.subdivision >= crate::drums::DRUM_SUBDIV_COUNT {
+            0
+        } else {
+            self.subdivision
+        } as u32;
+        let flags = (self.enabled as u32) | ((self.sync as u32) << 1) | ((sub & 0x0F) << 2);
+        let bpm = (if self.bpm < 40 { 40 } else if self.bpm > 250 { 250 } else { self.bpm }) as u32;
+        let style = (if self.style > 99 { 99 } else { self.style }) as u32;
+        let vol = (if self.volume > 100 { 100 } else { self.volume }) as u32;
+        flags | (bpm << 8) | (style << 16) | (vol << 24)
+    }
+
+    #[inline]
+    pub const fn unpack_u32(v: u32) -> Self {
+        let raw_sub = ((v >> 2) & 0x0F) as u8;
+        let subdivision = if raw_sub >= crate::drums::DRUM_SUBDIV_COUNT {
+            0
+        } else {
+            raw_sub
+        };
+        let raw_bpm = ((v >> 8) & 0xFF) as u16;
+        let bpm = if raw_bpm < 40 { 40 } else if raw_bpm > 250 { 250 } else { raw_bpm };
+        let style = ((v >> 16) & 0xFF) as u8;
+        let volume = ((v >> 24) & 0xFF) as u8;
+        Self {
+            enabled: (v & 1) != 0,
+            sync: (v & 2) != 0,
+            bpm,
+            style: if style > 99 { 99 } else { style },
+            volume: if volume > 100 { 100 } else { volume },
+            subdivision,
+        }
     }
 }
 
@@ -2464,7 +2507,7 @@ const PARAMS_DLY_DIGI: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
+    pdesc(3, "Sync", 0.0, 6.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 6500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.2, ParamUnit::Hz, ParamTaper::Log),
@@ -2479,7 +2522,7 @@ const PARAMS_DLY_BBD: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
+    pdesc(3, "Sync", 0.0, 6.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 3400.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.2, ParamUnit::Hz, ParamTaper::Log),
@@ -2494,7 +2537,7 @@ const PARAMS_DLY_DUAL: [BlockParamDesc; 13] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
+    pdesc(3, "Sync", 0.0, 6.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 8500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.2, ParamUnit::Hz, ParamTaper::Log),
@@ -2509,7 +2552,7 @@ const PARAMS_DLY_TAPE: [BlockParamDesc; 14] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Feedback", 0.0, 100.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time", 1.0, 2000.0, 5.0, 350.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
+    pdesc(3, "Sync", 0.0, 6.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Lo Cut", 20.0, 1000.0, 10.0, 100.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(5, "Hi Cut", 800.0, 20000.0, 200.0, 4200.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 6.0, 0.1, 1.6, ParamUnit::Hz, ParamTaper::Log),
@@ -2525,7 +2568,7 @@ const PARAMS_DLY_STEREO: [BlockParamDesc; 11] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 30.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Feedback", 0.0, 95.0, 1.0, 38.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Time L", 20.0, 1500.0, 5.0, 360.0, ParamUnit::Ms, ParamTaper::Log),
-    pdesc(3, "Sync", 0.0, 5.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
+    pdesc(3, "Sync", 0.0, 6.0, 1.0, 0.0, ParamUnit::SyncDiv, ParamTaper::Linear),
     pdesc(4, "Time R", 20.0, 1500.0, 5.0, 480.0, ParamUnit::Ms, ParamTaper::Log),
     pdesc(5, "Hi Cut", 1000.0, 16000.0, 100.0, 6500.0, ParamUnit::Hz, ParamTaper::Log),
     pdesc(6, "Mod Rate", 0.1, 5.0, 0.1, 0.8, ParamUnit::Hz, ParamTaper::Log),
@@ -2972,27 +3015,31 @@ pub fn accumulate_quadrature_steps(accum: &mut i16, raw_delta: i16) -> i8 {
 pub struct EncoderFilter {
     pub accum: i16,
     pub idle_polls: u8,
+    pub since_step_polls: u8,
 }
 
 impl EncoderFilter {
     pub fn step(&mut self, raw_delta: i16) -> i8 {
         if raw_delta == 0 {
             self.idle_polls = self.idle_polls.saturating_add(1);
-            if self.idle_polls >= 8 {
+            self.since_step_polls = self.since_step_polls.saturating_add(1);
+            if self.idle_polls >= 30 {
                 self.accum = 0;
             }
             return 0;
         }
-        let was_idle = self.idle_polls >= 5;
+        let from_rest = self.since_step_polls >= 6;
+        self.idle_polls = 0;
         let raw_steps = accumulate_quadrature_steps(&mut self.accum, raw_delta);
         if raw_steps != 0 {
-            self.idle_polls = 0;
-            if was_idle && raw_steps.abs() <= 2 {
+            self.since_step_polls = 0;
+            if from_rest && raw_steps.abs() == 2 && raw_delta.abs() <= 9 {
                 raw_steps.signum()
             } else {
                 raw_steps
             }
         } else {
+            self.since_step_polls = self.since_step_polls.saturating_add(1);
             0
         }
     }
@@ -3209,7 +3256,8 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
                 2 => b"1/8D",
                 3 => b"1/8",
                 4 => b"1/4T",
-                _ => b"1/16",
+                5 => b"1/16",
+                _ => b"1/2",
             };
             push_bytes(out, &mut pos, s);
         }

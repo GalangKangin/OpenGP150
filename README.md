@@ -1,9 +1,9 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/badge/Release-v0.5.1-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.1--hotfix.1-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Release `0.5.1` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.5.1-hotfix.1` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ `528–792 MHz` `AUTO` DVFS & `864 MHz` `EXTREME` mode).
 
@@ -154,6 +154,12 @@ cd opengp150/android
 
 - **Safety invariants:** See [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) (SPI NOR status register rules, `IOMUXC_GPR1[19]`, DTCM/OCRAM DMA 16 KiB caps, `.ocram_bss` zero-init, and `.itcm` `reset_init`).
 - **Contributing guidelines:** See [CONTRIBUTING.md](CONTRIBUTING.md). Do not submit proprietary firmware dumps, personal `.nam`/`.wav` captures, or binary build outputs.
+
+---
+
+## Audio Sample Credits
+
+- Built-in acoustic drum kit samples are sourced from **Virtuosity Drums** ([Versilian Studios](https://vis.versilstudios.com) & Austin McMahon, auxiliary percussion by VSCO 2 / Karoryfer, **CC0 1.0 Universal**) and **Salamander Drumkit** (Alexander Holm / Rytmenpinne, kick sample, **CC-BY 3.0**). See [CREDITS.md](CREDITS.md) for the full sample list and reproducible pack builder.
 
 ---
 

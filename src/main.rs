@@ -690,7 +690,30 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                         m.params[opengp150_core::NAM_PRES_PARAM_IDX],
                         m.params[opengp150_core::NAM_RES_PARAM_IDX],
                     );
+                } else if !is_empty && cat == 9 {
+                    println!(
+                        "       DLY params: Mix={:.1}% FB={:.1}% Time/L={:.1}ms Sync={:.0} LoCut/R={:.1} HiCut={:.0}Hz",
+                        m.params[0], m.params[1], m.params[2], m.params[3], m.params[4], m.params[5],
+                    );
+                } else if !is_empty && cat == 10 {
+                    println!(
+                        "       RVB params: Mix={:.1}% Decay={:.0}ms PreDly={:.1}ms OutMode={:.0}",
+                        m.params[0],
+                        m.params[1],
+                        m.params[2],
+                        m.params[opengp150_core::RVB_STEREO_PARAM_IDX],
+                    );
                 }
+            }
+            if let Ok(d) = link.get_drum() {
+                let div_lbl = opengp150_core::drums::DRUM_SUBDIV_NAMES
+                    .get(d.subdivision as usize)
+                    .copied()
+                    .unwrap_or("1/4");
+                println!(
+                    "DrumState: en={} bpm={} style={} div={} vol={}% sync={}",
+                    d.enabled, d.bpm, d.style, div_lbl, d.volume, d.sync
+                );
             }
         }
         Err(e) => {

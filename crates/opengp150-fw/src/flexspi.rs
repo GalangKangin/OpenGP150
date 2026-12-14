@@ -236,6 +236,7 @@ unsafe fn read_fast_verified(addr: u32, dst: &mut [u8], stepped_down: &mut bool)
 pub unsafe fn reload_sdram_app_from_nor() -> u8 {
     unsafe {
         init();
+        let _ = wait_wip_clear();
         let qe_code = match check_quad_enabled_sr2() {
             Some(true) => 1u8,
             Some(false) => 0u8,

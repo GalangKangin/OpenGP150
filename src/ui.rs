@@ -8654,8 +8654,8 @@ impl OpenGp150App {
                         drum_changed |= ui.checkbox(&mut self.drum.enabled, "Play").changed();
                         drum_changed |= ui.checkbox(&mut self.drum.sync, "Tempo Sync").changed();
                         ui.separator();
-                        const STYLES: [&str; 6] = [
-                            "Rock", "Funk", "Drum&Bass", "Metal", "Pop", "Metronome",
+                        const STYLES: [&str; 7] = [
+                            "Rock", "Funk", "Drum&Bass", "Metal", "Pop", "Metronome", "Punk",
                         ];
                         for (i, &lbl) in STYLES.iter().enumerate() {
                             if ui.selectable_label(self.drum.style == i as u8, lbl).clicked() {
@@ -8675,6 +8675,22 @@ impl OpenGp150App {
                             &ui.add(egui::Slider::new(&mut self.drum.volume, 0..=100).suffix("%")),
                         );
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Division:");
+                        for (i, &lbl) in opengp150_core::drums::DRUM_SUBDIV_NAMES.iter().enumerate() {
+                            if ui.selectable_label(self.drum.subdivision == i as u8, lbl).clicked() {
+                                self.drum.subdivision = i as u8;
+                                drum_changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Kit: Virtuosity Drums (CC0) & Salamander Drumkit Kick (CC-BY 3.0)")
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
                 });
         });
         if tuner_changed {

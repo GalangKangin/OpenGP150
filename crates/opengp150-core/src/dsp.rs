@@ -985,6 +985,7 @@ pub struct DspEngine {
     nam_pre_smooth: f32,
     nam_post_smooth: f32,
     nam_smooth_init: bool,
+    nam_ood_env: [f32; 5],
     nam_power_l: PowerAmpTransformer,
     nam_power_r: PowerAmpTransformer,
     nam_ts_l: [BiquadState; 3],
@@ -1085,8 +1086,7 @@ pub struct DspEngine {
     wham_aa_l: [BiquadState; FX_BANKS],
     wham_aa_r: [BiquadState; FX_BANKS],
 
-    drum_sample_pos: u32,
-    drum_lfsr: u32,
+    pub drum_engine: crate::drums::DrumEngine,
     tuner_idx: usize,
     tuner_buf: [f32; 1024],
     fx_lines: FxLinesHandle,
@@ -1202,6 +1202,7 @@ impl DspEngine {
             nam_pre_smooth: 0.0,
             nam_post_smooth: 0.0,
             nam_smooth_init: false,
+            nam_ood_env: [0.0; 5],
             nam_power_l: PowerAmpTransformer::zeroed(),
             nam_power_r: PowerAmpTransformer::zeroed(),
             nam_ts_l: [BiquadState::zeroed(); 3],
@@ -1298,8 +1299,7 @@ impl DspEngine {
             wham_lpf_r: [0.0; FX_BANKS],
             wham_aa_l: [BiquadState::zeroed(); FX_BANKS],
             wham_aa_r: [BiquadState::zeroed(); FX_BANKS],
-            drum_sample_pos: 0,
-            drum_lfsr: 0,
+            drum_engine: crate::drums::DrumEngine::new(),
             tuner_idx: 0,
             tuner_buf: [0.0; 1024],
             fx_lines: FxLinesHandle::zeroed(),
@@ -1336,6 +1336,7 @@ impl DspEngine {
         self.nam_pre_smooth = 1.0;
         self.nam_post_smooth = 1.0;
         self.nam_smooth_init = false;
+        self.nam_ood_env = [0.0; 5];
         self.nam_power_l.clear();
         self.nam_power_r.clear();
         self.delay_xfade = [1.0; FX_BANKS];
@@ -1363,7 +1364,7 @@ impl DspEngine {
         self.tempo_bpm = 120;
         self.ir_taps = IR_TAPS as u16;
         self.ir_dyn_taps = IR_TAPS as u16;
-        self.drum_lfsr = 0xACE1_u32;
+        self.drum_engine.reset(self.sample_rate);
         self.nam.load_clean_tube_default();
         self.whitebox.load_spec(WhiteboxSpec::preset(0));
         self.load_default_ir();
@@ -1380,6 +1381,7 @@ impl DspEngine {
         let normalized = if rate < 46_000 { 44_100 } else { 48_000 };
         self.sample_rate = normalized;
         self.whitebox.set_sample_rate(normalized);
+        self.drum_engine.reset(normalized);
     }
 
     pub fn set_ir_taps(&mut self, taps: u16) {
@@ -1898,6 +1900,7 @@ impl DspEngine {
         self.nam_pre_smooth = 1.0;
         self.nam_post_smooth = 1.0;
         self.nam_smooth_init = false;
+        self.nam_ood_env = [0.0; 5];
         self.nam_power_l.clear();
         self.nam_power_r.clear();
         self.nam_ts_l = [BiquadState::zeroed(); 3];
@@ -2064,6 +2067,8 @@ impl DspEngine {
                 self.nam_pre_smooth = 1.0;
                 self.nam_post_smooth = 1.0;
                 self.nam_smooth_init = false;
+                self.nam_ood_env[0] = 0.0;
+                self.nam_ood_env[1] = 0.0;
                 self.nam_power_l.clear();
                 self.nam_power_r.clear();
                 self.dc_in_l[3] = 0.0;
@@ -2079,6 +2084,7 @@ impl DspEngine {
                 self.gate_hold_samples = 0;
             }
             6 => {
+                self.nam_ood_env[4] = 0.0;
                 self.cab_sim.clear_state();
                 if let Some(lines) = self.fx_lines.try_get_mut() {
                     lines.clear_cab_hist();
@@ -2106,6 +2112,8 @@ impl DspEngine {
                 self.eq_state[s].r = [BiquadState::zeroed(); 7];
             }
             12 => {
+                self.nam_ood_env[2] = 0.0;
+                self.nam_ood_env[3] = 0.0;
                 self.ir_b_prev_in.fill(0.0);
                 self.ir_b_fdl_head = 0;
                 self.ir_b_lo = 0.0;
@@ -2846,6 +2854,8 @@ impl DspEngine {
                 right[..n].copy_from_slice(&left[..n]);
             }
         }
+        let slot_route = self.routes[_slot.min(BLOCK_COUNT - 1)].min(2);
+        let copy_pk_r = slot_route == 0 && route == 1;
         let mut pk_l = 0.0f32;
         let mut pk_r = 0.0f32;
         for i in 0..n {
@@ -2858,11 +2868,33 @@ impl DspEngine {
                 pk_r = ar;
             }
         }
+        if copy_pk_r {
+            pk_r = pk_l;
+        }
         self.nam_peak_l = pk_l.max(self.nam_peak_l * 0.96);
         self.nam_peak_r = pk_r.max(self.nam_peak_r * 0.96);
         self.amp_in_peak = self.input_peak;
         self.amp_out_peak = self.nam_peak_l.max(self.nam_peak_r);
         self.nam_frames = self.nam_frames.wrapping_add(1);
+    }
+
+    /// Transparent peak-envelope OOD guard for NAM captures.
+    /// Bit-exact (`x * in_scale`) when `env <= thr` (`0.38` for A2-Lite `LeakyReLU`, `1.0` for legacy);
+    /// proportionally limits excessive loud-pluck / boosted bass spikes to prevent piecewise-linear extrapolation collapse.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline]
+    fn apply_nam_ood_guard(env: &mut f32, buf: &mut [f32], in_scale: f32, is_a2_lite: bool) {
+        const REL: f32 = 0.999_537; // ~45 ms @ 48 kHz
+        let thr = if is_a2_lite { 0.38f32 } else { 1.0f32 };
+        let mut e = *env;
+        for s in buf.iter_mut() {
+            let x_raw = *s * in_scale;
+            let x = if x_raw.is_finite() { x_raw } else { 0.0 };
+            let a = x.abs();
+            e = flush_denorm(if a > e { a } else { e * REL });
+            *s = if e > thr { x * (thr / e) } else { x };
+        }
+        *env = e;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2883,24 +2915,34 @@ impl DspEngine {
         res: f32,
         sr: f32,
     ) {
+        let env_idx = ts_ch.min(1);
+        let is_a2 = self.nam.is_a2_lite;
         if bit_exact_unity {
             self.nam_pre_smooth = 1.0;
             self.nam_post_smooth = 1.0;
-            self.nam.process_block_with_scale(buf, in_cal);
+            Self::apply_nam_ood_guard(&mut self.nam_ood_env[env_idx], buf, in_cal, is_a2);
+            self.nam.process_block_with_scale(buf, 1.0);
         } else {
             const SMOOTH: f32 = 0.02;
+            const REL: f32 = 0.999_537;
+            let thr = if is_a2 { 0.38f32 } else { 1.0f32 };
             let mut cur_pre = self.nam_pre_smooth;
+            let mut e = self.nam_ood_env[env_idx];
             let mut pre_sum = 0.0f32;
             for s in buf.iter_mut() {
                 cur_pre += (target_pre - cur_pre) * SMOOTH;
                 let g = if target_pre == 0.0 && cur_pre < 1e-5 { 0.0 } else { cur_pre };
                 pre_sum += g;
-                let x = *s * in_cal * g;
-                *s = if x.is_finite() { x } else { 0.0 };
+                let x_raw = *s * in_cal * g;
+                let x = if x_raw.is_finite() { x_raw } else { 0.0 };
+                let a = x.abs();
+                e = flush_denorm(if a > e { a } else { e * REL });
+                *s = if e > thr { x * (thr / e) } else { x };
             }
             if target_pre == 0.0 && cur_pre < 1e-5 {
                 cur_pre = 0.0;
             }
+            self.nam_ood_env[env_idx] = e;
             self.nam_pre_smooth = flush_denorm(cur_pre);
             self.nam_post_smooth = 1.0;
             self.nam.process_block_with_scale(buf, 1.0);
@@ -3473,7 +3515,9 @@ impl DspEngine {
                 path_a[..n].fill(0.0);
             } else {
                 let (in_cal, out_cal) = self.nam.calibration_scales(12.0, 0.0, true);
-                self.nam.process_block_with_scale(&mut path_a[..n], in_cal * pre_g);
+                let is_a2 = self.nam.is_a2_lite;
+                Self::apply_nam_ood_guard(&mut self.nam_ood_env[2], &mut path_a[..n], in_cal * pre_g, is_a2);
+                self.nam.process_block_with_scale(&mut path_a[..n], 1.0);
                 self.apply_nam_tonestack_ch(
                     &mut path_a[..n],
                     2,
@@ -3500,12 +3544,15 @@ impl DspEngine {
                 path_b[..n].fill(0.0);
             } else {
                 let out_g = {
+                    let env_b = &mut self.nam_ood_env[3];
                     let hot = self.hot_lines.get_mut();
                     if !hot.nam_b.loaded {
                         hot.nam_b.load_clean_tube_default();
                     }
                     let (in_cal, out_cal) = hot.nam_b.calibration_scales(12.0, 0.0, true);
-                    hot.nam_b.process_block_with_scale(&mut path_b[..n], in_cal * pre_g);
+                    let is_a2 = hot.nam_b.is_a2_lite;
+                    Self::apply_nam_ood_guard(env_b, &mut path_b[..n], in_cal * pre_g, is_a2);
+                    hot.nam_b.process_block_with_scale(&mut path_b[..n], 1.0);
                     exp10_db((b_level - 50.0) * 0.4) * out_cal * hot.nam_b.output_gain
                 };
                 self.apply_nam_tonestack_ch(
@@ -3897,6 +3944,7 @@ impl DspEngine {
         lo_alpha: f32,
         hi_alpha: f32,
     ) -> bool {
+        let mut env_cab = self.nam_ood_env[4];
         let lines = self.fx_lines.get_mut();
         if !lines.cab_nam.loaded {
             return false;
@@ -3910,8 +3958,10 @@ impl DspEngine {
         }
         let in_s = lines.cab_nam.input_gain;
         let out_s = lines.cab_nam.output_gain * level;
+        let is_a2 = lines.cab_nam.is_a2_lite;
         if do_l || sum_mono {
-            lines.cab_nam.process_block_with_scale(&mut left[..n], in_s);
+            Self::apply_nam_ood_guard(&mut env_cab, &mut left[..n], in_s, is_a2);
+            lines.cab_nam.process_block_with_scale(&mut left[..n], 1.0);
             for s in &mut left[..n] {
                 *s *= out_s;
             }
@@ -3922,12 +3972,14 @@ impl DspEngine {
                 self.cab_hi_r = self.cab_hi_l;
             }
         } else if do_r {
-            lines.cab_nam.process_block_with_scale(&mut right[..n], in_s);
+            Self::apply_nam_ood_guard(&mut env_cab, &mut right[..n], in_s, is_a2);
+            lines.cab_nam.process_block_with_scale(&mut right[..n], 1.0);
             for s in &mut right[..n] {
                 *s *= out_s;
             }
             apply_cab_filters(&mut right[..n], &mut self.cab_lo_r, &mut self.cab_hi_r, lo_alpha, hi_alpha);
         }
+        self.nam_ood_env[4] = env_cab;
         self.cab_last_deduped = do_l && do_r;
         true
     }
@@ -5143,7 +5195,7 @@ impl DspEngine {
             (norm_0_100(p[1]) * 0.96).clamp(0.0, 0.96)
         };
         let sr = self.sample_rate.max(44_100) as f32;
-        let sync_div = if p[3].is_finite() { (p[3].clamp(0.0, 5.0) + 0.5) as usize } else { 0 };
+        let sync_div = if p[3].is_finite() { (p[3].clamp(0.0, 6.0) + 0.5) as usize } else { 0 };
         let time_ms = sync_div_ms(sync_div, self.tempo_bpm).unwrap_or_else(|| {
             if is_stereo_dly {
                 if p[2].is_finite() { p[2].clamp(20.0, 1500.0) } else { 360.0 }
@@ -5237,11 +5289,15 @@ impl DspEngine {
             self.delay_mix_smooth[bank] = mix_tgt;
             self.delay_fb_smooth[bank] = fb_tgt;
         } else {
-            if !is_glide && (tap_target - self.delay_tap_target[bank]).abs() > 12.0 {
-                self.delay_tap_alt[bank] = self.delay_tap_smooth[bank];
-                self.delay_tap_target[bank] = tap_target;
-                self.delay_tap_smooth[bank] = tap_target;
-                self.delay_xfade[bank] = 0.0;
+            if !is_glide {
+                if (tap_target - self.delay_tap_target[bank]).abs() > 12.0 {
+                    self.delay_tap_alt[bank] = self.delay_tap_smooth[bank];
+                    self.delay_tap_target[bank] = tap_target;
+                    self.delay_tap_smooth[bank] = tap_target;
+                    self.delay_xfade[bank] = 0.0;
+                } else {
+                    self.delay_tap_target[bank] = tap_target;
+                }
             }
             if is_stereo_dly {
                 if self.delay_tap_r_smooth[bank] < 1.0 {
@@ -5254,6 +5310,8 @@ impl DspEngine {
                     self.delay_tap_r_target[bank] = tap_r_target;
                     self.delay_tap_r_smooth[bank] = tap_r_target;
                     self.delay_xfade_r[bank] = 0.0;
+                } else {
+                    self.delay_tap_r_target[bank] = tap_r_target;
                 }
             }
         }
@@ -6362,52 +6420,14 @@ impl DspEngine {
         Self::detect_pitch_decimated4(&dec, self.sample_rate, a4_hz)
     }
 
-    /// Synthesizes clean-room kick/snare/hat 16th-note drum patterns and mixes into `samples`.
+    /// Mixes real CC0 acoustic drum patterns (`Virtuosity Drums`) into mono `samples`.
     pub fn mix_drum_block(&mut self, samples: &mut [f32], drum: &DrumState) {
-        if !drum.enabled || drum.volume == 0 {
-            return;
-        }
-        if self.drum_lfsr == 0 {
-            self.drum_lfsr = 0xACE1;
-        }
-        let sr = self.sample_rate.max(44_100);
-        let step_samples = ((sr * 15) / (drum.bpm.clamp(40, 250) as u32)).max(600);
-        let vol = (drum.volume.min(100) as f32) * 0.0055;
-        // 16-step bitmasks for Kick, Snare, Hat (style 0=Rock, 1=Funk, 2=DnB, 3=Metal, 4=Metronome)
-        let (kick_mask, snare_mask, hat_mask): (u16, u16, u16) = match drum.style % 5 {
-            0 => (0x0101, 0x1010, 0x5555),
-            1 => (0x0841, 0x1010, 0xFFFF),
-            2 => (0x0401, 0x1010, 0xAAAA),
-            3 => (0x5555, 0x1010, 0x5555),
-            _ => (0x0001, 0x1110, 0x0000),
-        };
+        self.drum_engine.process_mono_block(samples, drum);
+    }
 
-        for s in samples.iter_mut() {
-            let step = ((self.drum_sample_pos / step_samples) & 15) as u16;
-            let in_step = self.drum_sample_pos % step_samples;
-            self.drum_sample_pos = self.drum_sample_pos.wrapping_add(1);
-
-            self.drum_lfsr ^= self.drum_lfsr << 13;
-            self.drum_lfsr ^= self.drum_lfsr >> 17;
-            self.drum_lfsr ^= self.drum_lfsr << 5;
-            let noise = ((self.drum_lfsr & 0xFFFF) as f32) / 32768.0 - 1.0;
-
-            let mut mix = 0.0f32;
-            if ((kick_mask >> step) & 1) != 0 && in_step < 2400 {
-                let env = 1.0 - (in_step as f32 / 2400.0);
-                let phase = ((in_step as f32) * (120.0 - 65.0 * (1.0 - env)) / sr as f32) % 1.0;
-                mix += fast_sin(phase) * env * env * 0.9;
-            }
-            if ((snare_mask >> step) & 1) != 0 && in_step < 1400 {
-                let env = 1.0 - (in_step as f32 / 1400.0);
-                mix += noise * env * env * 0.6;
-            }
-            if ((hat_mask >> step) & 1) != 0 && in_step < 480 {
-                let env = 1.0 - (in_step as f32 / 480.0);
-                mix += noise * env * 0.28;
-            }
-            *s = (*s + mix * vol).clamp(-1.0, 1.0);
-        }
+    /// Mixes real CC0 acoustic drum patterns (`Virtuosity Drums`) into stereo `left`/`right`.
+    pub fn mix_drum_block_stereo(&mut self, left: &mut [f32], right: &mut [f32], drum: &DrumState) {
+        self.drum_engine.process_stereo_block(left, right, drum);
     }
 
     /// Input trim (`-20..+20 dB`, true dB) applied BEFORE the effects chain, so it sets the level
@@ -7195,7 +7215,20 @@ fn voice_ch(
                     st[2] = flush_denorm(st[2] + gen_lp_a * (y - st[2]));
                     st[2]
                 };
-                *s = out * vol;
+                let raw_out = out * vol;
+                *s = if matches!(m, 0 | 2 | 10) {
+                    // 9V op-amp output rail soft-ceiling on TS-family overdrives:
+                    // bit-exact linear below 1.80, smoothly limits extreme bass smashes toward 2.60.
+                    let a = raw_out.abs();
+                    if a <= 1.80 {
+                        raw_out
+                    } else {
+                        let y = 1.80 + 0.80 * fast_tanh((a - 1.80) / 0.80);
+                        if raw_out < 0.0 { -y } else { y }
+                    }
+                } else {
+                    raw_out
+                };
             }
         }
         // ---------------- EQ (Tilt / Mid Boost via EqModel) ----------------
@@ -7457,7 +7490,8 @@ fn sync_div_ms(div_idx: usize, bpm: u16) -> Option<f32> {
         2 => q_ms * 0.75,   // 1/8D
         3 => q_ms * 0.5,    // 1/8
         4 => q_ms * 0.6667, // 1/4T
-        _ => q_ms * 0.25,   // 1/16
+        5 => q_ms * 0.25,   // 1/16
+        _ => q_ms * 2.0,    // 1/2
     };
     Some(ms.clamp(1.0, 2000.0))
 }

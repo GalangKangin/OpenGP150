@@ -675,6 +675,7 @@ pub unsafe fn pit_clear_flag(ch: usize) {
 }
 
 /// Initializes GPT1 (`0x401E_C000`) or GPT2 (`0x401F_0000`) free-running microsecond counter.
+#[unsafe(link_section = ".text.itcm")]
 pub unsafe fn gpt_init_free_run(base: usize) {
     unsafe {
         mmio_write32(base, 1 << 15); // CR[SWR]
@@ -722,6 +723,9 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
         }
         dsb();
         isb();
+        if current_cpu_mhz() > 600 {
+            let _ = set_arm_clock_core(600, true);
+        }
 
         // Clean & invalidate all D-cache ways/sets (`0xE000_EF74`) and disable D-cache.
         SCB_CSSELR.write(0);
