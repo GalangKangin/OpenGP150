@@ -397,6 +397,7 @@ pub struct OpenGp150App {
 
     workspace_view: WorkspaceView,
     show_sidebar: bool,
+    sidebar_auto_checked: bool,
     sidebar_tab: SidebarTab,
     system_tab: SystemTab,
     preset_search: String,
@@ -525,6 +526,7 @@ impl Default for OpenGp150App {
             fx_search: String::new(),
             workspace_view: WorkspaceView::Rig,
             show_sidebar: true,
+            sidebar_auto_checked: false,
             sidebar_tab: SidebarTab::Presets,
             system_tab: SystemTab::Global,
             preset_search: String::new(),
@@ -1739,6 +1741,15 @@ impl eframe::App for OpenGp150App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.shutdown_cleanly();
             return;
+        }
+        // On compact windows (<= 1160 px wide) start with the preset/model sidebar collapsed
+        // so the central signal chain and deck keep their full width; the top-bar toggle
+        // still opens it on demand.
+        if !self.sidebar_auto_checked {
+            self.sidebar_auto_checked = true;
+            if ctx.screen_rect().width() < 1160.0 {
+                self.show_sidebar = false;
+            }
         }
         if !self.deferred_drag_updates.is_empty()
             && self
@@ -9808,7 +9819,7 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
 
 /// Accumulates continuous normalized knob drag delta across high-Hz mouse frames (supports vertical + horizontal drag).
 pub fn accumulate_knob_drag_norm(cur_norm: f32, drag_delta: Vec2, fine: bool) -> f32 {
-    let sens = if fine { 520.0 } else { 150.0 };
+    let sens = if fine { 520.0 } else { 400.0 };
     let delta = (-drag_delta.y + drag_delta.x * 0.65) / sens;
     (cur_norm + delta).clamp(0.0, 1.0)
 }
@@ -10063,9 +10074,9 @@ fn rotary_knob(
         let val_txt = std::str::from_utf8(&fmt_buf[..n]).unwrap_or("");
         let pill_resp = ui.add(
             egui::Button::new(RichText::new(val_txt).monospace().small().color(pal.text))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .min_size(Vec2::new(58.0, 16.0)),
+                .fill(pal.canvas)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .min_size(Vec2::new(64.0, 16.0)),
         );
         if pill_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
@@ -10342,6 +10353,56 @@ fn load_app_icon() -> egui::IconData {
         .expect("embedded OpenGP150 icon-window-256.png must be valid PNG")
 }
 
+#[cfg(target_os = "windows")]
+/// Builds eframe wgpu options whose adapter selector prefers a real GPU but falls back to a
+/// software rasterizer (WARP on Windows, llvmpipe/lavapipe on Linux) when no hardware adapter
+/// can drive the surface. This lets the Suite start on VMs, headless boxes and machines that
+/// only expose the Microsoft Basic Display Adapter, where wgpu's default adapter request fails
+/// with "no adapter found".
+fn wgpu_options_with_software_fallback() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use std::sync::Arc;
+
+    let mut cfg = WgpuConfiguration::default();
+    let mut setup = match WgpuSetup::default() {
+        WgpuSetup::CreateNew(c) => c,
+        _ => return cfg,
+    };
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let compatible = |a: &eframe::wgpu::Adapter| {
+            surface.is_none_or(|s| a.is_surface_supported(s))
+        };
+        let score = |a: &eframe::wgpu::Adapter| -> u8 {
+            match a.get_info().device_type {
+                eframe::wgpu::DeviceType::DiscreteGpu => 4,
+                eframe::wgpu::DeviceType::IntegratedGpu => 3,
+                eframe::wgpu::DeviceType::VirtualGpu => 2,
+                eframe::wgpu::DeviceType::Cpu => 1,
+                eframe::wgpu::DeviceType::Other => 0,
+            }
+        };
+        let mut pick: Option<&eframe::wgpu::Adapter> = None;
+        for a in adapters.iter().filter(|a| compatible(a)) {
+            if pick.is_none_or(|p| score(a) > score(p)) {
+                pick = Some(a);
+            }
+        }
+        pick.cloned().ok_or_else(|| {
+            let names: Vec<String> = adapters
+                .iter()
+                .map(|a| a.get_info().name.clone())
+                .collect();
+            format!(
+                "no surface-compatible wgpu adapter found ({} adapters enumerated: {})",
+                adapters.len(),
+                names.join(", ")
+            )
+        })
+    }));
+    cfg.wgpu_setup = WgpuSetup::CreateNew(setup);
+    cfg
+}
+
 /// Launches the desktop OpenGP150 Suite GUI window.
 ///
 /// On Windows, defaults to DirectX 12 (`Renderer::Wgpu`) for universal compatibility across
@@ -10366,11 +10427,12 @@ pub fn launch_suite_gui() -> Result<(), String> {
         let forced = std::env::var("OPENGP150_RENDERER").ok();
         let use_glow = matches!(forced.as_deref(), Some("glow") | Some("gl") | Some("opengl"));
         let mut opts = make_opts();
-        opts.renderer = if use_glow {
-            eframe::Renderer::Glow
+        if use_glow {
+            opts.renderer = eframe::Renderer::Glow;
         } else {
-            eframe::Renderer::Wgpu
-        };
+            opts.renderer = eframe::Renderer::Wgpu;
+            opts.wgpu_options = wgpu_options_with_software_fallback();
+        }
         return eframe::run_native(
             "OpenGP150",
             opts,
