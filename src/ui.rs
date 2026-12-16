@@ -10354,8 +10354,8 @@ pub fn launch_suite_gui() -> Result<(), String> {
     );
     let make_opts = || eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([960.0, 640.0])
+            .with_inner_size([1080.0, 680.0])
+            .with_min_inner_size([1000.0, 660.0])
             .with_icon(load_app_icon())
             .with_title(title.clone()),
         ..Default::default()
