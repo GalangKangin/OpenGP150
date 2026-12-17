@@ -3527,7 +3527,7 @@ impl DspEngine {
                         (a_treb * 0.1).clamp(0.0, 10.0),
                     ],
                 );
-                let out_g = exp10_db((a_level - 50.0) * 0.4) * out_cal * self.nam.output_gain;
+                let out_g = exp10_db((a_level - 50.0) * 0.4) * out_cal;
                 for s in &mut path_a[..n] {
                     *s *= out_g;
                 }
@@ -3553,7 +3553,7 @@ impl DspEngine {
                     let is_a2 = hot.nam_b.is_a2_lite;
                     Self::apply_nam_ood_guard(env_b, &mut path_b[..n], in_cal * pre_g, is_a2);
                     hot.nam_b.process_block_with_scale(&mut path_b[..n], 1.0);
-                    exp10_db((b_level - 50.0) * 0.4) * out_cal * hot.nam_b.output_gain
+                    exp10_db((b_level - 50.0) * 0.4) * out_cal
                 };
                 self.apply_nam_tonestack_ch(
                     &mut path_b[..n],

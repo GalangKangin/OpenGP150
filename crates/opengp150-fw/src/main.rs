@@ -927,13 +927,17 @@ mod bare_metal {
                 }
             }
 
-            // 2) Non-blocking chunked NAM receptive-field zero-input prewarm with audio IRQs ENABLED (`rec == 0`).
+            // 2) Instant O(1) prewarm for A2-Lite (`prewarm_constant`), or chunked prewarm for legacy models.
             if node.dsp.preset_uses_nam() && node.dsp.nam.loaded && !node.dsp.nam.prewarmed {
-                let (drive, level) = node.active_nam_knobs();
-                node.dsp.nam.begin_async_prewarm(drive, level);
-                while !node.dsp.nam.step_async_prewarm(256) {
-                    usb1::flush_midi_tx(16);
-                    let _ = controls_uart::pmu_service_10ms(TICK_MS.load(Ordering::Relaxed));
+                if node.dsp.nam.is_a2_lite {
+                    node.dsp.nam.prewarm_a2_lite_instant();
+                } else {
+                    let (drive, level) = node.active_nam_knobs();
+                    node.dsp.nam.begin_async_prewarm(drive, level);
+                    while !node.dsp.nam.step_async_prewarm(256) {
+                        usb1::flush_midi_tx(16);
+                        let _ = controls_uart::pmu_service_10ms(TICK_MS.load(Ordering::Relaxed));
+                    }
                 }
             }
             // Reset post-NAM EQ & Cab IR overlap buffers cleanly before unmuting so first block has zero transient.
@@ -2368,9 +2372,13 @@ mod bare_metal {
             lpspi::lcd_draw_boot_progress(75);
             node.switch_preset(target_slot);
             if node.dsp.nam.loaded && !node.dsp.nam.prewarmed {
-                let (d, l) = node.active_nam_knobs();
-                node.dsp.nam.begin_async_prewarm(d, l);
-                while !node.dsp.nam.step_async_prewarm(256) {}
+                if node.dsp.nam.is_a2_lite {
+                    node.dsp.nam.prewarm_a2_lite_instant();
+                } else {
+                    let (d, l) = node.active_nam_knobs();
+                    node.dsp.nam.begin_async_prewarm(d, l);
+                    while !node.dsp.nam.step_async_prewarm(256) {}
+                }
             }
             lpspi::lcd_draw_boot_progress(86);
             node.flash_diag = flexspi::flash_diag_bytes();
@@ -3413,7 +3421,9 @@ mod bare_metal {
                             }
                             lpspi::UiPage::HelpGuide => {
                                 let d = if d_para >= 0 { 1i16 } else { -1i16 };
-                                panel.help_page = ((panel.help_page as i16 + d).rem_euclid(4)) as u8;
+                                panel.help_page = ((panel.help_page as i16 + d)
+                                    .rem_euclid(lpspi::HELP_GUIDE_PAGES as i16))
+                                    as u8;
                                 full_clear_next = true;
                             }
                             lpspi::UiPage::StompGig => {}
@@ -3688,7 +3698,9 @@ mod bare_metal {
                             lpspi::UiPage::HelpGuide => {
                                 if d_k1 != 0 {
                                     let d = if d_k1 >= 0 { 1i16 } else { -1i16 };
-                                    panel.help_page = ((panel.help_page as i16 + d).rem_euclid(4)) as u8;
+                                    panel.help_page = ((panel.help_page as i16 + d)
+                                        .rem_euclid(lpspi::HELP_GUIDE_PAGES as i16))
+                                        as u8;
                                     full_clear_next = true;
                                 }
                             }
@@ -4229,7 +4241,8 @@ mod bare_metal {
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::HelpGuide => {
-                                            panel.help_page = (panel.help_page + 1) % 4;
+                                            panel.help_page =
+                                                (panel.help_page + 1) % lpspi::HELP_GUIDE_PAGES;
                                             full_clear_next = true;
                                             ui_dirty = true;
                                         }
@@ -4417,7 +4430,8 @@ mod bare_metal {
                                             }
                                         }
                                         lpspi::UiPage::HelpGuide => {
-                                            panel.help_page = (panel.help_page + 1) % 4;
+                                            panel.help_page =
+                                                (panel.help_page + 1) % lpspi::HELP_GUIDE_PAGES;
                                             full_clear_next = true;
                                         }
                                     }

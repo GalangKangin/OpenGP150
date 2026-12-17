@@ -25,6 +25,7 @@ import org.opengp150.suite.protocol.LooperStatus
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
 import org.opengp150.suite.protocol.MidiLearnState
+import org.opengp150.suite.protocol.OtaRelease
 import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.protocol.PresetMidiConfig
 import org.opengp150.suite.protocol.PresetSnapshot
@@ -93,6 +94,13 @@ class MainViewModel : ViewModel() {
         private set
     var otaCompleteVersion by mutableStateOf<String?>(null)
         private set
+    var latestOtaRelease by mutableStateOf<OtaRelease?>(null)
+        private set
+    var otaChecking by mutableStateOf(false)
+        private set
+    var otaCheckError by mutableStateOf<String?>(null)
+        private set
+    private var otaStartupChecked = false
     private var lastBleDevice: BluetoothDevice? = null
     private var lastBleDisplayName: String? = null
     var saveStatusMessage by mutableStateOf<String?>(null)
@@ -912,6 +920,31 @@ class MainViewModel : ViewModel() {
             } finally {
                 uploadProgress = null
                 uploadStage = ""
+            }
+        }
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        if (otaChecking || otaFlashing) return
+        if (silent && otaStartupChecked) return
+        otaStartupChecked = true
+        otaChecking = true
+        if (!silent) {
+            otaCheckError = null
+        }
+        viewModelScope.launch {
+            try {
+                val res = runCatching { withContext(Dispatchers.IO) { OtaUpdater.fetchLatestGithubRelease() } }
+                res.onSuccess { rel ->
+                    latestOtaRelease = rel
+                    otaCheckError = null
+                }.onFailure { err ->
+                    if (!silent) {
+                        otaCheckError = err.message ?: "Unknown error"
+                    }
+                }
+            } finally {
+                otaChecking = false
             }
         }
     }

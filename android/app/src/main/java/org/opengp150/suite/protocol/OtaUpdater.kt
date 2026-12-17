@@ -41,8 +41,9 @@ sealed interface OtaCheckState {
 }
 
 /**
- * Pure-Kotlin SemVer 2.0 comparator (`vMAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`)
- * matching `src/ota.rs::compare_semver` identically.
+ * Pure-Kotlin SemVer 2.0 comparator (`vMAJOR.MINOR.PATCH[-PRERELEASE][-hotfix[.N]][+BUILD]`)
+ * matching `src/ota.rs::compare_semver` identically, where `-hotfix.N` sorts strictly AFTER
+ * its corresponding base release.
  */
 object OtaUpdater {
     fun shouldShowOtaUpdateButton(state: OtaCheckState): Boolean =
@@ -69,7 +70,42 @@ object OtaUpdater {
         val minor: Long,
         val patch: Long,
         val preIds: List<String>?,
+        val hotfixIds: List<String>?,
     )
+
+    private fun isHotfixPrefix(s: String): String? {
+        if (s.length >= 6 && s.substring(0, 6).equals("hotfix", ignoreCase = true)) {
+            val rest = s.substring(6)
+            val first = rest.firstOrNull()
+            if (first == null || first == '.' || first == '-' || first in '0'..'9') {
+                return rest
+            }
+        }
+        return null
+    }
+
+    private fun parseHotfixIds(rest: String): List<String> {
+        val trimmed = rest.trimStart('.', '-')
+        if (trimmed.isEmpty()) return emptyList()
+        return trimmed.split('.', '-').filter { it.isNotEmpty() }
+    }
+
+    private fun splitHotfixSuffix(suffix: String): Pair<List<String>?, List<String>?> {
+        isHotfixPrefix(suffix)?.let { rest ->
+            return null to parseHotfixIds(rest)
+        }
+        for (idx in suffix.indices) {
+            if (suffix[idx] == '-') {
+                val rest = isHotfixPrefix(suffix.substring(idx + 1))
+                if (rest != null) {
+                    val prePart = suffix.substring(0, idx)
+                    val preIds = if (prePart.isEmpty()) null else prePart.split('.')
+                    return preIds to parseHotfixIds(rest)
+                }
+            }
+        }
+        return suffix.split('.') to null
+    }
 
     private fun parseSemverParts(ver: String): SemVerParts {
         val noV = ver.trim().trimStart('v', 'V')
@@ -77,20 +113,25 @@ object OtaUpdater {
         val noBuild = if (plusIdx >= 0) noV.substring(0, plusIdx) else noV
         val dashIdx = noBuild.indexOf('-')
         val core: String
-        val preIds: List<String>?
+        val suffixOpt: String?
         if (dashIdx >= 0) {
             core = noBuild.substring(0, dashIdx)
-            val pre = noBuild.substring(dashIdx + 1)
-            preIds = if (pre.isNotEmpty()) pre.split('.') else null
+            val p = noBuild.substring(dashIdx + 1)
+            suffixOpt = p.ifEmpty { null }
         } else {
             core = noBuild
-            preIds = null
+            suffixOpt = null
         }
         val nums = core.split('.')
         val maj = nums.getOrNull(0)?.toLongOrNull() ?: 0L
         val min = nums.getOrNull(1)?.toLongOrNull() ?: 0L
         val pat = nums.getOrNull(2)?.toLongOrNull() ?: 0L
-        return SemVerParts(maj, min, pat, preIds)
+        val (preIds, hotfixIds) = if (suffixOpt != null) {
+            splitHotfixSuffix(suffixOpt)
+        } else {
+            null to null
+        }
+        return SemVerParts(maj, min, pat, preIds, hotfixIds)
     }
 
     private fun cmpPrereleaseId(a: String, b: String): Int {
@@ -117,16 +158,37 @@ object OtaUpdater {
 
         val ap = pa.preIds
         val bp = pb.preIds
-        if (ap == null && bp == null) return 0
-        if (ap == null) return 1 // stable > pre-release
-        if (bp == null) return -1
+        val preCmp = when {
+            ap == null && bp == null -> 0
+            ap == null -> 1 // stable > pre-release
+            bp == null -> -1
+            else -> {
+                var ord = 0
+                val n = minOf(ap.size, bp.size)
+                for (i in 0 until n) {
+                    val c = cmpPrereleaseId(ap[i], bp[i])
+                    if (c != 0) {
+                        ord = c
+                        break
+                    }
+                }
+                if (ord == 0) ap.size.compareTo(bp.size) else ord
+            }
+        }
+        if (preCmp != 0) return preCmp
 
-        val n = minOf(ap.size, bp.size)
+        val ahf = pa.hotfixIds
+        val bhf = pb.hotfixIds
+        if (ahf == null && bhf == null) return 0
+        if (ahf == null) return -1 // hotfix > base release
+        if (bhf == null) return 1
+
+        val n = minOf(ahf.size, bhf.size)
         for (i in 0 until n) {
-            val c = cmpPrereleaseId(ap[i], bp[i])
+            val c = cmpPrereleaseId(ahf[i], bhf[i])
             if (c != 0) return c
         }
-        return ap.size.compareTo(bp.size)
+        return ahf.size.compareTo(bhf.size)
     }
 
     fun isNewerVersion(installed: String, candidate: String): Boolean =

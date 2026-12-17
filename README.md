@@ -1,9 +1,9 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/badge/Release-v0.5.1--hotfix.2-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.2-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Release `0.5.1-hotfix.2` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.5.2` · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ `528–792 MHz` `AUTO` DVFS & `864 MHz` `EXTREME` mode).
 
@@ -105,17 +105,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.1.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.2.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.1.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.2.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.1.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.1.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.2.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.2.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.1.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.2.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite
@@ -157,9 +157,12 @@ cd opengp150/android
 
 ---
 
-## Audio Sample Credits
+## Credits & Open-Source Acknowledgments
 
-- Built-in acoustic drum kit samples are sourced from **Virtuosity Drums** ([Versilian Studios](https://vis.versilstudios.com) & Austin McMahon, auxiliary percussion by VSCO 2 / Karoryfer, **CC0 1.0 Universal**) and **Salamander Drumkit** (Alexander Holm / Rytmenpinne, kick sample, **CC-BY 3.0**). See [CREDITS.md](CREDITS.md) for the full sample list and reproducible pack builder.
+- **Neural Amp Modeling:** Compatible with **NeuralAmpModelerCore** ([sdatkinson/NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), MIT License) and **Neural Amp Modeler** ([sdatkinson/neural-amp-modeler](https://github.com/sdatkinson/neural-amp-modeler), MIT License) for `.nam` WaveNet, LSTM, Linear, `SlimmableContainer`, and `Sequential` architectures.
+- **NAM A2 Engine Optimizations:** Cortex-M7F `T=6`/`T=12` A2-Lite ITCM kernels, `.namb` binary container parsing, and A2-Lite/A2-Full reference verification informed by **NAM A2 Engine** ([tone-3000/nam-a2-engine](https://github.com/tone-3000/nam-a2-engine), MIT License, Tone 3000 & contributors).
+- **Audio Samples:** Built-in acoustic drum kit samples are sourced from **Virtuosity Drums** ([Versilian Studios](https://vis.versilstudios.com) & Austin McMahon, auxiliary percussion by VSCO 2 / Karoryfer, **CC0 1.0 Universal**) and **Salamander Drumkit** (Alexander Holm / Rytmenpinne, kick sample, **CC-BY 3.0**).
+- **Desktop & Android Libraries:** Powered by `eframe`/`egui`, `wgpu`, `midir`, `btleplug`, `rfd`, `serde`, `tokio`, `ureq`, Kotlin, and AndroidX Jetpack Compose. See [CREDITS.md](CREDITS.md) for full details and licenses.
 
 ---
 

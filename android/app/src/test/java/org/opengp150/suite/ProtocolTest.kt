@@ -490,4 +490,134 @@ class ProtocolTest {
         wire[63] = 0
         assertEquals(5, GlobalSettings.decode(wire)!!.exp2AutoEngage)
     }
+
+    @Test
+    fun nambA2LiteAndSlimmableMaxValueMetadataParity() {
+        val weights = FloatArray(AssetPrep.A2_LITE_WEIGHT_COUNT) { 0f }
+        weights[0] = 0.75f
+        weights[AssetPrep.A2_LITE_WEIGHT_COUNT - 1] = 1.0f
+
+        // 1. Build a valid .namb v1 A2-Lite binary and parse via AssetPrep.prepareNamA2Lite
+        val total = 102 + weights.size * 4
+        val namb = ByteArray(total)
+        val bb = java.nio.ByteBuffer.wrap(namb).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        namb[0] = 'B'.code.toByte(); namb[1] = 'M'.code.toByte(); namb[2] = 'A'.code.toByte(); namb[3] = 'N'.code.toByte()
+        bb.putShort(4, 1) // version
+        bb.putInt(8, total)
+        bb.putInt(12, 102)
+        bb.putInt(16, weights.size)
+        namb[35] = 7 // loudness + in_dbu + out_dbu present
+        bb.putDouble(36, 48000.0)
+        bb.putDouble(44, -20.0)
+        bb.putDouble(52, 6.0)
+        bb.putDouble(60, 0.0)
+        namb[80] = 3; namb[84] = 1; namb[86] = 1; namb[87] = 0
+        bb.putShort(94, 3); bb.putShort(96, 3); bb.putShort(98, 16)
+        namb[101] = 23
+        for (i in weights.indices) bb.putFloat(102 + i * 4, weights[i])
+        var crc = -1
+        for (i in 0 until total) {
+            if (i in 24..27) continue
+            crc = crc xor (namb[i].toInt() and 0xFF)
+            repeat(8) { crc = if ((crc and 1) != 0) (crc ushr 1) xor -0x12477CE0 else (crc ushr 1) }
+        }
+        bb.putInt(24, crc.inv())
+
+        val opnm = AssetPrep.prepareNamA2Lite(namb).getOrThrow()
+        assertEquals(AssetPrep.OPNM_WIRE_LEN, opnm.size)
+        val opBb = java.nio.ByteBuffer.wrap(opnm).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(48000, opBb.getInt(12))
+        assertEquals(-20.0f, opBb.getFloat(44), 1e-4f)
+
+        // 2. SlimmableContainer with `max_value: 0.5` + per-key metadata merge
+        val wStr = weights.joinToString(",")
+        val slim = """
+            {
+              "version": "0.6.0",
+              "architecture": "SlimmableContainer",
+              "sample_rate": 48000,
+              "metadata": {"input_level_dbu": 6.0, "loudness": -12.0},
+              "weights": [],
+              "config": {
+                "submodels": [
+                  {
+                    "min_value": 0.0,
+                    "max_value": 0.5,
+                    "model": {
+                      "architecture": "WaveNet",
+                      "metadata": {"loudness": -24.0},
+                      "config": {"head_scale": 1.0},
+                      "weights": [$wStr]
+                    }
+                  },
+                  {
+                    "min_value": 0.5,
+                    "max_value": 1.0,
+                    "model": {"architecture": "WaveNet", "config": {}, "weights": [1.0, 2.0, 3.0]}
+                  }
+                ]
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val slimOpnm = AssetPrep.prepareNamA2Lite(slim).getOrThrow()
+        val sBb = java.nio.ByteBuffer.wrap(slimOpnm).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(6.0f, sBb.getFloat(36), 1e-4f)
+        assertEquals(-24.0f, sBb.getFloat(44), 1e-4f)
+    }
+
+    @Test
+    fun sequentialNested3StageConvolutionAndValidationParity() {
+        val wAmp = FloatArray(AssetPrep.A2_LITE_WEIGHT_COUNT) { 0f }
+        wAmp[AssetPrep.A2_LITE_WEIGHT_COUNT - 1] = 1.0f
+        val ampStr = wAmp.joinToString(",")
+
+        val nested = """
+            {
+              "version": "0.7.0",
+              "architecture": "Sequential",
+              "sample_rate": 48000,
+              "metadata": {"output_level_dbu": 12.0},
+              "weights": [],
+              "config": {
+                "models": [
+                  {
+                    "version": "0.7.0",
+                    "architecture": "Sequential",
+                    "weights": [],
+                    "config": {
+                      "models": [{
+                        "version": "0.6.0",
+                        "architecture": "WaveNet",
+                        "config": {"head_scale": 1.0},
+                        "weights": [$ampStr]
+                      }]
+                    }
+                  },
+                  {
+                    "version": "0.7.0",
+                    "architecture": "Linear",
+                    "config": {"receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1},
+                    "weights": [0.25, 0.5]
+                  },
+                  {
+                    "version": "0.7.0",
+                    "architecture": "Linear",
+                    "config": {"receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1},
+                    "weights": [0.5, 1.0]
+                  }
+                ]
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val rig = AssetPrep.parseSequentialNam(nested, 48000).getOrThrow()!!
+        assertEquals(3, rig.layerCount)
+        assertEquals(3, rig.stage1Summary.taps)
+        val cabBb = java.nio.ByteBuffer.wrap(rig.stage1Cab).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0.5, cabBb.getInt(0) / 8388608.0, 1e-5)
+        assertEquals(0.5, cabBb.getInt(4) / 8388608.0, 1e-5)
+        assertEquals(0.125, cabBb.getInt(8) / 8388608.0, 1e-5)
+
+        val badWeights = """{"version":"0.7.0","architecture":"Sequential","weights":[0.1],"config":{"models":[]}}""".toByteArray()
+        assertTrue(AssetPrep.parseSequentialNam(badWeights, 48000).isFailure)
+    }
 }

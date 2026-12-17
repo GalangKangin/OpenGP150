@@ -221,6 +221,71 @@ object AssetPrep {
      * Compiles an `.opnm` binary or official NAM A2-Lite `.nam` JSON (`1871` weights / SlimmableContainer)
      * into a `7680`-byte `OPNM v3` payload ready for `CMD_UPLOAD_NAM`.
      */
+    private fun nambCrc32(bytes: ByteArray, totalSize: Int): Int {
+        var crc = -1
+        for (idx in 0 until totalSize) {
+            if (idx in 24..27) continue
+            crc = crc xor (bytes[idx].toInt() and 0xFF)
+            repeat(8) {
+                crc = if ((crc and 1) != 0) (crc ushr 1) xor -0x12477CE0 else (crc ushr 1)
+            }
+        }
+        return crc.inv()
+    }
+
+    private fun packA2LiteOpnm(
+        weights: FloatArray,
+        sr: Int,
+        headDilation: Int,
+        inDbu: Float?,
+        outDbu: Float?,
+        loudness: Float?,
+    ): ByteArray {
+        val inGain = if (inDbu != null) 10.0.pow(((12f - inDbu) / 20f).toDouble()).toFloat().coerceIn(0.0625f, 16f) else 1f
+        val outGain = when {
+            loudness != null -> 10.0.pow(((-18f - loudness) / 20f).toDouble()).toFloat().coerceIn(0.0625f, 16f)
+            outDbu != null -> 10.0.pow(((-outDbu) / 20f).toDouble()).toFloat().coerceIn(0.0625f, 16f)
+            else -> 1f
+        }
+        val headScale = weights[1870]
+        require(headScale.isFinite() && headScale != 0f) {
+            "A2-Lite head_scale weight must be finite and non-zero."
+        }
+        val headBias = weights[1869] * headScale
+
+        var cflags = 0
+        if (inDbu != null) cflags = cflags or 1
+        if (outDbu != null) cflags = cflags or 2
+        if (loudness != null) cflags = cflags or 4
+
+        val out = ByteArray(OPNM_WIRE_LEN)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        out[0] = 'O'.code.toByte(); out[1] = 'P'.code.toByte(); out[2] = 'N'.code.toByte(); out[3] = 'M'.code.toByte()
+        bb.putShort(4, 3.toShort()) // OPNM v3 (A2-Lite)
+        out[6] = 3
+        out[7] = 23
+        out[8] = 2 // LeakyRelu
+        out[9] = 1 // A2Lite23
+        out[10] = headDilation.coerceIn(1, 8).toByte()
+        bb.putInt(12, sr.coerceAtLeast(8000))
+        bb.putFloat(16, inGain)
+        bb.putFloat(20, outGain)
+        bb.putFloat(24, headScale)
+        bb.putFloat(28, headBias)
+        bb.putFloat(36, inDbu ?: 12f)
+        bb.putFloat(40, outDbu ?: 0f)
+        bb.putFloat(44, loudness ?: -18f)
+        out[48] = cflags.toByte()
+
+        for (i in 0 until A2_LITE_WEIGHT_COUNT) {
+            bb.putFloat(OPNM_V3_HDR_LEN + i * 4, weights[i])
+        }
+        val crc = ieeeCrc32(out, OPNM_V3_HDR_LEN, OPNM_V3_DATA_LEN)
+        bb.putInt(32, crc)
+        return out
+    }
+
+    @Suppress("UNCHECKED_CAST")
     fun prepareNamA2Lite(bytes: ByteArray): Result<ByteArray> = runCatching {
         if (bytes.size >= 4 &&
             bytes[0] == 'O'.code.toByte() && bytes[1] == 'P'.code.toByte() &&
@@ -230,6 +295,47 @@ object AssetPrep {
             val out = ByteArray(OPNM_WIRE_LEN)
             bytes.copyInto(out, 0, 0, bytes.size.coerceAtMost(OPNM_WIRE_LEN))
             return@runCatching out
+        }
+
+        if (bytes.size >= 102 &&
+            bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte() &&
+            bytes[2] == 'A'.code.toByte() && bytes[3] == 'N'.code.toByte()
+        ) {
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val ver = bb.getShort(4).toInt() and 0xFFFF
+            require(ver == 1) { "Unsupported .namb version $ver." }
+            val totalSize = bb.getInt(8)
+            val weightsOff = bb.getInt(12)
+            val weightCount = bb.getInt(16)
+            val storedCrc = bb.getInt(24)
+            require(totalSize >= 102 && totalSize <= bytes.size && weightsOff >= 102 && weightsOff.toLong() + weightCount.toLong() * 4L <= totalSize.toLong()) {
+                "Truncated .namb file."
+            }
+            require(nambCrc32(bytes, totalSize) == storedCrc) { "Corrupted .namb CRC32." }
+            val metaFlags = bytes[35].toInt() and 0xFF
+            val sr = bb.getDouble(36).roundToInt().coerceIn(8000, 192000)
+            val loudness = bb.getDouble(44).toFloat().takeIf { (metaFlags and 1) != 0 && it.isFinite() }
+            val inDbu = bb.getDouble(52).toFloat().takeIf { (metaFlags and 2) != 0 && it.isFinite() }
+            val outDbu = bb.getDouble(60).toFloat().takeIf { (metaFlags and 4) != 0 && it.isFinite() }
+            require(bytes[80].toInt() == 3 && bytes[84].toInt() == 1 && bytes[86].toInt() == 1 && bytes[87].toInt() == 0) {
+                "Unsupported .namb model shape (expected single WaveNet layer array)."
+            }
+            val ch = bb.getShort(94).toInt() and 0xFFFF
+            val bn = bb.getShort(96).toInt() and 0xFFFF
+            val headK = bb.getShort(98).toInt() and 0xFFFF
+            val layers = bytes[101].toInt() and 0xFF
+            if (weightCount == 12146 && ch == 8 && bn == 8 && headK == 16 && layers == 23) {
+                error("Android supports A2-Lite (.namb 3ch x 23L, 1871 weights); distill A2-Full (8ch x 23L) to .opnm via Desktop Suite.")
+            }
+            require(weightCount == A2_LITE_WEIGHT_COUNT && ch == 3 && bn == 3 && headK == 16 && layers == 23) {
+                "Unsupported .namb shape ${ch}ch x ${layers}L ($weightCount weights; expected A2-Lite 3ch x 23L)."
+            }
+            val weights = FloatArray(A2_LITE_WEIGHT_COUNT) { idx ->
+                val v = bb.getFloat(weightsOff + idx * 4)
+                require(v.isFinite()) { "Non-finite .namb weight at index $idx." }
+                v
+            }
+            return@runCatching packA2LiteOpnm(weights, sr, 1, inDbu, outDbu, loudness)
         }
 
         val text = String(bytes, Charsets.UTF_8)
@@ -338,7 +444,12 @@ object AssetPrep {
 
         val topMeta = topObj["metadata"] as? Map<*, *>
         val rootMeta = root["metadata"] as? Map<*, *>
-        val meta = if (rootMeta != null) rootMeta else topMeta
+        val meta = if (rootMeta != null || topMeta != null) {
+            buildMap<Any?, Any?> {
+                topMeta?.forEach { (k, v) -> if (v != null) put(k, v) }
+                rootMeta?.forEach { (k, v) -> if (v != null) put(k, v) }
+            }
+        } else null
 
         val inDbu = (meta?.get("input_level_dbu") as? Number)?.toFloat()?.takeIf { it.isFinite() }
         val outDbu = (meta?.get("output_level_dbu") as? Number)?.toFloat()?.takeIf { it.isFinite() }
@@ -352,48 +463,7 @@ object AssetPrep {
         val headDilation = (((head?.get("dilation") ?: head?.get("head_dilation")) as? Number)?.toInt() ?: 1)
             .coerceIn(1, 8)
 
-        val inGain = if (inDbu != null) 10.0.pow(((12f - inDbu) / 20f).toDouble()).toFloat().coerceIn(0.25f, 4f) else 1f
-        val outGain = when {
-            loudness != null -> 10.0.pow(((-18f - loudness) / 20f).toDouble()).toFloat().coerceIn(0.25f, 4f)
-            outDbu != null -> 10.0.pow(((-outDbu) / 20f).toDouble()).toFloat().coerceIn(0.25f, 4f)
-            else -> 1f
-        }
-        val headScale = weights[1870]
-        require(headScale.isFinite() && headScale != 0f) {
-            "A2-Lite head_scale weight must be finite and non-zero."
-        }
-        val headBias = weights[1869] * headScale
-
-        var cflags = 0
-        if (inDbu != null) cflags = cflags or 1
-        if (outDbu != null) cflags = cflags or 2
-        if (loudness != null) cflags = cflags or 4
-
-        val out = ByteArray(OPNM_WIRE_LEN)
-        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-        out[0] = 'O'.code.toByte(); out[1] = 'P'.code.toByte(); out[2] = 'N'.code.toByte(); out[3] = 'M'.code.toByte()
-        bb.putShort(4, 3.toShort()) // OPNM v3 (A2-Lite)
-        out[6] = 3
-        out[7] = 23
-        out[8] = 2 // LeakyRelu
-        out[9] = 1 // A2Lite23
-        out[10] = headDilation.toByte()
-        bb.putInt(12, sr)
-        bb.putFloat(16, inGain)
-        bb.putFloat(20, outGain)
-        bb.putFloat(24, headScale)
-        bb.putFloat(28, headBias)
-        bb.putFloat(36, inDbu ?: 12f)
-        bb.putFloat(40, outDbu ?: 0f)
-        bb.putFloat(44, loudness ?: -18f)
-        out[48] = cflags.toByte()
-
-        for (i in 0 until A2_LITE_WEIGHT_COUNT) {
-            bb.putFloat(OPNM_V3_HDR_LEN + i * 4, weights[i])
-        }
-        val crc = ieeeCrc32(out, OPNM_V3_HDR_LEN, OPNM_V3_DATA_LEN)
-        bb.putInt(32, crc)
-        out
+        packA2LiteOpnm(weights, sr, headDilation, inDbu, outDbu, loudness)
     }
 
     fun prepareCabNam(bytes: ByteArray, targetRate: Int = 48000): Result<Pair<ByteArray, CabNamSummary>> = runCatching {
@@ -405,8 +475,16 @@ object AssetPrep {
             return@runCatching opnm to CabNamSummary("OPNM A2-Lite Cab", targetRate, 1, 0, true)
         }
         val text = String(bytes, Charsets.UTF_8)
-        val topObj = MiniJson.parseObject(text)
+        val parsedTop = MiniJson.parseObject(text)
             ?: error("File is neither an .opnm binary nor valid .nam JSON.")
+        val topObj = if ((parsedTop["architecture"] as? String).equals("Sequential", ignoreCase = true)) {
+            val flat = mutableListOf<Map<String, Any?>>()
+            val resolvedSr = flattenSequentialStages(parsedTop, null, null, flat)
+            validateSequentialChannelLinks(flat)
+            if (flat.all { (it["architecture"] as? String).equals("Linear", ignoreCase = true) }) {
+                convolveLinearStagesF64(flat, resolvedSr?.roundToInt() ?: targetRate)
+            } else parsedTop
+        } else parsedTop
         val arch = topObj["architecture"] as? String ?: ""
         if (arch.equals("Linear", ignoreCase = true)) {
             val cfg = topObj["config"] as? Map<*, *> ?: error("Linear .nam missing config.")
@@ -491,31 +569,212 @@ object AssetPrep {
         opnm to CabNamSummary("A2-Lite Nonlinear Cab", targetRate, 1, 0, true)
     }
 
+    private fun positiveSampleRate(m: Map<String, Any?>): Double? =
+        (m["sample_rate"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it > 0.0 }
+
+    private fun checkSampleRateMatch(resolved: Double?, candidate: Double?): Double? {
+        if (candidate == null) return resolved
+        if (resolved != null) {
+            require(kotlin.math.abs(resolved - candidate) <= 0.5) {
+                "SequentialModel: submodel sample rate mismatch (expected $resolved, got $candidate)"
+            }
+            return resolved
+        }
+        return candidate
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun flattenSequentialStages(
+        node: Map<String, Any?>,
+        parentVer: Any?,
+        parentSr: Double?,
+        out: MutableList<Map<String, Any?>>,
+    ): Double? {
+        val topWeights = node["weights"] as? List<*>
+        require(topWeights == null || topWeights.isEmpty()) {
+            "Sequential: top-level weights must be empty; weights belong to the child models"
+        }
+        var resolvedSr = checkSampleRateMatch(parentSr, positiveSampleRate(node))
+        val cfg = node["config"] as? Map<String, Any?> ?: error("Sequential .nam missing config.")
+        val stages = (cfg["models"] as? List<Any?>) ?: (cfg["layers"] as? List<Any?>)
+            ?: error("Sequential .nam missing config.models/layers.")
+        require(stages.isNotEmpty()) { "Sequential: 'models' must be a non-empty array" }
+        val curVer = node["version"] ?: parentVer
+        val curMeta = node["metadata"] as? Map<*, *>
+
+        for (childAny in stages) {
+            val child = childAny as? Map<String, Any?>
+                ?: error("Sequential: each child model must be a JSON object.")
+            require(child.containsKey("architecture") && child.containsKey("config")) {
+                "Sequential: each child must specify architecture and config."
+            }
+            val childArch = child["architecture"] as? String ?: ""
+            if (childArch.equals("Sequential", ignoreCase = true)) {
+                resolvedSr = flattenSequentialStages(child, curVer, resolvedSr, out)
+            } else {
+                resolvedSr = checkSampleRateMatch(resolvedSr, positiveSampleRate(child))
+                val leaf = child.toMutableMap()
+                if (!leaf.containsKey("version") && curVer != null) leaf["version"] = curVer
+                if (positiveSampleRate(leaf) == null && resolvedSr != null) leaf["sample_rate"] = resolvedSr
+                if (!childArch.equals("Linear", ignoreCase = true) && curMeta != null) {
+                    val childMeta = leaf["metadata"] as? Map<*, *>
+                    val merged = LinkedHashMap<Any?, Any?>()
+                    curMeta.forEach { (k, v) -> if (v != null) merged[k] = v }
+                    childMeta?.forEach { (k, v) -> if (v != null) merged[k] = v }
+                    if (merged.isNotEmpty()) leaf["metadata"] = merged
+                }
+                out.add(leaf)
+            }
+        }
+        return resolvedSr
+    }
+
+    private fun stageChannelShape(stage: Map<String, Any?>): Pair<Int, Int> {
+        val arch = stage["architecture"] as? String ?: ""
+        if (arch.equals("Linear", ignoreCase = true)) {
+            val cfg = stage["config"] as? Map<*, *> ?: error("missing Linear config")
+            val inCh = (cfg["in_channels"] as? Number)?.toInt() ?: 1
+            val outCh = (cfg["out_channels"] as? Number)?.toInt() ?: 1
+            require(inCh >= 1 && outCh >= 1) { "Linear stage channel count must be >= 1" }
+            return inCh to outCh
+        }
+        val resolved = unwrapA2LiteRoot(stage)
+        val cfg = resolved["config"] as? Map<*, *>
+        val arr0 = (cfg?.get("layers") as? List<*>)?.firstOrNull() as? Map<*, *>
+        val inCh = ((cfg?.get("in_channels") ?: cfg?.get("input_size") ?: arr0?.get("input_size")) as? Number)?.toInt() ?: 1
+        val outCh = (cfg?.get("out_channels") as? Number)?.toInt() ?: 1
+        return inCh.coerceAtLeast(1) to outCh.coerceAtLeast(1)
+    }
+
+    private fun validateSequentialChannelLinks(stages: List<Map<String, Any?>>) {
+        val shapes = stages.map { stageChannelShape(it) }
+        for (i in 1 until shapes.size) {
+            require(shapes[i - 1].second == shapes[i].first) {
+                "SequentialModel: channel mismatch between submodels ${i - 1} and $i (${shapes[i - 1].second} output channels versus ${shapes[i].first} input channels)"
+            }
+        }
+    }
+
+    private class ParsedLinearFir(
+        val inCh: Int,
+        val outCh: Int,
+        val rf: Int,
+        val kernel: Array<Array<DoubleArray>>, // [oc][ic][lag]
+        val bias: DoubleArray,
+    )
+
+    private fun parseLinearStageF64(stage: Map<String, Any?>): ParsedLinearFir {
+        val cfg = stage["config"] as? Map<*, *> ?: error("Linear .nam missing config.")
+        val rf = (cfg["receptive_field"] as? Number)?.toInt()
+            ?: error("Linear .nam missing receptive_field.")
+        require(rf in 1..65536) { "Invalid Linear receptive_field: $rf." }
+        val hasBias = cfg["bias"] as? Boolean ?: false
+        val inCh = (cfg["in_channels"] as? Number)?.toInt() ?: 1
+        val outCh = (cfg["out_channels"] as? Number)?.toInt() ?: 1
+        require(inCh in 1..2 && outCh in 1..2) { "Unsupported Linear channels ($inCh -> $outCh)." }
+        val weightsList = stage["weights"] as? List<*> ?: error("Missing weights array in Linear .nam.")
+        val expected = outCh * inCh * rf + if (hasBias) outCh else 0
+        require(weightsList.size == expected) {
+            "Linear .nam weight count mismatch: expected $expected, got ${weightsList.size}."
+        }
+        val calGain = ((stage["metadata"] as? Map<*, *>)?.get("output_level_dbu") as? Number)
+            ?.toDouble()?.takeIf { it.isFinite() }?.let { 10.0.pow(-it / 20.0) } ?: 1.0
+        val kernel = Array(outCh) { oc ->
+            Array(inCh) { ic ->
+                val base = (oc * inCh + ic) * rf
+                DoubleArray(rf) { lag ->
+                    val w = (weightsList[base + (rf - 1 - lag)] as? Number)?.toDouble()
+                        ?: error("Non-numeric weight in Linear stage.")
+                    require(w.isFinite()) { "Non-finite weight in Linear stage." }
+                    w * calGain
+                }
+            }
+        }
+        val bias = DoubleArray(outCh) { oc ->
+            if (!hasBias) 0.0 else ((weightsList[outCh * inCh * rf + oc] as? Number)?.toDouble() ?: 0.0) * calGain
+        }
+        return ParsedLinearFir(inCh, outCh, rf, kernel, bias)
+    }
+
+    private fun convolveLinearStagesF64(stages: List<Map<String, Any?>>, fallbackSr: Int): Map<String, Any?> {
+        var acc = parseLinearStageF64(stages[0])
+        for (idx in 1 until stages.size) {
+            val nxt = parseLinearStageF64(stages[idx])
+            require(acc.outCh == nxt.inCh) { "Linear FIR channel mismatch (${acc.outCh} vs ${nxt.inCh})." }
+            val newRf = (acc.rf + nxt.rf - 1).coerceAtMost(65536)
+            val combined = Array(nxt.outCh) { Array(acc.inCh) { DoubleArray(newRf) } }
+            val newBias = nxt.bias.copyOf()
+            for (oc in 0 until nxt.outCh) {
+                for (mid in 0 until acc.outCh) {
+                    val nxtOm = nxt.kernel[oc][mid]
+                    newBias[oc] += nxtOm.sum() * acc.bias[mid]
+                    for (ic in 0 until acc.inCh) {
+                        val accMi = acc.kernel[mid][ic]
+                        val dst = combined[oc][ic]
+                        for (t1 in accMi.indices) {
+                            val av = accMi[t1]
+                            if (av == 0.0) continue
+                            for (t2 in nxtOm.indices) {
+                                val t = t1 + t2
+                                if (t < newRf) dst[t] += av * nxtOm[t2]
+                            }
+                        }
+                    }
+                }
+            }
+            acc = ParsedLinearFir(acc.inCh, nxt.outCh, newRf, combined, newBias)
+        }
+        val emitBias = acc.bias.any { kotlin.math.abs(it) > 1e-12 }
+        val weightsOut = ArrayList<Double>(acc.outCh * acc.inCh * acc.rf + if (emitBias) acc.outCh else 0)
+        for (oc in 0 until acc.outCh) {
+            for (ic in 0 until acc.inCh) {
+                for (lag in (acc.rf - 1) downTo 0) weightsOut.add(acc.kernel[oc][ic][lag])
+            }
+        }
+        if (emitBias) for (b in acc.bias) weightsOut.add(b)
+        val sr = positiveSampleRate(stages[0]) ?: fallbackSr.toDouble()
+        return linkedMapOf(
+            "version" to (stages[0]["version"] ?: "0.7.0"),
+            "architecture" to "Linear",
+            "sample_rate" to sr,
+            "config" to linkedMapOf(
+                "receptive_field" to acc.rf,
+                "bias" to emitBias,
+                "in_channels" to acc.inCh,
+                "out_channels" to acc.outCh,
+            ),
+            "weights" to weightsOut,
+        )
+    }
+
     @Suppress("UNCHECKED_CAST")
     fun parseSequentialNam(bytes: ByteArray, targetRate: Int = 48000): Result<SequentialRig?> = runCatching {
         val text = String(bytes, Charsets.UTF_8)
         val topObj = MiniJson.parseObject(text) ?: return@runCatching null
         val arch = topObj["architecture"] as? String ?: ""
         if (!arch.equals("Sequential", ignoreCase = true)) return@runCatching null
-        val cfg = topObj["config"] as? Map<String, Any?> ?: error("Sequential .nam missing config.")
-        val stages = (cfg["models"] as? List<Any?>) ?: (cfg["layers"] as? List<Any?>)
-            ?: error("Sequential .nam missing config.models/layers.")
-        require(stages.size >= 2) { "Sequential .nam requires at least 2 layers (got ${stages.size})." }
-
-        fun inheritJson(stageAny: Any?): String {
-            val base = (stageAny as? Map<String, Any?>)?.toMutableMap()
-                ?: error("Invalid Sequential stage object.")
-            if (!base.containsKey("version") && topObj.containsKey("version")) base["version"] = topObj["version"]
-            if (!base.containsKey("sample_rate") && topObj.containsKey("sample_rate")) base["sample_rate"] = topObj["sample_rate"]
-            if (base["metadata"] == null && topObj.containsKey("metadata")) base["metadata"] = topObj["metadata"]
-            return MiniJson.encode(base)
+        val flat = mutableListOf<Map<String, Any?>>()
+        val resolvedSr = flattenSequentialStages(topObj, null, null, flat)
+        validateSequentialChannelLinks(flat)
+        if (flat.size < 2) return@runCatching null
+        val trailingLin = flat.asReversed().takeWhile {
+            (it["architecture"] as? String).equals("Linear", ignoreCase = true)
+        }.size
+        if (trailingLin == flat.size) return@runCatching null
+        val split = if (trailingLin > 0) flat.size - trailingLin else flat.size - 1
+        require(split == 1) {
+            "Multi-stage nonlinear Sequential ($split amp stages) requires Desktop Suite distillation."
         }
-
-        val s0Json = inheritJson(stages[0])
-        val s1Json = inheritJson(stages[1])
+        val s0Json = MiniJson.encode(flat[0])
+        val s1Map = if (flat.size - split == 1) {
+            flat[split]
+        } else {
+            convolveLinearStagesF64(flat.subList(split, flat.size), resolvedSr?.roundToInt() ?: targetRate)
+        }
+        val s1Json = MiniJson.encode(s1Map)
         val s0Opnm = prepareNamA2Lite(s0Json.toByteArray(Charsets.UTF_8)).getOrThrow()
         val (s1Cab, s1Sum) = prepareCabNam(s1Json.toByteArray(Charsets.UTF_8), targetRate).getOrThrow()
-        SequentialRig(stages.size, s0Opnm, s1Cab, s1Sum, s0Json, s1Json)
+        SequentialRig(flat.size, s0Opnm, s1Cab, s1Sum, s0Json, s1Json)
     }
 
     private fun resampleSinc(samples: DoubleArray, srcRate: Int, dstRate: Int): DoubleArray {
@@ -553,9 +812,12 @@ object AssetPrep {
                 var picked: Map<String, Any?>? = null
                 for (entry in submodels) {
                     val em = entry as? Map<String, Any?> ?: continue
+                    val maxVal = (em["max_value"] as? Number)?.toDouble()
+                    val sizeVal = ((em["min_size"] ?: em["size"]) as? Number)?.toDouble()
+                    val isLiteFlag = (maxVal != null && maxVal <= 0.5) || (sizeVal != null && sizeVal < 0.5)
                     val m = (em["model"] as? Map<String, Any?>) ?: em
                     val w = m["weights"] as? List<*>
-                    if (w != null && w.size == A2_LITE_WEIGHT_COUNT) {
+                    if (w != null && (w.size == A2_LITE_WEIGHT_COUNT || (isLiteFlag && w.isNotEmpty()))) {
                         picked = m
                         break
                     }
@@ -575,8 +837,13 @@ object AssetPrep {
                     if (!out.containsKey("sample_rate") && top.containsKey("sample_rate")) {
                         out["sample_rate"] = top["sample_rate"]
                     }
-                    if (out["metadata"] == null && top.containsKey("metadata")) {
-                        out["metadata"] = top["metadata"]
+                    val topMeta = top["metadata"] as? Map<*, *>
+                    if (topMeta != null) {
+                        val childMeta = out["metadata"] as? Map<*, *>
+                        val merged = LinkedHashMap<Any?, Any?>()
+                        topMeta.forEach { (k, v) -> if (v != null) merged[k] = v }
+                        childMeta?.forEach { (k, v) -> if (v != null) merged[k] = v }
+                        out["metadata"] = merged
                     }
                     return out
                 }

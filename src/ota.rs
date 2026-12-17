@@ -199,10 +199,55 @@ pub fn evaluate_ota_check_result(
     }
 }
 
-fn parse_semver_parts(ver: &str) -> ((u64, u64, u64), Option<Vec<&str>>) {
+fn is_hotfix_prefix(s: &str) -> Option<&str> {
+    if s.len() >= 6 && s[..6].eq_ignore_ascii_case("hotfix") {
+        let rest = &s[6..];
+        match rest.as_bytes().first() {
+            None | Some(b'.') | Some(b'-') => Some(rest),
+            Some(b) if b.is_ascii_digit() => Some(rest),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_hotfix_ids(rest: &str) -> Vec<&str> {
+    let trimmed = rest.trim_start_matches(['.', '-']);
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed
+            .split(['.', '-'])
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+fn split_hotfix_suffix(suffix: &str) -> (Option<Vec<&str>>, Option<Vec<&str>>) {
+    if let Some(rest) = is_hotfix_prefix(suffix) {
+        return (None, Some(parse_hotfix_ids(rest)));
+    }
+    for (idx, b) in suffix.bytes().enumerate() {
+        if b == b'-'
+            && let Some(rest) = is_hotfix_prefix(&suffix[idx + 1..])
+        {
+            let pre_part = &suffix[..idx];
+            let pre_ids = if pre_part.is_empty() {
+                None
+            } else {
+                Some(pre_part.split('.').collect())
+            };
+            return (pre_ids, Some(parse_hotfix_ids(rest)));
+        }
+    }
+    (Some(suffix.split('.').collect()), None)
+}
+
+fn parse_semver_parts(ver: &str) -> ((u64, u64, u64), Option<Vec<&str>>, Option<Vec<&str>>) {
     let no_v = ver.trim().trim_start_matches(['v', 'V']);
     let no_build = no_v.split_once('+').map_or(no_v, |(before, _)| before);
-    let (core, pre) = match no_build.split_once('-') {
+    let (core, suffix_opt) = match no_build.split_once('-') {
         Some((c, p)) if !p.is_empty() => (c, Some(p)),
         Some((c, _)) => (c, None),
         None => (no_build, None),
@@ -211,8 +256,11 @@ fn parse_semver_parts(ver: &str) -> ((u64, u64, u64), Option<Vec<&str>>) {
     let maj = nums.next().unwrap_or(0);
     let min = nums.next().unwrap_or(0);
     let pat = nums.next().unwrap_or(0);
-    let pre_ids = pre.map(|p| p.split('.').collect::<Vec<_>>());
-    ((maj, min, pat), pre_ids)
+    let (pre_ids, hotfix_ids) = match suffix_opt {
+        Some(suffix) => split_hotfix_suffix(suffix),
+        None => (None, None),
+    };
+    ((maj, min, pat), pre_ids, hotfix_ids)
 }
 
 fn cmp_prerelease_id(a: &str, b: &str) -> std::cmp::Ordering {
@@ -231,19 +279,44 @@ fn cmp_prerelease_id(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Strict SemVer 2.0 comparator supporting pre-release suffixes (`-alpha`, `-beta`, `-rc.1`).
+/// SemVer 2.0 comparator supporting pre-release suffixes (`-alpha`, `-beta`, `-rc.1`)
+/// and post-release hotfix suffixes (`-hotfix.1`, `-alpha-hotfix.3`), where `-hotfix.N`
+/// sorts strictly AFTER its corresponding base release.
 pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let ((amaj, amin, apat), apre) = parse_semver_parts(a);
-    let ((bmaj, bmin, bpat), bpre) = parse_semver_parts(b);
+    let ((amaj, amin, apat), apre, ahf) = parse_semver_parts(a);
+    let ((bmaj, bmin, bpat), bpre, bhf) = parse_semver_parts(b);
     let core_cmp = (amaj, amin, apat).cmp(&(bmaj, bmin, bpat));
     if core_cmp != Ordering::Equal {
         return core_cmp;
     }
-    match (apre, bpre) {
+    let pre_cmp = match (apre, bpre) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Greater, // stable > pre-release
         (Some(_), None) => Ordering::Less,
+        (Some(a_ids), Some(b_ids)) => {
+            let mut ord = Ordering::Equal;
+            for (ai, bi) in a_ids.iter().zip(b_ids.iter()) {
+                let c = cmp_prerelease_id(ai, bi);
+                if c != Ordering::Equal {
+                    ord = c;
+                    break;
+                }
+            }
+            if ord == Ordering::Equal {
+                a_ids.len().cmp(&b_ids.len())
+            } else {
+                ord
+            }
+        }
+    };
+    if pre_cmp != Ordering::Equal {
+        return pre_cmp;
+    }
+    match (ahf, bhf) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less, // hotfix > base release
+        (Some(_), None) => Ordering::Greater,
         (Some(a_ids), Some(b_ids)) => {
             for (ai, bi) in a_ids.iter().zip(b_ids.iter()) {
                 let c = cmp_prerelease_id(ai, bi);

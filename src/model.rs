@@ -843,10 +843,13 @@ pub struct NamA2Summary {
 
 fn is_a2_lite_submodel(s: &serde_json::Value, model: &serde_json::Value) -> bool {
     let min_size_lite = s
-        .get("min_size")
-        .or_else(|| s.get("size"))
+        .get("max_value")
         .and_then(|v| v.as_f64())
-        .is_some_and(|sz| sz < 0.5);
+        .is_some_and(|sz| sz <= 0.5)
+        || s.get("min_size")
+            .or_else(|| s.get("size"))
+            .and_then(|v| v.as_f64())
+            .is_some_and(|sz| sz < 0.5);
     let wlen = model.get("weights").and_then(|w| w.as_array()).map(|a| a.len()).unwrap_or(0);
     let arr0 = model.get("config").and_then(|c| c.get("layers")).and_then(|l| l.as_array()).and_then(|a| a.first());
     let ch3_23l = arr0
@@ -861,7 +864,7 @@ fn is_a2_lite_submodel(s: &serde_json::Value, model: &serde_json::Value) -> bool
 }
 
 /// Returns the model object carrying weights: `v` itself, or for `SlimmableContainer` /
-/// `SlimmableWaveNet` prefers the exact A2-Lite (`size < 0.5`, 3ch x 23L = 1871 weights) submodel.
+/// `SlimmableWaveNet` prefers the exact A2-Lite (`max_value <= 0.5` / `size < 0.5`, 3ch x 23L = 1871 weights) submodel.
 fn resolve_nam_model(v: &serde_json::Value) -> Option<serde_json::Value> {
     let own = v.get("weights").and_then(|w| w.as_array()).map(|a| a.len()).unwrap_or(0);
     if own > 0 {
@@ -894,10 +897,17 @@ fn resolve_nam_model(v: &serde_json::Value) -> Option<serde_json::Value> {
     {
         best["sample_rate"] = sr.clone();
     }
-    if best.get("metadata").is_none_or(|m| m.is_null())
-        && let Some(meta) = v.get("metadata")
-    {
-        best["metadata"] = meta.clone();
+    if let Some(parent_meta) = v.get("metadata").and_then(|m| m.as_object()) {
+        if best.get("metadata").and_then(|m| m.as_object()).is_none() {
+            best["metadata"] = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(child_meta) = best.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            for (k, val) in parent_meta {
+                if child_meta.get(k).is_none_or(|c| c.is_null()) {
+                    child_meta.insert(k.clone(), val.clone());
+                }
+            }
+        }
     }
     Some(best)
 }
@@ -2044,7 +2054,27 @@ fn eval_ref_wavenet(net: &RefWaveNet, input: &[f32]) -> Vec<f32> {
     eval_ref_wavenet_inner(net, &padded).split_off(prewarm)
 }
 
-fn eval_ref_lstm(root: &serde_json::Value, weights: &[f32], input: &[f32]) -> Option<Vec<f32>> {
+fn eval_ref_wavenet_with_const_prewarm(
+    net: &RefWaveNet,
+    input: &[f32],
+    const_in: f32,
+) -> (Vec<f32>, f32) {
+    let prewarm = net.receptive_field().clamp(512, 16384);
+    let mut padded = Vec::with_capacity(prewarm + input.len());
+    padded.resize(prewarm, const_in);
+    padded.extend_from_slice(input);
+    let mut full = eval_ref_wavenet_inner(net, &padded);
+    let const_out = if prewarm > 0 { full[prewarm - 1] } else { 0.0 };
+    let out = full.split_off(prewarm);
+    (out, const_out)
+}
+
+fn eval_ref_lstm_with_const_prewarm(
+    root: &serde_json::Value,
+    weights: &[f32],
+    input: &[f32],
+    const_in: f32,
+) -> Option<(Vec<f32>, f32)> {
     let cfg = root.get("config")?;
     let num_layers = cfg.get("num_layers").and_then(|v| v.as_u64())? as usize;
     let input_size = cfg.get("input_size").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
@@ -2087,10 +2117,11 @@ fn eval_ref_lstm(root: &serde_json::Value, weights: &[f32], input: &[f32]) -> Op
     let mut hs = vec![vec![0.0f32; hidden_size]; num_layers];
     let mut cs = vec![vec![0.0f32; hidden_size]; num_layers];
     let mut out = vec![0.0f32; input.len()];
+    let mut const_out = 0.0f32;
     let sigmoid = |z: f32| 1.0f32 / (1.0 + (-z).exp());
 
     for t in 0..(prewarm + input.len()) {
-        let x = if t < prewarm { 0.0 } else { input[t - prewarm] };
+        let x = if t < prewarm { const_in } else { input[t - prewarm] };
         let mut cur_x = vec![x];
         for (l, cell) in cells.iter().enumerate() {
             let stride = cell.in_dim + hidden_size;
@@ -2122,19 +2153,270 @@ fn eval_ref_lstm(root: &serde_json::Value, weights: &[f32], input: &[f32]) -> Op
             cs[l] = new_c;
             cur_x = new_h;
         }
+        let mut y = head_b + x;
+        for (j, &hj) in hs[num_layers - 1].iter().enumerate() {
+            y += head_w[j] * hj;
+        }
+        if t + 1 == prewarm {
+            const_out = y;
+        }
         if t >= prewarm {
-            let mut y = head_b + x;
-            for (j, &hj) in hs[num_layers - 1].iter().enumerate() {
-                y += head_w[j] * hj;
-            }
             out[t - prewarm] = y;
         }
     }
-    Some(out)
+    Some((out, const_out))
 }
 
-fn is_exact_a2_lite_net(net: &RefWaveNet, weights: &[f32]) -> bool {
-    if weights.len() != A2_LITE_WEIGHT_COUNT
+fn eval_ref_lstm(root: &serde_json::Value, weights: &[f32], input: &[f32]) -> Option<Vec<f32>> {
+    eval_ref_lstm_with_const_prewarm(root, weights, input, 0.0).map(|(out, _)| out)
+}
+
+pub const A2_FULL_CHANNELS: usize = 8;
+pub const A2_FULL_LAYERS: usize = 23;
+pub const A2_FULL_HEAD_K: usize = 16;
+pub const A2_FULL_WEIGHT_COUNT: usize = 12_146;
+
+#[derive(Clone)]
+struct A2FullLayer {
+    kernel_size: usize,
+    dilation: usize,
+    conv: Vec<f32>, // [tap][oc][ic], len = kernel_size * 64
+    conv_b: [f32; A2_FULL_CHANNELS],
+    mixin: [f32; A2_FULL_CHANNELS],
+    layer1x1: [[f32; A2_FULL_CHANNELS]; A2_FULL_CHANNELS],
+    layer1x1_b: [f32; A2_FULL_CHANNELS],
+    history: Vec<f32>, // [history_len][8]
+    history_len: usize,
+    pos: usize,
+}
+
+/// Exact host reference engine for official NAM **A2-Full** (`8 ch x 23 layers`,
+/// `12,146` weights, `head_k = 16`, `LeakyReLU(0.01)`), matching `tone-3000/nam-a2-engine`.
+#[derive(Clone)]
+pub struct A2FullEngine {
+    pub sample_rate: u32,
+    rechannel: [f32; A2_FULL_CHANNELS],
+    layers: Vec<A2FullLayer>,
+    head: [[f32; A2_FULL_CHANNELS]; A2_FULL_HEAD_K],
+    head_dilation: usize,
+    head_b: f32,
+    head_scale: f32,
+    head_hist: Vec<f32>,
+    head_hist_len: usize,
+    head_pos: usize,
+}
+
+impl A2FullEngine {
+    pub fn from_raw_weights(
+        weights: &[f32],
+        sample_rate: u32,
+        head_dilation: usize,
+    ) -> Result<Self, String> {
+        if weights.len() != A2_FULL_WEIGHT_COUNT {
+            return Err(format!(
+                "invalid A2-Full weight count {} (expected {A2_FULL_WEIGHT_COUNT})",
+                weights.len()
+            ));
+        }
+        if let Some((idx, _)) = weights.iter().enumerate().find(|(_, w)| !w.is_finite()) {
+            return Err(format!("non-finite A2-Full weight at index {idx}"));
+        }
+        let c = A2_FULL_CHANNELS;
+        let mut pos = 0usize;
+        let mut rechannel = [0.0f32; A2_FULL_CHANNELS];
+        for r in &mut rechannel {
+            *r = weights[pos];
+            pos += 1;
+        }
+        let mut layers = Vec::with_capacity(A2_FULL_LAYERS);
+        for li in 0..A2_FULL_LAYERS {
+            let ks = opengp150_core::nam::A2_LITE_KERNELS[li] as usize;
+            let dil = opengp150_core::nam::A2_LITE_DILATIONS[li] as usize;
+            let mut conv = vec![0.0f32; ks * c * c];
+            for oc in 0..c {
+                for ic in 0..c {
+                    for k in 0..ks {
+                        conv[k * (c * c) + oc * c + ic] = weights[pos];
+                        pos += 1;
+                    }
+                }
+            }
+            let mut conv_b = [0.0f32; A2_FULL_CHANNELS];
+            for b in &mut conv_b {
+                *b = weights[pos];
+                pos += 1;
+            }
+            let mut mixin = [0.0f32; A2_FULL_CHANNELS];
+            for m in &mut mixin {
+                *m = weights[pos];
+                pos += 1;
+            }
+            let mut layer1x1 = [[0.0f32; A2_FULL_CHANNELS]; A2_FULL_CHANNELS];
+            for row in &mut layer1x1 {
+                for w in row {
+                    *w = weights[pos];
+                    pos += 1;
+                }
+            }
+            let mut layer1x1_b = [0.0f32; A2_FULL_CHANNELS];
+            for b in &mut layer1x1_b {
+                *b = weights[pos];
+                pos += 1;
+            }
+            let history_len = (ks - 1) * dil + 1;
+            layers.push(A2FullLayer {
+                kernel_size: ks,
+                dilation: dil,
+                conv,
+                conv_b,
+                mixin,
+                layer1x1,
+                layer1x1_b,
+                history: vec![0.0f32; history_len * c],
+                history_len,
+                pos: 0,
+            });
+        }
+        let mut head = [[0.0f32; A2_FULL_CHANNELS]; A2_FULL_HEAD_K];
+        for ic in 0..c {
+            for hk in &mut head {
+                hk[ic] = weights[pos];
+                pos += 1;
+            }
+        }
+        let head_b = weights[pos];
+        pos += 1;
+        let head_scale = weights[pos];
+        let hd = head_dilation.clamp(1, opengp150_core::nam::A2_LITE_MAX_HEAD_DILATION);
+        let head_hist_len = (A2_FULL_HEAD_K - 1) * hd + 1;
+        Ok(Self {
+            sample_rate: sample_rate.max(8_000),
+            rechannel,
+            layers,
+            head,
+            head_dilation: hd,
+            head_b,
+            head_scale,
+            head_hist: vec![0.0f32; head_hist_len * c],
+            head_hist_len,
+            head_pos: 0,
+        })
+    }
+
+    /// O(1) settled state for any constant input `x` (matches running `>= 6347` constant samples).
+    pub fn prewarm_constant(&mut self, x: f32) -> f32 {
+        const C: usize = A2_FULL_CHANNELS;
+        let mut h = [0.0f32; C];
+        let mut head_sum = [0.0f32; C];
+        for i in 0..C {
+            h[i] = self.rechannel[i] * x;
+        }
+        for l in &mut self.layers {
+            for col in 0..l.history_len {
+                let dst = col * C;
+                l.history[dst..dst + C].copy_from_slice(&h);
+            }
+            l.pos = 0;
+
+            let mut a = [0.0f32; C];
+            for i in 0..C {
+                let mut z = l.conv_b[i] + l.mixin[i] * x;
+                for j in 0..C {
+                    let mut w_sum = 0.0f32;
+                    for k in 0..l.kernel_size {
+                        w_sum += l.conv[k * (C * C) + i * C + j];
+                    }
+                    z += w_sum * h[j];
+                }
+                a[i] = if z >= 0.0 { z } else { 0.01 * z };
+            }
+            for i in 0..C {
+                head_sum[i] += a[i];
+                let mut r = l.layer1x1_b[i];
+                for j in 0..C {
+                    r += l.layer1x1[i][j] * a[j];
+                }
+                h[i] += r;
+            }
+        }
+        for col in 0..self.head_hist_len {
+            let dst = col * C;
+            self.head_hist[dst..dst + C].copy_from_slice(&head_sum);
+        }
+        self.head_pos = 0;
+        let mut y = self.head_b;
+        for j in 0..C {
+            let mut hw = 0.0f32;
+            for k in 0..A2_FULL_HEAD_K {
+                hw += self.head[k][j];
+            }
+            y += hw * head_sum[j];
+        }
+        y * self.head_scale
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        const C: usize = A2_FULL_CHANNELS;
+        let mut h = [0.0f32; C];
+        let mut head_sum = [0.0f32; C];
+        for i in 0..C {
+            h[i] = self.rechannel[i] * x;
+        }
+        for l in &mut self.layers {
+            let wr = l.pos * C;
+            l.history[wr..wr + C].copy_from_slice(&h);
+            let mut a = [0.0f32; C];
+            for i in 0..C {
+                let mut z = l.conv_b[i] + l.mixin[i] * x;
+                for k in 0..l.kernel_size {
+                    let ago = (l.kernel_size - 1 - k) * l.dilation;
+                    let at = (l.pos + l.history_len - ago) % l.history_len;
+                    let past = &l.history[at * C..at * C + C];
+                    let w_base = k * (C * C) + i * C;
+                    for j in 0..C {
+                        z += l.conv[w_base + j] * past[j];
+                    }
+                }
+                a[i] = if z >= 0.0 { z } else { 0.01 * z };
+            }
+            for i in 0..C {
+                head_sum[i] += a[i];
+                let mut r = l.layer1x1_b[i];
+                for j in 0..C {
+                    r += l.layer1x1[i][j] * a[j];
+                }
+                h[i] += r;
+            }
+            l.pos = if l.pos + 1 < l.history_len { l.pos + 1 } else { 0 };
+        }
+        let hw = self.head_pos * C;
+        self.head_hist[hw..hw + C].copy_from_slice(&head_sum);
+        let mut y = self.head_b;
+        for k in 0..A2_FULL_HEAD_K {
+            let ago = (A2_FULL_HEAD_K - 1 - k) * self.head_dilation;
+            let at = (self.head_pos + self.head_hist_len - ago) % self.head_hist_len;
+            let past = &self.head_hist[at * C..at * C + C];
+            for j in 0..C {
+                y += self.head[k][j] * past[j];
+            }
+        }
+        self.head_pos = if self.head_pos + 1 < self.head_hist_len {
+            self.head_pos + 1
+        } else {
+            0
+        };
+        y * self.head_scale
+    }
+
+    pub fn eval(&mut self, input: &[f32]) -> Vec<f32> {
+        self.prewarm_constant(0.0);
+        input.iter().map(|&x| self.process_sample(x)).collect()
+    }
+}
+
+fn is_exact_a2_shape(net: &RefWaveNet, weights: &[f32], channels: usize, expected_weights: usize) -> bool {
+    if weights.len() != expected_weights
         || net.arrays.len() != 1
         || net.post_head.is_some()
         || net.condition_dsp.is_some()
@@ -2145,8 +2427,8 @@ fn is_exact_a2_lite_net(net: &RefWaveNet, weights: &[f32]) -> bool {
     if arr.input_size != 1
         || arr.condition_size != 1
         || arr.head_size != 1
-        || arr.channels != A2_LITE_CHANNELS
-        || arr.bottleneck != A2_LITE_CHANNELS
+        || arr.channels != channels
+        || arr.bottleneck != channels
         || arr.layers.len() != A2_LITE_LAYERS
         || arr.head_rechannel.kernel_size != A2_LITE_HEAD_K
         || !(1..=opengp150_core::nam::A2_LITE_MAX_HEAD_DILATION)
@@ -2184,15 +2466,20 @@ fn is_exact_a2_lite_net(net: &RefWaveNet, weights: &[f32]) -> bool {
     true
 }
 
-fn compute_a2_gains(
-    in_dbu: Option<f32>,
-    out_dbu: Option<f32>,
-    loudness_db: Option<f32>,
-) -> (f32, f32) {
-    NamA2LiteEngine::calibrate_a2_gains(in_dbu, out_dbu, loudness_db)
+fn is_exact_a2_lite_net(net: &RefWaveNet, weights: &[f32]) -> bool {
+    is_exact_a2_shape(net, weights, A2_LITE_CHANNELS, A2_LITE_WEIGHT_COUNT)
 }
 
-fn parse_namb_a2_lite(bytes: &[u8]) -> Result<(NamA2LiteEngine, u32), String> {
+fn is_exact_a2_full_net(net: &RefWaveNet, weights: &[f32]) -> bool {
+    is_exact_a2_shape(net, weights, A2_FULL_CHANNELS, A2_FULL_WEIGHT_COUNT)
+}
+
+enum ParsedNambA2 {
+    Lite(NamA2LiteEngine, u32),
+    Full(A2FullEngine, u32, Option<f32>, Option<f32>, Option<f32>),
+}
+
+fn parse_namb_a2(bytes: &[u8]) -> Result<ParsedNambA2, String> {
     if bytes.len() < 84 || u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != 0x4E41_4D42 {
         return Err("not a .namb binary".to_string());
     }
@@ -2236,37 +2523,76 @@ fn parse_namb_a2_lite(bytes: &[u8]) -> Result<(NamA2LiteEngine, u32), String> {
     let bn = u16::from_le_bytes([bytes[96], bytes[97]]) as usize;
     let head_k = u16::from_le_bytes([bytes[98], bytes[99]]) as usize;
     let layers = bytes[101] as usize;
-    if weight_count != A2_LITE_WEIGHT_COUNT
-        || ch != A2_LITE_CHANNELS
-        || bn != A2_LITE_CHANNELS
-        || head_k != A2_LITE_HEAD_K
-        || layers != A2_LITE_LAYERS
-    {
+    let is_lite = weight_count == A2_LITE_WEIGHT_COUNT
+        && ch == A2_LITE_CHANNELS
+        && bn == A2_LITE_CHANNELS
+        && head_k == A2_LITE_HEAD_K
+        && layers == A2_LITE_LAYERS;
+    let is_full = weight_count == A2_FULL_WEIGHT_COUNT
+        && ch == A2_FULL_CHANNELS
+        && bn == A2_FULL_CHANNELS
+        && head_k == A2_FULL_HEAD_K
+        && layers == A2_FULL_LAYERS;
+    if !is_lite && !is_full {
         return Err(format!(
-            "unsupported .namb shape {ch}ch x {layers}L ({weight_count} weights; only A2-Lite 3ch x 23L supported)"
+            "unsupported .namb shape {ch}ch x {layers}L ({weight_count} weights; only A2-Lite 3ch or A2-Full 8ch x 23L supported)"
         ));
     }
-    let mut weights = Vec::with_capacity(A2_LITE_WEIGHT_COUNT);
-    for i in 0..A2_LITE_WEIGHT_COUNT {
+    let mut weights = Vec::with_capacity(weight_count);
+    for i in 0..weight_count {
         let off = weights_off + i * 4;
         weights.push(f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
     }
-    let (in_g, out_g) = compute_a2_gains(
-        has_in_dbu.then_some(in_dbu),
-        has_out_dbu.then_some(out_dbu),
-        has_loudness.then_some(loudness),
-    );
-    let mut eng = NamA2LiteEngine::zeroed();
-    eng.load_a2_lite_raw_weights(
-        &weights,
-        sr,
-        in_g,
-        out_g,
-        has_in_dbu.then_some(in_dbu),
-        has_out_dbu.then_some(out_dbu),
-        has_loudness.then_some(loudness),
-    )?;
-    Ok((eng, sr))
+    let in_opt = has_in_dbu.then_some(in_dbu);
+    let out_opt = has_out_dbu.then_some(out_dbu);
+    let loud_opt = has_loudness.then_some(loudness);
+    if is_lite {
+        let (in_g, out_g) = compute_a2_gains(in_opt, out_opt, loud_opt);
+        let mut eng = NamA2LiteEngine::zeroed();
+        eng.load_a2_lite_raw_weights(&weights, sr, in_g, out_g, in_opt, out_opt, loud_opt)?;
+        Ok(ParsedNambA2::Lite(eng, sr))
+    } else {
+        let full = A2FullEngine::from_raw_weights(&weights, sr, 1)?;
+        Ok(ParsedNambA2::Full(full, sr, in_opt, out_opt, loud_opt))
+    }
+}
+
+fn distill_a2_full(
+    full: &mut A2FullEngine,
+    sr: u32,
+    in_dbu: Option<f32>,
+    out_dbu: Option<f32>,
+    loudness_db: Option<f32>,
+) -> (NamA2LiteEngine, f32) {
+    let stim_len = if cfg!(debug_assertions) { 3072 } else { 6144 };
+    let val_len = if cfg!(debug_assertions) { 1024 } else { 2048 };
+    let stim = generate_distill_stimulus(stim_len);
+    let val_stim = generate_validation_stimulus(val_len);
+    let in_scale = in_dbu
+        .map(|d| 10.0f32.powf((12.0 - d) / 20.0).clamp(0.0625, 16.0))
+        .unwrap_or(1.0);
+    let scaled_stim: Vec<f32> = stim.iter().map(|&x| x * in_scale).collect();
+    let scaled_val: Vec<f32> = val_stim.iter().map(|&x| x * in_scale).collect();
+    let target = full.eval(&scaled_stim);
+    let val_target = full.eval(&scaled_val);
+    let (mut eng, esr) = distill_wavenet_adam(&stim, &target, &val_stim, &val_target, sr);
+    if let Some(odbu) = out_dbu {
+        eng.output_level_dbu = odbu;
+        eng.calib_flags |= 2;
+    }
+    if let Some(loud) = loudness_db {
+        eng.loudness_db = loud;
+        eng.calib_flags |= 4;
+    }
+    (eng, esr)
+}
+
+fn compute_a2_gains(
+    in_dbu: Option<f32>,
+    out_dbu: Option<f32>,
+    loudness_db: Option<f32>,
+) -> (f32, f32) {
+    NamA2LiteEngine::calibrate_a2_gains(in_dbu, out_dbu, loudness_db)
 }
 
 fn direct_map_wavenet(net: &RefWaveNet, sample_rate: u32) -> Option<NamA2LiteEngine> {
@@ -2945,20 +3271,39 @@ pub fn prepare_nam_a2_lite(bytes: &[u8]) -> Result<(Vec<u8>, NamA2Summary), Stri
     }
 
     if bytes.len() >= 84 && u32::from_le_bytes(bytes[0..4].try_into().unwrap()) == 0x4E41_4D42 {
-        let (eng, sample_rate) = parse_namb_a2_lite(bytes)?;
         let mut out = vec![0u8; OPNM_WIRE_LEN];
-        let arr: &mut [u8; OPNM_WIRE_LEN] = out.as_mut_slice().try_into().unwrap();
-        eng.encode_opnm(arr);
-        let summary = NamA2Summary {
-            architecture: "A2-Lite NAMB (WaveNet 3ch x 23L)".to_string(),
-            sample_rate,
-            channels: eng.active_channels,
-            layers: eng.active_layers,
-            source_weights: A2_LITE_WEIGHT_COUNT,
-            estimated_cpu_pct: eng.estimated_cpu_pct(),
-            payload_bytes: out.len(),
-            mode: "Exact-NAMB-A2Lite".to_string(),
-            esr: 0.0,
+        let summary = match parse_namb_a2(bytes)? {
+            ParsedNambA2::Lite(eng, sample_rate) => {
+                let arr: &mut [u8; OPNM_WIRE_LEN] = out.as_mut_slice().try_into().unwrap();
+                eng.encode_opnm(arr);
+                NamA2Summary {
+                    architecture: "A2-Lite NAMB (WaveNet 3ch x 23L)".to_string(),
+                    sample_rate,
+                    channels: eng.active_channels,
+                    layers: eng.active_layers,
+                    source_weights: A2_LITE_WEIGHT_COUNT,
+                    estimated_cpu_pct: eng.estimated_cpu_pct(),
+                    payload_bytes: out.len(),
+                    mode: "Exact-NAMB-A2Lite".to_string(),
+                    esr: 0.0,
+                }
+            }
+            ParsedNambA2::Full(mut full, sample_rate, in_dbu, out_dbu, loud_db) => {
+                let (eng, esr) = distill_a2_full(&mut full, sample_rate, in_dbu, out_dbu, loud_db);
+                let arr: &mut [u8; OPNM_WIRE_LEN] = out.as_mut_slice().try_into().unwrap();
+                eng.encode_opnm(arr);
+                NamA2Summary {
+                    architecture: "A2-Full NAMB (WaveNet 8ch x 23L)".to_string(),
+                    sample_rate,
+                    channels: eng.active_channels,
+                    layers: eng.active_layers,
+                    source_weights: A2_FULL_WEIGHT_COUNT,
+                    estimated_cpu_pct: eng.estimated_cpu_pct(),
+                    payload_bytes: out.len(),
+                    mode: "Distilled-A2Full".to_string(),
+                    esr,
+                }
+            }
         };
         return Ok((out, summary));
     }
@@ -2970,6 +3315,41 @@ pub fn prepare_nam_a2_lite(bytes: &[u8]) -> Result<(Vec<u8>, NamA2Summary), Stri
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    if container.eq_ignore_ascii_case("Sequential") {
+        let mut flat = Vec::new();
+        let resolved_sr = flatten_sequential_stages(&top, None, None, &mut flat)?;
+        validate_sequential_channel_links(&flat)?;
+        if flat.len() == 1 {
+            let single_bytes = serde_json::to_vec(&flat[0])
+                .map_err(|e| format!("Sequential serialize error: {e}"))?;
+            return prepare_nam_a2_lite(&single_bytes);
+        }
+        let sample_rate = resolved_sr.unwrap_or(48_000.0).round().max(8_000.0) as u32;
+        let meta_obj = top.get("metadata").filter(|m| !m.is_null());
+        let meta_loudness = meta_obj.and_then(|m| m.get("loudness")).and_then(|v| v.as_f64()).map(|v| v as f32);
+        let meta_in_dbu = meta_obj.and_then(|m| m.get("input_level_dbu")).and_then(|v| v.as_f64()).map(|v| v as f32);
+        let meta_out_dbu = meta_obj.and_then(|m| m.get("output_level_dbu")).and_then(|v| v.as_f64()).map(|v| v as f32);
+        let (eng, esr) = distill_sequential_stages(&flat, sample_rate, meta_in_dbu, meta_out_dbu, meta_loudness)?;
+        let mut out = vec![0u8; OPNM_WIRE_LEN];
+        let arr: &mut [u8; OPNM_WIRE_LEN] = out.as_mut_slice().try_into().unwrap();
+        eng.encode_opnm(arr);
+        let total_weights: usize = flat
+            .iter()
+            .filter_map(|s| s.get("weights").and_then(|w| w.as_array()).map(|a| a.len()))
+            .sum();
+        let summary = NamA2Summary {
+            architecture: format!("Sequential ({} Stages)", flat.len()),
+            sample_rate,
+            channels: eng.active_channels,
+            layers: eng.active_layers,
+            source_weights: total_weights,
+            estimated_cpu_pct: eng.estimated_cpu_pct(),
+            payload_bytes: out.len(),
+            mode: "Distilled-Sequential".to_string(),
+            esr,
+        };
+        return Ok((out, summary));
+    }
     let root = resolve_nam_model(&top).ok_or_else(|| {
         format!("no usable weights found in .nam model (architecture '{container}')")
     })?;
@@ -3080,6 +3460,11 @@ pub fn prepare_nam_a2_lite(bytes: &[u8]) -> Result<(Vec<u8>, NamA2Summary), Stri
                         hd,
                     )?;
                     (exact, "Exact-A2Lite".to_string(), 0.0)
+                } else if is_exact_a2_full_net(&ref_net, &weights) {
+                    let hd = ref_net.arrays[0].head_rechannel.dilation;
+                    let mut full = A2FullEngine::from_raw_weights(&weights, sample_rate, hd)?;
+                    let (e, esr) = distill_a2_full(&mut full, sample_rate, meta_in_dbu, meta_out_dbu, meta_loudness);
+                    (e, "Distilled-A2Full".to_string(), esr)
                 } else {
                     let val_stim = generate_validation_stimulus(val_len);
                     let val_target = eval_ref_wavenet(&ref_net, &val_stim);
@@ -3210,6 +3595,25 @@ pub fn prepare_cab_nam(bytes: &[u8], target_rate: u32) -> Result<(Vec<u8>, CabNa
 
     let top: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid .nam JSON: {e}"))?;
+    let top = if top
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| a.eq_ignore_ascii_case("Sequential"))
+    {
+        let mut flat = Vec::new();
+        let resolved_sr = flatten_sequential_stages(&top, None, None, &mut flat)?;
+        validate_sequential_channel_links(&flat)?;
+        if flat
+            .iter()
+            .all(|s| s.get("architecture").and_then(|v| v.as_str()).is_some_and(|a| a.eq_ignore_ascii_case("Linear")))
+        {
+            convolve_linear_stages_f64(&flat, resolved_sr.unwrap_or(target_rate as f64).round() as u32)?
+        } else {
+            top
+        }
+    } else {
+        top
+    };
     let arch = top.get("architecture").and_then(|v| v.as_str()).unwrap_or("");
     if arch.eq_ignore_ascii_case("Linear") {
         let cfg = top.get("config").ok_or("missing Linear .nam config")?;
@@ -3342,8 +3746,412 @@ pub struct SequentialRig {
     pub stage1_json: Vec<u8>,
 }
 
-/// Parses a `Sequential` `.nam` rig (`Stage 0 -> NAM`, `Stage 1 -> CAB`), propagating parent
-/// `sample_rate` and `metadata` to child stages and returning standalone stage JSONs for extraction.
+fn positive_sample_rate(v: &serde_json::Value) -> Option<f64> {
+    v.get("sample_rate")
+        .and_then(|s| s.as_f64())
+        .filter(|&sr| sr.is_finite() && sr > 0.0)
+}
+
+fn check_sample_rate_match(resolved: &mut Option<f64>, candidate: Option<f64>) -> Result<(), String> {
+    let Some(sr) = candidate else {
+        return Ok(());
+    };
+    if let Some(exp) = *resolved {
+        if (exp - sr).abs() > 0.5 {
+            return Err(format!(
+                "SequentialModel: submodel sample rate mismatch (expected {exp}, got {sr})"
+            ));
+        }
+    } else {
+        *resolved = Some(sr);
+    }
+    Ok(())
+}
+
+fn flatten_sequential_stages(
+    val: &serde_json::Value,
+    parent_ver: Option<&serde_json::Value>,
+    parent_sr: Option<f64>,
+    out: &mut Vec<serde_json::Value>,
+) -> Result<Option<f64>, String> {
+    if val
+        .get("weights")
+        .and_then(|w| w.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(
+            "Sequential: top-level weights must be empty; weights belong to the child models"
+                .to_string(),
+        );
+    }
+    let mut resolved_sr = parent_sr;
+    check_sample_rate_match(&mut resolved_sr, positive_sample_rate(val))?;
+
+    let cfg = val.get("config").ok_or("Sequential .nam missing config")?;
+    let stages = cfg
+        .get("models")
+        .or_else(|| cfg.get("layers"))
+        .and_then(|v| v.as_array())
+        .ok_or("Sequential .nam missing config.models/layers array")?;
+    if stages.is_empty() {
+        return Err("Sequential: 'models' must be a non-empty array".to_string());
+    }
+
+    let cur_ver = val.get("version").or(parent_ver);
+    let cur_meta = val.get("metadata").filter(|m| m.is_object());
+
+    for child in stages {
+        let obj_map = child
+            .as_object()
+            .ok_or("Sequential: each child model must be a JSON object")?;
+        if !obj_map.contains_key("architecture") || !obj_map.contains_key("config") {
+            return Err(
+                "Sequential: each child must specify architecture and config".to_string(),
+            );
+        }
+        let child_arch = child.get("architecture").and_then(|v| v.as_str()).unwrap_or("");
+        if child_arch.eq_ignore_ascii_case("Sequential") {
+            resolved_sr = flatten_sequential_stages(child, cur_ver, resolved_sr, out)?;
+        } else {
+            check_sample_rate_match(&mut resolved_sr, positive_sample_rate(child))?;
+            let mut leaf = child.clone();
+            if leaf.get("version").is_none()
+                && let Some(ver) = cur_ver
+            {
+                leaf["version"] = ver.clone();
+            }
+            if positive_sample_rate(&leaf).is_none()
+                && let Some(sr) = resolved_sr
+            {
+                leaf["sample_rate"] = serde_json::json!(sr);
+            }
+            // Metadata isolation (`sequential.cpp`): never leak container output_level_dbu into Linear cabs.
+            if !child_arch.eq_ignore_ascii_case("Linear")
+                && let Some(pm) = cur_meta.and_then(|m| m.as_object())
+            {
+                if leaf.get("metadata").is_none_or(|m| m.is_null()) {
+                    leaf["metadata"] = serde_json::Value::Object(serde_json::Map::new());
+                }
+                if let Some(cm) = leaf.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    for (k, v) in pm {
+                        if cm.get(k).is_none_or(|c| c.is_null()) {
+                            cm.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            out.push(leaf);
+        }
+    }
+    Ok(resolved_sr)
+}
+
+fn stage_channel_shape(stage: &serde_json::Value) -> Result<(usize, usize), String> {
+    let arch = stage.get("architecture").and_then(|v| v.as_str()).unwrap_or("");
+    if arch.eq_ignore_ascii_case("Linear") {
+        let cfg = stage.get("config").ok_or("missing Linear config")?;
+        let in_ch = cfg.get("in_channels").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let out_ch = cfg.get("out_channels").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        if in_ch == 0 || out_ch == 0 {
+            return Err("Linear stage channel count must be >= 1".to_string());
+        }
+        return Ok((in_ch, out_ch));
+    }
+    let resolved = resolve_nam_model(stage).unwrap_or_else(|| stage.clone());
+    let cfg = resolved.get("config");
+    let in_ch = cfg
+        .and_then(|c| c.get("in_channels").or_else(|| c.get("input_size")))
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            cfg.and_then(|c| c.get("layers"))
+                .and_then(|l| l.as_array())
+                .and_then(|a| a.first())
+                .and_then(|l0| l0.get("input_size"))
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(1) as usize;
+    let out_ch = cfg
+        .and_then(|c| c.get("out_channels"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as usize;
+    Ok((in_ch.max(1), out_ch.max(1)))
+}
+
+fn validate_sequential_channel_links(stages: &[serde_json::Value]) -> Result<Vec<(usize, usize)>, String> {
+    let mut shapes = Vec::with_capacity(stages.len());
+    for s in stages {
+        shapes.push(stage_channel_shape(s)?);
+    }
+    for i in 1..shapes.len() {
+        if shapes[i - 1].1 != shapes[i].0 {
+            return Err(format!(
+                "SequentialModel: channel mismatch between submodels {} and {} ({} output channels versus {} input channels)",
+                i - 1,
+                i,
+                shapes[i - 1].1,
+                shapes[i].0
+            ));
+        }
+    }
+    Ok(shapes)
+}
+
+struct ParsedLinearFir {
+    in_ch: usize,
+    out_ch: usize,
+    rf: usize,
+    // kernel[oc][ic][lag]
+    kernel: Vec<Vec<Vec<f64>>>,
+    bias: Vec<f64>,
+}
+
+fn parse_linear_stage_f64(stage: &serde_json::Value) -> Result<ParsedLinearFir, String> {
+    let cfg = stage.get("config").ok_or("missing Linear .nam config")?;
+    let rf = cfg
+        .get("receptive_field")
+        .and_then(|v| v.as_u64())
+        .ok_or("Linear .nam missing receptive_field")? as usize;
+    if rf == 0 || rf > 65_536 {
+        return Err(format!("invalid Linear receptive_field {rf}"));
+    }
+    let has_bias = cfg.get("bias").and_then(|v| v.as_bool()).unwrap_or(false);
+    let in_ch = cfg.get("in_channels").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    let out_ch = cfg.get("out_channels").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    if !(1..=2).contains(&in_ch) || !(1..=2).contains(&out_ch) {
+        return Err(format!("unsupported Linear .nam channels ({in_ch} -> {out_ch})"));
+    }
+    let weights = parse_strict_weights(stage)?;
+    let expected = out_ch * in_ch * rf + if has_bias { out_ch } else { 0 };
+    if weights.len() != expected {
+        return Err(format!(
+            "Linear .nam weight count mismatch: expected {expected}, got {}",
+            weights.len()
+        ));
+    }
+    let cal_gain = stage
+        .get("metadata")
+        .and_then(|m| m.get("output_level_dbu"))
+        .and_then(|v| v.as_f64())
+        .map(|dbu| 10.0f64.powf(-dbu / 20.0))
+        .unwrap_or(1.0);
+    let mut kernel = vec![vec![vec![0.0f64; rf]; in_ch]; out_ch];
+    for (oc, out_row) in kernel.iter_mut().enumerate() {
+        for (ic, tap_vec) in out_row.iter_mut().enumerate() {
+            let base = (oc * in_ch + ic) * rf;
+            for (lag, tap) in tap_vec.iter_mut().enumerate() {
+                *tap = weights[base + (rf - 1 - lag)] as f64 * cal_gain;
+            }
+        }
+    }
+    let bias = (0..out_ch)
+        .map(|oc| {
+            if has_bias {
+                weights[out_ch * in_ch * rf + oc] as f64 * cal_gain
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Ok(ParsedLinearFir { in_ch, out_ch, rf, kernel, bias })
+}
+
+fn convolve_linear_stages_f64(
+    stages: &[serde_json::Value],
+    fallback_sr: u32,
+) -> Result<serde_json::Value, String> {
+    if stages.is_empty() {
+        return Err("no Linear stages to convolve".to_string());
+    }
+    let mut acc = parse_linear_stage_f64(&stages[0])?;
+    for s in &stages[1..] {
+        let nxt = parse_linear_stage_f64(s)?;
+        if acc.out_ch != nxt.in_ch {
+            return Err(format!(
+                "Linear FIR channel mismatch ({} vs {})",
+                acc.out_ch, nxt.in_ch
+            ));
+        }
+        let new_rf = (acc.rf + nxt.rf - 1).min(65_536);
+        let mut combined = vec![vec![vec![0.0f64; new_rf]; acc.in_ch]; nxt.out_ch];
+        let mut new_bias = nxt.bias.clone();
+        for (oc, comb_oc) in combined.iter_mut().enumerate() {
+            for (mid, acc_mid) in acc.kernel.iter().enumerate() {
+                let nxt_om = &nxt.kernel[oc][mid];
+                let nxt_sum: f64 = nxt_om.iter().sum();
+                new_bias[oc] += nxt_sum * acc.bias[mid];
+                for (ic, acc_mi) in acc_mid.iter().enumerate() {
+                    let dst = &mut comb_oc[ic];
+                    for (t1, &a_val) in acc_mi.iter().enumerate() {
+                        if a_val == 0.0 {
+                            continue;
+                        }
+                        for (t2, &b_val) in nxt_om.iter().enumerate() {
+                            let t = t1 + t2;
+                            if t < new_rf {
+                                dst[t] += a_val * b_val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        acc = ParsedLinearFir {
+            in_ch: acc.in_ch,
+            out_ch: nxt.out_ch,
+            rf: new_rf,
+            kernel: combined,
+            bias: new_bias,
+        };
+    }
+
+    let mut weights_out = Vec::with_capacity(
+        acc.out_ch * acc.in_ch * acc.rf + if acc.bias.iter().any(|b| b.abs() > 1e-12) { acc.out_ch } else { 0 },
+    );
+    for out_row in &acc.kernel {
+        for tap_vec in out_row {
+            for lag in (0..acc.rf).rev() {
+                weights_out.push(tap_vec[lag]);
+            }
+        }
+    }
+    let emit_bias = acc.bias.iter().any(|b| b.abs() > 1e-12);
+    if emit_bias {
+        weights_out.extend_from_slice(&acc.bias);
+    }
+    let sr = positive_sample_rate(&stages[0])
+        .unwrap_or(fallback_sr as f64)
+        .round();
+    Ok(serde_json::json!({
+        "version": stages[0].get("version").cloned().unwrap_or_else(|| serde_json::json!("0.7.0")),
+        "architecture": "Linear",
+        "sample_rate": sr,
+        "config": {
+            "receptive_field": acc.rf,
+            "bias": emit_bias,
+            "in_channels": acc.in_ch,
+            "out_channels": acc.out_ch
+        },
+        "weights": weights_out
+    }))
+}
+
+fn eval_ref_sequential(stages: &[serde_json::Value], input: &[f32]) -> Result<Vec<f32>, String> {
+    let mut cur: Vec<Vec<f32>> = vec![input.to_vec()];
+    let mut const_in: Vec<f32> = vec![0.0];
+    let n = input.len();
+
+    for (idx, stage) in stages.iter().enumerate() {
+        let arch = stage.get("architecture").and_then(|v| v.as_str()).unwrap_or("");
+        if arch.eq_ignore_ascii_case("Linear") {
+            let lin = parse_linear_stage_f64(stage)?;
+            if cur.len() != lin.in_ch {
+                return Err(format!("Sequential stage {idx} channel mismatch"));
+            }
+            let mut nxt = vec![vec![0.0f32; n]; lin.out_ch];
+            let mut nxt_c = vec![0.0f32; lin.out_ch];
+            for oc in 0..lin.out_ch {
+                let mut dc = lin.bias[oc];
+                for (ic, &cval) in const_in.iter().enumerate() {
+                    let h_sum: f64 = lin.kernel[oc][ic].iter().sum();
+                    dc += h_sum * (cval as f64);
+                }
+                nxt_c[oc] = dc as f32;
+                for t in 0..n {
+                    let mut sum = lin.bias[oc];
+                    for ic in 0..lin.in_ch {
+                        let kvec = &lin.kernel[oc][ic];
+                        let xch = &cur[ic];
+                        let cin = const_in[ic] as f64;
+                        for (lag, &hv) in kvec.iter().enumerate() {
+                            let x = if t >= lag { xch[t - lag] as f64 } else { cin };
+                            sum += hv * x;
+                        }
+                    }
+                    nxt[oc][t] = sum as f32;
+                }
+            }
+            cur = nxt;
+            const_in = nxt_c;
+            continue;
+        }
+
+        if cur.len() != 1 {
+            return Err(format!(
+                "Sequential stage {idx} ('{arch}') requires mono input (got {} ch)",
+                cur.len()
+            ));
+        }
+        let root = resolve_nam_model(stage)
+            .ok_or_else(|| format!("Sequential stage {idx} has no usable weights"))?;
+        let leaf_arch = root.get("architecture").and_then(|v| v.as_str()).unwrap_or("WaveNet");
+        let weights = parse_strict_weights(&root)?;
+        let sr = positive_sample_rate(&root).unwrap_or(48_000.0).round() as u32;
+        let c0 = const_in[0];
+
+        let (out_mono, out_c) = if leaf_arch.eq_ignore_ascii_case("LSTM") {
+            eval_ref_lstm_with_const_prewarm(&root, &weights, &cur[0], c0)
+                .ok_or_else(|| format!("Sequential stage {idx} unsupported LSTM layout"))?
+        } else {
+            let net = parse_ref_wavenet(&root, &weights)?;
+            if is_exact_a2_full_net(&net, &weights) {
+                let hd = net.arrays[0].head_rechannel.dilation;
+                let mut full = A2FullEngine::from_raw_weights(&weights, sr, hd)?;
+                let steady = full.prewarm_constant(c0);
+                let vec_out: Vec<f32> = cur[0].iter().map(|&x| full.process_sample(x)).collect();
+                (vec_out, steady)
+            } else {
+                eval_ref_wavenet_with_const_prewarm(&net, &cur[0], c0)
+            }
+        };
+        cur = vec![out_mono];
+        const_in = vec![out_c];
+    }
+
+    if cur.len() == 1 {
+        Ok(cur.remove(0))
+    } else {
+        let mut mono = vec![0.0f32; n];
+        let inv = 1.0f32 / (cur.len() as f32);
+        for t in 0..n {
+            mono[t] = cur.iter().map(|c| c[t]).sum::<f32>() * inv;
+        }
+        Ok(mono)
+    }
+}
+
+fn distill_sequential_stages(
+    stages: &[serde_json::Value],
+    sr: u32,
+    in_dbu: Option<f32>,
+    out_dbu: Option<f32>,
+    loudness_db: Option<f32>,
+) -> Result<(NamA2LiteEngine, f32), String> {
+    let stim_len = if cfg!(debug_assertions) { 3072 } else { 6144 };
+    let val_len = if cfg!(debug_assertions) { 1024 } else { 2048 };
+    let stim = generate_distill_stimulus(stim_len);
+    let val_stim = generate_validation_stimulus(val_len);
+    let in_scale = in_dbu
+        .map(|d| 10.0f32.powf((12.0 - d) / 20.0).clamp(0.0625, 16.0))
+        .unwrap_or(1.0);
+    let scaled_stim: Vec<f32> = stim.iter().map(|&x| x * in_scale).collect();
+    let scaled_val: Vec<f32> = val_stim.iter().map(|&x| x * in_scale).collect();
+    let target = eval_ref_sequential(stages, &scaled_stim)?;
+    let val_target = eval_ref_sequential(stages, &scaled_val)?;
+    let (mut eng, esr) = distill_wavenet_adam(&stim, &target, &val_stim, &val_target, sr);
+    if let Some(odbu) = out_dbu {
+        eng.output_level_dbu = odbu;
+        eng.calib_flags |= 2;
+    }
+    if let Some(loud) = loudness_db {
+        eng.loudness_db = loud;
+        eng.calib_flags |= 4;
+    }
+    Ok((eng, esr))
+}
+
+/// Parses a `Sequential` `.nam` rig (`Stages -> NAM + optional convolved Linear CAB`),
+/// enforcing NeuralAmpModelerCore validation (empty top-level weights, sample rate & channel links,
+/// nested flattening, and metadata isolation).
 pub fn parse_sequential_nam(bytes: &[u8], target_rate: u32) -> Result<Option<SequentialRig>, String> {
     let top: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid .nam JSON: {e}"))?;
@@ -3351,43 +4159,57 @@ pub fn parse_sequential_nam(bytes: &[u8], target_rate: u32) -> Result<Option<Seq
     if !arch.eq_ignore_ascii_case("Sequential") {
         return Ok(None);
     }
-    let cfg = top.get("config").ok_or("Sequential .nam missing config")?;
-    let stages = cfg
-        .get("models")
-        .or_else(|| cfg.get("layers"))
-        .and_then(|v| v.as_array())
-        .ok_or("Sequential .nam missing config.models/layers array")?;
-    if stages.len() < 2 {
-        return Err(format!(
-            "Sequential .nam requires at least 2 layers (found {})",
-            stages.len()
-        ));
+    let mut flat = Vec::new();
+    let resolved_sr = flatten_sequential_stages(&top, None, None, &mut flat)?;
+    validate_sequential_channel_links(&flat)?;
+    if flat.len() < 2 {
+        return Ok(None);
     }
-    let inherit = |stage: &serde_json::Value| -> Vec<u8> {
-        let mut obj = stage.clone();
-        if obj.get("version").is_none()
-            && let Some(ver) = top.get("version")
-        {
-            obj["version"] = ver.clone();
-        }
-        if obj.get("sample_rate").is_none()
-            && let Some(sr) = top.get("sample_rate")
-        {
-            obj["sample_rate"] = sr.clone();
-        }
-        if obj.get("metadata").is_none_or(|m| m.is_null())
-            && let Some(meta) = top.get("metadata")
-        {
-            obj["metadata"] = meta.clone();
-        }
-        serde_json::to_vec_pretty(&obj).unwrap_or_default()
+    let is_lin = |s: &serde_json::Value| {
+        s.get("architecture")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.eq_ignore_ascii_case("Linear"))
     };
-    let stage0_json = inherit(&stages[0]);
-    let stage1_json = inherit(&stages[1]);
+    let trailing_lin_count = flat.iter().rev().take_while(|s| is_lin(s)).count();
+    if trailing_lin_count == flat.len() {
+        return Ok(None);
+    }
+    let split = if trailing_lin_count > 0 {
+        flat.len() - trailing_lin_count
+    } else {
+        flat.len() - 1
+    };
+
+    let stage0_json = if split == 1 {
+        serde_json::to_vec_pretty(&flat[0]).unwrap_or_default()
+    } else {
+        let mut amp_container = serde_json::json!({
+            "version": top.get("version").cloned().unwrap_or_else(|| serde_json::json!("0.7.0")),
+            "architecture": "Sequential",
+            "config": { "models": flat[..split].to_vec() },
+            "weights": []
+        });
+        if let Some(sr) = resolved_sr {
+            amp_container["sample_rate"] = serde_json::json!(sr);
+        }
+        if let Some(meta) = top.get("metadata").filter(|m| !m.is_null()) {
+            amp_container["metadata"] = meta.clone();
+        }
+        serde_json::to_vec_pretty(&amp_container).unwrap_or_default()
+    };
+
+    let stage1_val = if flat.len() - split == 1 {
+        flat[split].clone()
+    } else {
+        let fb = resolved_sr.unwrap_or(target_rate as f64).round() as u32;
+        convolve_linear_stages_f64(&flat[split..], fb)?
+    };
+    let stage1_json = serde_json::to_vec_pretty(&stage1_val).unwrap_or_default();
+
     let (stage0_opnm, stage0_summary) = prepare_nam_a2_lite(&stage0_json)?;
     let (stage1_cab, stage1_summary) = prepare_cab_nam(&stage1_json, target_rate)?;
     Ok(Some(SequentialRig {
-        layer_count: stages.len(),
+        layer_count: flat.len(),
         stage0_opnm,
         stage0_summary,
         stage0_json,

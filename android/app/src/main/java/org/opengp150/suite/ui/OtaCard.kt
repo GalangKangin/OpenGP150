@@ -23,7 +23,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +36,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.opengp150.suite.BuildConfig
 import org.opengp150.suite.MainViewModel
 import org.opengp150.suite.protocol.OtaCheckState
 import org.opengp150.suite.protocol.OtaUpdater
@@ -47,7 +47,6 @@ import org.opengp150.suite.transport.TransportKind
 fun OtaCard(vm: MainViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var otaState by remember { mutableStateOf<OtaCheckState>(OtaCheckState.Disconnected) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
     var downloadMessage by remember { mutableStateOf("") }
     var showAdvancedLocal by remember { mutableStateOf(false) }
@@ -68,33 +67,19 @@ fun OtaCard(vm: MainViewModel) {
     }
 
     val connectedFw = if (vm.connectionKind == TransportKind.DEMO) null else vm.installedFwVersion
-    LaunchedEffect(vm.connectionKind, connectedFw, vm.connectionGeneration) {
-        if (!vm.otaFlashing) {
-            downloadProgress = null
-            if (vm.otaCompleteVersion == null) {
-                downloadMessage = ""
-            }
-            otaState = if (connectedFw != null) {
-                OtaCheckState.Idle(connectedFw)
-            } else {
-                OtaCheckState.Disconnected
-            }
-        }
+    val latestRel = vm.latestOtaRelease
+    val checkErr = vm.otaCheckError
+    val otaState: OtaCheckState = when {
+        connectedFw == null -> OtaCheckState.Disconnected
+        vm.otaChecking -> OtaCheckState.Checking(connectedFw)
+        checkErr != null -> OtaCheckState.CheckError(connectedFw, checkErr)
+        latestRel != null -> OtaUpdater.evaluateOtaCheckResult(connectedFw, Result.success(latestRel))
+        else -> OtaCheckState.Idle(connectedFw)
     }
 
-    val busy = otaState is OtaCheckState.Checking || downloadProgress != null || vm.otaFlashing
-
-    fun startCheck(installed: String) {
-        if (busy) return
-        otaState = OtaCheckState.Checking(installed)
-        downloadMessage = ""
-        scope.launch {
-            val res = runCatching { withContext(Dispatchers.IO) { OtaUpdater.fetchLatestGithubRelease() } }
-            if (vm.connectionKind != TransportKind.DEMO && vm.installedFwVersion != null) {
-                otaState = OtaUpdater.evaluateOtaCheckResult(vm.installedFwVersion ?: installed, res)
-            }
-        }
-    }
+    val busy = vm.otaChecking || downloadProgress != null || vm.otaFlashing
+    val suiteVersion = BuildConfig.VERSION_NAME
+    val suiteUpdateRel = latestRel?.takeIf { OtaUpdater.isNewerVersion(suiteVersion, it.version) }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
@@ -103,11 +88,67 @@ fun OtaCard(vm: MainViewModel) {
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("OTA UPDATE (GitHub Releases)", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+            Text("Suite App: v$suiteVersion", color = StudioColors.Muted)
 
             when (val st = otaState) {
                 is OtaCheckState.Disconnected -> {
+                    if (latestRel != null) {
+                        if (suiteUpdateRel != null) {
+                            Text(
+                                "Suite update available: v$suiteVersion -> v${suiteUpdateRel.version}",
+                                fontWeight = FontWeight.Bold,
+                                color = StudioColors.Amber,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (suiteUpdateRel.apk != null) {
+                                    OutlinedButton(onClick = {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(suiteUpdateRel.apk.url))
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }) {
+                                        Text("Download Android APK")
+                                    }
+                                }
+                                if (suiteUpdateRel.pageUrl.isNotBlank()) {
+                                    OutlinedButton(onClick = {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(suiteUpdateRel.pageUrl))
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }) {
+                                        Text("Release notes")
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                "Suite is up to date (v$suiteVersion | Latest: v${latestRel.version})",
+                                color = StudioColors.Green,
+                            )
+                        }
+                    }
+                    if (vm.otaChecking) {
+                        Button(enabled = false, onClick = {}) {
+                            Text("Checking for updates...")
+                        }
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = StudioColors.Accent)
+                    } else {
+                        Button(
+                            enabled = !busy,
+                            onClick = { vm.checkForUpdates(silent = false) },
+                        ) {
+                            Text("Check for Updates")
+                        }
+                    }
+                    if (checkErr != null) {
+                        Text("Could not check updates: $checkErr", color = StudioColors.Amber)
+                    }
                     Text(
-                        "Connect GP-150 (USB or BLE) to check for firmware updates.",
+                        "Connect GP-150 (USB or BLE) to check or flash device firmware.",
                         color = StudioColors.Muted,
                     )
                 }
@@ -116,7 +157,7 @@ fun OtaCard(vm: MainViewModel) {
                     Text("Installed Firmware: v${st.installedVersion}", color = StudioColors.Text)
                     Button(
                         enabled = !busy,
-                        onClick = { startCheck(st.installedVersion) },
+                        onClick = { vm.checkForUpdates(silent = false) },
                     ) {
                         Text("Check for Updates")
                     }
@@ -140,9 +181,26 @@ fun OtaCard(vm: MainViewModel) {
                         "Installed: v${st.installedVersion} | Latest: v${st.latestVersion}",
                         color = StudioColors.Muted,
                     )
+                    if (suiteUpdateRel != null) {
+                        Text(
+                            "Suite update available: v$suiteVersion -> v${suiteUpdateRel.version}",
+                            fontWeight = FontWeight.Bold,
+                            color = StudioColors.Amber,
+                        )
+                        if (suiteUpdateRel.apk != null) {
+                            OutlinedButton(onClick = {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(suiteUpdateRel.apk.url))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }) {
+                                Text("Download Android APK")
+                            }
+                        }
+                    }
                     TextButton(
                         enabled = !busy,
-                        onClick = { startCheck(st.installedVersion) },
+                        onClick = { vm.checkForUpdates(silent = false) },
                     ) {
                         Text("Check Again")
                     }
@@ -237,7 +295,7 @@ fun OtaCard(vm: MainViewModel) {
                     Text("Could not check updates: ${st.reason}", color = StudioColors.Amber)
                     OutlinedButton(
                         enabled = !busy,
-                        onClick = { startCheck(st.installedVersion) },
+                        onClick = { vm.checkForUpdates(silent = false) },
                     ) {
                         Text("Retry Check")
                     }

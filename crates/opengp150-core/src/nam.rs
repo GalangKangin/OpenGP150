@@ -2,7 +2,7 @@
 // OpenGP150-Core — Official NAM A2-Lite (23L x 3ch WaveNet) & OPNM v1/v2/v3 neural amp DSP engine.
 
 use crate::simd_arm::{
-    a2lite_conv_lrelu_head_quads, a2lite_head_k16_quads, a2lite_res3x3_block, fma_f32,
+    a2lite_conv_lrelu_head_tile6, a2lite_head_k16_tile12, a2lite_res3x3_tile6, fma_f32,
     nam_conv1d_ch4_2out_block, nam_conv1d_ch8_4out_acc_block, nam_conv1d_ch8_4out_init_block,
     nam_res1x1_ch4_4out_block, nam_res1x1_ch8_4out_block, nam_tanh_skip_ch4_block,
     nam_tanh_skip_ch8_4ch_block,
@@ -322,12 +322,12 @@ impl NamA2LiteEngine {
         loudness_db: Option<f32>,
     ) -> (f32, f32) {
         let in_gain = in_dbu
-            .map(|dbu| crate::dsp::exp10_db(12.0 - dbu).clamp(0.25, 4.0))
+            .map(|dbu| crate::dsp::exp10_db(12.0 - dbu).clamp(0.0625, 16.0))
             .unwrap_or(1.0);
         let out_gain = if let Some(loud) = loudness_db {
-            crate::dsp::exp10_db(-18.0 - loud).clamp(0.25, 4.0)
+            crate::dsp::exp10_db(-18.0 - loud).clamp(0.0625, 16.0)
         } else if let Some(odbu) = out_dbu {
-            crate::dsp::exp10_db(-odbu).clamp(0.25, 4.0)
+            crate::dsp::exp10_db(-odbu).clamp(0.0625, 16.0)
         } else {
             1.0
         };
@@ -335,7 +335,7 @@ impl NamA2LiteEngine {
     }
 
     /// Runtime calibration multipliers for arbitrary hardware `In Cal (dBu)`, `Out Cal (dBu)`,
-    /// and optional `-18 dBFS` loudness normalization (`±12 dB` clamped).
+    /// and optional `-18 dBFS` loudness normalization (`±24 dB` clamped; unity when `norm_on == false`).
     #[inline]
     pub fn calibration_scales(&self, hw_in_dbu: f32, hw_out_dbu: f32, norm_on: bool) -> (f32, f32) {
         let hw_in = if hw_in_dbu.is_finite() { hw_in_dbu.clamp(-20.0, 24.0) } else { 12.0 };
@@ -347,12 +347,14 @@ impl NamA2LiteEngine {
         };
         let out_cal = if norm_on {
             if (self.calib_flags & 4) != 0 {
-                crate::dsp::exp10_db(-18.0 - self.loudness_db).clamp(0.25, 4.0)
+                crate::dsp::exp10_db(-18.0 - self.loudness_db).clamp(0.0625, 16.0)
             } else if (self.calib_flags & 2) != 0 {
-                crate::dsp::exp10_db(self.output_level_dbu - hw_out).clamp(0.25, 4.0)
+                crate::dsp::exp10_db(self.output_level_dbu - hw_out).clamp(0.0625, 16.0)
             } else {
-                (self.output_gain * crate::dsp::exp10_db(-hw_out)).clamp(0.25, 4.0)
+                (self.output_gain * crate::dsp::exp10_db(-hw_out)).clamp(0.0625, 16.0)
             }
+        } else if hw_out.abs() < 1e-4 {
+            1.0
         } else if (self.calib_flags & 2) != 0 {
             crate::dsp::exp10_db(self.output_level_dbu - hw_out).clamp(0.0625, 16.0)
         } else {
@@ -692,15 +694,116 @@ impl NamA2LiteEngine {
         }
     }
 
-    /// Runs `a2_prewarm_samples()` of silence through the A2-Lite core and seeds the DC blocker
-    /// at the steady-state silence output so initial real frames have zero click/pop.
+    /// Runs closed-form O(1) constant prewarm (`tone-3000/nam-a2-engine` `prewarm_constant`),
+    /// propagating one sample `x` through rechannel, all 23 layers, and head history in <10 us.
+    pub fn prewarm_a2_lite_constant(&mut self, x: f32) -> f32 {
+        if !self.loaded || !self.is_a2_lite {
+            return 0.0;
+        }
+        let hd = (self.head_dilation as usize).clamp(1, A2_LITE_MAX_HEAD_DILATION);
+        let hist_f = (A2_LITE_HEAD_K - 1) * hd * A2_LITE_CHANNELS;
+        let x_c = if x.is_finite() { x } else { 0.0 };
+
+        let mut h = [
+            self.a2_weights[0] * x_c,
+            self.a2_weights[1] * x_c,
+            self.a2_weights[2] * x_c,
+        ];
+        let mut head_acc = [0.0f32; 3];
+
+        for l_idx in 0..A2_LITE_LAYERS {
+            let cols = A2_RB_COLS[l_idx];
+            let off = A2_RB_OFFSETS[l_idx];
+            let total_cols = cols + NAM_BLOCK_MAX;
+            let rb = &mut self.ring_buf[off..off + total_cols * 3];
+            for col in 0..total_cols {
+                let idx = col * 3;
+                rb[idx] = h[0];
+                rb[idx + 1] = h[1];
+                rb[idx + 2] = h[2];
+            }
+            self.a2_wp[l_idx] = 0;
+
+            let k = A2_LITE_KERNELS[l_idx] as usize;
+            let base = A2_W_OFFSETS[l_idx];
+            let cb_off = base + k * 9;
+            let mx_off = cb_off + 3;
+            let lw_off = mx_off + 3;
+            let lb_off = lw_off + 9;
+
+            let mut z = [
+                self.a2_weights[cb_off] + self.a2_weights[mx_off] * x_c,
+                self.a2_weights[cb_off + 1] + self.a2_weights[mx_off + 1] * x_c,
+                self.a2_weights[cb_off + 2] + self.a2_weights[mx_off + 2] * x_c,
+            ];
+            for tap in 0..k {
+                let tw = &self.a2_weights[base + tap * 9..base + tap * 9 + 9];
+                for ic in 0..3 {
+                    let hi = h[ic];
+                    z[0] += hi * tw[ic * 3];
+                    z[1] += hi * tw[ic * 3 + 1];
+                    z[2] += hi * tw[ic * 3 + 2];
+                }
+            }
+            let mut act = [0.0f32; 3];
+            for i in 0..3 {
+                act[i] = z[i].max(0.01 * z[i]);
+                head_acc[i] += act[i];
+            }
+            let lw = &self.a2_weights[lw_off..lw_off + 9];
+            let lb = &self.a2_weights[lb_off..lb_off + 3];
+            for i in 0..3 {
+                let mut r = lb[i];
+                for j in 0..3 {
+                    r += lw[j * 3 + i] * act[j];
+                }
+                h[i] += r;
+            }
+        }
+
+        self.a2_hbuf[hist_f..].fill(0.0);
+        for col in 0..(A2_LITE_HEAD_K - 1) * hd {
+            let idx = col * 3;
+            self.a2_hbuf[idx] = head_acc[0];
+            self.a2_hbuf[idx + 1] = head_acc[1];
+            self.a2_hbuf[idx + 2] = head_acc[2];
+        }
+
+        let head_w = &self.a2_weights[A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48];
+        let mut y = self.a2_weights[A2_HEAD_B_OFF];
+        for tap in 0..A2_LITE_HEAD_K {
+            let wk = &head_w[tap * 3..tap * 3 + 3];
+            y += wk[0] * head_acc[0] + wk[1] * head_acc[1] + wk[2] * head_acc[2];
+        }
+        let steady_unscaled = y * self.a2_weights[A2_HEAD_SCALE_OFF];
+        let steady = if steady_unscaled.is_finite() {
+            steady_unscaled
+        } else {
+            0.0
+        };
+        self.idle_dc_raw = steady;
+        self.dc_block_x = steady;
+        self.dc_block_y = 0.0;
+        self.dc_offset_estimate = steady;
+        self.dc_reseed_pending = false;
+        self.prewarm_rem = 0;
+        self.prewarmed = true;
+        steady
+    }
+
+    /// Instantaneously prewarms the active A2-Lite model for silence input (`x = 0.0`).
+    pub fn prewarm_a2_lite_instant(&mut self) {
+        if self.is_a2_lite && self.loaded {
+            self.prewarm_a2_lite_constant(0.0);
+        }
+    }
+
+    /// Prewarms the A2-Lite model to steady-state silence output using O(1) constant propagation.
     pub fn prewarm_a2_lite(&mut self) {
         if !self.is_a2_lite {
             return;
         }
-        self.begin_async_prewarm(0.0, 0.0);
-        let total = self.a2_prewarm_samples();
-        while !self.step_async_prewarm(total) {}
+        self.prewarm_a2_lite_constant(0.0);
         self.dc_reseed_pending = true;
     }
 
@@ -729,8 +832,8 @@ impl NamA2LiteEngine {
             return 0.0;
         }
         if self.is_a2_lite {
-            // 110,784 MACs per 64-sample block via fused ITCM FPv5-SP kernels
-            return 24.0;
+            // T=6 / T=12 register-tiled ITCM FPv5-SP kernels (~18.5% load)
+            return 18.5;
         }
         let ch = (self.active_channels as f32).clamp(1.0, NAM_MAX_CHANNELS as f32);
         let ly = (self.active_layers as f32).clamp(1.0, NAM_MAX_LAYERS as f32);
@@ -1548,94 +1651,106 @@ fn a2lite_layer_run<const K: usize>(
     };
 
     let last_tap_col = unsafe { *tap_col.get_unchecked(K - 1) };
-    let n_quads = nf / 4;
-    let f = n_quads * 4;
+    let mut f = 0usize;
 
-    if n_quads > 0 {
+    if nf >= 6 {
         let mut tap_byte_offs = [0u32; K];
         for k in 0..K {
             unsafe {
                 *tap_byte_offs.get_unchecked_mut(k) = (*tap_col.get_unchecked(k) * 12) as u32;
             }
         }
-        use core::mem::MaybeUninit;
-        let mut act_uninit = MaybeUninit::<AlignedBuf<{ NAM_BLOCK_MAX * 3 }>>::uninit();
-        // Safety: `a2lite_conv_lrelu_head_quads` writes every float in `0..f * 3` (`n_quads * 12`).
-        let act_buf: &mut [f32] =
-            unsafe { core::slice::from_raw_parts_mut(act_uninit.as_mut_ptr() as *mut f32, f * 3) };
-        a2lite_conv_lrelu_head_quads(
-            unsafe { w.get_unchecked(..K * 9) },
-            &cb,
-            &mx,
-            rb,
-            &tap_byte_offs,
-            cond,
-            head,
-            act_buf,
-            n_quads,
-        );
-        if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
-            let ocols = *out_cols;
-            let wp0 = *out_wp;
-            if ocols > 0 && wp0 < ocols && out_rb.len() >= (ocols + NAM_BLOCK_MAX) * 3 {
-                let first = f.min(ocols - wp0);
-                // Safety: `(last_tap_col + f) * 3 <= (cols + NAM_BLOCK_MAX) * 3 <= rb.len()`.
-                let rb_in = unsafe { rb.get_unchecked(last_tap_col * 3..) };
-                if first == f {
-                    // Fast contiguous path: write `a2lite_res3x3_block` directly into live ring columns.
-                    let out_slice = unsafe {
-                        core::slice::from_raw_parts_mut(out_rb.as_mut_ptr().add(wp0 * 3), f * 3)
-                    };
-                    a2lite_res3x3_block(rb_in, act_buf, lw, &lb, out_slice, f);
-                    if wp0 < NAM_BLOCK_MAX {
-                        let m1 = f.min(NAM_BLOCK_MAX - wp0);
+        let mut act_buf = [0.0f32; 18];
+        let mut res_split = [0.0f32; 18];
+        let w_conv = unsafe { w.get_unchecked(..K * 9) };
+        while f + 6 <= nf {
+            a2lite_conv_lrelu_head_tile6(
+                w_conv,
+                &cb,
+                &mx,
+                rb,
+                &tap_byte_offs,
+                cond,
+                head,
+                &mut act_buf,
+                f,
+            );
+            if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
+                let ocols = *out_cols;
+                let wp0 = *out_wp;
+                if ocols > 0 && wp0 < ocols && out_rb.len() >= (ocols + NAM_BLOCK_MAX) * 3 {
+                    let mut l0 = wp0 + f;
+                    if l0 >= ocols {
+                        l0 %= ocols;
+                    }
+                    // Safety: `(last_tap_col + f + 6) <= cols + nf <= cols + NAM_BLOCK_MAX`.
+                    let rb_in = unsafe { rb.get_unchecked((last_tap_col + f) * 3..) };
+                    if l0 + 6 <= ocols {
+                        if l0 + 6 <= NAM_BLOCK_MAX {
+                            let (left_half, right_half) = out_rb.split_at_mut((ocols + l0) * 3);
+                            a2lite_res3x3_tile6(
+                                rb_in,
+                                &act_buf,
+                                lw,
+                                &lb,
+                                &mut left_half[l0 * 3..(l0 + 6) * 3],
+                                Some(&mut right_half[..18]),
+                            );
+                        } else if l0 >= NAM_BLOCK_MAX {
+                            a2lite_res3x3_tile6(
+                                rb_in,
+                                &act_buf,
+                                lw,
+                                &lb,
+                                &mut out_rb[l0 * 3..(l0 + 6) * 3],
+                                None,
+                            );
+                        } else {
+                            let live_slice = &mut out_rb[l0 * 3..(l0 + 6) * 3];
+                            a2lite_res3x3_tile6(rb_in, &act_buf, lw, &lb, live_slice, None);
+                            let m = NAM_BLOCK_MAX - l0;
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    out_rb.as_ptr().add(l0 * 3),
+                                    out_rb.as_mut_ptr().add((ocols + l0) * 3),
+                                    m * 3,
+                                );
+                            }
+                        }
+                    } else {
+                        a2lite_res3x3_tile6(rb_in, &act_buf, lw, &lb, &mut res_split, None);
+                        let first = ocols - l0;
+                        let rem = 6 - first;
                         unsafe {
                             core::ptr::copy_nonoverlapping(
-                                out_rb.as_ptr().add(wp0 * 3),
-                                out_rb.as_mut_ptr().add((ocols + wp0) * 3),
-                                m1 * 3,
+                                res_split.as_ptr(),
+                                out_rb.as_mut_ptr().add(l0 * 3),
+                                first * 3,
                             );
-                        }
-                    }
-                } else {
-                    let mut res_uninit = MaybeUninit::<AlignedBuf<{ NAM_BLOCK_MAX * 3 }>>::uninit();
-                    // Safety: `a2lite_res3x3_block` writes every float in `0..f * 3` (`nf = f`).
-                    let res_buf: &mut [f32] = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            res_uninit.as_mut_ptr() as *mut f32,
-                            f * 3,
-                        )
-                    };
-                    a2lite_res3x3_block(rb_in, act_buf, lw, &lb, res_buf, f);
-                    let rem = f - first;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            res_buf.as_ptr(),
-                            out_rb.as_mut_ptr().add(wp0 * 3),
-                            first * 3,
-                        );
-                        core::ptr::copy_nonoverlapping(
-                            res_buf.as_ptr().add(first * 3),
-                            out_rb.as_mut_ptr(),
-                            rem * 3,
-                        );
-                        if wp0 < NAM_BLOCK_MAX {
-                            let m1 = first.min(NAM_BLOCK_MAX - wp0);
                             core::ptr::copy_nonoverlapping(
-                                res_buf.as_ptr(),
-                                out_rb.as_mut_ptr().add((ocols + wp0) * 3),
-                                m1 * 3,
+                                res_split.as_ptr().add(first * 3),
+                                out_rb.as_mut_ptr(),
+                                rem * 3,
+                            );
+                            if l0 < NAM_BLOCK_MAX {
+                                let m1 = first.min(NAM_BLOCK_MAX - l0);
+                                core::ptr::copy_nonoverlapping(
+                                    res_split.as_ptr(),
+                                    out_rb.as_mut_ptr().add((ocols + l0) * 3),
+                                    m1 * 3,
+                                );
+                            }
+                            let m2 = rem.min(NAM_BLOCK_MAX);
+                            core::ptr::copy_nonoverlapping(
+                                res_split.as_ptr().add(first * 3),
+                                out_rb.as_mut_ptr().add(ocols * 3),
+                                m2 * 3,
                             );
                         }
-                        let m2 = rem.min(NAM_BLOCK_MAX);
-                        core::ptr::copy_nonoverlapping(
-                            res_buf.as_ptr().add(first * 3),
-                            out_rb.as_mut_ptr().add(ocols * 3),
-                            m2 * 3,
-                        );
                     }
                 }
             }
+            f += 6;
         }
     }
 
@@ -1713,15 +1828,15 @@ fn a2lite_layer_tail<const K: usize>(
     }
 }
 
-/// 16-tap 3-to-1 causal Conv1d head stage for Official A2-Lite.
+/// 16-tap 3-to-1 causal Conv1d head stage for Official A2-Lite (`T=12` tiled + tail).
 #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
 #[inline(never)]
 fn a2lite_head_k16(hw: &[f32], hbias: f32, hbuf: &[f32], out: &mut [f32]) {
     let nf = out.len();
-    let n_quads = nf / 4;
-    let mut f = n_quads * 4;
-    if n_quads > 0 {
-        a2lite_head_k16_quads(hw, hbias, hbuf, out, n_quads);
+    let n_tiles12 = nf / 12;
+    let mut f = n_tiles12 * 12;
+    if n_tiles12 > 0 {
+        a2lite_head_k16_tile12(hw, hbias, hbuf, out, n_tiles12);
     }
     while f < nf {
         let mut a0 = hbias;
@@ -1736,7 +1851,6 @@ fn a2lite_head_k16(hw: &[f32], hbias: f32, hbuf: &[f32], out: &mut [f32]) {
 }
 
 /// General dilated 16-tap 3-to-1 causal Conv1d head for A2-Lite models with `head_dilation > 1`.
-#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
 #[inline(never)]
 fn a2lite_head_k16_dilated(hw: &[f32], hbias: f32, hbuf: &[f32], hd: usize, out: &mut [f32]) {
     let nf = out.len();

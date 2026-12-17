@@ -906,6 +906,7 @@ pub const GLOBAL_MENU_ITEMS: usize = 25;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 14;
 pub const DRUM_MENU_ITEMS: usize = 6;
+pub const HELP_GUIDE_PAGES: u8 = 5;
 
 /// Snapshot passed to the ST7789V status UI renderer.
 pub struct LcdUiState<'a> {
@@ -3958,72 +3959,171 @@ pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
                 }
             }
             UiPage::HelpGuide => {
-                if redraw_all || state.help_page != prev.help_page {
-                    let p = state.help_page.min(3);
-                    lcd_draw_rect(8, 34, 304, 184, CARD_BG);
-                    draw_box_outline(8, 34, 304, 184, 1, CYAN);
-                    let (ttl, lines): ([u8; 22], [&[u8]; 8]) = match p {
-                        1 => (
-                            *b"2/4 STOMP DECK & SCENE",
-                            [
-                                b"Open Stomp Deck : Press BACK on Home",
-                                b"Cycle FS Mode   : Hold FSA+B in Stomp",
-                                b"  Patch  : Tap A=Pst- / B=Pst+",
-                                b"  Stomp  : Run Stomp Slots 1-2 & MIDI",
-                                b"  Scenes : A=Prev Scn / B=Next Scn",
-                                b"  Hybrid : A=Next Pst / B=Next Scene",
-                                b"Gapless Scenes  : Zero drop + keeps tails",
-                                b"Suite App       : Edit S1-S4 & 12 Maps",
-                            ],
-                        ),
-                        2 => (
-                            *b"3/4 3-MIN SDRAM LOOPER",
-                            [
-                                b"Open Looper: Hold FSA+B on Home screen",
-                                b"             or Global Menu -> Looper",
-                                b"Exit Looper: Hold FSA+B or press BACK",
-                                b"FS A Tap   : Record -> Play -> Overdub",
-                                b"FS B Tap   : Stop   | FSB Hold: Clear",
-                                b"PARA Push  : Undo last overdub (45s)",
-                                b"K1 / K2 / K3: Pre/PostFX / Level / FB",
-                                b"MIDI CCs   : 60=Rec 61=Stp 62=Und 63=Lv",
-                            ],
-                        ),
-                        3 => (
-                            *b"4/4 MIDI, EXP & SYSTEM",
-                            [
-                                b"Scenes MIDI : CC#69 (0..3) or Stomp",
-                                b"Any Param   : 12 CC Maps + Learn in App",
-                                b"EXP Pedal   : Global->EXP (draft + SAVE)",
-                                b"EQ Curve    : Global->Global EQ (K1..K3)",
-                                b"BT Audio    : Auto stereo/phase aligned",
-                                b"CPU Mode    : Auto / Eco / Turbo / 864",
-                                b"  EXT 864   : Session-only (safe boot)",
-                                b"USB Update  : Global->DFU + Suite Verify",
-                            ],
-                        ),
-                        _ => (
-                            *b"1/4 MAIN & FOOTSWITCH ",
-                            [
-                                b"PARA Turn   : Select Block on Chain",
-                                b"PARA Push   : Open Block Parameters",
-                                b"K1 / K2 / K3: Quick Edit 1st 3 Params",
-                                b"EDIT Tap    : Toggle Selected Block",
-                                b"EDIT Hold   : Chain Order / Model Edit",
-                                b"FSA / FSB   : Step Preset- / Preset+",
-                                b"FSA+B Tap   : Toggle Chromatic Tuner",
-                                b"DRUM Tap/Hld: Play / Drum & BPM Menu",
-                            ],
-                        ),
-                    };
-                    lcd_draw_bytes(16, 42, &ttl, AMBER, CARD_BG, 2);
-                    for (li, line) in lines.iter().enumerate() {
-                        let ly = 68 + (li as u16) * 17;
-                        let col = if li < 2 { CYAN } else { WHITE };
-                        lcd_draw_bytes(16, ly, line, col, CARD_BG, 1);
+                let p = state.help_page.min(HELP_GUIDE_PAGES - 1);
+                let page_changed = redraw_all || state.help_page != prev.help_page;
+                let info_changed = p == 4
+                    && (state.cpu_pct != prev.cpu_pct
+                        || state.global.cpu_mode != prev.global.cpu_mode
+                        || state.usb_configured != prev.usb_configured
+                        || state.bt_active != prev.bt_active
+                        || state.battery_pct != prev.battery_pct
+                        || state.battery_charging != prev.battery_charging);
+                if page_changed || info_changed {
+                    if page_changed {
+                        lcd_draw_rect(8, 34, 304, 184, CARD_BG);
+                        draw_box_outline(8, 34, 304, 184, 1, CYAN);
                     }
-                    lcd_draw_rect(8, 220, 304, 18, BG);
-                    lcd_draw_bytes(16, 224, b"PARA/K1/EDIT:Next Page   BACK:Global", GREEN, BG, 1);
+                    if p == 4 {
+                        if page_changed {
+                            lcd_draw_bytes(16, 42, b"5/5 VERSION & FW INFO ", AMBER, CARD_BG, 2);
+                        }
+                        let ver = opengp150_core::FW_VERSION;
+                        let ver_str = opengp150_core::FW_VERSION_STR;
+                        let cpu_lbl: &[u8] = match state.global.cpu_mode {
+                            0 => b"AUTO",
+                            1 => b"ECO 528",
+                            2 => b"STK 600",
+                            3 => b"BST 720",
+                            4 => b"TRB 792",
+                            _ => b"EXT 864",
+                        };
+                        let mut l0 = HelpLineBuf::new();
+                        l0.push_bytes(b"Firmware : OpenGP150 v");
+                        l0.push_bytes(ver_str.as_bytes());
+
+                        let mut l1 = HelpLineBuf::new();
+                        l1.push_bytes(b"Release  : ");
+                        l1.push_u32(ver[0] as u32);
+                        l1.push_bytes(b".");
+                        l1.push_u32(ver[1] as u32);
+                        l1.push_bytes(b".");
+                        l1.push_u32(ver[2] as u32);
+                        l1.push_bytes(b" | ");
+                        l1.push_channel_from_ver(ver_str.as_bytes());
+                        l1.push_bytes(b" | GPL-3.0");
+
+                        let mut l2 = HelpLineBuf::new();
+                        l2.push_bytes(b"Target   : Valeton GP-150 (i.MX-RT1062)");
+
+                        let mut l3 = HelpLineBuf::new();
+                        l3.push_bytes(b"Core/Pkg : Cortex-M7F | HTFW v1 | OGPF");
+
+                        let mut l4 = HelpLineBuf::new();
+                        l4.push_bytes(b"Audio    : ");
+                        l4.push_u32(state.sample_rate);
+                        l4.push_bytes(b" Hz | ");
+                        l4.push_u32(opengp150_core::AUDIO_BLOCK_SAMPLES as u32);
+                        l4.push_bytes(b"-smp SAI1 TDM");
+
+                        let mut l5 = HelpLineBuf::new();
+                        l5.push_bytes(b"CPU Mode : ");
+                        l5.push_bytes(cpu_lbl);
+                        l5.push_bytes(b" | Load ");
+                        l5.push_u32(state.cpu_pct as u32);
+                        l5.push_bytes(b"%");
+
+                        let mut l6 = HelpLineBuf::new();
+                        l6.push_bytes(b"Status   : USB:");
+                        l6.push_bytes(if state.usb_configured { b"ON " } else { b"OFF" });
+                        l6.push_bytes(b" BT:");
+                        l6.push_bytes(if state.bt_active { b"ON " } else { b"OFF" });
+                        l6.push_bytes(b" BAT:");
+                        if state.battery_pct <= 100 {
+                            l6.push_u32(state.battery_pct as u32);
+                            l6.push_bytes(b"%");
+                            if state.battery_charging {
+                                l6.push_bytes(b"+");
+                            }
+                        } else {
+                            l6.push_bytes(b"--");
+                        }
+
+                        let mut l7 = HelpLineBuf::new();
+                        l7.push_bytes(b"Source   : github.com/GalangKangin/OpenGP150");
+
+                        let rows: [(bool, &[u8]); 8] = [
+                            (page_changed, l0.as_padded()),
+                            (page_changed, l1.as_padded()),
+                            (page_changed, l2.as_padded()),
+                            (page_changed, l3.as_padded()),
+                            (page_changed, l4.as_padded()),
+                            (page_changed || info_changed, l5.as_padded()),
+                            (page_changed || info_changed, l6.as_padded()),
+                            (page_changed, l7.as_padded()),
+                        ];
+                        for (li, (dirty, line)) in rows.iter().enumerate() {
+                            if *dirty {
+                                let ly = 68 + (li as u16) * 17;
+                                let col = if li < 2 { CYAN } else { WHITE };
+                                lcd_draw_bytes(16, ly, line, col, CARD_BG, 1);
+                            }
+                        }
+                    } else {
+                        let (ttl, lines): ([u8; 22], [&[u8]; 8]) = match p {
+                            1 => (
+                                *b"2/5 STOMP DECK & SCENE",
+                                [
+                                    b"Open Stomp Deck : Press BACK on Home",
+                                    b"Cycle FS Mode   : Hold FSA+B in Stomp",
+                                    b"  Patch  : Tap A=Pst- / B=Pst+",
+                                    b"  Stomp  : Run Stomp Slots 1-2 & MIDI",
+                                    b"  Scenes : A=Prev Scn / B=Next Scn",
+                                    b"  Hybrid : A=Next Pst / B=Next Scene",
+                                    b"Gapless Scenes  : Zero drop + keeps tails",
+                                    b"Suite App       : Edit S1-S4 & 12 Maps",
+                                ],
+                            ),
+                            2 => (
+                                *b"3/5 3-MIN SDRAM LOOPER",
+                                [
+                                    b"Open Looper: Hold FSA+B on Home screen",
+                                    b"             or Global Menu -> Looper",
+                                    b"Exit Looper: Hold FSA+B or press BACK",
+                                    b"FS A Tap   : Record -> Play -> Overdub",
+                                    b"FS B Tap   : Stop   | FSB Hold: Clear",
+                                    b"PARA Push  : Undo last overdub (45s)",
+                                    b"K1 / K2 / K3: Pre/PostFX / Level / FB",
+                                    b"MIDI CCs   : 60=Rec 61=Stp 62=Und 63=Lv",
+                                ],
+                            ),
+                            3 => (
+                                *b"4/5 MIDI, EXP & SYSTEM",
+                                [
+                                    b"Scenes MIDI : CC#69 (0..3) or Stomp",
+                                    b"Any Param   : 12 CC Maps + Learn in App",
+                                    b"EXP Pedal   : Global->EXP (draft + SAVE)",
+                                    b"EQ Curve    : Global->Global EQ (K1..K3)",
+                                    b"BT Audio    : Auto stereo/phase aligned",
+                                    b"CPU Mode    : Auto / Eco / Turbo / 864",
+                                    b"  EXT 864   : Session-only (safe boot)",
+                                    b"USB Update  : Global->DFU + Suite Verify",
+                                ],
+                            ),
+                            _ => (
+                                *b"1/5 MAIN & FOOTSWITCH ",
+                                [
+                                    b"PARA Turn   : Select Block on Chain",
+                                    b"PARA Push   : Open Block Parameters",
+                                    b"K1 / K2 / K3: Quick Edit 1st 3 Params",
+                                    b"EDIT Tap    : Toggle Selected Block",
+                                    b"EDIT Hold   : Chain Order / Model Edit",
+                                    b"FSA / FSB   : Step Preset- / Preset+",
+                                    b"FSA+B Tap   : Toggle Chromatic Tuner",
+                                    b"DRUM Tap/Hld: Play / Drum & BPM Menu",
+                                ],
+                            ),
+                        };
+                        lcd_draw_bytes(16, 42, &ttl, AMBER, CARD_BG, 2);
+                        for (li, line) in lines.iter().enumerate() {
+                            let ly = 68 + (li as u16) * 17;
+                            let col = if li < 2 { CYAN } else { WHITE };
+                            lcd_draw_bytes(16, ly, line, col, CARD_BG, 1);
+                        }
+                    }
+                    if page_changed {
+                        lcd_draw_rect(8, 220, 304, 18, BG);
+                        lcd_draw_bytes(16, 224, b"PARA/K1/EDIT:Next Page   BACK:Global", GREEN, BG, 1);
+                    }
                 }
             }
             UiPage::SavePrompt => {
@@ -4084,4 +4184,81 @@ fn fmt_i32_8(v: i32) -> [u8; 8] {
     let mut b = [b' '; 8];
     format_i32_right(v, &mut b[..6]);
     b
+}
+
+struct HelpLineBuf {
+    buf: [u8; 46],
+    len: usize,
+}
+
+impl HelpLineBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [b' '; 46],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, s: &[u8]) {
+        for &b in s {
+            if self.len >= self.buf.len() {
+                break;
+            }
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    fn push_u32(&mut self, mut v: u32) {
+        let mut digits = [b'0'; 10];
+        let mut n = 0usize;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+            if v == 0 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            self.push_bytes(&[digits[n]]);
+        }
+    }
+
+    fn push_channel_from_ver(&mut self, ver: &[u8]) {
+        if let Some(pos) = find_subslice(ver, b"-hotfix") {
+            self.push_bytes(b"Hotfix");
+            let rest = &ver[pos + 7..];
+            let digits_start = rest.iter().position(|b| b.is_ascii_digit());
+            if let Some(ds) = digits_start {
+                self.push_bytes(b" ");
+                for &b in &rest[ds..] {
+                    if !b.is_ascii_digit() {
+                        break;
+                    }
+                    self.push_bytes(&[b]);
+                }
+            }
+        } else if find_subslice(ver, b"-alpha").is_some() {
+            self.push_bytes(b"Alpha");
+        } else if find_subslice(ver, b"-beta").is_some() {
+            self.push_bytes(b"Beta");
+        } else if find_subslice(ver, b"-rc").is_some() {
+            self.push_bytes(b"RC");
+        } else {
+            self.push_bytes(b"Stable");
+        }
+    }
+
+    fn as_padded(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
 }

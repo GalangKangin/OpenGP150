@@ -461,6 +461,9 @@ pub struct OpenGp150App {
     ota_reconnect_rx: Option<std::sync::mpsc::Receiver<Result<Link, String>>>,
     ota_state: crate::ota::OtaCheckState,
     ota_release: Option<crate::ota::OtaReleaseInfo>,
+    ota_latest_release: Option<crate::ota::OtaReleaseInfo>,
+    ota_startup_checked: bool,
+    ota_check_silent: bool,
     ota_progress: f32,
     ota_msg: String,
     ota_auto_flash: bool,
@@ -593,6 +596,9 @@ impl Default for OpenGp150App {
             ota_reconnect_rx: None,
             ota_state: crate::ota::OtaCheckState::Disconnected,
             ota_release: None,
+            ota_latest_release: None,
+            ota_startup_checked: false,
+            ota_check_silent: false,
             ota_progress: 0.0,
             ota_msg: String::new(),
             ota_auto_flash: false,
@@ -1312,14 +1318,6 @@ impl OpenGp150App {
                 }
                 self.custom_telemetry = Some(t);
             }
-            if info_became_available && matches!(self.ota_state, crate::ota::OtaCheckState::Disconnected) {
-                self.ota_state = match self.custom_info.as_ref() {
-                    Some(info) => crate::ota::OtaCheckState::Idle {
-                        installed_version: crate::firmware::format_custom_fw_version(info),
-                    },
-                    None => crate::ota::OtaCheckState::Disconnected,
-                };
-            }
 
             let mut midi_activity_refresh = false;
             if self.custom_info.is_some()
@@ -1438,6 +1436,11 @@ impl OpenGp150App {
                     }
                 }
             }
+        }
+        if info_became_available
+            && matches!(self.ota_state, crate::ota::OtaCheckState::Disconnected)
+        {
+            self.sync_ota_state_with_cached_release();
         }
     }
 
@@ -1762,6 +1765,10 @@ impl eframe::App for OpenGp150App {
                 self.send_fx_param(s, p, v);
             }
         }
+        if !self.ota_startup_checked {
+            self.ota_startup_checked = true;
+            self.start_ota_check_with_mode(true);
+        }
         self.poll_fw_flash(ctx);
         self.poll_ota_reconnect(ctx);
         self.poll_lib_upload(ctx);
@@ -2072,6 +2079,31 @@ impl OpenGp150App {
                                 );
                             });
                         });
+
+                    let top_update_ver = match &self.ota_state {
+                        crate::ota::OtaCheckState::UpdateAvailable { release, .. } => {
+                            Some(release.version.as_str())
+                        }
+                        _ => self.suite_update_release().map(|r| r.version.as_str()),
+                    };
+                    if let Some(up_ver) = top_update_ver {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Update v{up_ver}"))
+                                        .small()
+                                        .strong()
+                                        .color(pal.bg),
+                                )
+                                .fill(pal.warn),
+                            )
+                            .on_hover_text("Open Firmware & Suite Update panel")
+                            .clicked()
+                        {
+                            self.workspace_view = WorkspaceView::System;
+                            self.system_tab = SystemTab::Firmware;
+                        }
+                    }
 
                     let cur_slot = normalize_preset_slot(self.preset.slot);
                     Frame::new()
@@ -6725,42 +6757,89 @@ impl OpenGp150App {
             .map(crate::firmware::format_custom_fw_version)
     }
 
+    fn sync_ota_state_with_cached_release(&mut self) {
+        self.ota_release = None;
+        self.ota_state = match self.installed_fw_version() {
+            Some(ver) => {
+                if let Some(rel) = self.ota_latest_release.clone() {
+                    let next = crate::ota::evaluate_ota_check_result(&ver, Ok(rel));
+                    if let crate::ota::OtaCheckState::UpdateAvailable { release, .. } = &next {
+                        self.ota_release = Some(release.clone());
+                    }
+                    next
+                } else {
+                    crate::ota::OtaCheckState::Idle {
+                        installed_version: ver,
+                    }
+                }
+            }
+            None => crate::ota::OtaCheckState::Disconnected,
+        };
+    }
+
     fn reset_ota_state(&mut self) {
         self.ota_rx = None;
-        self.ota_release = None;
+        self.ota_check_silent = false;
         self.ota_progress = 0.0;
         self.ota_msg.clear();
         self.ota_auto_flash = false;
         self.ota_expected_version = None;
         self.ota_flash_error = None;
-        self.ota_state = match self.installed_fw_version() {
-            Some(ver) => crate::ota::OtaCheckState::Idle {
-                installed_version: ver,
-            },
-            None => crate::ota::OtaCheckState::Disconnected,
-        };
+        self.sync_ota_state_with_cached_release();
     }
 
     fn start_ota_check(&mut self) {
+        self.start_ota_check_with_mode(false);
+    }
+
+    fn start_ota_check_with_mode(&mut self, silent: bool) {
         if self.ota_rx.is_some() || self.fw_flash_rx.is_some() {
             return;
         }
-        let Some(installed) = self.installed_fw_version() else {
-            self.ota_state = crate::ota::OtaCheckState::Disconnected;
-            return;
-        };
         let (tx, rx) = std::sync::mpsc::channel();
         self.ota_rx = Some(rx);
         self.ota_release = None;
         self.ota_auto_flash = false;
+        self.ota_check_silent = silent;
         self.ota_progress = 0.0;
-        self.ota_msg = "Checking for updates...".to_string();
-        self.ota_state = crate::ota::OtaCheckState::Checking {
-            installed_version: installed,
-        };
+        if let Some(installed) = self.installed_fw_version() {
+            self.ota_msg = "Checking for updates...".to_string();
+            self.ota_state = crate::ota::OtaCheckState::Checking {
+                installed_version: installed,
+            };
+        } else {
+            self.ota_msg = if silent {
+                String::new()
+            } else {
+                "Checking for updates...".to_string()
+            };
+            self.ota_state = crate::ota::OtaCheckState::Disconnected;
+        }
         std::thread::spawn(move || {
             let _ = tx.send(OtaEvent::Checked(crate::ota::check_latest_github_release()));
         });
+    }
+
+    fn suite_update_release(&self) -> Option<&crate::ota::OtaReleaseInfo> {
+        self.ota_latest_release
+            .as_ref()
+            .filter(|r| crate::ota::is_newer_version(opengp150_core::FW_VERSION_STR, &r.version))
+    }
+
+    fn platform_suite_asset(rel: &crate::ota::OtaReleaseInfo) -> Option<(&'static str, &crate::ota::OtaAsset)> {
+        #[cfg(target_os = "macos")]
+        {
+            return rel.macos_asset.as_ref().map(|a| ("Download macOS Suite", a));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return rel.windows_asset.as_ref().map(|a| ("Download Windows Suite", a));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = rel;
+            None
+        }
     }
 
     fn start_ota_update(&mut self) {
@@ -6827,6 +6906,10 @@ impl OpenGp150App {
                 }
                 OtaEvent::Checked(res) => {
                     done = true;
+                    let silent = std::mem::take(&mut self.ota_check_silent);
+                    if let Ok(ref rel) = res {
+                        self.ota_latest_release = Some(rel.clone());
+                    }
                     let installed = self.installed_fw_version().unwrap_or_else(|| match &self.ota_state {
                         crate::ota::OtaCheckState::Checking { installed_version }
                         | crate::ota::OtaCheckState::Idle { installed_version }
@@ -6839,6 +6922,16 @@ impl OpenGp150App {
                     });
                     if installed.is_empty() {
                         self.ota_state = crate::ota::OtaCheckState::Disconnected;
+                        self.ota_release = None;
+                        self.ota_progress = 0.0;
+                        self.ota_msg = match res {
+                            Err(reason) if !silent => format!("Could not check updates: {reason}"),
+                            _ => String::new(),
+                        };
+                    } else if res.is_err() && silent {
+                        self.ota_state = crate::ota::OtaCheckState::Idle {
+                            installed_version: installed,
+                        };
                         self.ota_release = None;
                         self.ota_progress = 0.0;
                         self.ota_msg.clear();
@@ -6899,15 +6992,72 @@ impl OpenGp150App {
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.label(RichText::new("OTA UPDATE (GitHub Releases)").strong().color(pal.accent));
+                ui.colored_label(
+                    pal.muted,
+                    format!("Suite: v{}", opengp150_core::FW_VERSION_STR),
+                );
                 let busy = self.ota_rx.is_some()
                     || self.fw_flash_rx.is_some()
                     || self.ota_reconnect_rx.is_some();
 
                 match self.ota_state.clone() {
                     crate::ota::OtaCheckState::Disconnected => {
+                        if let Some(rel) = self.ota_latest_release.clone() {
+                            if crate::ota::is_newer_version(
+                                opengp150_core::FW_VERSION_STR,
+                                &rel.version,
+                            ) {
+                                ui.colored_label(
+                                    pal.warn,
+                                    RichText::new(format!(
+                                        "Suite update available: v{} -> v{}",
+                                        opengp150_core::FW_VERSION_STR,
+                                        rel.version
+                                    ))
+                                    .strong(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some((btn_lbl, asset)) = Self::platform_suite_asset(&rel)
+                                    {
+                                        if ui.button(btn_lbl).clicked() {
+                                            ctx_open_url(ui, &asset.download_url);
+                                        }
+                                    } else if !rel.html_url.is_empty()
+                                        && ui.button("Open Release Page").clicked()
+                                    {
+                                        ctx_open_url(ui, &rel.html_url);
+                                    }
+                                    if !rel.html_url.is_empty()
+                                        && ui.button("Release notes").clicked()
+                                    {
+                                        ctx_open_url(ui, &rel.html_url);
+                                    }
+                                });
+                            } else {
+                                ui.colored_label(
+                                    pal.ok,
+                                    format!(
+                                        "Suite is up to date (v{} | Latest: v{})",
+                                        opengp150_core::FW_VERSION_STR,
+                                        rel.version
+                                    ),
+                                );
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                                .clicked()
+                            {
+                                self.start_ota_check();
+                            }
+                            if self.ota_rx.is_some() {
+                                ui.spinner();
+                            }
+                        });
                         ui.colored_label(
                             pal.muted,
-                            "Connect GP-150 (USB or BLE) to check for firmware updates.",
+                            "Connect GP-150 (USB or BLE) to check or flash device firmware.",
                         );
                     }
                     crate::ota::OtaCheckState::Idle { installed_version } => {
@@ -6939,6 +7089,28 @@ impl OpenGp150App {
                             pal.muted,
                             format!("Installed: v{installed_version} | Latest: v{latest_version}"),
                         );
+                        if let Some(rel) = self.suite_update_release().cloned() {
+                            ui.colored_label(
+                                pal.warn,
+                                RichText::new(format!(
+                                    "Suite update available: v{} -> v{}",
+                                    opengp150_core::FW_VERSION_STR,
+                                    rel.version
+                                ))
+                                .strong(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some((btn_lbl, asset)) = Self::platform_suite_asset(&rel) {
+                                    if ui.button(btn_lbl).clicked() {
+                                        ctx_open_url(ui, &asset.download_url);
+                                    }
+                                } else if !rel.html_url.is_empty()
+                                    && ui.button("Open Release Page").clicked()
+                                {
+                                    ctx_open_url(ui, &rel.html_url);
+                                }
+                            });
+                        }
                         if ui
                             .add_enabled(!busy, egui::Button::new("Check Again"))
                             .clicked()
@@ -7003,6 +7175,28 @@ impl OpenGp150App {
                                 self.start_ota_check();
                             }
                         });
+                        if let Some(rel) = self.suite_update_release().cloned() {
+                            ui.colored_label(
+                                pal.warn,
+                                RichText::new(format!(
+                                    "Suite update available: v{} -> v{}",
+                                    opengp150_core::FW_VERSION_STR,
+                                    rel.version
+                                ))
+                                .strong(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some((btn_lbl, asset)) = Self::platform_suite_asset(&rel) {
+                                    if ui.button(btn_lbl).clicked() {
+                                        ctx_open_url(ui, &asset.download_url);
+                                    }
+                                } else if !rel.html_url.is_empty()
+                                    && ui.button("Open Release Page").clicked()
+                                {
+                                    ctx_open_url(ui, &rel.html_url);
+                                }
+                            });
+                        }
                     }
                     crate::ota::OtaCheckState::CheckError {
                         installed_version,

@@ -1,4 +1,48 @@
-# Audio Sample Credits
+# Credits & Open-Source Acknowledgments
+
+OpenGP150 builds on the work of the open-source audio, embedded Rust, and Android communities. We gratefully acknowledge every upstream project and creator below.
+
+## Neural Amp Modeling & DSP Engines
+
+1. **NeuralAmpModelerCore** ([sdatkinson/NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore))
+   - **Author:** **Steven Atkinson** and contributors
+   - **License:** MIT License
+   - **Usage in OpenGP150:** Reference `.nam` model schema (`WaveNet`, `LSTM`, `Linear`, `SlimmableContainer`, and `Sequential`), metadata calibration semantics (`input_level_dbu`, `output_level_dbu`, `loudness`), and `SequentialModel` validation / constant-input prewarm / trailing `Linear` cab convolution parity.
+
+2. **NAM A2 Engine** ([tone-3000/nam-a2-engine](https://github.com/tone-3000/nam-a2-engine))
+   - **Author:** **Tone 3000** and contributors
+   - **License:** MIT License
+   - **Usage in OpenGP150:** Cortex-M7F register-tiled `T=6` / `T=12` A2-Lite ITCM kernel design, `.namb` binary container specification (`BMAN` v1 + IEEE CRC32), A2-Lite (`3 ch x 23 L`) / A2-Full (`8 ch x 23 L`) reference C architecture, and official golden verification vectors (`a2lite.namb`, `a2full.namb`).
+
+3. **Neural Amp Modeler** ([sdatkinson/neural-amp-modeler](https://github.com/sdatkinson/neural-amp-modeler))
+   - **Author:** **Steven Atkinson**
+   - **License:** MIT License
+   - **Usage in OpenGP150:** Upstream open-source neural amp capture ecosystem compatible with OpenGP150's Desktop, Android, and hardware `.nam` / `.opnm` pipeline.
+
+## Rust Desktop Suite & CLI Dependencies
+
+The bare-metal firmware crates (`opengp150-core`, `opengp150-fw`, `opengp150-recover`) are clean-room `#![no_std]` Rust with zero external crates. The host Desktop Suite & CLI binary use the following open-source crates:
+
+| Crate | Purpose | License |
+| :--- | :--- | :--- |
+| [`eframe` / `egui`](https://github.com/emilk/egui) | Cross-platform GPU GUI framework | MIT / Apache-2.0 |
+| [`wgpu`](https://github.com/gfx-rs/wgpu) | DirectX 12 / Metal / Vulkan graphics backend | MIT / Apache-2.0 |
+| [`midir`](https://github.com/Boddlnagg/midir) | Cross-platform USB-MIDI transport | MIT |
+| [`btleplug`](https://github.com/deviceplug/btleplug) | Bluetooth Low Energy GATT client | MIT / Apache-2.0 / BSD-3-Clause |
+| [`rfd`](https://github.com/PolyMeilex/rfd) | Native file open/save dialogs | MIT |
+| [`serde` / `serde_json`](https://github.com/serde-rs/serde) | JSON parsing for `.nam` models & GitHub Releases OTA | MIT / Apache-2.0 |
+| [`tokio` / `futures`](https://github.com/tokio-rs/tokio) | Async runtime for BLE / OTA tasks | MIT / Apache-2.0 |
+| [`ureq`](https://github.com/algesten/ureq) | HTTPS client for GitHub Release OTA checks & downloads | MIT / Apache-2.0 |
+| [`uuid`](https://github.com/uuid-rs/uuid) | BLE GATT service/characteristic UUIDs | MIT / Apache-2.0 |
+| [`winresource`](https://github.com/mxre/winresource) | Windows application icon & version manifest | MIT |
+
+## Android Companion Suite Dependencies
+
+| Library | Purpose | License |
+| :--- | :--- | :--- |
+| Kotlin & `kotlinx.coroutines` | Language & async BLE/USB coroutines | Apache-2.0 |
+| AndroidX & Jetpack Compose / Material 3 | Companion UI (`core-ktx`, `lifecycle-*`, `activity-compose`, `compose-bom`) | Apache-2.0 |
+| JUnit 4 | JVM unit test framework | EPL-1.0 |
 
 ## Built-In Acoustic Drum Kit (`drum_kit_cc0.ulaw`)
 

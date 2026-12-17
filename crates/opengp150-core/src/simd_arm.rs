@@ -1667,10 +1667,730 @@ pub fn nam_res1x1_ch8_4out_block(
 /// Evaluates an entire A2-Lite WaveNet layer (`K` dilated conv taps + bias + input mixin +
 /// branchless LeakyReLU + skip head accumulation) across `n_quads` 4-frame tiles (`nf >= n_quads * 4`).
 ///
-/// Keeps all 12 frame accumulators, filter weights, and `cb/mx` constants in FPv5-SP registers on
-/// Cortex-M7F (`target_arch = "arm"`), executing once per layer from `.text.itcm_dsp`.
+/// Evaluates one 6-frame tile (`f_offset..f_offset+6`) of an A2-Lite Conv1d + Mixin +
+/// LeakyReLU(0.01) + Head-Sum stage using register-tiled `[frame][ch]` layout (`tone-3000/nam-a2-engine`).
+/// On Cortex-M7F (`target_arch = "arm"`), keeps all 18 frame/channel accumulators in `s0..s17`
+/// with zero register transpose moves and issues `pld` prefetch per tap.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_conv_lrelu_head_tile6(
+    w_conv: &[f32],
+    cb: &[f32; 3],
+    mx: &[f32; 3],
+    rb: &[f32],
+    tap_byte_offs: &[u32],
+    cond: &[f32],
+    head: &mut [f32],
+    act_out: &mut [f32; 18],
+    f_offset: usize,
+) {
+    let n_taps = tap_byte_offs.len();
+    if n_taps == 0
+        || w_conv.len() < n_taps * 9
+        || cond.len() < f_offset + 6
+        || head.len() < (f_offset + 6) * 3
+    {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        #[repr(C)]
+        struct ConvTile6Args {
+            tap: *const u32,
+            foff_rb: u32,
+            n_taps: u32,
+            w: *const f32,
+            cb: *const f32,
+            cond: *const f32,
+            mx: *const f32,
+            act: *mut f32,
+            head: *mut f32,
+            slope: f32,
+        }
+        let args = ConvTile6Args {
+            tap: tap_byte_offs.as_ptr(),
+            foff_rb: (rb.as_ptr() as u32).wrapping_add((f_offset * 12) as u32),
+            n_taps: n_taps as u32,
+            w: w_conv.as_ptr(),
+            cb: cb.as_ptr(),
+            cond: unsafe { cond.as_ptr().add(f_offset) },
+            mx: mx.as_ptr(),
+            act: act_out.as_mut_ptr(),
+            head: unsafe { head.as_mut_ptr().add(f_offset * 3) },
+            slope: 0.01f32,
+        };
+        // Safety: sizes verified above; `tap_byte_offs` keeps `[foff_rb + tap_off .. +72)` inside `rb`.
+        unsafe {
+            core::arch::asm!(
+                "ldr {rt}, [{a}, #0]",
+                "ldr {rw}, [{a}, #12]",
+                "ldr {rk}, [{a}, #16]",
+                "vldr d0, [{rk}, #0]",
+                "vldr s2, [{rk}, #8]",
+                "vldr s3, [{rk}, #0]",
+                "vldr d2, [{rk}, #4]",
+                "vldr d3, [{rk}, #0]",
+                "vldr s8, [{rk}, #8]",
+                "vldr s9, [{rk}, #0]",
+                "vldr d5, [{rk}, #4]",
+                "vldr d6, [{rk}, #0]",
+                "vldr s14, [{rk}, #8]",
+                "vldr s15, [{rk}, #0]",
+                "vldr d8, [{rk}, #4]",
+                "ldr {rk}, [{a}, #8]",
+                "ldr {rtmp}, [{a}, #4]",
+                "1:",
+                "ldr {rx}, [{rt}], #4",
+                "add {rx}, {rx}, {rtmp}",
+                "pld [{rx}, #72]",
+                "vldr s18, [{rx}, #0]",
+                "vldr s19, [{rx}, #12]",
+                "vldr s20, [{rx}, #24]",
+                "vldr s21, [{rx}, #36]",
+                "vldr s22, [{rx}, #48]",
+                "vldr s23, [{rx}, #60]",
+                "vldr d12, [{rw}, #0]",
+                "vldr s26, [{rw}, #8]",
+                "vfma.f32 s0, s24, s18",
+                "vfma.f32 s3, s24, s19",
+                "vfma.f32 s6, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s12, s24, s22",
+                "vfma.f32 s15, s24, s23",
+                "vfma.f32 s1, s25, s18",
+                "vfma.f32 s4, s25, s19",
+                "vfma.f32 s7, s25, s20",
+                "vfma.f32 s10, s25, s21",
+                "vfma.f32 s13, s25, s22",
+                "vfma.f32 s16, s25, s23",
+                "vfma.f32 s2, s26, s18",
+                "vfma.f32 s5, s26, s19",
+                "vfma.f32 s8, s26, s20",
+                "vfma.f32 s11, s26, s21",
+                "vfma.f32 s14, s26, s22",
+                "vfma.f32 s17, s26, s23",
+                "vldr s18, [{rx}, #4]",
+                "vldr s19, [{rx}, #16]",
+                "vldr s20, [{rx}, #28]",
+                "vldr s21, [{rx}, #40]",
+                "vldr s22, [{rx}, #52]",
+                "vldr s23, [{rx}, #64]",
+                "vldr d12, [{rw}, #12]",
+                "vldr s26, [{rw}, #20]",
+                "vfma.f32 s0, s24, s18",
+                "vfma.f32 s3, s24, s19",
+                "vfma.f32 s6, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s12, s24, s22",
+                "vfma.f32 s15, s24, s23",
+                "vfma.f32 s1, s25, s18",
+                "vfma.f32 s4, s25, s19",
+                "vfma.f32 s7, s25, s20",
+                "vfma.f32 s10, s25, s21",
+                "vfma.f32 s13, s25, s22",
+                "vfma.f32 s16, s25, s23",
+                "vfma.f32 s2, s26, s18",
+                "vfma.f32 s5, s26, s19",
+                "vfma.f32 s8, s26, s20",
+                "vfma.f32 s11, s26, s21",
+                "vfma.f32 s14, s26, s22",
+                "vfma.f32 s17, s26, s23",
+                "vldr s18, [{rx}, #8]",
+                "vldr s19, [{rx}, #20]",
+                "vldr s20, [{rx}, #32]",
+                "vldr s21, [{rx}, #44]",
+                "vldr s22, [{rx}, #56]",
+                "vldr s23, [{rx}, #68]",
+                "vldr d12, [{rw}, #24]",
+                "vldr s26, [{rw}, #32]",
+                "vfma.f32 s0, s24, s18",
+                "vfma.f32 s3, s24, s19",
+                "vfma.f32 s6, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s12, s24, s22",
+                "vfma.f32 s15, s24, s23",
+                "vfma.f32 s1, s25, s18",
+                "vfma.f32 s4, s25, s19",
+                "vfma.f32 s7, s25, s20",
+                "vfma.f32 s10, s25, s21",
+                "vfma.f32 s13, s25, s22",
+                "vfma.f32 s16, s25, s23",
+                "vfma.f32 s2, s26, s18",
+                "vfma.f32 s5, s26, s19",
+                "vfma.f32 s8, s26, s20",
+                "vfma.f32 s11, s26, s21",
+                "vfma.f32 s14, s26, s22",
+                "vfma.f32 s17, s26, s23",
+                "add {rw}, {rw}, #36",
+                "subs {rk}, {rk}, #1",
+                "bne 1b",
+                // Mixin across 6 frames
+                "ldr {rx}, [{a}, #20]",
+                "ldr {rw}, [{a}, #24]",
+                "vldr s21, [{rx}, #0]",
+                "vldr d11, [{rx}, #4]",
+                "vldr d12, [{rx}, #12]",
+                "vldr s26, [{rx}, #20]",
+                "vldr d9, [{rw}, #0]",
+                "vldr s20, [{rw}, #8]",
+                "vfma.f32 s0, s18, s21",
+                "vfma.f32 s3, s18, s22",
+                "vfma.f32 s6, s18, s23",
+                "vfma.f32 s9, s18, s24",
+                "vfma.f32 s12, s18, s25",
+                "vfma.f32 s15, s18, s26",
+                "vfma.f32 s1, s19, s21",
+                "vfma.f32 s4, s19, s22",
+                "vfma.f32 s7, s19, s23",
+                "vfma.f32 s10, s19, s24",
+                "vfma.f32 s13, s19, s25",
+                "vfma.f32 s16, s19, s26",
+                "vfma.f32 s2, s20, s21",
+                "vfma.f32 s5, s20, s22",
+                "vfma.f32 s8, s20, s23",
+                "vfma.f32 s11, s20, s24",
+                "vfma.f32 s14, s20, s25",
+                "vfma.f32 s17, s20, s26",
+                // Branchless LeakyReLU (slope = 0.01f32)
+                "vldr s18, [{a}, #36]",
+                "vmul.f32 s19, s0, s18",
+                "vmul.f32 s20, s1, s18",
+                "vmul.f32 s21, s2, s18",
+                "vmul.f32 s22, s3, s18",
+                "vmul.f32 s23, s4, s18",
+                "vmul.f32 s24, s5, s18",
+                "vmul.f32 s25, s6, s18",
+                "vmul.f32 s26, s7, s18",
+                "vmul.f32 s27, s8, s18",
+                "vmul.f32 s28, s9, s18",
+                "vmul.f32 s29, s10, s18",
+                "vmul.f32 s30, s11, s18",
+                "vmul.f32 s31, s12, s18",
+                "vmaxnm.f32 s0, s0, s19",
+                "vmaxnm.f32 s1, s1, s20",
+                "vmaxnm.f32 s2, s2, s21",
+                "vmaxnm.f32 s3, s3, s22",
+                "vmaxnm.f32 s4, s4, s23",
+                "vmaxnm.f32 s5, s5, s24",
+                "vmaxnm.f32 s6, s6, s25",
+                "vmaxnm.f32 s7, s7, s26",
+                "vmaxnm.f32 s8, s8, s27",
+                "vmaxnm.f32 s9, s9, s28",
+                "vmaxnm.f32 s10, s10, s29",
+                "vmaxnm.f32 s11, s11, s30",
+                "vmaxnm.f32 s12, s12, s31",
+                "vmul.f32 s19, s13, s18",
+                "vmul.f32 s20, s14, s18",
+                "vmul.f32 s21, s15, s18",
+                "vmul.f32 s22, s16, s18",
+                "vmul.f32 s23, s17, s18",
+                "vmaxnm.f32 s13, s13, s19",
+                "vmaxnm.f32 s14, s14, s20",
+                "vmaxnm.f32 s15, s15, s21",
+                "vmaxnm.f32 s16, s16, s22",
+                "vmaxnm.f32 s17, s17, s23",
+                // Store 18 activations + accumulate into head[0..18]
+                "ldr {rx}, [{a}, #28]",
+                "vstr d0, [{rx}, #0]",
+                "vstr d1, [{rx}, #8]",
+                "vstr d2, [{rx}, #16]",
+                "vstr d3, [{rx}, #24]",
+                "vstr d4, [{rx}, #32]",
+                "vstr d5, [{rx}, #40]",
+                "vstr d6, [{rx}, #48]",
+                "vstr d7, [{rx}, #56]",
+                "vstr d8, [{rx}, #64]",
+                "ldr {rw}, [{a}, #32]",
+                "vldr d9, [{rw}, #0]",
+                "vldr d10, [{rw}, #8]",
+                "vldr d11, [{rw}, #16]",
+                "vldr d12, [{rw}, #24]",
+                "vldr d13, [{rw}, #32]",
+                "vldr d14, [{rw}, #40]",
+                "vldr d15, [{rw}, #48]",
+                "vadd.f32 s18, s18, s0",
+                "vadd.f32 s19, s19, s1",
+                "vadd.f32 s20, s20, s2",
+                "vadd.f32 s21, s21, s3",
+                "vadd.f32 s22, s22, s4",
+                "vadd.f32 s23, s23, s5",
+                "vadd.f32 s24, s24, s6",
+                "vadd.f32 s25, s25, s7",
+                "vadd.f32 s26, s26, s8",
+                "vadd.f32 s27, s27, s9",
+                "vadd.f32 s28, s28, s10",
+                "vadd.f32 s29, s29, s11",
+                "vadd.f32 s30, s30, s12",
+                "vadd.f32 s31, s31, s13",
+                "vstr d9, [{rw}, #0]",
+                "vstr d10, [{rw}, #8]",
+                "vstr d11, [{rw}, #16]",
+                "vstr d12, [{rw}, #24]",
+                "vstr d13, [{rw}, #32]",
+                "vstr d14, [{rw}, #40]",
+                "vstr d15, [{rw}, #48]",
+                "vldr d9, [{rw}, #56]",
+                "vldr d10, [{rw}, #64]",
+                "vadd.f32 s18, s18, s14",
+                "vadd.f32 s19, s19, s15",
+                "vadd.f32 s20, s20, s16",
+                "vadd.f32 s21, s21, s17",
+                "vstr d9, [{rw}, #56]",
+                "vstr d10, [{rw}, #64]",
+                a = in(reg) &args,
+                rt = out(reg) _,
+                rx = out(reg) _,
+                rw = out(reg) _,
+                rk = out(reg) _,
+                rtmp = out(reg) _,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let mut a = [0.0f32; 18];
+        for t in 0..6 {
+            let b = t * 3;
+            a[b] = cb[0];
+            a[b + 1] = cb[1];
+            a[b + 2] = cb[2];
+        }
+        let mut wk = 0usize;
+        for &boff in tap_byte_offs {
+            let base = (boff as usize) / 4 + f_offset * 3;
+            let xk = &rb[base..base + 18];
+            for ic in 0..3 {
+                let w0 = w_conv[wk];
+                let w1 = w_conv[wk + 1];
+                let w2 = w_conv[wk + 2];
+                for t in 0..6 {
+                    let x = xk[t * 3 + ic];
+                    let b = t * 3;
+                    a[b] = fma_f32(w0, x, a[b]);
+                    a[b + 1] = fma_f32(w1, x, a[b + 1]);
+                    a[b + 2] = fma_f32(w2, x, a[b + 2]);
+                }
+                wk += 3;
+            }
+        }
+        for t in 0..6 {
+            let cf = cond[f_offset + t];
+            let b = t * 3;
+            let h_off = (f_offset + t) * 3;
+            for oc in 0..3 {
+                let z = fma_f32(mx[oc], cf, a[b + oc]);
+                let act = z.max(0.01 * z);
+                act_out[b + oc] = act;
+                head[h_off + oc] += act;
+            }
+        }
+    }
+}
+
+/// Evaluates a 6-frame A2-Lite 3x3 residual projection + skip add directly to `out[..18]`
+/// and optionally writes the mirror ring copy (`mirror_out[..18]`) straight from registers.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_res3x3_tile6(
+    xin: &[f32],
+    act: &[f32; 18],
+    lw: &[f32; 9],
+    lb: &[f32; 3],
+    out: &mut [f32],
+    mirror_out: Option<&mut [f32]>,
+) {
+    if xin.len() < 18 || out.len() < 18 || mirror_out.as_ref().is_some_and(|m| m.len() < 18) {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        #[repr(C)]
+        struct ResTile6Args {
+            act: *const f32,
+            lw: *const f32,
+            lb: *const f32,
+            xin: *const f32,
+            o: *mut f32,
+            om: *mut f32,
+        }
+        let o_ptr = out.as_mut_ptr();
+        let om_ptr = match mirror_out {
+            Some(m) => m.as_mut_ptr(),
+            None => o_ptr,
+        };
+        let args = ResTile6Args {
+            act: act.as_ptr(),
+            lw: lw.as_ptr(),
+            lb: lb.as_ptr(),
+            xin: xin.as_ptr(),
+            o: o_ptr,
+            om: om_ptr,
+        };
+        // Safety: slices >= 18 floats verified above.
+        unsafe {
+            core::arch::asm!(
+                "ldr {rx}, [{a}, #0]",
+                "ldr {rw}, [{a}, #4]",
+                "ldr {rt}, [{a}, #8]",
+                "ldr {rk}, [{a}, #12]",
+                "vldr d0, [{rt}, #0]",
+                "vldr s2, [{rt}, #8]",
+                "vldr s3, [{rt}, #0]",
+                "vldr d2, [{rt}, #4]",
+                "vldr d3, [{rt}, #0]",
+                "vldr s8, [{rt}, #8]",
+                "vldr s9, [{rt}, #0]",
+                "vldr d5, [{rt}, #4]",
+                "vldr d6, [{rt}, #0]",
+                "vldr s14, [{rt}, #8]",
+                "vldr s15, [{rt}, #0]",
+                "vldr d8, [{rt}, #4]",
+                "vldr s18, [{rx}, #0]",
+                "vldr s19, [{rx}, #12]",
+                "vldr s20, [{rx}, #24]",
+                "vldr s21, [{rx}, #36]",
+                "vldr s22, [{rx}, #48]",
+                "vldr s23, [{rx}, #60]",
+                "vldr d12, [{rw}, #0]",
+                "vldr s26, [{rw}, #8]",
+                "vfma.f32 s0, s24, s18",
+                "vfma.f32 s3, s24, s19",
+                "vfma.f32 s6, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s12, s24, s22",
+                "vfma.f32 s15, s24, s23",
+                "vfma.f32 s1, s25, s18",
+                "vfma.f32 s4, s25, s19",
+                "vfma.f32 s7, s25, s20",
+                "vfma.f32 s10, s25, s21",
+                "vfma.f32 s13, s25, s22",
+                "vfma.f32 s16, s25, s23",
+                "vfma.f32 s2, s26, s18",
+                "vfma.f32 s5, s26, s19",
+                "vfma.f32 s8, s26, s20",
+                "vfma.f32 s11, s26, s21",
+                "vfma.f32 s14, s26, s22",
+                "vfma.f32 s17, s26, s23",
+                "vldr s18, [{rx}, #4]",
+                "vldr s19, [{rx}, #16]",
+                "vldr s20, [{rx}, #28]",
+                "vldr s21, [{rx}, #40]",
+                "vldr s22, [{rx}, #52]",
+                "vldr s23, [{rx}, #64]",
+                "vldr d12, [{rw}, #12]",
+                "vldr s26, [{rw}, #20]",
+                "vfma.f32 s0, s24, s18",
+                "vfma.f32 s3, s24, s19",
+                "vfma.f32 s6, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s12, s24, s22",
+                "vfma.f32 s15, s24, s23",
+                "vfma.f32 s1, s25, s18",
+                "vfma.f32 s4, s25, s19",
+                "vfma.f32 s7, s25, s20",
+                "vfma.f32 s10, s25, s21",
+                "vfma.f32 s13, s25, s22",
+                "vfma.f32 s16, s25, s23",
+                "vfma.f32 s2, s26, s18",
+                "vfma.f32 s5, s26, s19",
+                "vfma.f32 s8, s26, s20",
+                "vfma.f32 s11, s26, s21",
+                "vfma.f32 s14, s26, s22",
+                "vfma.f32 s17, s26, s23",
+                "vldr s18, [{rx}, #8]",
+                "vldr s19, [{rx}, #20]",
+                "vldr s20, [{rx}, #32]",
+                "vldr s21, [{rx}, #44]",
+                "vldr s22, [{rx}, #56]",
+                "vldr s23, [{rx}, #68]",
+                "vldr d12, [{rw}, #24]",
+                "vldr s26, [{rw}, #32]",
+                "vfma.f32 s0, s24, s18",
+                "vfma.f32 s3, s24, s19",
+                "vfma.f32 s6, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s12, s24, s22",
+                "vfma.f32 s15, s24, s23",
+                "vfma.f32 s1, s25, s18",
+                "vfma.f32 s4, s25, s19",
+                "vfma.f32 s7, s25, s20",
+                "vfma.f32 s10, s25, s21",
+                "vfma.f32 s13, s25, s22",
+                "vfma.f32 s16, s25, s23",
+                "vfma.f32 s2, s26, s18",
+                "vfma.f32 s5, s26, s19",
+                "vfma.f32 s8, s26, s20",
+                "vfma.f32 s11, s26, s21",
+                "vfma.f32 s14, s26, s22",
+                "vfma.f32 s17, s26, s23",
+                "vldr d9, [{rk}, #0]",
+                "vldr d10, [{rk}, #8]",
+                "vldr d11, [{rk}, #16]",
+                "vldr d12, [{rk}, #24]",
+                "vldr d13, [{rk}, #32]",
+                "vldr d14, [{rk}, #40]",
+                "vldr d15, [{rk}, #48]",
+                "vadd.f32 s0, s0, s18",
+                "vadd.f32 s1, s1, s19",
+                "vadd.f32 s2, s2, s20",
+                "vadd.f32 s3, s3, s21",
+                "vadd.f32 s4, s4, s22",
+                "vadd.f32 s5, s5, s23",
+                "vadd.f32 s6, s6, s24",
+                "vadd.f32 s7, s7, s25",
+                "vadd.f32 s8, s8, s26",
+                "vadd.f32 s9, s9, s27",
+                "vadd.f32 s10, s10, s28",
+                "vadd.f32 s11, s11, s29",
+                "vadd.f32 s12, s12, s30",
+                "vadd.f32 s13, s13, s31",
+                "vldr d9, [{rk}, #56]",
+                "vldr d10, [{rk}, #64]",
+                "vadd.f32 s14, s14, s18",
+                "vadd.f32 s15, s15, s19",
+                "vadd.f32 s16, s16, s20",
+                "vadd.f32 s17, s17, s21",
+                "ldr {rtmp}, [{a}, #16]",
+                "vstr d0, [{rtmp}, #0]",
+                "vstr d1, [{rtmp}, #8]",
+                "vstr d2, [{rtmp}, #16]",
+                "vstr d3, [{rtmp}, #24]",
+                "vstr d4, [{rtmp}, #32]",
+                "vstr d5, [{rtmp}, #40]",
+                "vstr d6, [{rtmp}, #48]",
+                "vstr d7, [{rtmp}, #56]",
+                "vstr d8, [{rtmp}, #64]",
+                "ldr {rt}, [{a}, #20]",
+                "cmp {rt}, {rtmp}",
+                "beq 2f",
+                "vstr d0, [{rt}, #0]",
+                "vstr d1, [{rt}, #8]",
+                "vstr d2, [{rt}, #16]",
+                "vstr d3, [{rt}, #24]",
+                "vstr d4, [{rt}, #32]",
+                "vstr d5, [{rt}, #40]",
+                "vstr d6, [{rt}, #48]",
+                "vstr d7, [{rt}, #56]",
+                "vstr d8, [{rt}, #64]",
+                "2:",
+                a = in(reg) &args,
+                rt = out(reg) _,
+                rx = out(reg) _,
+                rw = out(reg) _,
+                rk = out(reg) _,
+                rtmp = out(reg) _,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for t in 0..6 {
+            let b = t * 3;
+            let a0 = act[b];
+            let a1 = act[b + 1];
+            let a2 = act[b + 2];
+            out[b] = fma_f32(lw[0], a0, fma_f32(lw[3], a1, fma_f32(lw[6], a2, xin[b] + lb[0])));
+            out[b + 1] = fma_f32(lw[1], a0, fma_f32(lw[4], a1, fma_f32(lw[7], a2, xin[b + 1] + lb[1])));
+            out[b + 2] = fma_f32(lw[2], a0, fma_f32(lw[5], a1, fma_f32(lw[8], a2, xin[b + 2] + lb[2])));
+        }
+        if let Some(m) = mirror_out {
+            m[..18].copy_from_slice(&out[..18]);
+        }
+    }
+}
+
+/// Evaluates the 16-tap 3-to-1 A2-Lite Conv1d head stage across `n_tiles12` 12-frame tiles
+/// (`tone-3000/nam-a2-engine` T=12 x O=1, J=1 schedule).
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_head_k16_tile12(
+    hw: &[f32],
+    hbias: f32,
+    hbuf: &[f32],
+    out: &mut [f32],
+    n_tiles12: usize,
+) {
+    let n = n_tiles12 * 12;
+    if n_tiles12 == 0 || hw.len() < 48 || out.len() < n || hbuf.len() < (n + 15) * 3 {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        let mut hq_ptr = hbuf.as_ptr();
+        let mut out_ptr = out.as_mut_ptr();
+        let mut q_cnt = n_tiles12;
+        let hw_base = hw.as_ptr();
+        // Safety: sizes verified above.
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "vmov.f32 s0, s25",
+                "vmov.f32 s1, s25",
+                "vmov.f32 s2, s25",
+                "vmov.f32 s3, s25",
+                "vmov.f32 s4, s25",
+                "vmov.f32 s5, s25",
+                "vmov.f32 s6, s25",
+                "vmov.f32 s7, s25",
+                "vmov.f32 s8, s25",
+                "vmov.f32 s9, s25",
+                "vmov.f32 s10, s25",
+                "vmov.f32 s11, s25",
+                "mov {hp}, {hq}",
+                "mov {wp}, {hw}",
+                "movs {cnt}, #16",
+                "2:",
+                "pld [{hp}, #144]",
+                "vldr s12, [{hp}, #0]",
+                "vldr s13, [{hp}, #12]",
+                "vldr s14, [{hp}, #24]",
+                "vldr s15, [{hp}, #36]",
+                "vldr s16, [{hp}, #48]",
+                "vldr s17, [{hp}, #60]",
+                "vldr s18, [{hp}, #72]",
+                "vldr s19, [{hp}, #84]",
+                "vldr s20, [{hp}, #96]",
+                "vldr s21, [{hp}, #108]",
+                "vldr s22, [{hp}, #120]",
+                "vldr s23, [{hp}, #132]",
+                "vldr s24, [{wp}, #0]",
+                "vfma.f32 s0, s24, s12",
+                "vfma.f32 s1, s24, s13",
+                "vfma.f32 s2, s24, s14",
+                "vfma.f32 s3, s24, s15",
+                "vfma.f32 s4, s24, s16",
+                "vfma.f32 s5, s24, s17",
+                "vfma.f32 s6, s24, s18",
+                "vfma.f32 s7, s24, s19",
+                "vfma.f32 s8, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s10, s24, s22",
+                "vfma.f32 s11, s24, s23",
+                "vldr s12, [{hp}, #4]",
+                "vldr s13, [{hp}, #16]",
+                "vldr s14, [{hp}, #28]",
+                "vldr s15, [{hp}, #40]",
+                "vldr s16, [{hp}, #52]",
+                "vldr s17, [{hp}, #64]",
+                "vldr s18, [{hp}, #76]",
+                "vldr s19, [{hp}, #88]",
+                "vldr s20, [{hp}, #100]",
+                "vldr s21, [{hp}, #112]",
+                "vldr s22, [{hp}, #124]",
+                "vldr s23, [{hp}, #136]",
+                "vldr s24, [{wp}, #4]",
+                "vfma.f32 s0, s24, s12",
+                "vfma.f32 s1, s24, s13",
+                "vfma.f32 s2, s24, s14",
+                "vfma.f32 s3, s24, s15",
+                "vfma.f32 s4, s24, s16",
+                "vfma.f32 s5, s24, s17",
+                "vfma.f32 s6, s24, s18",
+                "vfma.f32 s7, s24, s19",
+                "vfma.f32 s8, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s10, s24, s22",
+                "vfma.f32 s11, s24, s23",
+                "vldr s12, [{hp}, #8]",
+                "vldr s13, [{hp}, #20]",
+                "vldr s14, [{hp}, #32]",
+                "vldr s15, [{hp}, #44]",
+                "vldr s16, [{hp}, #56]",
+                "vldr s17, [{hp}, #68]",
+                "vldr s18, [{hp}, #80]",
+                "vldr s19, [{hp}, #92]",
+                "vldr s20, [{hp}, #104]",
+                "vldr s21, [{hp}, #116]",
+                "vldr s22, [{hp}, #128]",
+                "vldr s23, [{hp}, #140]",
+                "vldr s24, [{wp}, #8]",
+                "vfma.f32 s0, s24, s12",
+                "vfma.f32 s1, s24, s13",
+                "vfma.f32 s2, s24, s14",
+                "vfma.f32 s3, s24, s15",
+                "vfma.f32 s4, s24, s16",
+                "vfma.f32 s5, s24, s17",
+                "vfma.f32 s6, s24, s18",
+                "vfma.f32 s7, s24, s19",
+                "vfma.f32 s8, s24, s20",
+                "vfma.f32 s9, s24, s21",
+                "vfma.f32 s10, s24, s22",
+                "vfma.f32 s11, s24, s23",
+                "add {hp}, {hp}, #12",
+                "add {wp}, {wp}, #12",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                "vstmia {out}!, {{s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11}}",
+                "add {hq}, {hq}, #144",
+                "subs {qcnt}, {qcnt}, #1",
+                "bne 1b",
+                hq = inout(reg) hq_ptr,
+                out = inout(reg) out_ptr,
+                qcnt = inout(reg) q_cnt,
+                hw = in(reg) hw_base,
+                hp = out(reg) _,
+                wp = out(reg) _,
+                cnt = out(reg) _,
+                in("s25") hbias,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _,
+                options(nostack),
+            );
+        }
+        let _ = (hq_ptr, out_ptr, q_cnt);
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for q in 0..n_tiles12 {
+            let f = q * 12;
+            let mut acc = [hbias; 12];
+            for k in 0..16 {
+                let wk = &hw[k * 3..k * 3 + 3];
+                let base = (f + k) * 3;
+                for j in 0..3 {
+                    let wj = wk[j];
+                    for m in 0..12 {
+                        acc[m] = fma_f32(wj, hbuf[base + m * 3 + j], acc[m]);
+                    }
+                }
+            }
+            out[f..f + 12].copy_from_slice(&acc);
+        }
+    }
+}
+
+/// Evaluates an A2-Lite 3x3 layer across `n_quads` 4-frame register tiles (legacy helper).
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn a2lite_conv_lrelu_head_quads(
     w_conv: &[f32],
@@ -1934,9 +2654,7 @@ pub fn a2lite_conv_lrelu_head_quads(
     }
 }
 
-/// Evaluates an A2-Lite 3x3 residual projection + skip add linearly into `dst[..nf * 3]`:
-/// `dst[t][oc] = xin[t][oc] + lb[oc] + lw[oc]*act[t][0] + lw[3+oc]*act[t][1] + lw[6+oc]*act[t][2]`.
-#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+/// Evaluates an A2-Lite 3x3 residual projection + skip add linearly into `dst[..nf * 3]` (legacy helper).
 #[inline(never)]
 pub fn a2lite_res3x3_block(
     xin: &[f32],
@@ -2046,8 +2764,7 @@ pub fn a2lite_res3x3_block(
     }
 }
 
-/// Evaluates the 16-tap 3-to-1 A2-Lite Conv1d head stage across `n_quads` 4-frame tiles.
-#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+/// Evaluates the 16-tap 3-to-1 A2-Lite Conv1d head stage across `n_quads` 4-frame tiles (legacy helper).
 #[inline(never)]
 pub fn a2lite_head_k16_quads(
     hw: &[f32],

@@ -67,6 +67,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -79,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.transport.TransportKind
 import org.opengp150.suite.ui.MidiMapperScreen
 import org.opengp150.suite.ui.OpenGp150Theme
@@ -120,6 +122,7 @@ class MainActivity : ComponentActivity() {
             )
             CompositionLocalProvider(LocalDensity provides boundedDensity) {
             OpenGp150Theme {
+                LaunchedEffect(Unit) { vm.checkForUpdates(silent = true) }
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 val blePermLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
@@ -173,6 +176,32 @@ class MainActivity : ComponentActivity() {
                             .imePadding(),
                     ) {
                         Column(Modifier.fillMaxSize()) {
+                            val latestRel = vm.latestOtaRelease
+                            val fwUpdateAvail = latestRel != null &&
+                                vm.connectionKind != TransportKind.DEMO &&
+                                vm.installedFwVersion != null &&
+                                OtaUpdater.isNewerVersion(vm.installedFwVersion!!, latestRel.version)
+                            val suiteUpdateAvail = latestRel != null &&
+                                OtaUpdater.isNewerVersion(BuildConfig.VERSION_NAME, latestRel.version)
+                            if (latestRel != null && (fwUpdateAvail || suiteUpdateAvail) && tab != 3) {
+                                Surface(
+                                    color = StudioColors.Amber.copy(alpha = 0.16f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            tab = 3
+                                            vm.activeTab = 3
+                                        },
+                                ) {
+                                    Text(
+                                        text = "Update available: v${latestRel.version} — Tap to open Vault / OTA",
+                                        color = StudioColors.Amber,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
                             when (tab) {
                                 0 -> RigScreen(vm)
                                 1 -> StompDeckScreen(vm)

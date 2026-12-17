@@ -23,6 +23,17 @@ class OtaUpdaterTest {
         assertTrue(OtaUpdater.compareSemver("0.2.0-rc.1", "0.2.0-rc.2") < 0)
         assertTrue(OtaUpdater.compareSemver("0.2.0-rc.2", "0.2.0") < 0)
         assertTrue(OtaUpdater.compareSemver("0.2.0-alpha", "0.2.0-alpha.1") < 0)
+
+        assertTrue(OtaUpdater.isNewerVersion("0.5.1", "0.5.1-hotfix.1"))
+        assertFalse(OtaUpdater.isNewerVersion("0.5.1-hotfix.1", "0.5.1"))
+        assertTrue(OtaUpdater.isNewerVersion("0.5.1-hotfix.3", "0.5.1-hotfix.4"))
+        assertTrue(OtaUpdater.isNewerVersion("0.5.1-hotfix.9", "0.5.1-hotfix.10"))
+        assertFalse(OtaUpdater.isNewerVersion("0.5.1-hotfix.4", "0.5.1-hotfix.4"))
+        assertTrue(OtaUpdater.isNewerVersion("0.5.1-hotfix.4", "0.5.2-alpha"))
+        assertTrue(OtaUpdater.isNewerVersion("0.4.1-alpha", "0.4.1-alpha-hotfix.1"))
+        assertTrue(OtaUpdater.isNewerVersion("0.4.1-alpha-hotfix.3", "0.4.1-beta"))
+        assertTrue(OtaUpdater.isNewerVersion("0.4.1-alpha-hotfix.3", "0.4.1"))
+        assertEquals(0, OtaUpdater.compareSemver("v0.5.1-hotfix.4", "0.5.1-hotfix.4+build9"))
     }
 
     @Test
@@ -122,6 +133,70 @@ class OtaUpdaterTest {
         assertEquals("0.2.0-beta", best.version)
         assertEquals("OpenGP150-FW-0.2.0-beta.bin", best.firmware?.name)
         assertEquals("SHA256SUMS.txt", best.sha256?.name)
+    }
+
+    @Test
+    fun githubReleasesJsonPicksHotfixOverBaseAndEvaluatesState() {
+        val json = """
+            [
+              {
+                "tag_name": "v0.5.1",
+                "name": "OpenGP150 v0.5.1",
+                "draft": false,
+                "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1",
+                "body": "base release",
+                "assets": [
+                  { "name": "OpenGP150-FW-0.5.1.bin", "browser_download_url": "https://example.invalid/0.5.1.bin", "size": 100 }
+                ]
+              },
+              {
+                "tag_name": "v0.5.1-hotfix.2",
+                "name": "OpenGP150 v0.5.1-hotfix.2",
+                "draft": false,
+                "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1-hotfix.2",
+                "body": "hotfix 2",
+                "assets": [
+                  { "name": "OpenGP150-FW-0.5.1-hotfix.2.bin", "browser_download_url": "https://example.invalid/0.5.1-hotfix.2.bin", "size": 110 }
+                ]
+              },
+              {
+                "tag_name": "v0.5.1-hotfix.4",
+                "name": "OpenGP150 v0.5.1-hotfix.4",
+                "draft": false,
+                "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1-hotfix.4",
+                "body": "hotfix 4",
+                "assets": [
+                  { "name": "OpenGP150-FW-0.5.1-hotfix.4.bin", "browser_download_url": "https://example.invalid/0.5.1-hotfix.4.bin", "size": 120 }
+                ]
+              },
+              {
+                "tag_name": "v0.5.1-hotfix.3",
+                "name": "OpenGP150 v0.5.1-hotfix.3",
+                "draft": false,
+                "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1-hotfix.3",
+                "body": "hotfix 3",
+                "assets": [
+                  { "name": "OpenGP150-FW-0.5.1-hotfix.3.bin", "browser_download_url": "https://example.invalid/0.5.1-hotfix.3.bin", "size": 115 }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val best = OtaUpdater.parseGithubReleasesJson(json)
+        assertEquals("v0.5.1-hotfix.4", best.tag)
+        assertEquals("0.5.1-hotfix.4", best.version)
+
+        val fromBase = OtaUpdater.evaluateOtaCheckResult("0.5.1", Result.success(best))
+        assertTrue(fromBase is OtaCheckState.UpdateAvailable)
+        assertTrue(OtaUpdater.shouldShowOtaUpdateButton(fromBase))
+
+        val fromHf3 = OtaUpdater.evaluateOtaCheckResult("0.5.1-hotfix.3", Result.success(best))
+        assertTrue(fromHf3 is OtaCheckState.UpdateAvailable)
+        assertTrue(OtaUpdater.shouldShowOtaUpdateButton(fromHf3))
+
+        val same = OtaUpdater.evaluateOtaCheckResult("0.5.1-hotfix.4", Result.success(best))
+        assertTrue(same is OtaCheckState.UpToDate)
+        assertFalse(OtaUpdater.shouldShowOtaUpdateButton(same))
     }
 
     @Test

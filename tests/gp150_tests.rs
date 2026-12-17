@@ -10190,6 +10190,17 @@ fn ota_semver_comparison_matrix() {
     assert_eq!(compare_semver("0.2.0-rc.1", "0.2.0-rc.2"), Ordering::Less);
     assert_eq!(compare_semver("0.2.0-rc.2", "0.2.0"), Ordering::Less);
     assert_eq!(compare_semver("0.2.0-alpha", "0.2.0-alpha.1"), Ordering::Less);
+
+    assert!(is_newer_version("0.5.1", "0.5.1-hotfix.1"));
+    assert!(!is_newer_version("0.5.1-hotfix.1", "0.5.1"));
+    assert!(is_newer_version("0.5.1-hotfix.3", "0.5.1-hotfix.4"));
+    assert!(is_newer_version("0.5.1-hotfix.9", "0.5.1-hotfix.10"));
+    assert!(!is_newer_version("0.5.1-hotfix.4", "0.5.1-hotfix.4"));
+    assert!(is_newer_version("0.5.1-hotfix.4", "0.5.2-alpha"));
+    assert!(is_newer_version("0.4.1-alpha", "0.4.1-alpha-hotfix.1"));
+    assert!(is_newer_version("0.4.1-alpha-hotfix.3", "0.4.1-beta"));
+    assert!(is_newer_version("0.4.1-alpha-hotfix.3", "0.4.1"));
+    assert_eq!(compare_semver("v0.5.1-hotfix.4", "0.5.1-hotfix.4+build9"), Ordering::Equal);
 }
 
 #[test]
@@ -10310,6 +10321,77 @@ fn ota_github_releases_json_picks_highest_semver_and_skips_drafts() {
     assert_eq!(best.version, "0.2.0-beta");
     assert_eq!(best.firmware_asset.as_ref().unwrap().name, "OpenGP150-FW-0.2.0-beta.bin");
     assert_eq!(best.sha256_asset.as_ref().unwrap().name, "SHA256SUMS.txt");
+}
+
+#[test]
+fn ota_github_releases_json_picks_hotfix_over_base_and_evaluates_state() {
+    use opengp150::ota::{
+        OtaCheckState, evaluate_ota_check_result, parse_github_releases_json,
+        should_show_ota_update_button,
+    };
+
+    let json = r#"[
+      {
+        "tag_name": "v0.5.1",
+        "name": "OpenGP150 v0.5.1",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1",
+        "body": "base release",
+        "assets": [
+          { "name": "OpenGP150-FW-0.5.1.bin", "browser_download_url": "https://example.invalid/0.5.1.bin", "size": 100 }
+        ]
+      },
+      {
+        "tag_name": "v0.5.1-hotfix.2",
+        "name": "OpenGP150 v0.5.1-hotfix.2",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1-hotfix.2",
+        "body": "hotfix 2",
+        "assets": [
+          { "name": "OpenGP150-FW-0.5.1-hotfix.2.bin", "browser_download_url": "https://example.invalid/0.5.1-hotfix.2.bin", "size": 110 }
+        ]
+      },
+      {
+        "tag_name": "v0.5.1-hotfix.4",
+        "name": "OpenGP150 v0.5.1-hotfix.4",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1-hotfix.4",
+        "body": "hotfix 4",
+        "assets": [
+          { "name": "OpenGP150-FW-0.5.1-hotfix.4.bin", "browser_download_url": "https://example.invalid/0.5.1-hotfix.4.bin", "size": 120 }
+        ]
+      },
+      {
+        "tag_name": "v0.5.1-hotfix.3",
+        "name": "OpenGP150 v0.5.1-hotfix.3",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/GalangKangin/OpenGP150/releases/tag/v0.5.1-hotfix.3",
+        "body": "hotfix 3",
+        "assets": [
+          { "name": "OpenGP150-FW-0.5.1-hotfix.3.bin", "browser_download_url": "https://example.invalid/0.5.1-hotfix.3.bin", "size": 115 }
+        ]
+      }
+    ]"#;
+
+    let best = parse_github_releases_json(json).expect("parse hotfix releases");
+    assert_eq!(best.tag_name, "v0.5.1-hotfix.4");
+    assert_eq!(best.version, "0.5.1-hotfix.4");
+
+    let from_base = evaluate_ota_check_result("0.5.1", Ok(best.clone()));
+    assert!(matches!(from_base, OtaCheckState::UpdateAvailable { .. }));
+    assert!(should_show_ota_update_button(&from_base));
+
+    let from_hf3 = evaluate_ota_check_result("0.5.1-hotfix.3", Ok(best.clone()));
+    assert!(matches!(from_hf3, OtaCheckState::UpdateAvailable { .. }));
+    assert!(should_show_ota_update_button(&from_hf3));
+
+    let same = evaluate_ota_check_result("0.5.1-hotfix.4", Ok(best));
+    assert!(matches!(same, OtaCheckState::UpToDate { .. }));
+    assert!(!should_show_ota_update_button(&same));
 }
 
 #[test]
@@ -14153,6 +14235,442 @@ fn rotary_knob_drag_accumulator_and_input_parser() {
     assert_eq!(parse_knob_input("999", 0.0, 100.0, ParamUnit::Percent), Some(100.0));
     assert_eq!(parse_knob_input("abc", 0.0, 100.0, ParamUnit::Percent), None);
 }
+
+#[test]
+fn nam_a2_engine_m7_tile6_tile12_and_o1_prewarm_parity() {
+    use opengp150_core::nam::{
+        A2_LITE_WEIGHT_COUNT, NAM_A2LITE_PREWARM_SAMPLES, NamA2LiteEngine,
+    };
+    use opengp150_core::simd_arm::{
+        a2lite_conv_lrelu_head_tile6, a2lite_head_k16_tile12, a2lite_res3x3_tile6,
+    };
+
+    // 1. Tile6 / Tile12 kernel helpers match scalar reference directly.
+    let w_conv: Vec<f32> = (0..(6 * 9)).map(|i| ((i as f32) * 0.17).sin() * 0.25).collect();
+    let cb = [0.05f32, -0.08, 0.12];
+    let mx = [0.35f32, -0.22, 0.18];
+    let rb: Vec<f32> = (0..(30 * 3)).map(|i| ((i as f32) * 0.11).cos() * 0.4).collect();
+    let tap_byte_offs = [0u32, 12, 24, 36, 48, 60];
+    let cond: Vec<f32> = (0..12).map(|i| ((i as f32) * 0.23).sin() * 0.5).collect();
+    let mut head = vec![0.1f32; 12 * 3];
+    let mut head_ref = head.clone();
+    let mut act = [0.0f32; 18];
+    a2lite_conv_lrelu_head_tile6(&w_conv, &cb, &mx, &rb, &tap_byte_offs, &cond, &mut head, &mut act, 3);
+    for f in 0..6 {
+        let x = cond[3 + f];
+        for oc in 0..3 {
+            let mut z = cb[oc] + mx[oc] * x;
+            for (k, &boff) in tap_byte_offs.iter().enumerate() {
+                let col = boff as usize / 12 + 3 + f;
+                for ic in 0..3 {
+                    z += w_conv[k * 9 + ic * 3 + oc] * rb[col * 3 + ic];
+                }
+            }
+            let a = if z >= 0.0 { z } else { 0.01 * z };
+            assert!((act[f * 3 + oc] - a).abs() < 1e-6);
+            head_ref[(3 + f) * 3 + oc] += a;
+            assert!((head[(3 + f) * 3 + oc] - head_ref[(3 + f) * 3 + oc]).abs() < 1e-6);
+        }
+    }
+
+    let lw = [0.2f32, -0.1, 0.05, 0.15, 0.25, -0.08, -0.04, 0.12, 0.3];
+    let lb = [0.02f32, -0.03, 0.01];
+    let xin = [0.3f32; 18];
+    let mut out_tile = [0.0f32; 18];
+    let mut mirror = [0.0f32; 18];
+    a2lite_res3x3_tile6(&xin, &act, &lw, &lb, &mut out_tile, Some(&mut mirror));
+    for f in 0..6 {
+        for oc in 0..3 {
+            let mut r = lb[oc];
+            for ic in 0..3 {
+                r += lw[ic * 3 + oc] * act[f * 3 + ic];
+            }
+            let exp = xin[f * 3 + oc] + r;
+            assert!((out_tile[f * 3 + oc] - exp).abs() < 1e-6);
+            assert!((mirror[f * 3 + oc] - exp).abs() < 1e-6);
+        }
+    }
+
+    let hw: Vec<f32> = (0..48).map(|i| ((i as f32) * 0.19).sin() * 0.15).collect();
+    let hbuf: Vec<f32> = (0..((24 + 15) * 3)).map(|i| ((i as f32) * 0.07).cos() * 0.6).collect();
+    let mut out12 = [0.0f32; 24];
+    a2lite_head_k16_tile12(&hw, -0.04, &hbuf, &mut out12, 2);
+    for (f, &got) in out12.iter().enumerate() {
+        let mut s = -0.04f32;
+        for tap in 0..16 {
+            for ch in 0..3 {
+                s += hw[tap * 3 + ch] * hbuf[(f + tap) * 3 + ch];
+            }
+        }
+        assert!((got - s).abs() < 1e-5, "head tile12 mismatch at f={f}: {got} vs {s}");
+    }
+
+    // 2. O(1) constant prewarm matches running 6347 samples of nonzero DC input!
+    let mut w = vec![0.0f32; A2_LITE_WEIGHT_COUNT];
+    for (i, v) in w.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.37).sin() * 0.12;
+    }
+    w[A2_LITE_WEIGHT_COUNT - 2] = 0.03; // head bias
+    w[A2_LITE_WEIGHT_COUNT - 1] = 1.1;  // head scale
+
+    let mut eng_o1 = NamA2LiteEngine::zeroed();
+    eng_o1.load_a2_lite_raw_weights(&w, 48_000, 1.0, 1.0, None, None, None).unwrap();
+    let dc_o1 = eng_o1.prewarm_a2_lite_constant(0.25);
+
+    let mut eng_iter = NamA2LiteEngine::zeroed();
+    eng_iter.load_a2_lite_raw_weights(&w, 48_000, 1.0, 1.0, None, None, None).unwrap();
+    let mut warm_buf = vec![0.25f32; NAM_A2LITE_PREWARM_SAMPLES + 128];
+    for c in warm_buf.chunks_mut(64) {
+        eng_iter.process_a2_lite_raw(c);
+    }
+    let dc_iter = *warm_buf.last().unwrap();
+    assert!((dc_o1 - dc_iter).abs() < 1e-5, "O(1) constant prewarm {dc_o1} != iterative {dc_iter}");
+
+    let mut probe_a = [0.25f32; 48];
+    probe_a[0] = 0.6;
+    probe_a[11] = -0.35;
+    let mut probe_b = probe_a;
+    eng_o1.process_a2_lite_raw(&mut probe_a);
+    eng_iter.process_a2_lite_raw(&mut probe_b);
+    let max_d = probe_a.iter().zip(probe_b.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d < 1e-5, "post-prewarm sample drift {max_d}");
+}
+
+#[test]
+fn nam_a2_full_engine_and_namb_parity() {
+    use opengp150::model::{A2_FULL_WEIGHT_COUNT, A2FullEngine, prepare_nam_a2_lite};
+    use opengp150_core::nam::{A2_LITE_DILATIONS, A2_LITE_HEAD_K, A2_LITE_KERNELS};
+    use std::path::Path;
+
+    let mut weights = vec![0.0f32; A2_FULL_WEIGHT_COUNT];
+    for (i, w) in weights.iter_mut().enumerate() {
+        *w = ((i as f32) * 0.41).cos() * 0.06;
+    }
+    weights[A2_FULL_WEIGHT_COUNT - 2] = -0.02;
+    weights[A2_FULL_WEIGHT_COUNT - 1] = 1.05;
+
+    let mut full = A2FullEngine::from_raw_weights(&weights, 48_000, 1).unwrap();
+    let c_o1 = full.prewarm_constant(0.15);
+    let dc_tail = vec![0.15f32; 6400];
+    let out_dc = full.eval(&dc_tail);
+    let mut iter_full = A2FullEngine::from_raw_weights(&weights, 48_000, 1).unwrap();
+    iter_full.prewarm_constant(0.0);
+    let iter_dc: Vec<f32> = vec![0.15f32; 6400].into_iter().map(|x| iter_full.process_sample(x)).collect();
+    assert!((c_o1 - *iter_dc.last().unwrap()).abs() < 1e-5);
+    assert_eq!(out_dc.len(), 6400);
+
+    let full_json = serde_json::to_vec(&serde_json::json!({
+        "version": "0.6.0",
+        "architecture": "WaveNet",
+        "sample_rate": 48_000,
+        "config": {
+            "head_scale": 1.05,
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "head_size": 1,
+                "channels": 8,
+                "bottleneck": 8,
+                "dilations": A2_LITE_DILATIONS.to_vec(),
+                "kernel_sizes": A2_LITE_KERNELS.to_vec(),
+                "activation": { "type": "LeakyReLU", "negative_slope": 0.01 },
+                "gated": false,
+                "head_bias": false,
+                "head": { "in_channels": 8, "out_channels": 1, "kernel_size": A2_LITE_HEAD_K, "dilation": 1, "bias": true }
+            }]
+        },
+        "weights": weights
+    })).unwrap();
+    let (opnm, sum) = prepare_nam_a2_lite(&full_json).expect("distill exact A2-Full JSON");
+    assert_eq!(sum.mode, "Distilled-A2Full");
+    assert_eq!(sum.source_weights, A2_FULL_WEIGHT_COUNT);
+    assert!(sum.esr.is_finite() && sum.esr < 1.0, "unexpected A2-Full ESR {}", sum.esr);
+    assert_eq!(opnm.len(), 7680);
+
+    if let Some(dir) = std::env::var_os("OPENGP150_T3K_DIR") {
+        let base = Path::new(&dir);
+        let namb_path = base.join("weights/a2full.namb");
+        let in_path = base.join("test/golden_input.raw");
+        let out_path = base.join("test/golden_a2full_output.raw");
+        if namb_path.exists() && in_path.exists() && out_path.exists() {
+            let namb = std::fs::read(&namb_path).unwrap();
+            let gin: Vec<f32> = std::fs::read(&in_path)
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let gout: Vec<f32> = std::fs::read(&out_path)
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            // Extract weights from .namb header to verify A2FullEngine directly against golden_a2full_output.raw
+            let w_off = u32::from_le_bytes(namb[12..16].try_into().unwrap()) as usize;
+            let w_cnt = u32::from_le_bytes(namb[16..20].try_into().unwrap()) as usize;
+            assert_eq!(w_cnt, A2_FULL_WEIGHT_COUNT);
+            let raw_w: Vec<f32> = namb[w_off..w_off + w_cnt * 4]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut ref_full = A2FullEngine::from_raw_weights(&raw_w, 48_000, 1).unwrap();
+            let got = ref_full.eval(&gin);
+            let max_err = got.iter().zip(gout.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "A2-Full golden parity mismatch: max_err={max_err}");
+
+            let (namb_opnm, namb_sum) = prepare_nam_a2_lite(&namb).expect("distill a2full.namb");
+            assert_eq!(namb_sum.mode, "Distilled-A2Full");
+            assert_eq!(namb_opnm.len(), 7680);
+        }
+    }
+}
+
+#[test]
+fn nam_a2_desktop_parity_slimmable_norm_and_amp_mix_branch_b() {
+    use opengp150::model::prepare_nam_a2_lite;
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::nam::{
+        A2_LITE_DILATIONS, A2_LITE_HEAD_K, A2_LITE_KERNELS, A2_LITE_WEIGHT_COUNT, NamA2LiteEngine,
+    };
+
+    // 1. SlimmableContainer with `max_value: 0.5` + per-key metadata inheritance (parent input_level_dbu + child loudness)
+    let mut w_lite = vec![0.0f32; A2_LITE_WEIGHT_COUNT];
+    w_lite[0] = 0.8;
+    w_lite[A2_LITE_WEIGHT_COUNT - 1] = 1.0;
+    let slim_json = serde_json::to_vec(&serde_json::json!({
+        "version": "0.6.0",
+        "architecture": "SlimmableContainer",
+        "sample_rate": 48_000,
+        "metadata": { "input_level_dbu": 6.0, "loudness": -12.0 },
+        "weights": [],
+        "config": {
+            "submodels": [
+                {
+                    "min_value": 0.0,
+                    "max_value": 0.5,
+                    "model": {
+                        "architecture": "WaveNet",
+                        "metadata": { "loudness": -24.0 },
+                        "config": {
+                            "layers": [{
+                                "input_size": 1, "condition_size": 1, "head_size": 1,
+                                "channels": 3, "bottleneck": 3,
+                                "dilations": A2_LITE_DILATIONS.to_vec(),
+                                "kernel_sizes": A2_LITE_KERNELS.to_vec(),
+                                "activation": { "type": "LeakyReLU", "negative_slope": 0.01 },
+                                "layer1x1": { "active": true, "groups": 1 },
+                                "head": { "out_channels": 1, "kernel_size": A2_LITE_HEAD_K, "bias": true }
+                            }]
+                        },
+                        "weights": w_lite
+                    }
+                },
+                {
+                    "min_value": 0.5,
+                    "max_value": 1.0,
+                    "model": { "architecture": "WaveNet", "config": { "layers": [] }, "weights": [1.0, 2.0, 3.0] }
+                }
+            ]
+        }
+    })).unwrap();
+    let (opnm, sum) = prepare_nam_a2_lite(&slim_json).expect("SlimmableContainer max_value=0.5");
+    assert_eq!(sum.mode, "Exact-A2Lite");
+    let mut eng = NamA2LiteEngine::zeroed();
+    eng.decode_opnm(&opnm).unwrap();
+    assert!((eng.input_level_dbu - 6.0).abs() < 1e-4, "must inherit parent input_level_dbu=6.0");
+    assert!((eng.loudness_db - (-24.0)).abs() < 1e-4, "must preserve child loudness=-24.0");
+
+    // 2. Norm OFF unity at hw_out==0 and +/-24 dB clamp when Norm ON
+    let (in_off, out_off) = eng.calibration_scales(12.0, 0.0, false);
+    assert!((out_off - 1.0).abs() < 1e-6, "Norm OFF must give unity output scale, got {out_off}");
+    assert!((in_off - 10.0f32.powf((12.0 - 6.0) / 20.0)).abs() < 3e-3);
+
+    eng.loudness_db = -50.0; // -18 - (-50) = +32 dB -> clamped to +24 dB (16.0x)
+    eng.calib_flags = 4;
+    let (_, out_max) = eng.calibration_scales(12.0, 0.0, true);
+    assert!((out_max - 16.0).abs() < 1e-2, "expected +24 dB clamp 16.0, got {out_max}");
+    eng.loudness_db = 12.0; // -18 - 12 = -30 dB -> clamped to -24 dB (0.0625x)
+    let (_, out_min) = eng.calibration_scales(12.0, 0.0, true);
+    assert!((out_min - 0.0625).abs() < 1e-3, "expected -24 dB clamp 0.0625, got {out_min}");
+
+    // 3. AMP MIX Branch A & B must each apply output_gain once (not twice!).
+    let make_mix_dsp = |gain_mult: f32, blend_pct: f32| {
+        let mut dsp = DspEngine::new();
+        dsp.slots.iter_mut().for_each(|s| s.enabled = false);
+        dsp.nam.load_clean_tube_default();
+        dsp.nam.calib_flags = 0;
+        dsp.nam.output_gain = gain_mult;
+        dsp.nam_b_mut().load_clean_tube_default();
+        dsp.nam_b_mut().calib_flags = 0;
+        dsp.nam_b_mut().output_gain = gain_mult;
+        dsp.slots[4].enabled = true;
+        dsp.slots[4].effect_id = opengp150_core::effect_id_for_model(opengp150_core::CAT_AMP_MIX, 0);
+        dsp.slots[4].params = [
+            8.0, 50.0, 50.0, 50.0, 50.0, 50.0,
+            8.0, 50.0, 50.0, 50.0, 50.0, 50.0,
+            blend_pct, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        dsp
+    };
+    let mut dsp_a1 = make_mix_dsp(1.0, 0.0);
+    let mut dsp_a2 = make_mix_dsp(2.0, 0.0);
+    let mut dsp_b1 = make_mix_dsp(1.0, 100.0);
+    let mut dsp_b2 = make_mix_dsp(2.0, 100.0);
+    let sig: [f32; 32] = core::array::from_fn(|i| 0.15 * ((i as f32) * 0.25).sin());
+    let (mut la1, mut ra1) = (sig, sig);
+    let (mut la2, mut ra2) = (sig, sig);
+    let (mut lb1, mut rb1) = (sig, sig);
+    let (mut lb2, mut rb2) = (sig, sig);
+    dsp_a1.process_stereo_block(&mut la1, &mut ra1);
+    dsp_a2.process_stereo_block(&mut la2, &mut ra2);
+    dsp_b1.process_stereo_block(&mut lb1, &mut rb1);
+    dsp_b2.process_stereo_block(&mut lb2, &mut rb2);
+
+    let peak = |buf: &[f32]| buf.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(peak(&la1) > 1e-4 && peak(&lb1) > 1e-4);
+    assert!((peak(&la1) - peak(&lb1)).abs() < 1e-5, "Branch A/B 1x mismatch: {} vs {}", peak(&la1), peak(&lb1));
+    assert!((peak(&la2) / peak(&la1) - 2.0).abs() < 1e-4, "Branch A gain doubled instead of 2x: {}", peak(&la2) / peak(&la1));
+    assert!((peak(&lb2) / peak(&lb1) - 2.0).abs() < 1e-4, "Branch B gain doubled instead of 2x: {}", peak(&lb2) / peak(&lb1));
+}
+
+#[test]
+fn nam_sequential_full_parity_nested_3stage_and_validation() {
+    use opengp150::model::{parse_sequential_nam, prepare_cab_nam, prepare_nam_a2_lite};
+    use opengp150_core::nam::{
+        A2_LITE_DILATIONS, A2_LITE_HEAD_K, A2_LITE_KERNELS, A2_LITE_WEIGHT_COUNT,
+    };
+
+    let make_a2 = |w: Vec<f32>| {
+        serde_json::json!({
+            "version": "0.6.0",
+            "architecture": "WaveNet",
+            "sample_rate": 48_000,
+            "config": {
+                "head_scale": 1.0,
+                "layers": [{
+                    "input_size": 1, "condition_size": 1, "head_size": 1,
+                    "channels": 3, "bottleneck": 3,
+                    "dilations": A2_LITE_DILATIONS.to_vec(),
+                    "kernel_sizes": A2_LITE_KERNELS.to_vec(),
+                    "activation": { "type": "LeakyReLU", "negative_slope": 0.01 },
+                    "gated": false,
+                    "head": { "in_channels": 3, "out_channels": 1, "kernel_size": A2_LITE_HEAD_K, "dilation": 1, "bias": true }
+                }]
+            },
+            "weights": w
+        })
+    };
+
+    let mut w_amp = vec![0.0f32; A2_LITE_WEIGHT_COUNT];
+    w_amp[0] = 0.7;
+    w_amp[A2_LITE_WEIGHT_COUNT - 1] = 1.0;
+
+    // 1. Reject non-empty top-level weights, sample rate mismatch, and channel link mismatch.
+    let bad_weights = serde_json::to_vec(&serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "Sequential",
+        "sample_rate": 48_000,
+        "weights": [0.1],
+        "config": { "models": [make_a2(w_amp.clone()), make_a2(w_amp.clone())] }
+    })).unwrap();
+    assert!(parse_sequential_nam(&bad_weights, 48_000).is_err());
+
+    let bad_sr = serde_json::to_vec(&serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "Sequential",
+        "sample_rate": 48_000,
+        "weights": [],
+        "config": {
+            "models": [
+                make_a2(w_amp.clone()),
+                { "version": "0.7.0", "architecture": "Linear", "sample_rate": 44_100,
+                  "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1 }, "weights": [0.5, 0.5] }
+            ]
+        }
+    })).unwrap();
+    assert!(parse_sequential_nam(&bad_sr, 48_000).is_err());
+
+    let bad_ch = serde_json::to_vec(&serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "Sequential",
+        "sample_rate": 48_000,
+        "weights": [],
+        "config": {
+            "models": [
+                make_a2(w_amp.clone()),
+                { "version": "0.7.0", "architecture": "Linear",
+                  "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 2 }, "weights": [0.5, 0.5, 0.5, 0.5] },
+                { "version": "0.7.0", "architecture": "Linear",
+                  "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1 }, "weights": [1.0, 0.0] }
+            ]
+        }
+    })).unwrap();
+    assert!(parse_sequential_nam(&bad_ch, 48_000).is_err());
+
+    // 2. Nested 3-stage Sequential [Sequential([A2-Lite]), Linear1, Linear2] + metadata isolation (`output_level_dbu = 12` must NOT attenuate cab!).
+    let lin1_w = [0.25f32, 0.5f32]; // h1 = [0.5, 0.25] (k=1 is lag 0, k=0 is lag 1)
+    let lin2_w = [0.5f32, 1.0f32]; // h2 = [1.0, 0.5]  -> convolved h = [0.5, 0.5, 0.125] (rf=3)
+    let nested_seq = serde_json::to_vec(&serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "Sequential",
+        "sample_rate": 48_000,
+        "metadata": { "output_level_dbu": 12.0 },
+        "weights": [],
+        "config": {
+            "models": [
+                {
+                    "version": "0.7.0",
+                    "architecture": "Sequential",
+                    "weights": [],
+                    "config": { "models": [make_a2(w_amp.clone())] }
+                },
+                {
+                    "version": "0.7.0",
+                    "architecture": "Linear",
+                    "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1 },
+                    "weights": lin1_w
+                },
+                {
+                    "version": "0.7.0",
+                    "architecture": "Linear",
+                    "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1 },
+                    "weights": lin2_w
+                }
+            ]
+        }
+    })).unwrap();
+    let rig = parse_sequential_nam(&nested_seq, 48_000).unwrap().unwrap();
+    assert_eq!(rig.layer_count, 3);
+    assert_eq!(rig.stage0_summary.mode, "Exact-A2Lite");
+    assert_eq!(rig.stage1_summary.taps, 3);
+    let t0 = i32::from_le_bytes(rig.stage1_cab[0..4].try_into().unwrap()) as f64 / 8_388_608.0;
+    let t1 = i32::from_le_bytes(rig.stage1_cab[4..8].try_into().unwrap()) as f64 / 8_388_608.0;
+    let t2 = i32::from_le_bytes(rig.stage1_cab[8..12].try_into().unwrap()) as f64 / 8_388_608.0;
+    assert!((t0 - 0.5).abs() < 1e-5, "expected tap0=0.5 (not attenuated by parent dbu), got {t0}");
+    assert!((t1 - 0.5).abs() < 1e-5, "expected tap1=0.5, got {t1}");
+    assert!((t2 - 0.125).abs() < 1e-5, "expected tap2=0.125, got {t2}");
+
+    // 3. Direct Sequential import into NAM slot + Linear-only Sequential import into CAB slot
+    let (seq_opnm, seq_sum) = prepare_nam_a2_lite(&nested_seq).expect("Sequential into NAM slot");
+    assert_eq!(seq_sum.mode, "Distilled-Sequential");
+    assert_eq!(seq_opnm.len(), 7680);
+
+    let all_lin = serde_json::to_vec(&serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "Sequential",
+        "sample_rate": 48_000,
+        "weights": [],
+        "config": {
+            "models": [
+                { "architecture": "Linear", "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1 }, "weights": lin1_w },
+                { "architecture": "Linear", "config": { "receptive_field": 2, "bias": false, "in_channels": 1, "out_channels": 1 }, "weights": lin2_w }
+            ]
+        }
+    })).unwrap();
+    let (_, lin_sum) = prepare_cab_nam(&all_lin, 48_000).expect("Linear-only Sequential cab");
+    assert_eq!(lin_sum.taps, 3);
+}
+
 
 
 

@@ -2,6 +2,18 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.3...v0.5.2) (2026-12-18)
+
+### Features & Performance
+
+* **nam,dsp,fw:** integrate `tone-3000/nam-a2-engine` Cortex-M7F optimizations (`T=6` / `T=12` register-tiled kernels in ITCM and `O(1)` closed-form `prewarm_a2_lite_constant` / `prewarm_a2_lite_instant` replacing 6,347-sample silence prewarm)
+* **nam,model,android:** full parity with original NAM A2 Desktop and `sdatkinson/NeuralAmpModelerCore` `Sequential` models — `SlimmableContainer` `max_value <= 0.5` & per-key metadata inheritance, `Norm OFF` unity / `±24 dB` calibration, `AMP MIX` Branch B single-gain fix, Desktop `A2FullEngine` (`8ch x 23L`, `12,146` weights) `.nam`/`.namb` distillation, Android `.namb` A2-Lite loader, nested `Sequential` flattening, validation (non-empty `weights`, sample-rate & channel-link checks), metadata isolation from `Linear` cabs, `f64` convolution of trailing consecutive `Linear` cab stages, and multi-stage `Sequential` distillation
+* **fw:** add a dedicated `5/5 VERSION & FW INFO` page to the on-device GP-150 LCD Help Guide
+
+### Bug Fixes
+
+* **ota,ui,android:** recognize post-release `-hotfix.N` tags as newer than their base release (`0.5.1-hotfix.N > 0.5.1`) and automatically check GitHub Releases on Desktop and Android Suite startup, surfacing both Firmware and Suite updates even when GP-150 is offline
+
 ## [0.5.1-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.2...v0.5.1-hotfix.3) (2026-12-17)
 
 ### Bug Fixes
