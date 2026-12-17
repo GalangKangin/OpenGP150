@@ -2,6 +2,16 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* hotfix 1 for 0.5.1 (NAM OOD guard, CC0 drums, drum menu, tempo isolation, PARA stuck, reboot fixes) ([4a25a0d](https://github.com/GalangKangin/OpenGP150/commit/4a25a0dc0f9eb9188dbba70c793eeea0b32cc8fd))
+* hotfix 2 for 0.5.1 (EXP2 Wah/Whammy auto-engage, Windows rotary dial & value input) ([e2f4584](https://github.com/GalangKangin/OpenGP150/commit/e2f4584449ce54e6a23319fff9588a628dc31e68))
+* hotfix 3 for 0.5.1 (Windows 11 wgpu DX12 backend, WARP fallback, static CRT, compact UI) ([e53be97](https://github.com/GalangKangin/OpenGP150/commit/e53be9790a0de13c0aea61b1d375f9833924dd04))
+* hotfix 3 for 0.5.1 (Windows 11 wgpu DX12 backend, WARP fallback, static CRT, compact UI) ([487feb7](https://github.com/GalangKangin/OpenGP150/commit/487feb7cd16a98ddd37fcf34181a24c4a44952ed))
+
 ## [0.5.1-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.2...v0.5.1-hotfix.3) (2026-12-17)
 
 ### Bug Fixes
