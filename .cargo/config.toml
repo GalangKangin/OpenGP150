@@ -1,2 +1,5 @@
 [target.thumbv7em-none-eabihf]
 rustflags = ["-C", "target-cpu=cortex-m7", "-C", "target-feature=-fp64"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

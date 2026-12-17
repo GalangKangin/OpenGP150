@@ -2,6 +2,12 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.1-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.2...v0.5.1-hotfix.3) (2026-12-17)
+
+### Bug Fixes
+
+* **windows,ui:** fix Windows 11 startup by enabling the wgpu `dx12` backend (eframe/egui-wgpu pulled wgpu with default features off, so the Windows build had no wgpu backend at all and always fell back to OpenGL, failing on clean Windows 11 / Microsoft Basic Display Adapter with `egui_glow requires opengl 2.0+`), pick a DX12 adapter by preference (Discrete > Integrated > Virtual > CPU/WARP) so software rendering works without a GPU driver, link the MSVC CRT statically (no `VCRUNTIME140.dll`, fixes `0xC0000135`), and default to a 1080x680 window with auto-collapsed sidebar and a visible knob value field
+
 ## [0.5.1-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.1...v0.5.1-hotfix.2) (2026-12-15)
 
 ### Bug Fixes
