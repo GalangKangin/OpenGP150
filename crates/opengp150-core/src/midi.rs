@@ -341,6 +341,11 @@ pub enum StompTargetKind {
     PresetUp = 7,
     PresetDown = 8,
     DrumToggle = 9,
+    SceneSelect = 10,
+    SceneNext = 11,
+    ScenePrev = 12,
+    LooperRecPlay = 13,
+    LooperStop = 14,
 }
 
 impl StompTargetKind {
@@ -356,6 +361,11 @@ impl StompTargetKind {
             7 => Self::PresetUp,
             8 => Self::PresetDown,
             9 => Self::DrumToggle,
+            10 => Self::SceneSelect,
+            11 => Self::SceneNext,
+            12 => Self::ScenePrev,
+            13 => Self::LooperRecPlay,
+            14 => Self::LooperStop,
             _ => Self::None,
         }
     }
@@ -372,6 +382,11 @@ impl StompTargetKind {
             Self::PresetUp => "Preset +",
             Self::PresetDown => "Preset -",
             Self::DrumToggle => "Drum On/Off",
+            Self::SceneSelect => "Scene S1-S4",
+            Self::SceneNext => "Scene +",
+            Self::ScenePrev => "Scene -",
+            Self::LooperRecPlay => "Loop Rec/Ply",
+            Self::LooperStop => "Loop Stop",
         }
     }
 }
@@ -398,21 +413,25 @@ impl StompTarget {
     }
 
     pub fn encode(&self, out: &mut [u8]) {
-        out[0] = self.kind.min(9);
+        out[0] = self.kind.min(14);
         out[1] = self.slot.min((BLOCK_COUNT - 1) as u8);
-        out[2] = self.param.min(14);
+        out[2] = self.param.min((crate::MAX_SLOT_PARAMS - 1) as u8);
         out[3] = u8::from(self.invert);
     }
 
     pub fn decode(bytes: &[u8]) -> Self {
         Self {
-            kind: bytes.first().copied().unwrap_or(0).min(9),
+            kind: bytes.first().copied().unwrap_or(0).min(14),
             slot: bytes
                 .get(1)
                 .copied()
                 .unwrap_or(0)
                 .min((BLOCK_COUNT - 1) as u8),
-            param: bytes.get(2).copied().unwrap_or(0).min(14),
+            param: bytes
+                .get(2)
+                .copied()
+                .unwrap_or(0)
+                .min((crate::MAX_SLOT_PARAMS - 1) as u8),
             invert: bytes.get(3).copied().unwrap_or(0) != 0,
         }
     }
@@ -511,6 +530,9 @@ impl Default for MidiCcParamMap {
 
 impl MidiCcParamMap {
     pub const WIRE_LEN: usize = 12;
+    pub const SLOT_GLOBAL_PARAM: u8 = 0xFB;
+    pub const SLOT_LOOPER_LEVEL: u8 = 0xFC;
+    pub const SLOT_SCENE_SELECT: u8 = 0xFD;
     pub const SLOT_GLOBAL_VOL: u8 = 0xFE;
     pub const SLOT_GLOBAL_INPUT: u8 = 0xFF;
 
@@ -542,12 +564,12 @@ impl MidiCcParamMap {
             self.cc_lsb & 0x7F
         };
         out[3] = self.midi_ch.min(16);
-        out[4] = if self.block_slot >= Self::SLOT_GLOBAL_VOL {
+        out[4] = if self.block_slot >= Self::SLOT_GLOBAL_PARAM {
             self.block_slot
         } else {
             self.block_slot.min((BLOCK_COUNT - 1) as u8)
         };
-        out[5] = self.param_idx.min(14);
+        out[5] = self.param_idx.min((crate::MAX_SLOT_PARAMS - 1) as u8);
         out[6] = self.min_pct.min(100);
         out[7] = self.max_pct.min(100);
         out[8] = self.curve.min(2);
@@ -560,7 +582,7 @@ impl MidiCcParamMap {
         if bytes.len() < Self::WIRE_LEN {
             return None;
         }
-        let block_slot = if bytes[4] >= Self::SLOT_GLOBAL_VOL {
+        let block_slot = if bytes[4] >= Self::SLOT_GLOBAL_PARAM {
             bytes[4]
         } else {
             bytes[4].min((BLOCK_COUNT - 1) as u8)
@@ -571,7 +593,7 @@ impl MidiCcParamMap {
             cc_lsb: if bytes[2] == 0xFF { 0xFF } else { bytes[2] & 0x7F },
             midi_ch: bytes[3].min(16),
             block_slot,
-            param_idx: bytes[5].min(14),
+            param_idx: bytes[5].min((crate::MAX_SLOT_PARAMS - 1) as u8),
             min_pct: bytes[6].min(100),
             max_pct: bytes[7].min(100),
             curve: bytes[8].min(2),

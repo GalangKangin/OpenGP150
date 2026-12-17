@@ -25,14 +25,18 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -54,6 +58,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -105,6 +110,50 @@ object KnobMath {
         val deltaNorm = -deltaY / sensitivityPx.coerceAtLeast(1f)
         val next = (curVal + deltaNorm * span).coerceIn(min, max)
         return snap(next, min, max, step)
+    }
+
+    fun dragDeltaRaw(
+        curVal: Float,
+        deltaX: Float,
+        deltaY: Float,
+        min: Float,
+        max: Float,
+        sensitivityPx: Float = 150f,
+    ): Float {
+        val span = (max - min).coerceAtLeast(1e-5f)
+        val deltaNorm = (-deltaY + deltaX * 0.65f) / sensitivityPx.coerceAtLeast(1f)
+        return (curVal + deltaNorm * span).coerceIn(min, max)
+    }
+
+    fun parseInput(text: String, min: Float, max: Float, unit: String): Float? {
+        var s = text.trim().lowercase()
+        if (s.isEmpty()) return null
+        var mult = 1f
+        when {
+            s.endsWith(":1") -> s = s.removeSuffix(":1").trim()
+            s.endsWith("dbu") -> s = s.removeSuffix("dbu").trim()
+            s.endsWith("db") -> s = s.removeSuffix("db").trim()
+            s.endsWith("khz") -> {
+                s = s.removeSuffix("khz").trim()
+                mult = 1000f
+            }
+            s.endsWith("hz") -> s = s.removeSuffix("hz").trim()
+            s.endsWith("ms") -> s = s.removeSuffix("ms").trim()
+            s.endsWith("%") -> s = s.removeSuffix("%").trim()
+            s.endsWith("k") -> {
+                s = s.removeSuffix("k").trim()
+                mult = 1000f
+            }
+            s.endsWith("s") -> {
+                s = s.removeSuffix("s").trim()
+                if (unit.equals("ms", ignoreCase = true)) {
+                    mult = 1000f
+                }
+            }
+        }
+        val parsed = s.toFloatOrNull() ?: return null
+        if (!parsed.isFinite()) return null
+        return (parsed * mult).coerceIn(min, max)
     }
 
     fun defaultVal(min: Float, max: Float): Float =
@@ -573,10 +622,61 @@ fun StudioRotaryKnob(
             else -> spec.step.coerceAtLeast(1f)
         }
     }
+    var rawDragVal by remember(spec.idx, spec.min, spec.max) { mutableFloatStateOf(curVal) }
     var dragVal by remember(spec.idx, spec.min, spec.max) { mutableFloatStateOf(curVal) }
     var isDragging by remember { mutableStateOf(false) }
+    var showValueDialog by remember(spec.idx) { mutableStateOf(false) }
     val displayVal = if (isDragging) dragVal else curVal
     val norm = KnobMath.normalize(displayVal, spec.min, spec.max)
+
+    if (showValueDialog) {
+        val seed = if (kotlin.math.abs(curVal - curVal.roundToInt()) < 1e-4f) {
+            curVal.roundToInt().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.2f", curVal).trimEnd('0').trimEnd('.')
+        }
+        var inputText by remember(showValueDialog) { mutableStateOf(seed) }
+        AlertDialog(
+            onDismissRequest = { showValueDialog = false },
+            title = { Text(spec.label, color = accentColor, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Range: ${BlockCatalog.formatValue(spec, spec.min, cat)} .. ${BlockCatalog.formatValue(spec, spec.max, cat)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioColors.Muted,
+                    )
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        label = { Text("Value${if (spec.unit.isNotEmpty()) " (${spec.unit})" else ""}") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val parsed = KnobMath.parseInput(inputText, spec.min, spec.max, spec.unit)
+                    if (parsed != null) {
+                        val fine = if (stepInc < 0.1f) stepInc else 0.1f
+                        onValueChange(KnobMath.snap(parsed, spec.min, spec.max, fine), true)
+                    }
+                    showValueDialog = false
+                }) { Text("Set", color = accentColor) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        onValueChange(KnobMath.defaultVal(spec.min, spec.max), true)
+                        showValueDialog = false
+                    }) { Text("Reset") }
+                    TextButton(onClick = { showValueDialog = false }) { Text("Cancel") }
+                }
+            },
+        )
+    }
 
     Surface(
         color = StudioColors.CardDark,
@@ -603,15 +703,13 @@ fun StudioRotaryKnob(
                     .size(54.dp)
                     .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
                         detectTapGestures(
-                            onDoubleTap = {
-                                val def = KnobMath.defaultVal(spec.min, spec.max)
-                                onValueChange(def, true)
-                            },
+                            onDoubleTap = { showValueDialog = true },
                         )
                     }
                     .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
                         detectDragGestures(
                             onDragStart = {
+                                rawDragVal = curVal
                                 dragVal = curVal
                                 isDragging = true
                             },
@@ -625,14 +723,18 @@ fun StudioRotaryKnob(
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
-                                dragVal = KnobMath.dragDeltaValue(
-                                    dragVal,
+                                rawDragVal = KnobMath.dragDeltaRaw(
+                                    rawDragVal,
+                                    dragAmount.x,
                                     dragAmount.y,
                                     spec.min,
                                     spec.max,
-                                    stepInc,
                                 )
-                                onValueChange(dragVal, false)
+                                val snapped = KnobMath.snap(rawDragVal, spec.min, spec.max, stepInc)
+                                if (snapped != dragVal) {
+                                    dragVal = snapped
+                                    onValueChange(dragVal, false)
+                                }
                             },
                         )
                     },
@@ -710,6 +812,10 @@ fun StudioRotaryKnob(
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { showValueDialog = true }
+                        .padding(horizontal = 3.dp, vertical = 1.dp),
                 )
                 Text(
                     "+",

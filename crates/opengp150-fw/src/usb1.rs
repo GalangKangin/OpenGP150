@@ -327,7 +327,13 @@ pub unsafe fn init() {
         }
 
         // Initialize USBPHY1 UTMI power & clocks (`0x400D_9000`, `FUN_00025d70`).
+        mmio_write32(USBPHY1_CTRL_SET, 1 << 31); // SFTRST pulse to clear warm bootloader state
+        dsb();
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
         mmio_write32(USBPHY1_CTRL_CLR, (1 << 31) | (1 << 30)); // Clear SFTRST & CLKGATE
+        dsb();
         mmio_write32(USBPHY1_PWD, 0);
         mmio_write32(USBPHY1_CTRL_SET, (1 << 14) | (1 << 15)); // ENUTMILEVEL2 | ENUTMILEVEL3
         let _ = USBPHY1_CTRL;

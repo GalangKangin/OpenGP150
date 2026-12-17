@@ -27,17 +27,17 @@ use crate::model::{
     CATEGORY_SHORT_NAMES, EffectDef, EffectsDb, ModuleState, PRESET_LEN, ParamDef, ParamUnit,
     Preset, SLOT_SHORT_NAMES, SlotEntry, default_params_for, effects_db,
     export_whitebox_json, export_whitebox_netlist_text, inspect_builtin_whitebox,
-    inspect_custom_whitebox, parse_whitebox_netlist_text, prepare_ir_wav, prepare_nam_a2_lite,
-    prepare_whitebox_effect,
+    inspect_custom_whitebox, parse_sequential_nam, parse_whitebox_netlist_text, prepare_cab_nam,
+    prepare_ir_wav, prepare_nam_a2_lite, prepare_whitebox_effect, SequentialRig,
 };
 use crate::protocol::{
     AudioEngineConfig, CMD_CHAIN_ORDER, CMD_CUSTOM_SLOT_ROUTES, CMD_FX_PARAM, CMD_FX_POWER,
     CMD_FX_SELECT, CustomDspTestReport, CustomExtDiag, CustomFwInfo, CustomNamDiag,
-    CustomTelemetry, DrumState, FwUpdateStatus, GlobalSettings, LibraryKind, MIDI_CC_MAP_COUNT,
-    MidiCcParamMap, MidiDiagSnapshot, MidiLearnState, OWBX_WIRE_LEN, PresetControlMap,
-    PresetMidiConfig, STOMP_SLOT_COUNT, StompAssign, StompTargetKind, TunerState, WhiteboxSpec,
-    WhiteboxTopology, build_chain_order, build_fx_param, build_fx_power, build_fx_select, frames,
-    to_sysex,
+    CustomTelemetry, DrumState, FwUpdateStatus, GlobalSettings, LibraryKind, LooperState,
+    LooperStatus, MIDI_CC_MAP_COUNT, MidiCcParamMap, MidiDiagSnapshot, MidiLearnState,
+    OWBX_WIRE_LEN, PresetControlMap, PresetMidiConfig, PresetScenes, SCENE_COUNT,
+    STOMP_SLOT_COUNT, StompAssign, StompTargetKind, TunerState, WhiteboxSpec, WhiteboxTopology,
+    build_chain_order, build_fx_param, build_fx_power, build_fx_select, frames, to_sysex,
 };
 
 enum FwFlashEvent {
@@ -65,6 +65,10 @@ enum LibUploadPost {
     Panel,
     /// Whitebox "Save to Alt Slot".
     Whitebox,
+    /// Sequential Stage 0 (NAM) finished -> chain Stage 1 (CAB).
+    SequentialNam,
+    /// Sequential Stage 1 (CAB) finished -> enable CAB & report status.
+    SequentialCab,
 }
 
 struct LibUploadJob {
@@ -393,6 +397,7 @@ pub struct OpenGp150App {
 
     workspace_view: WorkspaceView,
     show_sidebar: bool,
+    sidebar_auto_checked: bool,
     sidebar_tab: SidebarTab,
     system_tab: SystemTab,
     preset_search: String,
@@ -416,6 +421,8 @@ pub struct OpenGp150App {
     upload_name: String,
     upload_file_path: Option<PathBuf>,
     upload_payload: Option<Vec<u8>>,
+    pending_sequential: Option<SequentialRig>,
+    pending_seq_cab: Option<(u16, String, Vec<u8>, bool)>,
 
     custom_info: Option<CustomFwInfo>,
     custom_telemetry: Option<CustomTelemetry>,
@@ -429,6 +436,8 @@ pub struct OpenGp150App {
     whitebox_text_err: Option<String>,
     whitebox_inspect_choice: usize,
     global: GlobalSettings,
+    scenes: PresetScenes,
+    looper: LooperStatus,
     tuner: TunerState,
     drum: DrumState,
     ctrl_map: PresetControlMap,
@@ -517,6 +526,7 @@ impl Default for OpenGp150App {
             fx_search: String::new(),
             workspace_view: WorkspaceView::Rig,
             show_sidebar: true,
+            sidebar_auto_checked: false,
             sidebar_tab: SidebarTab::Presets,
             system_tab: SystemTab::Global,
             preset_search: String::new(),
@@ -545,6 +555,8 @@ impl Default for OpenGp150App {
             upload_name: "CustomIR".to_string(),
             upload_file_path: None,
             upload_payload: None,
+            pending_sequential: None,
+            pending_seq_cab: None,
             custom_info: None,
             custom_telemetry: None,
             custom_nam_diag: None,
@@ -557,6 +569,8 @@ impl Default for OpenGp150App {
             whitebox_text_err: None,
             whitebox_inspect_choice: 0,
             global: GlobalSettings::defaults(),
+            scenes: PresetScenes::default(),
+            looper: LooperStatus::default(),
             tuner: TunerState::default(),
             drum: DrumState::default(),
             ctrl_map: PresetControlMap::default(),
@@ -729,12 +743,16 @@ impl OpenGp150App {
         if let Some(link) = self.link.as_mut() {
             match link.read_preset(Some(slot)) {
                 Ok(p) => {
+                    let sc = link.get_scenes().ok();
                     self.name_draft = p.name.clone();
                     self.preset = p;
                     self.cache_current_preset_name();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     self.preset_dirty = false;
+                    if let Some(sc) = sc {
+                        self.scenes = sc;
+                    }
                     self.status_msg = format!("Loaded preset P{slot:03}.");
                 }
                 Err(e) => self.status_msg = format!("Load preset P{slot:03} error: {e}"),
@@ -882,6 +900,12 @@ impl OpenGp150App {
             if let Ok((nams, cabs)) = target.read_slot_long_names() {
                 self.nam_slot_names = nams;
                 self.cab_slot_names = cabs;
+            }
+            if let Ok(sc) = target.get_scenes() {
+                self.scenes = sc;
+            }
+            if let Ok(lp) = target.get_looper_status() {
+                self.looper = lp;
             }
         } else {
             self.custom_telemetry = None;
@@ -1125,6 +1149,9 @@ impl OpenGp150App {
             }
             if let Ok(ed) = link.read_ext_diag() {
                 self.custom_ext_diag = Some(ed);
+            }
+            if let Ok(lp) = link.get_looper_status() {
+                self.looper = lp;
             }
         }
         if info_became_available && matches!(self.ota_state, crate::ota::OtaCheckState::Disconnected) {
@@ -1418,16 +1445,21 @@ impl OpenGp150App {
     /// upload it to the slot chosen in the block's slot selector (or the first free one) and activate it.
     fn import_block_asset(&mut self, slot_idx: usize, cat: usize) {
         let (kind, slot_param, bank, exts): (LibraryKind, usize, usize, &[&str]) = if cat == 6 {
-            (LibraryKind::CabIr, 3, CAB_IR_BANK, &["wav"])
+            (LibraryKind::CabIr, 3, CAB_IR_BANK, &["wav", "nam", "opnm"])
         } else {
             (LibraryKind::Nam, 6, NAM_BANK, &["nam", "namb", "opnm"])
         };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter(if cat == 6 { "Cabinet IR" } else { "NAM model" }, exts)
+            .add_filter(if cat == 6 { "Cabinet IR / .nam" } else { "NAM model" }, exts)
             .pick_file()
         else {
             return;
         };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let stem: String = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1450,7 +1482,11 @@ impl OpenGp150App {
             } else {
                 48_000
             };
-            prepare_ir_wav(&raw, rate)
+            if ext == "nam" || ext == "opnm" {
+                prepare_cab_nam(&raw, rate).map(|(b, _)| b)
+            } else {
+                prepare_ir_wav(&raw, rate)
+            }
         } else {
             prepare_nam_a2_lite(&raw).map(|(b, _)| b)
         };
@@ -1705,6 +1741,15 @@ impl eframe::App for OpenGp150App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.shutdown_cleanly();
             return;
+        }
+        // On compact windows (<= 1160 px wide) start with the preset/model sidebar collapsed
+        // so the central signal chain and deck keep their full width; the top-bar toggle
+        // still opens it on demand.
+        if !self.sidebar_auto_checked {
+            self.sidebar_auto_checked = true;
+            if ctx.screen_rect().width() < 1160.0 {
+                self.show_sidebar = false;
+            }
         }
         if !self.deferred_drag_updates.is_empty()
             && self
@@ -2917,7 +2962,161 @@ impl OpenGp150App {
                     self.preset.order.swap(a, b);
                     self.send_chain_order();
                 }
-                ui.add_space(8.0);
+
+                // Gapless Gigging Scenes (S1..S4) + 3-Min Hardware Looper strip
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("SCENES").strong().small().color(pal.muted));
+                    let cur_scene = self.scenes.active_scene.min((SCENE_COUNT - 1) as u8);
+                    for s_idx in 0..(SCENE_COUNT as u8) {
+                        let active = cur_scene == s_idx;
+                        let lbl = format!("S{}", s_idx + 1);
+                        let sc_col = match s_idx {
+                            0 => pal.accent,
+                            1 => pal.warn,
+                            2 => pal.danger,
+                            _ => pal.ok,
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).strong().small().color(if active {
+                                Color32::BLACK
+                            } else {
+                                sc_col
+                            }),
+                        )
+                        .fill(if active { sc_col } else { pal.card_alt })
+                        .min_size(Vec2::new(28.0, 20.0));
+                        if ui.add(btn).clicked() {
+                            if let Some(link) = self.link.as_mut() {
+                                if let Ok(sc) = link.select_scene(s_idx) {
+                                    self.scenes = sc;
+                                    if let Ok(p) = link.read_preset(None) {
+                                        self.preset = p;
+                                    }
+                                    self.status_msg = format!("Switched to Scene S{}.", s_idx + 1);
+                                }
+                            } else {
+                                self.scenes.active_scene = s_idx;
+                            }
+                        }
+                    }
+                    if ui
+                        .small_button("Copy->")
+                        .on_hover_text("Copy active scene into next scene slot")
+                        .clicked()
+                    {
+                        let next = (cur_scene + 1) % (SCENE_COUNT as u8);
+                        if let Some(link) = self.link.as_mut()
+                            && let Ok(sc) = link.copy_scene(cur_scene, next)
+                        {
+                            self.scenes = sc;
+                            self.status_msg = format!("Copied S{} -> S{}.", cur_scene + 1, next + 1);
+                        }
+                    }
+                    if ui
+                        .small_button("Reset")
+                        .on_hover_text("Reset active scene to base preset state")
+                        .clicked()
+                        && let Some(link) = self.link.as_mut()
+                        && let Ok(sc) = link.reset_scene(cur_scene)
+                    {
+                        self.scenes = sc;
+                        if let Ok(p) = link.read_preset(None) {
+                            self.preset = p;
+                        }
+                        self.status_msg = format!("Reset Scene S{}.", cur_scene + 1);
+                    }
+                    if ui
+                        .small_button("MIDI Learn Scene")
+                        .on_hover_text("Bind any MIDI CC (0..3 or scaled sweep) to switch S1..S4")
+                        .clicked()
+                    {
+                        self.arm_param_midi_learn(MidiCcParamMap::SLOT_SCENE_SELECT, 0);
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("LOOPER").strong().small().color(pal.muted));
+                    let lp = self.looper;
+                    let (st_txt, st_col) = match lp.state {
+                        LooperState::Empty => ("EMPTY", pal.muted),
+                        LooperState::Recording => ("REC", pal.danger),
+                        LooperState::Playing => ("PLAY", pal.ok),
+                        LooperState::Overdubbing => ("ODUB", pal.warn),
+                        LooperState::Stopped => ("STOP", pal.text),
+                    };
+                    ui.colored_label(st_col, RichText::new(st_txt).strong().small());
+                    let pos_s = lp.pos_ms / 1000;
+                    let len_s = lp.len_ms / 1000;
+                    let max_s = (lp.max_ms / 1000).max(180);
+                    let denom_s = if len_s > 0 { len_s } else { max_s };
+                    ui.monospace(
+                        RichText::new(format!(
+                            "{:02}:{:02}/{:02}:{:02}",
+                            pos_s / 60,
+                            pos_s % 60,
+                            denom_s / 60,
+                            denom_s % 60
+                        ))
+                        .small(),
+                    );
+                    let prog = if lp.len_ms > 0 {
+                        (lp.pos_ms as f32 / lp.len_ms as f32).clamp(0.0, 1.0)
+                    } else if lp.state == LooperState::Recording {
+                        (lp.pos_ms as f32 / lp.max_ms.max(1) as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add_sized(Vec2::new(64.0, 12.0), egui::ProgressBar::new(prog));
+                    for (op, lbl) in [(0u8, "Rec/Play"), (1u8, "Stop"), (2u8, "Undo"), (3u8, "Clear")] {
+                        let en = op != 2 || lp.undo_avail;
+                        if ui
+                            .add_enabled(en, egui::Button::new(RichText::new(lbl).small()))
+                            .clicked()
+                            && let Some(link) = self.link.as_mut()
+                            && let Ok(next_lp) = link.looper_action(op)
+                        {
+                            self.looper = next_lp;
+                        }
+                    }
+                    let mut cfg_dirty = false;
+                    let mut post_fx = lp.post_fx;
+                    let mut lvl = lp.level_pct;
+                    let mut fdbk = lp.feedback_pct;
+                    if ui
+                        .selectable_label(!post_fx, RichText::new("Pre-FX").small())
+                        .clicked()
+                    {
+                        post_fx = false;
+                        cfg_dirty = true;
+                    }
+                    if ui
+                        .selectable_label(post_fx, RichText::new("Post-FX").small())
+                        .clicked()
+                    {
+                        post_fx = true;
+                        cfg_dirty = true;
+                    }
+                    ui.label(RichText::new("Lvl").small().color(pal.muted));
+                    cfg_dirty |= ui
+                        .add(egui::DragValue::new(&mut lvl).range(0..=100).suffix("%"))
+                        .changed();
+                    ui.label(RichText::new("Fdbk").small().color(pal.muted));
+                    cfg_dirty |= ui
+                        .add(egui::DragValue::new(&mut fdbk).range(0..=100).suffix("%"))
+                        .changed();
+                    if cfg_dirty {
+                        if let Some(link) = self.link.as_mut() {
+                            if let Ok(next_lp) = link.set_looper_config(lvl, fdbk, post_fx) {
+                                self.looper = next_lp;
+                            }
+                        } else {
+                            self.looper.post_fx = post_fx;
+                            self.looper.level_pct = lvl;
+                            self.looper.feedback_pct = fdbk;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
 
                 // Geometry calculation for pure-black signal chain canvas
                 let canvas_h = if is_dual { 188.0 } else { 118.0 };
@@ -3667,7 +3866,7 @@ impl OpenGp150App {
                         );
                     }
                     if !is_empty && (cat == 3 || cat == 6) {
-                        let label = if cat == 6 { "Import IR (.wav)..." } else { "Import NAM (.nam)..." };
+                        let label = if cat == 6 { "Import IR / .nam..." } else { "Import NAM (.nam)..." };
                         if ui.button(label).clicked() {
                             self.import_block_asset(slot_idx, cat);
                         }
@@ -4574,6 +4773,9 @@ impl OpenGp150App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let blk = match block_slot {
+                                MidiCcParamMap::SLOT_GLOBAL_PARAM => "Global Param",
+                                MidiCcParamMap::SLOT_LOOPER_LEVEL => "Looper Level",
+                                MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
                                 MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
                                 MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
                                 s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("Block"),
@@ -4783,17 +4985,18 @@ impl OpenGp150App {
                     );
                     ui.add_space(12.0);
                     let mut mode_req = None;
-                    if ui
-                        .selectable_label(self.global.footswitch_mode == 0, "Patch Mode (Preset -/+)")
-                        .clicked()
-                    {
-                        mode_req = Some(0u8);
-                    }
-                    if ui
-                        .selectable_label(self.global.footswitch_mode == 1, "Stomp Mode (FS A/B Stomp)")
-                        .clicked()
-                    {
-                        mode_req = Some(1u8);
+                    for (mode_id, mode_lbl) in [
+                        (0u8, "Patch Mode (Preset -/+)"),
+                        (1u8, "Stomp Mode (FS A/B Stomp)"),
+                        (2u8, "Scenes Mode (FS A/B S1-S3)"),
+                        (3u8, "Hybrid Mode (Tap + Hold)"),
+                    ] {
+                        if ui
+                            .selectable_label(self.global.footswitch_mode == mode_id, mode_lbl)
+                            .clicked()
+                        {
+                            mode_req = Some(mode_id);
+                        }
                     }
                     if let Some(m) = mode_req {
                         self.global.footswitch_mode = m;
@@ -5050,7 +5253,7 @@ impl OpenGp150App {
                                 egui::ComboBox::from_id_salt(("stomp_tgt_kind", s_idx, ti))
                                     .selected_text(kind_now.label())
                                     .show_ui(ui, |ui| {
-                                        for kv in 0..=9u8 {
+                                        for kv in 0..=14u8 {
                                             ui.selectable_value(
                                                 &mut tgt.kind,
                                                 kv,
@@ -5075,7 +5278,21 @@ impl OpenGp150App {
                                 }
                                 if tgt.kind == 3 {
                                     ui.label("Param#:");
-                                    ui.add(egui::DragValue::new(&mut tgt.param).range(0..=14));
+                                    ui.add(egui::DragValue::new(&mut tgt.param).range(0..=17));
+                                } else if tgt.kind == 10 {
+                                    let sc_now = tgt.param.min(3);
+                                    ui.label("Scene:");
+                                    egui::ComboBox::from_id_salt(("stomp_tgt_scn", s_idx, ti))
+                                        .selected_text(format!("S{}", sc_now + 1))
+                                        .show_ui(ui, |ui| {
+                                            for sv in 0..4u8 {
+                                                ui.selectable_value(
+                                                    &mut tgt.param,
+                                                    sv,
+                                                    format!("Scene S{}", sv + 1),
+                                                );
+                                            }
+                                        });
                                 }
                                 if tgt.kind != 0 {
                                     ui.checkbox(&mut tgt.invert, "Invert Polarity");
@@ -5239,17 +5456,35 @@ impl OpenGp150App {
                                     }
                                     ui.add(egui::DragValue::new(&mut m.midi_ch).range(0..=16));
                                     let blk_name = match m.block_slot {
+                                        MidiCcParamMap::SLOT_GLOBAL_PARAM => "Global Param",
+                                        MidiCcParamMap::SLOT_LOOPER_LEVEL => "Looper Level",
+                                        MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
                                         MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
                                         MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
                                         s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("BLK"),
                                     };
                                     egui::ComboBox::from_id_salt(("cc_blk", i))
-                                        .width(88.0)
+                                        .width(96.0)
                                         .selected_text(blk_name)
                                         .show_ui(ui, |ui| {
                                             for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
                                                 ui.selectable_value(&mut m.block_slot, si as u8, *sn);
                                             }
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_SCENE_SELECT,
+                                                "Scene S1-S4",
+                                            );
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_LOOPER_LEVEL,
+                                                "Looper Level",
+                                            );
+                                            ui.selectable_value(
+                                                &mut m.block_slot,
+                                                MidiCcParamMap::SLOT_GLOBAL_PARAM,
+                                                "Global Param",
+                                            );
                                             ui.selectable_value(
                                                 &mut m.block_slot,
                                                 MidiCcParamMap::SLOT_GLOBAL_VOL,
@@ -5261,15 +5496,42 @@ impl OpenGp150App {
                                                 "Input Gain",
                                             );
                                         });
-                                    let is_global_target = m.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL
-                                        || m.block_slot == MidiCcParamMap::SLOT_GLOBAL_INPUT;
-                                    if is_global_target {
-                                        let g_lbl = if m.block_slot == MidiCcParamMap::SLOT_GLOBAL_VOL {
-                                            "Master Vol"
-                                        } else {
-                                            "Input Gain"
+                                    let is_fixed_target = matches!(
+                                        m.block_slot,
+                                        MidiCcParamMap::SLOT_GLOBAL_VOL
+                                            | MidiCcParamMap::SLOT_GLOBAL_INPUT
+                                            | MidiCcParamMap::SLOT_SCENE_SELECT
+                                            | MidiCcParamMap::SLOT_LOOPER_LEVEL
+                                    );
+                                    if is_fixed_target {
+                                        let g_lbl = match m.block_slot {
+                                            MidiCcParamMap::SLOT_GLOBAL_VOL => "Master Vol",
+                                            MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
+                                            MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
+                                            _ => "Looper Level",
                                         };
                                         ui.label(RichText::new(g_lbl).small().color(pal.muted));
+                                    } else if m.block_slot == MidiCcParamMap::SLOT_GLOBAL_PARAM {
+                                        const G_NAMES: [&str; 9] = [
+                                            "0: Master Vol",
+                                            "1: Input Gain",
+                                            "2: BT Vol",
+                                            "3: USB Play",
+                                            "4: USB Rec",
+                                            "5: Drum BPM",
+                                            "6: Looper Lvl",
+                                            "7: Looper FB",
+                                            "8: Scene S1-S4",
+                                        ];
+                                        let gp = (m.param_idx as usize).min(G_NAMES.len() - 1);
+                                        egui::ComboBox::from_id_salt(("cc_gprm", i))
+                                            .width(116.0)
+                                            .selected_text(G_NAMES[gp])
+                                            .show_ui(ui, |ui| {
+                                                for (gi, gn) in G_NAMES.iter().enumerate() {
+                                                    ui.selectable_value(&mut m.param_idx, gi as u8, *gn);
+                                                }
+                                            });
                                     } else {
                                         let bslot = (m.block_slot as usize).min(11);
                                         let eid = self.preset.modules[bslot].effect_id;
@@ -5288,7 +5550,7 @@ impl OpenGp150App {
                                             .selected_text(param_lbl)
                                             .show_ui(ui, |ui| {
                                                 if descs.is_empty() {
-                                                    for pi in 0..15u8 {
+                                                    for pi in 0..18u8 {
                                                         ui.selectable_value(
                                                             &mut m.param_idx,
                                                             pi,
@@ -5452,33 +5714,32 @@ impl OpenGp150App {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    let target_rate = if self.audio_cfg.sample_rate == 44_100
+                        || self.preset.cab_precision_is_44k()
+                    {
+                        44_100
+                    } else {
+                        48_000
+                    };
+                    self.pending_sequential = None;
                     let bytes = fs::read(&path);
                     match bytes {
-                        Ok(raw) if ext == "wav" => {
-                            let target_rate = if self.audio_cfg.sample_rate == 44_100
-                                || self.preset.cab_precision_is_44k()
-                            {
-                                44_100
-                            } else {
-                                48_000
-                            };
-                            match prepare_ir_wav(&raw, target_rate) {
-                                Ok(ir_buf) => {
-                                    self.lib_kind = LibraryKind::CabIr;
-                                    self.upload_name = stem;
-                                    self.upload_file_path = Some(path);
-                                    let curve = compute_ir_preview_curve(&ir_buf);
-                                    let idx = (self.upload_slot as usize).min(CAB_IR_BANK - 1);
-                                    self.cab_ir_previews[idx] = Some(curve);
-                                    self.upload_payload = Some(ir_buf);
-                                    self.status_msg = format!(
-                                        "Prepared minimum-phase 2048-sample Cab IR at {target_rate} Hz (active FW window: {}).",
-                                        self.audio_cfg.ir_taps
-                                    );
-                                }
-                                Err(e) => self.status_msg = format!("WAV IR error: {e}"),
+                        Ok(raw) if ext == "wav" => match prepare_ir_wav(&raw, target_rate) {
+                            Ok(ir_buf) => {
+                                self.lib_kind = LibraryKind::CabIr;
+                                self.upload_name = stem;
+                                self.upload_file_path = Some(path);
+                                let curve = compute_ir_preview_curve(&ir_buf);
+                                let idx = (self.upload_slot as usize).min(CAB_IR_BANK - 1);
+                                self.cab_ir_previews[idx] = Some(curve);
+                                self.upload_payload = Some(ir_buf);
+                                self.status_msg = format!(
+                                    "Prepared minimum-phase 2048-sample Cab IR at {target_rate} Hz (active FW window: {}).",
+                                    self.audio_cfg.ir_taps
+                                );
                             }
-                        }
+                            Err(e) => self.status_msg = format!("WAV IR error: {e}"),
+                        },
                         Ok(raw) if matches!(ext.as_str(), "wbx" | "json" | "amp" | "txt") => {
                             match prepare_whitebox_effect(&raw) {
                                 Ok(wb_buf) => {
@@ -5491,24 +5752,76 @@ impl OpenGp150App {
                                 Err(e) => self.status_msg = format!("Whitebox load error: {e}"),
                             }
                         }
-                        Ok(raw) => match prepare_nam_a2_lite(&raw) {
-                            Ok((opnm, info)) => {
+                        Ok(raw) => match parse_sequential_nam(&raw, target_rate) {
+                            Ok(Some(seq)) => {
+                                let layers = seq.layer_count;
                                 self.lib_kind = LibraryKind::Nam;
                                 self.upload_name = stem;
                                 self.upload_file_path = Some(path);
-                                self.upload_payload = Some(opnm);
+                                self.upload_payload = None;
+                                self.pending_sequential = Some(seq);
                                 self.status_msg = format!(
-                                    "Compiled {} [{}] -> OPNM v2 ({}ch x {}L, {} B, ESR {:.4}, ~{:.1}% M7F CPU).",
-                                    info.architecture,
-                                    info.mode,
-                                    info.channels,
-                                    info.layers,
-                                    info.payload_bytes,
-                                    info.esr,
-                                    info.estimated_cpu_pct
+                                    "Sequential · {layers} Layers detected. Click Load Full Rig or Extract Layers."
                                 );
                             }
-                            Err(e) => self.status_msg = format!("NAM A2 Lite error: {e}"),
+                            Ok(None) => {
+                                let is_linear = serde_json::from_slice::<serde_json::Value>(&raw)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("architecture")
+                                            .and_then(|a| a.as_str())
+                                            .map(|s| s.eq_ignore_ascii_case("Linear"))
+                                    })
+                                    .unwrap_or(false);
+                                if self.lib_kind == LibraryKind::CabIr || is_linear {
+                                    match prepare_cab_nam(&raw, target_rate) {
+                                        Ok((cab_buf, info)) => {
+                                            self.lib_kind = LibraryKind::CabIr;
+                                            self.upload_name = stem;
+                                            self.upload_file_path = Some(path);
+                                            if !info.is_opnm
+                                                && info.out_channels == 1
+                                                && cab_buf.len() >= 8192
+                                            {
+                                                let idx = (self.upload_slot as usize)
+                                                    .min(CAB_IR_BANK - 1);
+                                                self.cab_ir_previews[idx] =
+                                                    Some(compute_ir_preview_curve(&cab_buf));
+                                            }
+                                            self.upload_payload = Some(cab_buf);
+                                            self.status_msg = format!(
+                                                "Prepared {} ({} ch, {} taps @ {} Hz) for CAB.",
+                                                info.architecture,
+                                                info.out_channels,
+                                                info.taps,
+                                                target_rate
+                                            );
+                                        }
+                                        Err(e) => self.status_msg = format!("CAB .nam error: {e}"),
+                                    }
+                                } else {
+                                    match prepare_nam_a2_lite(&raw) {
+                                        Ok((opnm, info)) => {
+                                            self.lib_kind = LibraryKind::Nam;
+                                            self.upload_name = stem;
+                                            self.upload_file_path = Some(path);
+                                            self.upload_payload = Some(opnm);
+                                            self.status_msg = format!(
+                                                "Compiled {} [{}] -> OPNM ({}ch x {}L, {} B, ESR {:.4}, ~{:.1}% M7F CPU).",
+                                                info.architecture,
+                                                info.mode,
+                                                info.channels,
+                                                info.layers,
+                                                info.payload_bytes,
+                                                info.esr,
+                                                info.estimated_cpu_pct
+                                            );
+                                        }
+                                        Err(e) => self.status_msg = format!("NAM A2 Lite error: {e}"),
+                                    }
+                                }
+                            }
+                            Err(e) => self.status_msg = format!("Sequential .nam error: {e}"),
                         },
                         Err(e) => self.status_msg = format!("Read error: {e}"),
                     }
@@ -5543,6 +5856,78 @@ impl OpenGp150App {
                 }
             });
         });
+
+        if let Some(seq) = self.pending_sequential.clone() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::from_rgb(130, 210, 255),
+                    RichText::new(format!("Sequential · {} Layers", seq.layer_count)).strong(),
+                );
+                if ui.button("Load Full Rig").clicked() {
+                    let nam_slot = (self.upload_slot as usize).min(NAM_BANK - 1) as u16;
+                    let cab_slot = (self
+                        .preset
+                        .modules
+                        .get(6)
+                        .map(|m| m.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX].round() as usize)
+                        .and_then(|v| (1..=CAB_IR_BANK).contains(&v).then_some(v - 1))
+                        .unwrap_or(0)) as u16;
+                    let nam_nm = self.upload_name.clone();
+                    let cab_nm = format!("{}_Cab", self.upload_name);
+                    let is_stereo = seq.stage1_summary.out_channels == 2;
+                    if self.link.is_some() {
+                        self.pending_seq_cab =
+                            Some((cab_slot, cab_nm, seq.stage1_cab.clone(), is_stereo));
+                        self.start_lib_upload(
+                            LibraryKind::Nam,
+                            nam_slot,
+                            nam_nm,
+                            seq.stage0_opnm.clone(),
+                            LibUploadPost::SequentialNam,
+                        );
+                    } else {
+                        self.preset.modules[3].enabled = true;
+                        self.preset.modules[3].params[opengp150_core::NAM_SLOT_PARAM_IDX] =
+                            (nam_slot + 1) as f32;
+                        self.preset.modules[6].enabled = true;
+                        self.preset.modules[6].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX] =
+                            (cab_slot + 1) as f32;
+                        if is_stereo {
+                            self.preset.modules[6].params[opengp150_core::CAB_MODE_PARAM_IDX] = 1.0;
+                        }
+                        if let Some(s) = self.nam_slot_names.get_mut(nam_slot as usize) {
+                            *s = (true, nam_nm);
+                        }
+                        if let Some(s) = self.cab_slot_names.get_mut(cab_slot as usize) {
+                            *s = (true, cab_nm);
+                        }
+                        self.preset_dirty = true;
+                        self.status_msg =
+                            "Loaded Sequential Rig: A2-Lite -> NAM, Cab -> CAB (demo).".to_string();
+                    }
+                }
+                if ui.button("Extract Layers").clicked()
+                    && let Some(dir) = self.upload_file_path.as_ref().and_then(|p| p.parent())
+                {
+                    let stem = &self.upload_name;
+                    let p0 = dir.join(format!("{stem}_stage0_amp.nam"));
+                    let p1 = dir.join(format!("{stem}_stage1_cab.nam"));
+                    match (fs::write(&p0, &seq.stage0_json), fs::write(&p1, &seq.stage1_json)) {
+                        (Ok(()), Ok(())) => {
+                            self.status_msg = format!(
+                                "Extracted Sequential layers to {} & {}",
+                                p0.display(),
+                                p1.display()
+                            );
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            self.status_msg = format!("Layer extract failed: {e}");
+                        }
+                    }
+                }
+            });
+        }
 
         ui.add_space(4.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -7036,6 +7421,24 @@ impl OpenGp150App {
                 let kind_code = u8::from(kind == LibraryKind::CabIr);
                 let _ = link.write_slot_long_name(kind_code, slot as u8, &name);
             }
+            if post == LibUploadPost::SequentialCab {
+                let cab_eid = self.preset.modules[6].effect_id;
+                let _ = link.set_fx_power(6, true);
+                let _ = link.set_fx_param(
+                    6,
+                    cab_eid,
+                    opengp150_core::CAB_IR_SLOT_PARAM_IDX as u8,
+                    (slot + 1) as f32,
+                );
+                if self.pending_seq_cab.take().is_some_and(|(_, _, _, st)| st) {
+                    let _ = link.set_fx_param(
+                        6,
+                        cab_eid,
+                        opengp150_core::CAB_MODE_PARAM_IDX as u8,
+                        1.0,
+                    );
+                }
+            }
             if post != LibUploadPost::Whitebox
                 && let Ok(entries) = link.read_library_slots(kind)
             {
@@ -7047,7 +7450,7 @@ impl OpenGp150App {
                 self.target_slot = normalize_preset_slot(p.slot);
                 self.name_draft = p.name.clone();
                 self.preset = p;
-                if post == LibUploadPost::BlockImport {
+                if matches!(post, LibUploadPost::BlockImport | LibUploadPost::SequentialCab) {
                     self.cache_current_preset_name();
                 }
             }
@@ -7059,6 +7462,19 @@ impl OpenGp150App {
         if let Some(s) = self.lib_slots.get_mut(slot as usize) {
             s.occupied = true;
             s.name = name.clone();
+        }
+        if post == LibUploadPost::SequentialNam
+            && let Some((cab_slot, cab_nm, cab_payload, is_stereo)) = self.pending_seq_cab.clone()
+        {
+            self.pending_seq_cab = Some((cab_slot, cab_nm.clone(), Vec::new(), is_stereo));
+            self.start_lib_upload(
+                LibraryKind::CabIr,
+                cab_slot,
+                cab_nm,
+                cab_payload,
+                LibUploadPost::SequentialCab,
+            );
+            return;
         }
         self.status_msg = match post {
             LibUploadPost::BlockImport => format!(
@@ -7073,6 +7489,9 @@ impl OpenGp150App {
                 slot + 1
             ),
             LibUploadPost::Whitebox => format!("Saved Whitebox '{name}' to Alt slot {slot}."),
+            LibUploadPost::SequentialNam | LibUploadPost::SequentialCab => {
+                "Loaded Sequential Rig: A2-Lite -> NAM, Cab -> CAB".to_string()
+            }
         };
     }
 
@@ -7590,12 +8009,16 @@ impl OpenGp150App {
 
                             ui.label("Footswitch Mode:");
                             ui.horizontal(|ui| {
-                                changed |= ui
-                                    .selectable_value(&mut self.global.footswitch_mode, 0, "Patch")
-                                    .changed();
-                                changed |= ui
-                                    .selectable_value(&mut self.global.footswitch_mode, 1, "Stomp")
-                                    .changed();
+                                for (m, lbl) in [
+                                    (0u8, "Patch"),
+                                    (1u8, "Stomp"),
+                                    (2u8, "Scenes"),
+                                    (3u8, "Hybrid"),
+                                ] {
+                                    changed |= ui
+                                        .selectable_value(&mut self.global.footswitch_mode, m, lbl)
+                                        .changed();
+                                }
                             });
                             ui.label("MIDI Sync & TX:");
                             ui.horizontal_wrapped(|ui| {
@@ -7621,6 +8044,8 @@ impl OpenGp150App {
                                     {
                                         if m != 1 {
                                             self.global.exp_source = 0;
+                                        } else if self.global.exp_source == 0 {
+                                            self.global.exp_source = 2;
                                         }
                                         changed = true;
                                     }
@@ -7764,12 +8189,13 @@ impl OpenGp150App {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("CPU Power Mode:");
-                        const CPU_MODES: [(u8, &str); 5] = [
+                        const CPU_MODES: [(u8, &str); 6] = [
                             (0, "Auto (528-792)"),
                             (1, "Eco 528"),
                             (2, "Stock 600"),
                             (3, "Boost 720"),
                             (4, "Turbo 792"),
+                            (5, "Extreme 864"),
                         ];
                         for (m, lbl) in CPU_MODES {
                             if ui.selectable_label(self.global.cpu_mode == m, lbl).clicked() {
@@ -8241,8 +8667,8 @@ impl OpenGp150App {
                         drum_changed |= ui.checkbox(&mut self.drum.enabled, "Play").changed();
                         drum_changed |= ui.checkbox(&mut self.drum.sync, "Tempo Sync").changed();
                         ui.separator();
-                        const STYLES: [&str; 6] = [
-                            "Rock", "Funk", "Drum&Bass", "Metal", "Pop", "Metronome",
+                        const STYLES: [&str; 7] = [
+                            "Rock", "Funk", "Drum&Bass", "Metal", "Pop", "Metronome", "Punk",
                         ];
                         for (i, &lbl) in STYLES.iter().enumerate() {
                             if ui.selectable_label(self.drum.style == i as u8, lbl).clicked() {
@@ -8262,6 +8688,22 @@ impl OpenGp150App {
                             &ui.add(egui::Slider::new(&mut self.drum.volume, 0..=100).suffix("%")),
                         );
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Division:");
+                        for (i, &lbl) in opengp150_core::drums::DRUM_SUBDIV_NAMES.iter().enumerate() {
+                            if ui.selectable_label(self.drum.subdivision == i as u8, lbl).clicked() {
+                                self.drum.subdivision = i as u8;
+                                drum_changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Kit: Virtuosity Drums (CC0) & Salamander Drumkit Kick (CC-BY 3.0)")
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
                 });
         });
         if tuner_changed {
@@ -8562,14 +9004,20 @@ impl OpenGp150App {
             p.line_segment([Pos2::new(gx, inner.top()), Pos2::new(gx, inner.bottom())], Stroke::new(0.7_f32, pal.border));
             p.line_segment([Pos2::new(inner.left(), gy), Pos2::new(inner.right(), gy)], Stroke::new(0.7_f32, pal.border));
         }
-        if self.global.exp_auto_engage > 0 {
-            let tx = inner.left() + (self.global.exp_auto_engage.min(100) as f32 * 0.01) * inner.width();
+        let show_exp2 = self.exp_cal_target != 0 || self.global.exp_source == 1;
+        let graph_ae = if show_exp2 {
+            self.global.exp2_auto_engage
+        } else {
+            self.global.exp_auto_engage
+        };
+        if graph_ae > 0 {
+            let tx = inner.left() + (graph_ae.min(100) as f32 * 0.01) * inner.width();
             let mut dy = inner.top();
             while dy < inner.bottom() {
                 p.line_segment([Pos2::new(tx, dy), Pos2::new(tx, (dy + 5.0).min(inner.bottom()))], Stroke::new(1.2_f32, pal.ok));
                 dy += 9.0;
             }
-            p.text(Pos2::new((tx + 3.0).min(inner.right() - 28.0), inner.top() + 8.0), Align2::LEFT_CENTER, format!("AE {}%", self.global.exp_auto_engage), egui::FontId::monospace(9.0), pal.ok);
+            p.text(Pos2::new((tx + 3.0).min(inner.right() - 28.0), inner.top() + 8.0), Align2::LEFT_CENTER, format!("AE {}%", graph_ae), egui::FontId::monospace(9.0), pal.ok);
         }
         let mut pts = Vec::with_capacity(64);
         for i in 0..64 {
@@ -8579,14 +9027,18 @@ impl OpenGp150App {
         }
         p.add(egui::Shape::line(pts, Stroke::new(2.2_f32, pal.accent)));
         let ext_diag_adc = self.custom_ext_diag.and_then(|d| {
-            let use_exp2 = self.exp_cal_target != 0 || self.global.exp_source == 1;
-            let r = if use_exp2 && d.exp2_raw <= 4095 { d.exp2_raw } else { d.exp1_raw };
-            (r <= 4095).then_some((r, use_exp2 && d.exp2_raw <= 4095))
+            let r = if show_exp2 && d.exp2_raw <= 4095 { d.exp2_raw } else { d.exp1_raw };
+            (r <= 4095).then_some((r, show_exp2 && d.exp2_raw <= 4095))
         });
         let live_x = if let Some((raw, is_exp2)) = ext_diag_adc {
             let (c_min, c_max) = if is_exp2 { (self.global.exp2_cal_min, self.global.exp2_cal_max) } else { (self.global.exp_cal_min, self.global.exp_cal_max) };
-            let span = (c_max.saturating_sub(c_min)).max(1) as f32;
-            ((raw.saturating_sub(c_min)) as f32 / span).clamp(0.0, 1.0)
+            if c_min <= c_max {
+                let span = (c_max.saturating_sub(c_min)).max(1) as f32;
+                ((raw.saturating_sub(c_min)) as f32 / span).clamp(0.0, 1.0)
+            } else {
+                let span = (c_min - c_max).max(1) as f32;
+                ((c_min.saturating_sub(raw)) as f32 / span).clamp(0.0, 1.0)
+            }
         } else {
             self.exp_preview_pos.clamp(0.0, 1.0)
         };
@@ -8616,10 +9068,19 @@ impl OpenGp150App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Auto-Engage:");
+            ui.label("EXP1 Auto-Engage:")
+                .on_hover_text("Heel-off auto-activation threshold for EXP1 Wah/Whammy (0% = Off)");
             global_changed |= widget_committed(
                 &ui.add(
                     egui::Slider::new(&mut self.global.exp_auto_engage, 0..=95)
+                        .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
+                ),
+            );
+            ui.label("EXP2 Auto-Engage:")
+                .on_hover_text("Heel-off auto-activation threshold for External EXP2 Wah/Whammy (5% default)");
+            global_changed |= widget_committed(
+                &ui.add(
+                    egui::Slider::new(&mut self.global.exp2_auto_engage, 0..=95)
                         .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
                 ),
             );
@@ -8695,9 +9156,19 @@ impl OpenGp150App {
                             ui.colored_label(pal.accent, "Step 2/2: Rock pedal TOE FORWARD");
                             if ui.button("Capture Toe & Save").clicked() {
                                 if self.exp_cal_target == 0 {
-                                    self.global.exp_cal_max = cur_adc.max(self.global.exp_cal_min.saturating_add(16));
+                                    let min_v = self.global.exp_cal_min;
+                                    self.global.exp_cal_max = if cur_adc.abs_diff(min_v) < 16 {
+                                        if min_v <= 4079 { min_v + 16 } else { min_v - 16 }
+                                    } else {
+                                        cur_adc
+                                    };
                                 } else {
-                                    self.global.exp2_cal_max = cur_adc.max(self.global.exp2_cal_min.saturating_add(16));
+                                    let min_v = self.global.exp2_cal_min;
+                                    self.global.exp2_cal_max = if cur_adc.abs_diff(min_v) < 16 {
+                                        if min_v <= 4079 { min_v + 16 } else { min_v - 16 }
+                                    } else {
+                                        cur_adc
+                                    };
                                 }
                                 self.exp_cal_step = 3;
                                 global_changed = true;
@@ -9346,6 +9817,67 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
     .clamp(param.low, param.high)
 }
 
+/// Accumulates continuous normalized knob drag delta across high-Hz mouse frames (supports vertical + horizontal drag).
+pub fn accumulate_knob_drag_norm(cur_norm: f32, drag_delta: Vec2, fine: bool) -> f32 {
+    let sens = if fine { 520.0 } else { 400.0 };
+    let delta = (-drag_delta.y + drag_delta.x * 0.65) / sens;
+    (cur_norm + delta).clamp(0.0, 1.0)
+}
+
+/// Parses typed knob input (including optional unit suffixes like `dB`, `k`/`kHz`, `s`, `ms`, `%`, `:1`) and clamps to `[low, high]`.
+pub fn parse_knob_input(text: &str, low: f32, high: f32, unit: ParamUnit) -> Option<f32> {
+    let mut s = text.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let mut mult = 1.0_f32;
+    if let Some(rest) = s.strip_suffix(":1") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("dbu") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("db") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("khz") {
+        s = rest.trim().to_string();
+        mult = 1000.0;
+    } else if let Some(rest) = s.strip_suffix("hz") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix("ms") {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix('%') {
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_suffix('k') {
+        s = rest.trim().to_string();
+        mult = 1000.0;
+    } else if let Some(rest) = s.strip_suffix('s') {
+        s = rest.trim().to_string();
+        if unit == ParamUnit::Ms {
+            mult = 1000.0;
+        }
+    }
+    let parsed: f32 = s.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    Some((parsed * mult).clamp(low, high))
+}
+
+fn format_knob_edit_seed(value: f32) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    if (value - value.round()).abs() < 1e-4 {
+        let r = value.round();
+        let r = if r == 0.0 { 0.0 } else { r };
+        format!("{r:.0}")
+    } else {
+        format!("{value:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
 fn rotary_knob(
     ui: &mut Ui,
     param: &ParamDef,
@@ -9369,50 +9901,104 @@ fn rotary_knob(
         taper: param.taper,
     };
 
+    let drag_id = resp.id.with("drag_norm");
+    let scroll_id = resp.id.with("scroll_acc");
+    let edit_id = resp.id.with("edit_buf");
+    let edit_init_id = resp.id.with("edit_init");
+    let text_edit_id = resp.id.with("text_input");
+
+    if resp.drag_started() {
+        let seed_n = opengp150_core::param_to_norm(&desc, *value);
+        ui.data_mut(|d| d.insert_temp(drag_id, seed_n));
+    }
     if resp.dragged() {
         let fine = ui.input(|i| i.modifiers.shift);
-        let sens = if fine { 560.0 } else { 145.0 };
-        let delta = -resp.drag_delta().y / sens;
-        let cur_n = opengp150_core::param_to_norm(&desc, *value);
-        let next = opengp150_core::norm_to_param(&desc, (cur_n + delta).clamp(0.0, 1.0));
-        let stepped = snap_knob_param(param, next, fine_step_mode);
+        let cur_n = ui
+            .data(|d| d.get_temp::<f32>(drag_id))
+            .unwrap_or_else(|| opengp150_core::param_to_norm(&desc, *value));
+        let next_n = accumulate_knob_drag_norm(cur_n, resp.drag_delta(), fine);
+        ui.data_mut(|d| d.insert_temp(drag_id, next_n));
+        let next = opengp150_core::norm_to_param(&desc, next_n);
+        let stepped = snap_knob_param(param, next, fine_step_mode || fine);
         if (stepped - *value).abs() > 1e-6 {
             *value = stepped;
         }
     }
-    if resp.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.2 {
-            let dir: i8 = if scroll_y > 0.0 { 1 } else { -1 };
-            let fine = fine_step_mode || ui.input(|i| i.modifiers.shift);
-            let stepped = opengp150_core::step_param_value_with_mode(&desc, *value, dir, fine);
-            if (stepped - *value).abs() > 1e-6 {
-                *value = stepped;
-                committed = true;
-            }
-        }
-    }
     if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<f32>(drag_id));
         committed = true;
     }
-    if resp.double_clicked() {
+
+    let is_editing_text = ui.data(|d| d.get_temp::<String>(edit_id).is_some());
+    if resp.hovered() && !is_editing_text {
+        let (raw_y, smooth_y, shift) =
+            ui.input(|i| (i.raw_scroll_delta.y, i.smooth_scroll_delta.y, i.modifiers.shift));
+        let scroll_y = if raw_y.abs() > 0.01 { raw_y } else { smooth_y };
+        if scroll_y.abs() > 0.1 {
+            let mut acc = ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+            acc += scroll_y;
+            let mut steps = (acc / 12.0).trunc() as i32;
+            if steps == 0 && raw_y.abs() >= 1.0 && acc.abs() >= 1.0 {
+                steps = if raw_y > 0.0 { 1 } else { -1 };
+                acc = 0.0;
+            } else {
+                acc -= (steps as f32) * 12.0;
+            }
+            ui.data_mut(|d| d.insert_temp(scroll_id, acc));
+            if steps != 0 {
+                let fine = fine_step_mode || shift;
+                let dir: i8 = if steps > 0 { 1 } else { -1 };
+                let mut cur = *value;
+                for _ in 0..steps.abs().min(8) {
+                    cur = opengp150_core::step_param_value_with_mode(&desc, cur, dir, fine);
+                }
+                if (cur - *value).abs() > 1e-6 {
+                    *value = cur;
+                    committed = true;
+                }
+            }
+            ui.ctx().input_mut(|i| {
+                i.smooth_scroll_delta.y = 0.0;
+                i.raw_scroll_delta.y = 0.0;
+            });
+        }
+    } else if !resp.hovered() {
+        ui.data_mut(|d| d.remove::<f32>(scroll_id));
+    }
+
+    let reset_clicked = resp.secondary_clicked()
+        || (resp.clicked() && ui.input(|i| i.modifiers.alt || i.modifiers.command));
+    if reset_clicked {
         *value = param.default.clamp(param.low, param.high);
+        ui.data_mut(|d| d.remove::<String>(edit_id));
         committed = true;
+    } else if resp.double_clicked() {
+        ui.data_mut(|d| {
+            d.insert_temp(edit_id, format_knob_edit_seed(*value));
+            d.insert_temp(edit_init_id, true);
+        });
+    }
+
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
     let norm = opengp150_core::param_to_norm(&desc, *value);
     let painter = ui.painter();
     let center = rect.center();
     let radius = 22.0;
+    let active_ring = resp.hovered() || resp.dragged() || is_editing_text;
 
     painter.circle_filled(center, radius - 3.5, pal.canvas);
     painter.circle_stroke(
         center,
         radius - 3.5,
         Stroke::new(
-            1.4_f32,
-            if resp.hovered() || resp.dragged() {
-                accent.linear_multiply(0.85)
+            if resp.dragged() || is_editing_text { 1.8_f32 } else { 1.4_f32 },
+            if active_ring {
+                accent.linear_multiply(0.9)
             } else {
                 pal.border
             },
@@ -9448,11 +10034,71 @@ fn rotary_knob(
     painter.line_segment([center, tip], Stroke::new(2.2_f32, pal.text));
     painter.circle_filled(center, 2.2, pal.muted);
 
-    let mut fmt_buf = [0u8; 16];
-    let n = opengp150_core::format_param_value(&desc, *value, 0, &mut fmt_buf);
-    let val_txt = std::str::from_utf8(&fmt_buf[..n]).unwrap_or("");
-    ui.colored_label(pal.text, RichText::new(val_txt).monospace().small());
-    resp.on_hover_text("Drag: adjust  |  Shift+Drag: fine  |  Double-click: reset");
+    if let Some(mut buf) = ui.data(|d| d.get_temp::<String>(edit_id)) {
+        let needs_init = ui.data(|d| d.get_temp::<bool>(edit_init_id)).unwrap_or(false);
+        let mut out = egui::TextEdit::singleline(&mut buf)
+            .id(text_edit_id)
+            .desired_width(64.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::FontId::monospace(11.0))
+            .show(ui);
+        if needs_init {
+            out.response.request_focus();
+            let char_len = buf.chars().count();
+            out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_len),
+            )));
+            out.state.store(ui.ctx(), out.response.id);
+            ui.data_mut(|d| d.remove::<bool>(edit_init_id));
+        }
+        let enter_pressed = out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc_pressed {
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+        } else if enter_pressed || (!needs_init && out.response.lost_focus()) {
+            if let Some(parsed) = parse_knob_input(&buf, param.low, param.high, param.unit) {
+                let stepped = snap_knob_param(param, parsed, true);
+                if (stepped - *value).abs() > 1e-6 {
+                    *value = stepped;
+                    committed = true;
+                }
+            }
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(edit_id, buf));
+        }
+    } else {
+        let mut fmt_buf = [0u8; 16];
+        let n = opengp150_core::format_param_value(&desc, *value, 0, &mut fmt_buf);
+        let val_txt = std::str::from_utf8(&fmt_buf[..n]).unwrap_or("");
+        let pill_resp = ui.add(
+            egui::Button::new(RichText::new(val_txt).monospace().small().color(pal.text))
+                .fill(pal.canvas)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .min_size(Vec2::new(64.0, 16.0)),
+        );
+        if pill_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            ui.painter().rect_stroke(
+                pill_resp.rect,
+                3.0,
+                Stroke::new(1.0_f32, accent.linear_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if pill_resp.clicked() {
+            ui.data_mut(|d| {
+                d.insert_temp(edit_id, format_knob_edit_seed(*value));
+                d.insert_temp(edit_init_id, true);
+            });
+        }
+        pill_resp.on_hover_text("Click to type value");
+    }
+
+    resp.on_hover_text(
+        "Drag (up/down or left/right): adjust  |  Shift: fine  |  Wheel: step\nDouble-click (or click value): type value  |  Right-click / Alt+click: reset",
+    );
     committed
 }
 
@@ -9707,6 +10353,56 @@ fn load_app_icon() -> egui::IconData {
         .expect("embedded OpenGP150 icon-window-256.png must be valid PNG")
 }
 
+#[cfg(target_os = "windows")]
+/// Builds eframe wgpu options whose adapter selector prefers a real GPU but falls back to a
+/// software rasterizer (WARP on Windows, llvmpipe/lavapipe on Linux) when no hardware adapter
+/// can drive the surface. This lets the Suite start on VMs, headless boxes and machines that
+/// only expose the Microsoft Basic Display Adapter, where wgpu's default adapter request fails
+/// with "no adapter found".
+fn wgpu_options_with_software_fallback() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use std::sync::Arc;
+
+    let mut cfg = WgpuConfiguration::default();
+    let mut setup = match WgpuSetup::default() {
+        WgpuSetup::CreateNew(c) => c,
+        _ => return cfg,
+    };
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let compatible = |a: &eframe::wgpu::Adapter| {
+            surface.is_none_or(|s| a.is_surface_supported(s))
+        };
+        let score = |a: &eframe::wgpu::Adapter| -> u8 {
+            match a.get_info().device_type {
+                eframe::wgpu::DeviceType::DiscreteGpu => 4,
+                eframe::wgpu::DeviceType::IntegratedGpu => 3,
+                eframe::wgpu::DeviceType::VirtualGpu => 2,
+                eframe::wgpu::DeviceType::Cpu => 1,
+                eframe::wgpu::DeviceType::Other => 0,
+            }
+        };
+        let mut pick: Option<&eframe::wgpu::Adapter> = None;
+        for a in adapters.iter().filter(|a| compatible(a)) {
+            if pick.is_none_or(|p| score(a) > score(p)) {
+                pick = Some(a);
+            }
+        }
+        pick.cloned().ok_or_else(|| {
+            let names: Vec<String> = adapters
+                .iter()
+                .map(|a| a.get_info().name.clone())
+                .collect();
+            format!(
+                "no surface-compatible wgpu adapter found ({} adapters enumerated: {})",
+                adapters.len(),
+                names.join(", ")
+            )
+        })
+    }));
+    cfg.wgpu_setup = WgpuSetup::CreateNew(setup);
+    cfg
+}
+
 /// Launches the desktop OpenGP150 Suite GUI window.
 ///
 /// On Windows, defaults to DirectX 12 (`Renderer::Wgpu`) for universal compatibility across
@@ -9719,8 +10415,8 @@ pub fn launch_suite_gui() -> Result<(), String> {
     );
     let make_opts = || eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([960.0, 640.0])
+            .with_inner_size([1080.0, 680.0])
+            .with_min_inner_size([1000.0, 660.0])
             .with_icon(load_app_icon())
             .with_title(title.clone()),
         ..Default::default()
@@ -9731,11 +10427,12 @@ pub fn launch_suite_gui() -> Result<(), String> {
         let forced = std::env::var("OPENGP150_RENDERER").ok();
         let use_glow = matches!(forced.as_deref(), Some("glow") | Some("gl") | Some("opengl"));
         let mut opts = make_opts();
-        opts.renderer = if use_glow {
-            eframe::Renderer::Glow
+        if use_glow {
+            opts.renderer = eframe::Renderer::Glow;
         } else {
-            eframe::Renderer::Wgpu
-        };
+            opts.renderer = eframe::Renderer::Wgpu;
+            opts.wgpu_options = wgpu_options_with_software_fallback();
+        }
         return eframe::run_native(
             "OpenGP150",
             opts,

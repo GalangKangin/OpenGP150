@@ -357,7 +357,7 @@ pub unsafe fn system_init(vtor_addr: u32) {
         dsb();
         isb();
 
-        const MPU_REGIONS: [(u32, u32); 11] = [
+        const MPU_REGIONS: [(u32, u32); 9] = [
             (0x0000_0010, 0x1310_003F), // Region 0: 4G background strongly-ordered XN
             (0x8000_0011, 0x0310_003B), // Region 1: 1G external default non-cacheable
             (0x6000_0012, 0x0308_0039), // Region 2: 512M FlexSPI1 NOR
@@ -365,20 +365,36 @@ pub unsafe fn system_init(vtor_addr: u32) {
             (0x2000_0014, 0x0308_0025), // Region 4: DTCM aperture
             (0x2020_0015, 0x030B_0025), // Region 5: 512K OCRAM2 normal WBWA
             (0x2020_0016, 0x0308_001B), // Region 6: 16K OCRAM DMA non-cacheable
-            (0x8000_0017, 0x030B_0031), // Region 7: 32M SDRAM WBWA (0x8000_0000)
-            (0x8138_0018, 0x0308_0025), // Region 8: 512K SDRAM NC
-            (0x81E0_0019, 0x0302_0029), // Region 9: 2M SDRAM DMA NC
-            (0x8200_001A, 0x030B_0031), // Region 10: 32M SDRAM WBWA (0x8200_0000)
+            (0x8000_0017, 0x030B_0031), // Region 7: 32M contiguous SDRAM WBWA (0x8000_0000..0x8200_0000)
+            (0x8200_0018, 0x030B_0031), // Region 8: 32M upper SDRAM WBWA (0x8200_0000 if 64 MiB fitted)
         ];
         for (rbar, rasr) in MPU_REGIONS {
             MPU_RBAR.write(rbar);
             MPU_RASR.write(rasr);
+        }
+        // Clear any leftover bootloader MPU regions (9..15) so warm reboot leaves zero stale entries.
+        for r in 9u32..16 {
+            MPU_RBAR.write(0x10 | r);
+            MPU_RASR.write(0);
         }
         core::arch::asm!("dmb sy", options(nostack, preserves_flags));
         MPU_CTRL.write(0x5); // PRIVDEFENA | ENABLE
         SCB_SHCSR.modify(|v| v | (1 << 16));
         dsb();
         isb();
+    }
+}
+
+/// Detects configured external SEMC SDRAM size in MiB from `SEMC_BR0[MS]`.
+pub unsafe fn detect_sdram_mib() -> u8 {
+    let br0 = unsafe { mmio_read32(SEMC_BASE + 0x10) };
+    let ms = (br0 >> 1) & 0x1F;
+    if ms >= 0x0E {
+        64
+    } else if ms == 0x0D {
+        32
+    } else {
+        16
     }
 }
 

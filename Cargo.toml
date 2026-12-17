@@ -8,13 +8,17 @@ members = [
 
 [package]
 name = "opengp150"
-version = "0.4.1-alpha-hotfix.3"
+version = "0.5.1"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Open-source controller, librarian, custom firmware suite & HTFW builder for the GP-150"
 repository = "https://github.com/GalangKangin/OpenGP150"
 keywords = ["guitar", "dsp", "embedded", "midi", "firmware"]
 categories = ["embedded", "multimedia::audio", "hardware-support"]
+
+[features]
+default = []
+hw-tests = []
 
 [[bin]]
 name = "opengp150"
@@ -39,6 +43,10 @@ uuid = "1"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", features = ["wgpu"] }
+# eframe/egui-wgpu depend on wgpu with default-features off (no "dx12"), which leaves the
+# Windows build with zero usable wgpu backends (DX12 is feature-gated in wgpu 24). Enabling
+# it here restores the DirectX 12 backend the Windows renderer path relies on.
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

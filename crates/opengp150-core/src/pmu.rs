@@ -273,9 +273,9 @@ impl BatterySocTracker {
         }
     }
 
-    /// Arms a 2.0 s DVFS clock-step sag hold so ARM frequency/voltage changes never perturb SoC%.
+    /// Arms a 2.5 s DVFS clock-step sag hold so ARM frequency/voltage changes never perturb SoC%.
     pub fn notify_clock_step(&mut self) {
-        self.clock_hold_ms = 2_000;
+        self.clock_hold_ms = 2_500;
     }
 
     /// Computes exact elapsed milliseconds from the 48 kHz audio block counter (`64 / 48000 s` per block),
@@ -331,7 +331,7 @@ impl BatterySocTracker {
         }
 
         let ext_pwr = (vbus || dc9v) && !rev_pwr;
-        let active_chg_pin = ext_pwr && self.chg_pin_debounced;
+        let active_chg_pin = ext_pwr && (chg_path_en || !pmu_has_ack) && self.chg_pin_debounced;
         let power_transition = self.seeded && (ext_pwr != self.was_ext_pwr);
 
         // Track plug-in and unplug transitions AFTER initial calibration.
@@ -346,7 +346,7 @@ impl BatterySocTracker {
                 self.chg_done_hold_ms = 0;
                 self.high_v_hold_ms = 0;
                 self.step_elapsed_ms = 0;
-                self.chg_ir_offset_mv = ((meas_mv as f32) - self.pre_plug_mv).clamp(60.0, 260.0);
+                self.chg_ir_offset_mv = ((meas_mv as f32) - self.pre_plug_mv).clamp(80.0, 260.0);
                 self.last_step_ms = now_ms;
             } else if !ext_pwr && self.was_ext_pwr {
                 self.full_latched = false;
@@ -429,7 +429,7 @@ impl BatterySocTracker {
         let in_plug_settle = ext_pwr && self.plug_settle_ms < 3_000 && self.seeded;
         if in_plug_settle {
             self.plug_settle_ms = self.plug_settle_ms.saturating_add(dt_clamped);
-            self.chg_ir_offset_mv = (self.v_filt_mv - self.pre_plug_mv).clamp(60.0, 260.0);
+            self.chg_ir_offset_mv = (self.v_filt_mv - self.pre_plug_mv).clamp(80.0, 260.0);
         } else if !ext_pwr && !hold_clock_sag {
             self.pre_plug_mv = self.v_filt_mv;
         }
@@ -956,4 +956,29 @@ impl PmuQueue {
 
         0
     }
+}
+
+/// Thermal + battery gig-safety watchdog for `AUTO` / `TURBO` / `EXTREME (864 MHz)`:
+/// - `die_c >= 90°C`: hard emergency cap at `600 MHz`
+/// - `die_c >= 85°C` OR unplugged `batt_mv < 3500 mV` (`!= 0`): step down `864 -> 792 MHz` (`TURBO`)
+/// - `die_c <= 78°C` AND (`ext_pwr || batt_mv >= 3600`): allow full `864 MHz` headroom again.
+#[inline]
+pub fn evaluate_thermal_batt_cap(
+    cur_cap_mhz: u16,
+    die_c: i8,
+    ext_pwr: bool,
+    batt_mv: u16,
+) -> (u16, bool) {
+    if die_c >= 90 {
+        return (600, cur_cap_mhz > 792);
+    }
+    let low_batt_unplugged = !ext_pwr && batt_mv > 0 && batt_mv < 3500;
+    if die_c >= 85 || low_batt_unplugged {
+        let next = cur_cap_mhz.min(792);
+        return (next, cur_cap_mhz > 792 && next <= 792);
+    }
+    if die_c <= 78 && (ext_pwr || batt_mv == 0 || batt_mv >= 3600) {
+        return (864, false);
+    }
+    (cur_cap_mhz.clamp(600, 864), false)
 }

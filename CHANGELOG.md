@@ -2,6 +2,59 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.1-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.1...v0.5.1-hotfix.2) (2026-12-15)
+
+### Bug Fixes
+
+* **exp,controls,fw,ui,android:** fix External EXP pedal (`EXP2`) Wah/Whammy activation by pressing the pedal (`exp2_auto_engage` default `5%` encoded in `GlobalSettings` spare byte `63`, auto-promoting `exp_source` to `Both` when selecting `Ext EXP`, heel/toe endpoint snap at `0%`/`100%`, Volume block auto-bypass guard, reverse-polarity TRS calibration fix, and LCD/Desktop/Android `EXP2` controls)
+* **ui,android:** fix Windows rotary dial drag stalling (continuous unsnapped drag accumulator supporting vertical + horizontal movement), clean mouse wheel stepping without scrolling parent panels, double-click / click-value inline numeric entry (with unit parsing such as `dB`, `k`/`kHz`, `s`->`ms`, `%`), and right-click / `Alt+Click` reset across Desktop and Android
+
+## [0.5.1-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.1-hotfix.1) (2026-12-14)
+
+### Features
+
+* **drums:** real CC0 drum kit (see `CREDITS.md`) with punchy clicky kick, lock-free ISR drum engine, drums follow `MASTER`, `Hold DRUM` opens Drum Menu (style / metronome-only / global BPM), skate-punk style (1/8 hats, kick-snare-kick-kick-snare), and `1/4, 1/8, 1/2, 1/8T, 1/16` subdivisions (Delay `Sync` gains `1/2`)
+
+### Bug Fixes
+
+* **nam:** add bit-exact-below-threshold out-of-distribution input guard on NAM / AMP MIX / CAB NAM so very loud plucks no longer collapse into raw low-end bleed; soft-limit Green Skreamer/Yellow OD output rail
+* **controls:** fix stuck PARA encoder
+* **tempo:** isolate drum/global BPM from time-based effects (no more delay drift after leaving the drum screen), stable tempo across preset switches (no skipped beats)
+* **fw:** warm-reboot black-screen / USB fixes
+
+## [0.5.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.0-alpha...v0.5.1) (2026-12-14)
+
+### Features
+
+* **dsp:** upgrade all `DST`, `COMP`, `WAH`, `MOD`, `DLY`, `RVB`, and `NR` effect engines to 1:1 hardware circuit topologies (`720.5 Hz` non-inverting soft-clipper + active gyrator tone & `+20 dB` clean boost taper on Green Skreamer 9/808, ganged clean-blend on Golden Mythos `+22 dB`, reverse `Filter` + slew-limited Alley Rodent, `+18/+24 dB` true boost headroom, 2-stage Opto release, inductor Wah Q narrowing, BBD chorus/delay progressive damping, 2-stage Spring drip, and `<1 ms` Noise Gate)
+* **dsp,ui,android,fw:** add **Gapless Gigging Scenes (`S1..S4`)** with `5 ms` crossfade, MIDI `CC#69`, `OGS1` flash persistence, and `Scenes`/`Hybrid` footswitch modes
+* **looper,sdram,ui,android:** implement **3-Minute (`180 s`) Hardware Looper** in external SEMC SDRAM (`8,640,000` `i16` TPDF-dithered samples, `45 s` undo, `5 ms` seam splice, `Pre-FX | Post-FX` routing, MIDI `CC#60..63`, LCD/Desktop/Android UI)
+* **nam,cab:** upgrade `NamA2LiteEngine` & `CAB`/IR loader to full Gateway v1.1 (`v0.6.1`) compatibility (`0.5.x..0.7.0`, `SlimmableContainer` 8-ch/3-ch, `#300` prewarm, `#301`/`#315` validation, `.nam` Linear/Stereo IRs & `Sequential` rigs)
+* **clocks,pmu:** add Global **`EXTREME` (`864 MHz`)** session-safe CPU mode (`DCDC_REG3 = 1.400 V` stepped ramp + `TEMPMON` `>=85°C`/`>=90°C` & unplugged `<3500 mV` safety guard)
+* **controls,ui,android:** context-aware `FS A + FS B` hold (`Main` -> 3-Min Looper, `Stomp Deck` -> cycle FS Mode), `Stomp Deck` `EDIT` quick-help popup, and paginated 4-page `Global -> Help Guide` on the GP-150 LCD
+* **midi,ui,android:** allow assigning Scenes (`S1..S4`, `Scene+`, `Scene-`), Looper (`Rec/Play`, `Stop`, `Level`), Global params (`0xFB`), and all 18 block parameters (`0..=17`) across Stomp targets & MIDI CC maps with 1-click MIDI Learn Scene
+
+### Bug Fixes
+
+* **pmu,fw:** fix hardware `GPIO1[11]` charger status polarity (`1 = charging, 0 = done`) matched to stock `V1.1.1`, add `2.5 s` clock-step load-sag hold, gate active charging cleanly on PMU charge path, and raise `LPUART1`/`LPUART5` NVIC priority `(1, 0)` to eliminate 4-byte RX FIFO overruns on CH641 PMU & TRS MIDI under heavy DSP load
+* **hal,fw:** explicitly disable unused bootloader MPU regions `9..15` during `system_init()` for clean warm reboots
+* **bt,sai,clocks:** fix Bluetooth A2DP stereo slip/polarity imaging (`BtStereoAligner`), move `DCDC_REG3` DVFS ramping outside `with_irq_off` (`< 30 µs`), lower `SAI_TCR1`/`RCR1` watermarks (`16 -> 4`), stream BT audio through muted preset/FX switches, and throttle idle `lpspi1_service` polls
+* **controls,core:** fix `Norm 1.0` jumping 2 steps from off-grid decimals (`floor_f32`/`ceil_f32`), remove `* 2` Looper knob multiplier (`1%` steps), clamp menu cursors to single steps, and debounce encoders (`FILT = 0x07FF` + `EncoderFilter`)
+* **tests:** gate physical USB-C hardware benchmarks behind `--features hw-tests` so default `cargo test --release` passes cleanly with `0 ignored`
+
+## [0.5.0-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.1-alpha-hotfix.3...v0.5.0-alpha) (2026-12-08)
+
+### Features
+
+* **dsp,ui,android:** add `Mono | Stereo` (`Out Mode`, `param_idx = 15`) toggle and Mono DSP fast paths for Modulation (`MOD`) and Reverb (`RVB`) across Firmware DSP, LCD, Desktop Suite, and Android Suite
+* **dsp:** optimize lossless Preset 1 (`P001`) Cortex-M7F DSP pipeline (ITCM hot placement, 4-way FPU accumulator reductions, and cache locality)
+
+### Bug Fixes
+
+* **dsp,whammy:** replace Red Bend Pitch Whammy pitch shifter with pre-shift anti-aliased WSOLA (`wsola_find_phase_match` + `run_whammy_stereo`)
+* **controls:** stage `EXP PEDAL` menu changes in `ExpMenuDraft` until applied so scrolling target parameters no longer overwrites intermediate parameters
+* **fw:** remove unused legacy flash wrapper functions in `flexspi.rs` for a 0-warning `opengp150-fw` build
+
 ## [0.4.1-alpha](https://github.com/GalangKangin/OpenGP150/compare/v0.4.0-alpha...v0.4.1-alpha) (2026-12-06)
 
 

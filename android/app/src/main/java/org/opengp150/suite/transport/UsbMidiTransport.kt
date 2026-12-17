@@ -172,7 +172,7 @@ class UsbMidiTransport private constructor(
 
     private fun decodeStompReply(body: ByteArray): Pair<Int, List<StompAssign>>? {
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) return null
-        val fm = (body[0].toInt() and 0xFF).coerceIn(0, 1)
+        val fm = (body[0].toInt() and 0xFF).coerceIn(0, 3)
         val list = List(12) { i -> StompAssign.decode(body, 1 + i * StompAssign.WIRE_LEN) ?: StompAssign() }
         return fm to list
     }
@@ -191,7 +191,7 @@ class UsbMidiTransport private constructor(
         exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(1, idx.toByte()) + assign.encode())?.let { decodeStompReply(it.body) }
 
     override suspend fun setFootswitchMode(mode: Int) =
-        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(3, mode.coerceIn(0, 1).toByte()))?.let { decodeStompReply(it.body) }
+        exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(3, mode.coerceIn(0, 3).toByte()))?.let { decodeStompReply(it.body) }
 
     override suspend fun triggerStomp(idx: Int, pressed: Boolean) =
         exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_STOMP, byteArrayOf(4, idx.toByte(), if (pressed) 1 else 0))?.let { decodeStompReply(it.body) }
@@ -210,6 +210,31 @@ class UsbMidiTransport private constructor(
 
     override suspend fun cancelMidiLearn() =
         exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 0))?.let { decodeCcReply(it.body) }
+
+    override suspend fun getActiveScene() =
+        exchange(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(0))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun selectScene(sceneIdx: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(1, sceneIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun copyScene(srcIdx: Int, dstIdx: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(3, srcIdx.coerceIn(0, 3).toByte(), dstIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun resetScene(sceneIdx: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(4, sceneIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun getLooperStatus() =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LOOPER, byteArrayOf(0))?.let { org.opengp150.suite.protocol.LooperStatus.decode(it.body) }
+
+    override suspend fun looperAction(op: Int) =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LOOPER, byteArrayOf(1, op.toByte()))?.let { org.opengp150.suite.protocol.LooperStatus.decode(it.body) }
+
+    override suspend fun setLooperConfig(levelPct: Int, feedbackPct: Int, postFx: Boolean) =
+        exchange(
+            3,
+            ProtocolConst.CMD_CUSTOM_LOOPER,
+            byteArrayOf(2, levelPct.coerceIn(0, 100).toByte(), feedbackPct.coerceIn(0, 100).toByte(), if (postFx) 1 else 0),
+        )?.let { org.opengp150.suite.protocol.LooperStatus.decode(it.body) }
 
     override suspend fun getMidiDiag(): MidiDiagSnapshot? {
         val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0)) ?: return null

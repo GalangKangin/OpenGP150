@@ -178,7 +178,7 @@ pub unsafe fn init_encoders() {
             let ctrl_addr = base + 0x00;
             let ctrl = mmio_read16(ctrl_addr) & 0x4889; // clear W1C IRQ flags & mode bits (FUN_0000d69c)
             mmio_write16(ctrl_addr, ctrl);
-            mmio_write16(base + 0x02, (2 << 8) | 4); // FILT: FILT_CNT=2, FILT_PER=4 glitch filter
+            mmio_write16(base + 0x02, (4 << 8) | 64); // FILT: FILT_CNT=4 (7 samples), FILT_PER=64 (~2.8-3.4us debounce)
             let ctrl2 = mmio_read16(base + 0x1E) & 0xF458; // CTRL2: reset mod/rev/out modes
             mmio_write16(base + 0x1E, ctrl2);
             mmio_write16(base + 0x24, 0xFFFF); // UCOMP = 0xFFFF
@@ -195,15 +195,15 @@ pub unsafe fn init_encoders() {
     }
 }
 
-/// Samples all 4 encoders (`[PARA, Knob1, Knob2, Knob3]`), returning detent-divided deltas (`div = 4`).
-pub unsafe fn read_encoder_deltas(accum: &mut [i16; 4]) -> [i8; 4] {
+/// Samples all 4 encoders (`[PARA, Knob1, Knob2, Knob3]`), returning debounced detent-divided deltas (`div = 4`).
+pub unsafe fn read_encoder_deltas(filters: &mut [opengp150_core::EncoderFilter; 4]) -> [i8; 4] {
     let mut out = [0i8; 4];
     unsafe {
         for (i, &base) in ENC_BASES.iter().enumerate() {
             let _ = mmio_read16(base + 0x0E); // UPOSH
             let _ = mmio_read16(base + 0x14); // LPOSH
             let delta = mmio_read16(base + 0x08) as i16; // POSDH signed quadrature delta
-            out[i] = opengp150_core::accumulate_quadrature_steps(&mut accum[i], delta);
+            out[i] = filters[i].step(delta);
         }
     }
     out
@@ -276,7 +276,8 @@ pub unsafe fn lpuart_init(base: usize, irq: u8, baud_hz: u32, src_clk_hz: u32) -
         mmio_write32(base + LPUART_WATER, 0);
         mmio_write32(base + LPUART_FIFO, 0xC088);
         mmio_write32(base + LPUART_CTRL, (0x3 << 18) | (1 << 21)); // TE | RE | RIE
-        nvic_enable_irq(irq, 2, 3);
+        // Drain 4-byte RX FIFO above DMA10 audio IRQ (2,0) so 115.2 kbps CH641 ACKs & TRS MIDI never overrun.
+        nvic_enable_irq(irq, 1, 0);
     }
     true
 }
@@ -414,10 +415,10 @@ pub fn compute_battery_pct(adc_raw_ch6: u16, chg_active: bool, chg_done: bool) -
     }
 }
 
-/// Reads the hardware battery charger IC status pin (`GPIO1[11]`, active-LOW `CHRG#` per stock `0xcb48`).
+/// Reads the hardware battery charger IC status pin (`GPIO1[11]`, active-HIGH charging / LOW done per stock `0xcb48` & `0x2ff1c`).
 #[inline]
 pub unsafe fn read_charger_ic_active() -> bool {
-    unsafe { !gpio_read_pin(GPIO1_BASE, 11) }
+    unsafe { gpio_read_pin(GPIO1_BASE, 11) }
 }
 
 /// Returns `true` once at least one valid Ch641 PMU `0x0F` status frame has been decoded.

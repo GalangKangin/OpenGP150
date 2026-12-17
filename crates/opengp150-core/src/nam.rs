@@ -281,6 +281,14 @@ impl NamA2LiteEngine {
         self.prewarm_rem = 0;
     }
 
+    /// Resets DSP filter state and runs exact WaveNet receptive-field prewarm (`#300`) when loaded.
+    pub fn reset(&mut self) {
+        self.clear_state();
+        if self.loaded && self.is_a2_lite {
+            self.prewarm_a2_lite();
+        }
+    }
+
     fn reset_params_in_place(&mut self) {
         self.loaded = false;
         self.is_a2_lite = false;
@@ -426,6 +434,12 @@ impl NamA2LiteEngine {
         head_dilation: u8,
         run_prewarm: bool,
     ) -> Result<(), &'static str> {
+        // #315 parity: reject non-finite weights before mutating active engine state.
+        for i in 0..A2_LITE_WEIGHT_COUNT {
+            if !weight_at(i).is_finite() {
+                return Err("non-finite weight in A2-Lite model");
+            }
+        }
         self.reset_params_in_place();
         self.loaded = true;
         self.is_a2_lite = true;
@@ -1158,15 +1172,14 @@ impl NamA2LiteEngine {
             }
         }
 
-        // Multi-tap Conv1d head (`k=16`, dilation `hd`) + slide `15 * hd` history columns + head_scale.
-        let mut hout = AlignedBuf([0.0f32; NAM_BLOCK_MAX]);
+        // Multi-tap Conv1d head (`k=16`, dilation `hd`) directly into `chunk[..nf]` (#312 zero-copy) + slide history.
         let head_w = unsafe { self.a2_weights.get_unchecked(A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48) };
         let head_b = unsafe { *self.a2_weights.get_unchecked(A2_HEAD_B_OFF) };
-        let hout_slice = unsafe { hout.0.get_unchecked_mut(..nf) };
+        let chunk_out = unsafe { chunk.get_unchecked_mut(..nf) };
         if hd == 1 {
-            a2lite_head_k16(head_w, head_b, &self.a2_hbuf, hout_slice);
+            a2lite_head_k16(head_w, head_b, &self.a2_hbuf, chunk_out);
         } else {
-            a2lite_head_k16_dilated(head_w, head_b, &self.a2_hbuf, hd, hout_slice);
+            a2lite_head_k16_dilated(head_w, head_b, &self.a2_hbuf, hd, chunk_out);
         }
         // Safety: `nf * 3 + hist_f <= A2_HBUF_FLOATS`.
         unsafe {
@@ -1178,7 +1191,8 @@ impl NamA2LiteEngine {
             for s in 0..nf {
                 // Safety: `s < nf <= chunk.len().min(NAM_BLOCK_MAX)`.
                 unsafe {
-                    *chunk.get_unchecked_mut(s) = *hout.0.get_unchecked(s) * hs;
+                    let p = chunk.get_unchecked_mut(s);
+                    *p *= hs;
                 }
             }
             return;
@@ -1188,7 +1202,7 @@ impl NamA2LiteEngine {
         const DC_R: f32 = 0.999_345_95;
         for s in 0..nf {
             // Safety: `s < nf <= chunk.len().min(NAM_BLOCK_MAX)`.
-            let raw = unsafe { *hout.0.get_unchecked(s) } * hs;
+            let raw = unsafe { *chunk.get_unchecked(s) } * hs;
             let hp = raw - self.dc_block_x + DC_R * self.dc_block_y;
             self.dc_block_x = raw;
             self.dc_block_y = if hp.is_finite() && hp.abs() >= 1e-20 { hp } else { 0.0 };

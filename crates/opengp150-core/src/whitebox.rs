@@ -172,6 +172,42 @@ pub(crate) fn fast_sin_cos_rad(w: f32) -> (f32, f32) {
 
 /// C2-continuous asymmetric antiderivative `F1(u)` of `f(u) = u / sqrt(1 + (u/cap)^2)`:
 /// `F1(u) = (sqrt(1 + (u/cap)^2) - 1) * cap^2`, with `f(0)=0, f'(0)=1, F1(0)=0`.
+/// 1st-order ADAA asymmetric triode/tube waveshaper using precomputed cap reciprocals and squares
+/// (`1x VSQRT.F32` per sample, zero cap-reciprocal `VDIV.F32`).
+#[inline(always)]
+pub fn adaa1_asym_precomp(
+    u: f32,
+    inv_pos: f32,
+    pos2: f32,
+    inv_neg: f32,
+    neg2: f32,
+    prev_u: &mut f32,
+    prev_f1: &mut f32,
+) -> f32 {
+    let uc = if u.is_finite() { u.clamp(-40.0, 40.0) } else { 0.0 };
+    if uc.abs() < 1.0e-6 && prev_u.abs() < 1.0e-6 {
+        let m = 0.5 * (uc + *prev_u);
+        *prev_u = uc;
+        *prev_f1 = 0.0;
+        return m;
+    }
+    let (inv_cap, cap2) = if uc >= 0.0 { (inv_pos, pos2) } else { (inv_neg, neg2) };
+    let r = uc * inv_cap;
+    let f1 = (unsafe { sqrt_pos_f32(fma_f32(r, r, 1.0)) } - 1.0) * cap2;
+    let du = uc - *prev_u;
+    let y = if du.abs() > 1.0e-4 {
+        (f1 - *prev_f1) / du
+    } else {
+        let m = 0.5 * (uc + *prev_u);
+        let m_inv_cap = if m >= 0.0 { inv_pos } else { inv_neg };
+        let rm = m * m_inv_cap;
+        m / unsafe { sqrt_pos_f32(fma_f32(rm, rm, 1.0)) }
+    };
+    *prev_u = uc;
+    *prev_f1 = f1;
+    y
+}
+
 /// 1st-order ADAA asymmetric triode/tube waveshaper (`1x VSQRT.F32` per sample, zero hard clamp corners).
 #[inline(always)]
 pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1: &mut f32) -> f32 {
@@ -182,11 +218,9 @@ pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1:
         *prev_f1 = 0.0;
         return m;
     }
-    let inv_pos = 1.0 / pos_cap;
-    let inv_neg = 1.0 / neg_cap;
-    let pos2 = pos_cap * pos_cap;
-    let neg2 = neg_cap * neg_cap;
-    let (inv_cap, cap2) = if uc >= 0.0 { (inv_pos, pos2) } else { (inv_neg, neg2) };
+    let cap = if uc >= 0.0 { pos_cap } else { neg_cap };
+    let inv_cap = 1.0 / cap;
+    let cap2 = cap * cap;
     let r = uc * inv_cap;
     let f1 = (unsafe { sqrt_pos_f32(fma_f32(r, r, 1.0)) } - 1.0) * cap2;
     let du = uc - *prev_u;
@@ -194,7 +228,11 @@ pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1:
         (f1 - *prev_f1) / du
     } else {
         let m = 0.5 * (uc + *prev_u);
-        let m_inv_cap = if m >= 0.0 { inv_pos } else { inv_neg };
+        let m_inv_cap = if (m >= 0.0) == (uc >= 0.0) {
+            inv_cap
+        } else {
+            1.0 / if m >= 0.0 { pos_cap } else { neg_cap }
+        };
         let rm = m * m_inv_cap;
         m / unsafe { sqrt_pos_f32(fma_f32(rm, rm, 1.0)) }
     };
@@ -1480,7 +1518,15 @@ impl TriodeChState {
         // C2-continuous 1st-order ADAA asymmetric 12AX7 transfer (zero hard clamp corners, anti-aliased harmonics).
         let pos_cap = (0.86 - 0.48 * asym_bias).clamp(0.40, 0.92);
         let neg_cap = 1.08 + 0.18 * asym_bias;
-        let nl = adaa1_asym(v, pos_cap, neg_cap, &mut self.adaa_prev_u, &mut self.adaa_prev_f1);
+        let nl = adaa1_asym_precomp(
+            v,
+            1.0 / pos_cap,
+            pos_cap * pos_cap,
+            1.0 / neg_cap,
+            neg_cap * neg_cap,
+            &mut self.adaa_prev_u,
+            &mut self.adaa_prev_f1,
+        );
         let plate = nl * rail;
         self.miller_lp += miller_alpha * (plate - self.miller_lp);
         self.coup_lp += coup_alpha * (self.miller_lp - self.coup_lp);
@@ -1609,11 +1655,15 @@ impl PowerAmpChState {
         let rail = ((1.0 - sag_amt * 0.34 * total_sag) * variac_scale).clamp(0.42, 1.0);
 
         let driven = (x_in * pwr_drive) / rail + bias_asym;
-        let inv_h = 1.0 / push_hard.max(0.35);
-        let push = adaa1_asym(
+        let ph = push_hard.max(0.35);
+        let inv_h = 1.0 / ph;
+        let neg_cap = inv_h * 1.07;
+        let push = adaa1_asym_precomp(
             driven,
-            inv_h,
-            inv_h * 1.07,
+            ph,
+            inv_h * inv_h,
+            ph * (1.0 / 1.07),
+            neg_cap * neg_cap,
             &mut self.pwr_u,
             &mut self.pwr_f1,
         ) * push_hard
@@ -1919,7 +1969,15 @@ impl BuiltinAmpChState {
     pub fn process_cf(&mut self, x: f32) -> f32 {
         self.cf_lp += 0.22 * (x - self.cf_lp);
         let v = x + 0.04 * self.cf_lp;
-        adaa1_asym(v, 0.88, 1.18, &mut self.cf_u, &mut self.cf_f1)
+        adaa1_asym_precomp(
+            v,
+            1.0 / 0.88,
+            0.88 * 0.88,
+            1.0 / 1.18,
+            1.18 * 1.18,
+            &mut self.cf_u,
+            &mut self.cf_f1,
+        )
     }
 }
 

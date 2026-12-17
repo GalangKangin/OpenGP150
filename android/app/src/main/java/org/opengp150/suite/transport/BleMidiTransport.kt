@@ -629,7 +629,7 @@ class BleMidiTransport private constructor(
 
     private fun decodeStomps(body: ByteArray): Pair<Int, List<StompAssign>>? =
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) null
-        else (body[0].toInt() and 0xFF).coerceIn(0, 1) to List(12) {
+        else (body[0].toInt() and 0xFF).coerceIn(0, 3) to List(12) {
             StompAssign.decode(body, 1 + it * StompAssign.WIRE_LEN) ?: StompAssign()
         }
 
@@ -665,6 +665,31 @@ class BleMidiTransport private constructor(
 
     override suspend fun cancelMidiLearn() =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_CC_MAP, byteArrayOf(3, 0))?.let { decodeCc(it.body) }
+
+    override suspend fun getActiveScene() =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(0))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun selectScene(sceneIdx: Int) =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(1, sceneIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun copyScene(srcIdx: Int, dstIdx: Int) =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(3, srcIdx.coerceIn(0, 3).toByte(), dstIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun resetScene(sceneIdx: Int) =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(4, sceneIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun getLooperStatus() =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_LOOPER, byteArrayOf(0))?.let { org.opengp150.suite.protocol.LooperStatus.decode(it.body) }
+
+    override suspend fun looperAction(op: Int) =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_LOOPER, byteArrayOf(1, op.toByte()))?.let { org.opengp150.suite.protocol.LooperStatus.decode(it.body) }
+
+    override suspend fun setLooperConfig(levelPct: Int, feedbackPct: Int, postFx: Boolean) =
+        exchangePacket(
+            3,
+            ProtocolConst.CMD_CUSTOM_LOOPER,
+            byteArrayOf(2, levelPct.coerceIn(0, 100).toByte(), feedbackPct.coerceIn(0, 100).toByte(), if (postFx) 1 else 0),
+        )?.let { org.opengp150.suite.protocol.LooperStatus.decode(it.body) }
 
     override suspend fun getMidiDiag() =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_MIDI_DIAG, byteArrayOf(0))?.let { MidiDiagSnapshot.decode(it.body) }

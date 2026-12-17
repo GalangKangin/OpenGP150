@@ -3,7 +3,7 @@
 Before compiling, modifying, or flashing custom firmware onto a physical **Valeton GP-150**, read and uphold every invariant below. Always run the preflight check first:
 
 ```bash
-./target/release/opengp150 --verify-fw ../OpenGP150-FW-0.4.0-alpha.bin
+./target/release/opengp150 --verify-fw OpenGP150-FW-0.5.1.bin
 ```
 
 Only proceed to `--flash-fw` when the verdict prints `SAFE FOR PHYSICAL GP-150 HARDWARE`.
@@ -31,6 +31,10 @@ Only proceed to `--flash-fw` when the verdict prints `SAFE FOR PHYSICAL GP-150 H
 5. **`reset_init` must stay in `.itcm` (`0x0000_0000`).**
    - `reset_init` (`#[unsafe(link_section = ".text.Reset_Handler")]`, placed in `.itcm` by `link.x`) reloads Region `0x62` SDRAM (`0x8000_0000`) from SPI NOR via `flexspi::reload_sdram_app_from_nor()` **before** copying `.data` (`__sidata`) or calling `firmware_main()`.
    - Moving `reset_init` or its FlexSPI reload path out of ITCM into XIP/SDRAM will fault on cold boot before SDRAM is populated.
+
+6. **Session-only `EXTREME` (`864 MHz @ 1.400 V`) overclock policy.**
+   - Persisted flash globals and cold-boot restore (`persist_globals` / `restore_from_nor_flash`) clamp `cpu_mode >= 5` down to `4` (`TURBO`, `792 MHz`) so cold boots never restore `EXTREME` blindly without voltage ramp validation.
+   - Live runtime telemetry enforces `TEMPMON` die-temperature throttling (`>= 85°C` steps `EXTREME -> TURBO`) and unplugged low-battery protection (`< 3500 mV` steps `EXTREME -> AUTO`), preventing thermal runaway or brownout bootloops.
 
 ## Partition Preservation & Recovery
 

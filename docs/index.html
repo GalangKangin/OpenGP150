@@ -37,7 +37,7 @@
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Android",
-    "softwareVersion": "v0.2.0-alpha",
+    "softwareVersion": "v0.5.1-hotfix.2",
     "author": {
       "@type": "Person",
       "name": "GalangKangin",
@@ -344,7 +344,7 @@
               <span>Download latest release</span>
             </a>
             <p id="release-status-text" class="ui-text text-silver tabular">
-              Latest release: v0.2.0-alpha, open-source GPLv3
+              Latest release: v0.5.1-hotfix.2, open-source GPLv3
             </p>
           </div>
         </div>
@@ -539,15 +539,15 @@
           <!-- Row 1: Asymmetric 5 / 7 Editorial Split -->
           <div class="grid grid-cols-1 md:grid-cols-12 border-b border-hairline divide-y md:divide-y-0 md:divide-x divide-hairline">
             <div class="md:col-span-5 py-8 md:pr-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Authentic amp modeling and captures</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">Gateway v1.1 NAM, 1:1 circuit FX &amp; 3-Min Looper</h3>
               <p class="body-text mt-3">
-                Load 10 NAM A2-Lite neural captures with real audio-taper gain and calibrated input headroom, pair them with 10 user WAV IR slots, run parallel dual-amp stereo rigs, or dial schematic-driven tube amps with power-amp transformer modeling.
+                Load Gateway v1.1 (v0.6.1) NAM A2-Lite &amp; A2-Nano captures, Sequential full rigs, Linear/Stereo .nam captures, or 10 user WAV IRs alongside 1:1 analog/studio circuit FX, Gapless Gigging Scenes (S1–S4), and a 3-minute SEMC SDRAM hardware looper.
               </p>
             </div>
             <div class="md:col-span-7 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Complete MIDI and stomp control</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">Complete MIDI, Stomp Deck &amp; Scene control</h3>
               <p class="body-text mt-3">
-                Control every rig parameter uniformly over USB-MIDI, Bluetooth BLE MIDI, and 6.35 mm TRS MIDI. Switch cleanly into stomp mode for multi-block toggling, bind external expression pedals to pitch bend or mix, and map continuous controllers with one-tap MIDI Learn.
+                Map Scenes (S1–S4, Scene+, Scene-), Looper controls, Global parameters, and all 18 block parameters over USB-MIDI, BLE MIDI, and TRS MIDI with 1-click MIDI Learn. Hold FS A+B on Main for Looper, hold FS A+B on Stomp Deck to switch modes, or open the Stomp EDIT popup and 4-page Global Help Guide right on the LCD.
               </p>
             </div>
           </div>
@@ -561,9 +561,9 @@
               </p>
             </div>
             <div class="md:col-span-5 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Zero-heap bare-metal reliability</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">864 MHz EXTREME DVFS &amp; Bluetooth clarity</h3>
               <p class="body-text mt-3">
-                Compiled in no_std Rust for the 600 MHz ARM Cortex-M7F on NXP i.MX RT1062. Every effect slot runs with isolated state buffers, strict non-cacheable DMA and DTCM memory bounds under 16 KiB, and mandatory pre-flash hardware safety checks.
+                Compiled in no_std Rust for NXP i.MX RT1062 Cortex-M7F with 528–792 MHz AUTO DVFS, session-safe 864 MHz EXTREME mode, TEMPMON thermal/battery protection, hysteresis-locked Bluetooth A2DP stereo slip alignment, and strict DTCM/DMA limits under 16 KiB.
               </p>
             </div>
           </div>
@@ -594,7 +594,7 @@
           <div class="lg:col-span-7">
             <h3 id="plat-title" class="font-display font-semibold text-2xl text-alabaster">GP-150 Bare-Metal Firmware</h3>
             <p id="plat-summary" class="body-text mt-3">
-              Zero-heap Rust audio engine compiled for NXP i.MX RT1062 Cortex-M7F. Ships with verified hardware safety boundaries, full NAM A2-Lite support, 4th-order cab simulation, USB-C UAC2 stereo audio, and unified MIDI.
+              Zero-heap Rust audio engine compiled for NXP i.MX RT1062 Cortex-M7F. Ships with verified hardware safety boundaries, 1:1 analog circuit FX, Gateway v1.1 NAM A2-Lite (0.5–0.7) support, Gapless Scenes (S1–S4), 3-minute SEMC SDRAM Looper, 864 MHz EXTREME mode, USB-C UAC2 audio, and unified MIDI.
             </p>
             <ul id="plat-bullets" class="mt-6 space-y-2.5 text-base text-silver list-disc pl-5 max-w-[65ch]">
               <!-- Populated by JavaScript -->
@@ -609,7 +609,7 @@
               </div>
               <div class="pb-4 border-b border-hairline">
                 <div class="ui-text text-silver">Release artifact</div>
-                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.2.0-alpha.bin</div>
+                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.5.1.bin</div>
               </div>
               <div>
                 <div class="ui-text text-silver">Verification and install</div>
@@ -654,6 +654,7 @@
         <a href="https://github.com/GalangKangin/OpenGP150" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">GitHub Repository</a>
         <a href="https://github.com/GalangKangin/OpenGP150/releases" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">Releases</a>
         <a href="https://github.com/GalangKangin/OpenGP150/issues" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">Issues</a>
+        <a href="https://github.com/GalangKangin/OpenGP150/blob/main/CREDITS.md" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">Sample Credits (Virtuosity CC0 / Salamander CC-BY 3.0)</a>
         <a href="https://github.com/GalangKangin/OpenGP150/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" class="hover:text-alabaster hw-transition">GPLv3 License</a>
       </div>
     </div>
@@ -705,7 +706,7 @@
          2. Dynamic GitHub Releases Version Fetch (Includes Pre-Releases)
       --------------------------------------------------------------- */
       const releaseStatusText = document.getElementById('release-status-text');
-      let latestTag = 'v0.2.0-alpha';
+      let latestTag = 'v0.5.1-hotfix.2';
 
       async function fetchLatestRelease() {
         try {
@@ -725,7 +726,7 @@
             updatePlatformPanel(activePlatform);
           }
         } catch (_err) {
-          /* Keep clean default v0.2.0-alpha text when offline or rate-limited */
+          /* Keep clean default v0.5.1 text when offline or rate-limited */
         }
       }
       fetchLatestRelease();
@@ -1930,12 +1931,12 @@
         return {
           firmware: {
             title: 'GP-150 Bare-Metal Firmware',
-            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F hardware. Runs 48 kHz audio with isolated effect slots, NAM A2-Lite captures, 4th-order cab physics, and unified MIDI.',
+            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Runs 48 kHz audio with 1:1 analog FX, Gateway v1.1 NAM A2-Lite/A2-Nano captures, Gapless Scenes (S1–S4), 3-Min SDRAM Looper, 864 MHz EXTREME mode, and BT stereo alignment.',
             bullets: [
-              '10 NAM A2-Lite slots with audio-taper gain and 10 user WAV IR slots',
-              'USB-C UAC2 stereo audio with direct monitor mute and independent USB volumes',
-              'Staged OTA update validation with battery protection and zero SPI status writes',
-              'Hardware LCD speaker-cone visualizer, live GR meter, and 0.1-step knob control'
+              'Gateway v1.1 (0.5–0.7) NAM A2-Lite/A2-Nano, Sequential rigs, Linear/Stereo .nam & WAV IRs',
+              'Gapless Gigging Scenes (S1–S4) + 3-Minute SEMC SDRAM Looper (Pre-FX | Post-FX)',
+              'Full MIDI assignment for Scenes, Looper, Global & all 18 block params + 4-page Help Guide',
+              'Debounced Norm 1.0 / Fine 0.1 stepping, BtStereoAligner A2DP fix & TEMPMON thermal guard'
             ],
             transport: 'USB-C flashing, USB-MIDI, Bluetooth BLE, 6.35 mm TRS MIDI',
             artifact: 'OpenGP150-FW-' + cleanVer + '.bin',
@@ -1943,11 +1944,11 @@
           },
           macos: {
             title: 'OpenGP150 Suite for macOS',
-            summary: 'Native Apple Silicon desktop editor built in Rust with instant USB-C and low-latency Bluetooth BLE editing, responsive Retina UI scaling, and integrated OTA firmware checks.',
+            summary: 'Native Apple Silicon desktop editor built in Rust with instant USB-C and low-latency Bluetooth BLE editing, Gapless Scene & Looper decks, Gateway v1.1 NAM/IR Vault, and integrated OTA firmware checks.',
             bullets: [
-              'Automatic batched preset, NAM, and IR name scanning immediately on connect',
-              'Interactive speaker-cone cabinet visualizer and live 4-band global parametric EQ',
-              'Clean cooperative shutdown and self-contained vector icons at 80% to 150% zoom',
+              'Gapless Scene strip (S1–S4) with 1-click MIDI Learn Scene & live 3-Minute Looper controls',
+              'Full Stomp Deck & MIDI CC Mapper supporting Scenes, Looper, Global & all 18 block params',
+              'Sequential NAM full-rig unpacking, Linear/Stereo .nam CAB import, and dual-mic speaker cone',
               'Built-in OTA checker comparing installed firmware against GitHub Releases'
             ],
             transport: 'USB-C native control and Bluetooth BLE',
@@ -1956,24 +1957,24 @@
           },
           windows: {
             title: 'OpenGP150 Suite for Windows',
-            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, resilient graphics initialization, zero external DLL dependencies, and built-in startup diagnostics.',
+            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, DirectX 12 + OpenGL fallback, zero external DLL dependencies, Gapless Scenes, Looper control, and full MIDI mapping.',
             bullets: [
-              'Plug-and-play USB control plus fallible background Bluetooth BLE support',
-              'Full signal-chain editor, NAM/IR vault uploads, and interactive cab visualizer',
+              'Plug-and-play inbox Windows USB-MIDI + Bluetooth BLE editing with zero Zadig drivers',
+              'Gapless Scenes (S1–S4), 3-Min Looper bar, MIDI Learn Scene & 18-param CC Mapper',
               'Staged OTA firmware updater with automatic pre-flight safety verification',
               'Includes debug log launcher and crash diagnostics in LocalAppData'
             ],
-            transport: 'USB-C WinUSB/HID and Windows Bluetooth BLE',
+            transport: 'USB-C class-compliant USB-MIDI (winmm.dll) and Windows Bluetooth BLE',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-windows-x64.zip',
             install: 'Extract the release archive, run gp150-suite.exe, and connect your GP-150 via USB-C or BLE.'
           },
           android: {
             title: 'OpenGP150 Suite for Android',
-            summary: 'Touch-first Jetpack Compose mobile controller with serialized high-MTU Bluetooth BLE transport and USB-C OTG support for pedalboard editing without a laptop.',
+            summary: 'Touch-first Jetpack Compose mobile controller with serialized high-MTU Bluetooth BLE transport and USB-C OTG Bulk support for pedalboard editing, Scenes, Looper, and MIDI mapping without a laptop.',
             bullets: [
-              'Bidirectional hardware preset sync, top-bar Save/Rename, and unsaved indicator',
-              'Touch-draggable speaker cone mic visualizer and 0.1-stepped parameter sliders',
-              'Windowed ACKed BLE transfers with offset resume for NAM, IR, and OTA uploads',
+              'Gapless Scene strip (S1–S4) with Learn Scn, 3-Min Looper screen & Mono/Stereo FX toggles',
+              'Interactive Stomp Deck & MIDI CC Mapper for Scenes, Looper, Global & all 18 block params',
+              'Gateway v1.1 NAM A2-Lite/A2-Nano & Sequential/Linear .nam import over windowed BLE/USB',
               'Adaptive phone and tablet layouts with full system-bar inset handling'
             ],
             transport: 'Bluetooth BLE (high-MTU serialized GATT) and USB-C OTG',

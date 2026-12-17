@@ -29,6 +29,8 @@ Before opening a pull request, run:
 cd opengp150
 cargo clippy -p opengp150-core -p opengp150 --all-targets
 cargo test -p opengp150-core -p opengp150 --release
+# Optional live hardware verification (with physical GP-150 connected over USB-C):
+cargo test -p opengp150 --release --features hw-tests -- --test-threads=1
 cargo build --release -p opengp150-fw -p opengp150-recover --target thumbv7em-none-eabihf
 cargo build --release -p opengp150
 ./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw /tmp/opengp150-check.bin

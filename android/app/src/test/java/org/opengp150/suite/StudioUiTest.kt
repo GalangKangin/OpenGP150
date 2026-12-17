@@ -146,4 +146,21 @@ class StudioUiTest {
         assertEquals("Mono", org.opengp150.suite.protocol.BlockCatalog.formatValue(cabModeSpec, 0f, 6))
         assertEquals("Stereo", org.opengp150.suite.protocol.BlockCatalog.formatValue(cabModeSpec, 1f, 6))
     }
+
+    @Test
+    fun knobMathDragDeltaRawAndParseInput() {
+        var raw = 0f
+        repeat(200) {
+            raw = KnobMath.dragDeltaRaw(raw, 0f, -0.5f, 0f, 100f, sensitivityPx = 150f)
+        }
+        assertTrue(raw > 60f)
+        val horiz = KnobMath.dragDeltaRaw(25f, 20f, 0f, 0f, 100f, sensitivityPx = 150f)
+        assertTrue(horiz > 30f)
+
+        assertEquals(50f, KnobMath.parseInput("50%", 0f, 100f, "%")!!, 1e-4f)
+        assertEquals(-3.5f, KnobMath.parseInput(" -3.5 dB ", -12f, 12f, "dB")!!, 1e-4f)
+        assertEquals(2500f, KnobMath.parseInput("2.5k", 20f, 20000f, "Hz")!!, 1e-4f)
+        assertEquals(1200f, KnobMath.parseInput("1.2s", 1f, 2000f, "ms")!!, 1e-4f)
+        assertEquals(null, KnobMath.parseInput("invalid", 0f, 100f, "%"))
+    }
 }
