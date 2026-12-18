@@ -2,6 +2,15 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.2-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2...v0.5.2-hotfix.1) (2026-12-18)
+
+### Features & Fixes
+
+* **midi,bt,fw:** unify multi-action MIDI CC & footswitch engine across `TRS`, `USB`, and RFC 7612 `BLE MIDI` (`BleMidiParser` running status + multi-event + SysEx support), add `MultiBlockBypass` (`block_mask: u16`), exclusive `SlotABSwap` (`5 ms` click-free crossfade), `Tuner Toggle`, 4-tap running-average `Tap Tempo` (`2.5 s` timeout), `Scenes`, `Looper` control, `Toggle on Press | Follow CC | Momentary` trigger modes, external TRS `FS1/FS2` stomp routing, and 1-click **`4-Switch MIDI (A-D)`** quick template; add low-latency Desktop & Android **BT MIDI Controller Bridge** for wireless foot controllers
+* **ui,android:** add **`Visual | List`** GUI mode to Stomp / MIDI settings on Desktop and Android (`FS A/B` + `SW A..D` + `M7..M12` strip, live incoming MIDI dot, one-tap `MIDI Learn`, tappable **2x6 FX Module Icon Grid** with cyan check badges, `A/B Swap`, `System` tiles, `Param CC`, and adaptive landscape/tablet split)
+* **android,ota:** add direct **Android USB-C OTG Firmware Updater** supporting App Mode bulk transfer, Mode 2 USB Bootloader (`0x0187`), full `HtfwValidator` pre-flash verification (`--verify-fw` parity), `FLAG_KEEP_SCREEN_ON`, confirmation dialogs, GitHub Release downloads, and local `.bin` file selection alongside BLE OTA
+* **tests,docs:** add automated BLE MIDI, multi-block toggle, A/B swap, Tuner, Tap Tempo, Kotlin HTFW verifier / Mode 2 framing, algorithmic DSP latency, and live hardware compute/USB-MIDI RTT benchmarks documented in `README.md`
+
 ## [0.5.2](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1-hotfix.3...v0.5.2) (2026-12-18)
 
 ### Features & Performance
