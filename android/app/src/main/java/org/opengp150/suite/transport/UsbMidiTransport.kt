@@ -39,6 +39,7 @@ class UsbMidiTransport private constructor(
     private val epOut: UsbEndpoint,
     private val epIn: UsbEndpoint,
     override val label: String,
+    override val isBootloaderMode: Boolean = false,
 ) : Gp150Transport {
 
     override val kind: TransportKind = TransportKind.USB_OTG
@@ -111,6 +112,92 @@ class UsbMidiTransport private constructor(
     ): RxEvent.Packet? = exchangeEvent(
         sub, cmd, payload, expectReply = expectReply, waitAck = false, timeoutMs = timeoutMs, onTxProgress = onTxProgress,
     ) as? RxEvent.Packet
+
+    internal suspend fun exchangeRawPacket(
+        sub: Int,
+        cmd: Int,
+        payload: ByteArray,
+        expectReply: Boolean = true,
+        timeoutMs: Int = 8000,
+    ): RxEvent.Packet? = exchange(
+        sub = sub,
+        cmd = cmd,
+        payload = payload,
+        expectReply = expectReply,
+        timeoutMs = timeoutMs,
+    )
+
+    override suspend fun sendRawMidi(bytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) return@withContext false
+        ioMutex.withLock {
+            val pkts = if ((bytes[0].toInt() and 0xFF) == 0xF0) {
+                UsbMidiPackets.packSysEx(bytes)
+            } else {
+                UsbMidiPackets.packShort(bytes)
+            }
+            if (pkts.isEmpty()) return@withContext false
+            conn.bulkTransfer(epOut, pkts, pkts.size, 300) >= 0
+        }
+    }
+
+    internal suspend fun fastBulkTransfer(
+        target: BulkTarget,
+        slot: Int,
+        data: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Result<BulkStatus> {
+        val adapter = object : BulkLinkAdapter {
+            override val transportLabel: String = "USB-OTG"
+            override suspend fun sendCommandAndWaitStatus(payload: ByteArray, timeoutMs: Long): BulkStatus? {
+                val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_BULK_XFER, payload, expectReply = true, timeoutMs = timeoutMs.toInt())
+                    ?: return null
+                return BulkStatus.decode(pkt.body)
+            }
+
+            override suspend fun sendChunkFireAndForget(payload: ByteArray): Boolean {
+                exchange(3, ProtocolConst.CMD_CUSTOM_BULK_XFER, payload, expectReply = false)
+                return true
+            }
+
+            override suspend fun waitStatusUpdate(timeoutMs: Long): BulkStatus? = withContext(Dispatchers.IO) {
+                ioMutex.withLock {
+                    val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
+                    val syx = mutableListOf<Byte>()
+                    var inSyx = false
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    while (System.currentTimeMillis() < deadline) {
+                        val n = conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 120)
+                        if (n <= 0) continue
+                        for (b in UsbMidiPackets.extractBytes(rxBuf, n)) {
+                            val u = b.toInt() and 0xFF
+                            if (u == 0xF0) {
+                                syx.clear(); syx.add(b); inSyx = true
+                            } else if (inSyx) {
+                                syx.add(b)
+                                if (u == 0xF7) {
+                                    inSyx = false
+                                    val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
+                                    if (ev is RxEvent.Packet && ev.cmd == ProtocolConst.CMD_CUSTOM_BULK_XFER) {
+                                        return@withLock BulkStatus.decode(ev.body)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    null
+                }
+            }
+        }
+        return BulkTransferRunner.run(
+            adapter = adapter,
+            target = target,
+            slot = slot,
+            data = data,
+            onProgress = onProgress,
+            windowChunks = 8,
+            interChunkDelayMs = 0L,
+        )
+    }
 
     override suspend fun openSession(): Boolean {
         exchange(0, ProtocolConst.CMD_SESSION_OPEN, byteArrayOf(0x01), expectReply = true)
@@ -352,7 +439,7 @@ class UsbMidiTransport private constructor(
                 }
             }
         }
-        return BulkTransferRunner.run(adapter, target, slot, data, onProgress)
+        return BulkTransferRunner.run(adapter, target, slot, data, onProgress = onProgress)
     }
 
     override fun close() {
@@ -366,13 +453,15 @@ class UsbMidiTransport private constructor(
         fun findDevice(context: Context): UsbDevice? {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
             return mgr.deviceList.values.firstOrNull {
-                it.vendorId == ProtocolConst.VID_GP150 && it.productId == ProtocolConst.PID_GP150
+                it.vendorId == ProtocolConst.VID_GP150 &&
+                    (it.productId == ProtocolConst.PID_GP150 || it.productId == ProtocolConst.PID_GP150_BOOTLOADER)
             }
         }
 
         fun open(context: Context, device: UsbDevice): UsbMidiTransport? {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
             if (!mgr.hasPermission(device)) return null
+            val isBoot = device.productId == ProtocolConst.PID_GP150_BOOTLOADER
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
                 if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO && iface.interfaceSubclass == 3) {
@@ -387,12 +476,14 @@ class UsbMidiTransport private constructor(
                     if (epIn != null && epOut != null) {
                         val conn = mgr.openDevice(device) ?: return null
                         if (conn.claimInterface(iface, true)) {
+                            val tag = if (isBoot) "GP-150 USB Bootloader" else "GP-150 USB-C (${device.productName ?: "OTG"})"
                             return UsbMidiTransport(
                                 conn = conn,
                                 iface = iface,
                                 epOut = epOut,
                                 epIn = epIn,
-                                label = "GP-150 USB-C (${device.productName ?: "OTG"})",
+                                label = tag,
+                                isBootloaderMode = isBoot,
                             )
                         }
                         conn.close()

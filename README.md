@@ -20,7 +20,7 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 | **`crates/opengp150-fw`** | `thumbv7em-none-eabihf` | Bare-metal Cortex-M7F firmware targeting the GP-150 memory map (`ITCM @ 0x00000000`, `DTCM @ 0x20000000`, `OCRAM @ 0x20200000`, `XIP/SDRAM @ 0x80000000`) and peripherals (`FlexSPI1`, `SAI1` + `eDMA`, `LPSPI1` BT/PMU, `LPSPI4` TFT LCD, `USB1`, `IOMUXC`, `ADC`/`PWM`). |
 | **`crates/opengp150-recover`** | `thumbv7em-none-eabihf` | OCRAM recovery & RAM flash-loader payloads loaded via NXP ROM Serial Downloader Protocol (`SDP`, VID `0x1FC9` / PID `0x0135`) for Sector 0 FCB recovery and SPI NOR status diagnostics. |
 | **`opengp150`** (`src/`) | Host (`macOS` / `Linux` / `Windows`) | Desktop controller GUI (`gp150-suite`, `eframe`/`egui`), console CLI (`opengp150`), LZO1X-1 compressor, `HTFW` v1 `.bin` builder/verifier (`--pack-fw` / `--verify-fw`), Mode 2 firmware flasher (`--flash-fw`), SDP recovery tools, `.wav` IR & `.nam` A2-Lite preparer, and `OpenGP150-FW (Virtual)` host testbed. |
-| **`android/`** | Android (`minSdk 26`, `targetSdk 35`) | Native Kotlin + Jetpack Compose companion app (`OpenGP150 Companion`) supporting USB-C OTG Bulk EP3, Bluetooth LE MIDI, Demo simulator, Rig Editor, 3x4 Stomp Mode Deck, MIDI CC Mapper & Learn, NAM/IR Vault, and Tuner/Global Settings. |
+| **`android/`** | Android (`minSdk 26`, `targetSdk 35`) | Native Kotlin + Jetpack Compose companion app (`OpenGP150 Companion`) supporting USB-C OTG Bulk EP3, **USB-C OTG Firmware Updater**, Bluetooth LE MIDI, **BT MIDI Controller Bridge**, Demo simulator, Rig Editor, **Visual MIDI & Stomp Deck**, MIDI CC Mapper & Learn, NAM/IR Vault, and Tuner/Global Settings. |
 
 ---
 
@@ -29,9 +29,10 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 - **12-Block Real-Time Stereo DSP Engine (`48 kHz`, `64`-sample block):**
   - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **Gapless Gigging Scenes (`S1..S4`)**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
   - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), and debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`).
-- **Unified MIDI Engine, Stomp Deck, Footswitches & Help Guide:**
-  - Simultaneous USB-MIDI, BLE MIDI, and TRS MIDI (`LPUART1` on `EXP/FS` jack mode `2`) with 1-click **MIDI Learn** (including **MIDI Learn Scene**), configurable mapping for **Scenes (`S1..S4`, `Scene+`, `Scene-`)**, **Looper (`Rec/Play`, `Stop`, `Level`)**, **Global parameters**, and **all 18 block parameters (`0..=17`)**, plus clock sync.
-  - Context-aware `FS A + FS B` hold (`Main` -> 3-Min Looper, `Stomp Deck` -> cycle `Patch/Stomp/Scenes/Hybrid`), Stomp Deck `EDIT` quick-help popup, and 4-page **`Global -> Help Guide`** manual on the GP-150 LCD.
+- **Unified Multi-Action MIDI Engine, Visual Stomp GUI, Footswitches & Help Guide:**
+  - Simultaneous `USB-MIDI`, RFC 7612 **MMA `BLE MIDI`**, and **`TRS MIDI`** (`LPUART1` on `EXP/FS` jack mode `2`), plus a Desktop & Android **BT MIDI Controller Bridge** for wireless BLE MIDI pedals.
+  - Multi-action switch & MIDI CC assignments: **Multi-Block Toggle** (e.g. `DLY + RVB`), **Exclusive A/B Block Swap** (`AMP ↔ NAM` with click-free `5 ms` crossfade), **Tuner Toggle**, 4-tap running-average **Tap Tempo** (`2.5 s` timeout), **Scenes (`S1..S4`, `Scene+`, `Scene-`)**, **Looper (`Rec/Play`, `Stop`, `Undo/Clear`, `Level`)**, **`Toggle on Press | Follow CC | Momentary`** trigger modes, 1-click **`4-Switch MIDI (A-D)`** quick setup template, and **Visual | List** GUI mode with a 2x6 FX Icon Grid + one-tap **`MIDI Learn`**.
+  - Context-aware `FS A + FS B` hold (`Main` -> 3-Min Looper, `Stomp Deck` -> cycle `Patch/Stomp/Scenes/Hybrid`), Stomp Deck `EDIT` quick-help popup, and 5-page **`Global -> Help Guide`** manual on the GP-150 LCD.
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
   - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
@@ -42,8 +43,56 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 - **Multi-Platform Controller Suite (USB + Wireless BLE-MIDI) & Virtual Firmware Engine:**
   - Connects to a physical GP-150 over USB-MIDI / USB OTG or wirelessly via **Bluetooth LE MIDI (`GP-150 BLE`)** for wireless preset editing, MIDI control, and NAM/IR uploads — or runs against the built-in Virtual simulator with zero hardware attached.
   - Supports standard Valeton preset/FX/IR/NAM commands plus `OpenGP150` custom diagnostics (`0x330EA..0x330FF`).
-- **Safe Single-Region `HTFW` Packaging & Mode 2 Flashing:**
+- **Safe Single-Region `HTFW` Packaging, Mode 2 & Android USB-C OTG Flashing:**
   - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-<version>.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
+  - Flash directly from Desktop CLI/Suite OR the **Android USB-C OTG Firmware Updater** (supports App Mode bulk transfer, Mode 2 USB Bootloader `0x0187`, GitHub Release downloads, local `.bin` picker, and full pre-flash safety verification).
+
+---
+
+## Latency & Performance Tests
+
+### Hardware Audio Path Budget (`48 kHz`, `64`-Sample eDMA)
+
+| Pipeline Stage | Latency | Notes |
+| :--- | :--- | :--- |
+| Ping-pong `eDMA` RX + TX buffers | `2.667 ms` | `2 × 64` frames @ `48,000 Hz` |
+| `SAI1` FIFO watermarks (`TCR1=4` / `RCR1=4`) | `~0.083 ms` | Minimal TX/RX DMA phase skew |
+| ES7243E ADC + ES8156 DAC converter delay | `~0.8–1.2 ms` | Codec digital decimation/interpolation filter group delay (datasheet typical) |
+| **Analog-to-Analog Round-Trip (zero-delay chain)** | **`~3.5–4.0 ms`** | Bypass, EQ, NAM A2-Lite, and UPOLS IRs add `0` extra frame buffering |
+
+### Measured Algorithmic DSP Latency (`dsp_algorithmic_latency_all_stages`)
+
+Unit-impulse measurement across 48 blocks (`48 kHz`) in `DspEngine`:
+
+| Effect / Stage | Onset | Peak Impulse | Notes |
+| :--- | :--- | :--- | :--- |
+| Bypass / Dry Passthrough | `0` samples (`0.000 ms`) | `0` samples (`0.000 ms`) | Exact sample-accurate passthrough |
+| `UPOLS` `2048`-tap FFT Cabinet IR | `0` samples (`0.000 ms`) | `0` samples (`0.000 ms`) | Uniformly partitioned zero-delay FFT convolution |
+| `NAM A2-Lite` (`3ch × 23L` WaveNet) | `0` samples (`0.000 ms`) | `14` samples (`0.292 ms`) | Causal sample-by-sample dilated convolution (zero block buffering) |
+| Oversampled Analog (`Green Skreamer 9` + `Citrus Roar 120` + `5-Band PEQ`) | `8` samples (`0.167 ms`) | `18` samples (`0.375 ms`) | Oversampling anti-aliasing filter group delay |
+| `Whammy WSOLA` Pitch Shifter (`+1 Oct`) | `723` samples (`15.062 ms`) | — | WSOLA pitch-tracking lookahead window when active (`0` when bypassed) |
+
+### Measured Live GP-150 Hardware Compute & Control RTT (`live_hw_midi_and_dsp_latency_benchmark`)
+
+Measured on a physical USB-C GP-150 (`OpenGP150-FW v0.5.2`, `792 MHz` Cortex-M7F, `1.333 ms` block budget) running a dual-chain patch (`Green Skreamer 9` + `NAM A2-Lite` [L] + `Citrus Roar 120` [R] + `Whitebox Dual-Mic Cab` + `5-Band PEQ` + `Tight Room Reverb`):
+
+| Metric | Measured Result | Notes |
+| :--- | :--- | :--- |
+| `NAM A2-Lite` (`T=6`/`T=12` ITCM) | `0.445 ms` (`352,416` cycles) | **`33.4%`** of `1.333 ms` block budget; `O(1)` instant prewarm |
+| `Whitebox Dual-Mic Cab` | `0.129 ms` (`101,842` cycles) | **`9.6%`** of `1.333 ms` block budget |
+| Full Patch Audio ISR (avg / peak) | `0.939 ms` (`70.5%`) / `1.055 ms` (`79.1%`) | **`overrun_skips = 0`**, `rec = 0` (zero audio dropouts) |
+| USB-MIDI SysEx Control RTT (`25` polls) | `1.73 ms` min · `2.66 ms` median · `3.11 ms` p95 · `3.20 ms` max | Includes USB-MIDI framing + host/device round-trip |
+
+### Reproducing Latency Tests
+
+```bash
+cd opengp150
+# Deterministic host DSP impulse latency test (runs in CI & offline)
+cargo test -p opengp150 --release --test gp150_tests dsp_algorithmic_latency_all_stages -- --exact --nocapture
+
+# Live physical GP-150 DSP compute & USB-MIDI RTT benchmark (pedal connected over USB-C)
+cargo test -p opengp150 --release --features hw-tests --test gp150_tests live_hw_midi_and_dsp_latency_benchmark -- --exact --nocapture --test-threads=1
+```
 
 ---
 

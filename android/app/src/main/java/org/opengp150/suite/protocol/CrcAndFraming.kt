@@ -7,8 +7,20 @@ import java.nio.ByteOrder
 object ProtocolConst {
     const val VID_GP150 = 0x84EF
     const val PID_GP150 = 0x0186
+    const val PID_GP150_BOOTLOADER = 0x0187
     const val BLE_MIDI_SERVICE_UUID = "03B80E5A-EDE8-4B33-A751-6CE34EC4C700"
     const val BLE_MIDI_CHAR_UUID = "7772E5DB-3868-4112-A1A9-F2669D106BF3"
+
+    const val CMD_MODE2_FW_HEAD = 0x00070
+    const val CMD_MODE2_FW_SPEC = 0x00020
+    const val CMD_MODE2_FW_BLOCK = 0x00030
+    const val CMD_MODE2_FW_CLOSE = 0x00040
+    const val CMD_MODE2_FW_VERIFY = 0x00050
+    const val CMD_MODE2_FW_FINISH = 0x00060
+
+    const val MODE2_REPLY_SUB_ACK_OK = 0x09
+    const val MODE2_REPLY_SUB_ACK_OK_SUB0 = 0x08
+    const val MODE2_REPLY_SUB_DATA_OK = 0x03
 
     const val FRAME_SIZE_DEFAULT = 0x78
     const val MAX_PAYLOAD_LEN = 0x3E80

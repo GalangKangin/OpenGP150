@@ -620,4 +620,127 @@ class ProtocolTest {
         val badWeights = """{"version":"0.7.0","architecture":"Sequential","weights":[0.1],"config":{"models":[]}}""".toByteArray()
         assertTrue(AssetPrep.parseSequentialNam(badWeights, 48000).isFailure)
     }
+
+    @Test
+    fun stompAssignBlockMaskAndNewKindsWireParity() {
+        val tmpl = PresetMidiConfig.fourSwitchTemplate()
+        assertEquals(12, tmpl.size)
+        assertEquals(5, tmpl[2].targets[0].kind) // Tuner
+        assertEquals(4, tmpl[3].targets[0].kind) // Tap Tempo
+        assertEquals(16, tmpl[4].targets[0].kind) // A/B Swap
+        assertEquals(4, tmpl[4].targets[0].slot) // AMP
+        assertEquals(3, tmpl[4].targets[0].param) // NAM
+        assertEquals(15, tmpl[5].targets[0].kind) // Multi-Block
+        assertEquals((1 shl 9) or (1 shl 10), tmpl[5].blockMask)
+
+        val cfg = PresetMidiConfig(stomps = tmpl)
+        val wire = cfg.encode()
+        assertEquals(PresetMidiConfig.WIRE_LEN, wire.size)
+        // Slot 5 sits at 4 + 5 * 20 = 104; blockMask LE bytes at 104 + 6..7 == 0x00, 0x06
+        assertEquals(0x00, wire[110].toInt() and 0xFF)
+        assertEquals(0x06, wire[111].toInt() and 0xFF)
+        val dec = PresetMidiConfig.decode(wire)
+        assertEquals(cfg, dec)
+    }
+
+    private fun buildSyntheticValidHtfw(deviceName: String = "GP-150"): ByteArray {
+        val s1Len = 1024
+        val s2Len = 256
+        val app = ByteArray(0x28 + s1Len + s2Len)
+        for (i in 0 until 8) app[i] = 0xFF.toByte()
+        fun put32(buf: ByteArray, off: Int, v: Long) {
+            putLeU32(buf, off, v)
+        }
+        put32(app, 0x10, 0x0003_8028L)
+        put32(app, 0x14, s1Len.toLong())
+        put32(app, 0x18, 0x0000_0000L)
+        put32(app, 0x1C, 0x0003_8028L + s1Len)
+        put32(app, 0x20, s2Len.toLong())
+        put32(app, 0x24, 0x8000_0000L)
+        // Cortex-M7 vectors inside ITCM at 0x28
+        put32(app, 0x28, 0x2000_4000L) // initial SP
+        put32(app, 0x2C, 0x0000_0101L) // reset vector (Thumb bit 1)
+        for (irq in 16..22) {
+            put32(app, 0x28 + irq * 4, 0x0000_0201L)
+        }
+
+        val regionCrc = HtfwValidator.crc16Modbus(app)
+        val dirSize = 16
+        val bin = ByteArray(0x38 + dirSize + app.size)
+        bin[0] = 'H'.code.toByte(); bin[1] = 'T'.code.toByte(); bin[2] = 'F'.code.toByte(); bin[3] = 'W'.code.toByte()
+        bin[6] = 1; bin[7] = 0 // format_version = 1
+        put32(bin, 8, bin.size.toLong())
+        val nameBytes = deviceName.toByteArray(Charsets.UTF_8)
+        System.arraycopy(nameBytes, 0, bin, 12, minOf(16, nameBytes.size))
+        bin[28] = 'V'.code.toByte(); bin[29] = 0; bin[30] = 5; bin[31] = 2
+        bin[0x21] = 0 // uncompressed
+        bin[0x22] = 1 // 1 region
+        put32(bin, 0x24, app.size.toLong())
+
+        // Region #0 entry at 0x38
+        bin[0x38] = ((regionCrc ushr 8) and 0xFF).toByte()
+        bin[0x39] = (regionCrc and 0xFF).toByte()
+        bin[0x3A] = 0xFF.toByte()
+        bin[0x3B] = 0x62
+        put32(bin, 0x3C, 0x0003_8000L)
+        put32(bin, 0x40, 0L)
+        put32(bin, 0x44, app.size.toLong())
+
+        System.arraycopy(app, 0, bin, 0x38 + dirSize, app.size)
+        val hdrCrc = HtfwValidator.crc16Modbus(bin, 6, bin.size - 6)
+        bin[4] = ((hdrCrc ushr 8) and 0xFF).toByte()
+        bin[5] = (hdrCrc and 0xFF).toByte()
+        return bin
+    }
+
+    @Test
+    fun usbFirmwareUpdaterVerifierAndMode2Framing() {
+        val valid = buildSyntheticValidHtfw()
+        val parsed = UsbFirmwareUpdater.verifyFirmwarePackage(valid).getOrThrow()
+        assertEquals("GP-150", parsed.deviceName)
+        assertEquals("V0.5.2", parsed.version)
+        assertEquals(1, parsed.regions.size)
+
+        // Reject truncated, bad header CRC, and wrong device name
+        assertTrue(UsbFirmwareUpdater.verifyFirmwarePackage(valid.copyOfRange(0, 32)).isFailure)
+        val badCrc = valid.clone().apply { this[valid.lastIndex] = (this[valid.lastIndex].toInt() xor 0xFF).toByte() }
+        assertTrue(UsbFirmwareUpdater.verifyFirmwarePackage(badCrc).isFailure)
+        assertTrue(UsbFirmwareUpdater.verifyFirmwarePackage(buildSyntheticValidHtfw("OTHER")).isFailure)
+
+        // Mode 2 HEAD / SPEC / BLOCK / reply validation parity with src/protocol.rs
+        val head = UsbFirmwareUpdater.buildMode2FwHead(valid).getOrThrow()
+        assertEquals(68, head.size)
+        assertEquals(0x70, head[0].toInt() and 0xFF)
+        assertEquals('H'.code, head[4].toInt() and 0xFF)
+
+        val spec = UsbFirmwareUpdater.buildMode2RegionSpec(0x62, 0x1234, 0xFF, 0x0003_8000L, 4097)
+        assertEquals(28, spec.size)
+        assertEquals(0x20, spec[0].toInt() and 0xFF)
+        assertEquals(0x12, spec[6].toInt() and 0xFF)
+        assertEquals(0x34, spec[7].toInt() and 0xFF)
+        assertEquals(2L, leU32(spec, 24)) // ceil(4097 / 4096) = 2 blocks
+
+        val blk = UsbFirmwareUpdater.buildMode2FwBlock(1, ByteArray(16) { 0xAA.toByte() })
+        assertEquals(24, blk.size)
+        assertEquals(0x30, blk[0].toInt() and 0xFF)
+        assertEquals(1, blk[4].toInt() and 0xFF)
+        assertEquals(16, blk[6].toInt() and 0xFF)
+
+        assertTrue(
+            UsbFirmwareUpdater.validateMode2StepReply(
+                "block",
+                ProtocolConst.CMD_MODE2_FW_BLOCK,
+                RxEvent.Packet(ProtocolConst.MODE2_REPLY_SUB_ACK_OK, ProtocolConst.CMD_MODE2_FW_BLOCK, byteArrayOf()),
+                true,
+            ).isSuccess,
+        )
+        assertTrue(
+            UsbFirmwareUpdater.validateMode2StepReply(
+                "block",
+                ProtocolConst.CMD_MODE2_FW_BLOCK,
+                RxEvent.Packet(0x0D, ProtocolConst.CMD_MODE2_FW_BLOCK, byteArrayOf()),
+                true,
+            ).isFailure,
+        )
+    }
 }

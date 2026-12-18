@@ -3937,7 +3937,71 @@ mod bare_metal {
                             }
 
                             if node.global.ext_jack_mode == 0
+                                && (rising & (controls_uart::SW_EXT_FS1 | controls_uart::SW_EXT_FS2)) != 0
+                            {
+                                let ext_stomp_slot = if (rising & controls_uart::SW_EXT_FS1) != 0 {
+                                    Some(2usize)
+                                } else {
+                                    Some(3usize)
+                                };
+                                let use_stomp = ext_stomp_slot.is_some_and(|idx| {
+                                    node.global.footswitch_mode == 1
+                                        && with_irq_off(|| node.midi_cfg.stomps[idx].enabled)
+                                });
+                                if use_stomp && let Some(idx) = ext_stomp_slot {
+                                    let prev_fs_mode = node.global.footswitch_mode;
+                                    let heavy = with_irq_off(|| stomp_targets_heavy_or_switch(node, idx));
+                                    if heavy {
+                                        flush_pending_bank_save(node, &mut pending_bank_save);
+                                        begin_preset_switch(node);
+                                    }
+                                    let out = if heavy {
+                                        node.trigger_stomp_slot(idx, true, None, now_ms)
+                                    } else {
+                                        with_irq_off(|| node.trigger_stomp_slot(idx, true, None, now_ms))
+                                    };
+                                    if heavy || out.switched_preset {
+                                        finish_switch_fade_in(node);
+                                    }
+                                    apply_midi_outcome_side_effects(
+                                        node,
+                                        bt,
+                                        &mut panel,
+                                        &mut pending_bank_save,
+                                        &mut global_save_due_ms,
+                                        &mut ui_dirty,
+                                        &mut full_clear_next,
+                                        now_ms,
+                                        prev_fs_mode,
+                                        &out,
+                                    );
+                                }
+                            }
+                            if node.global.ext_jack_mode == 0
+                                && (falling & (controls_uart::SW_EXT_FS1 | controls_uart::SW_EXT_FS2)) != 0
+                                && node.global.footswitch_mode == 1
+                            {
+                                let idx = if (falling & controls_uart::SW_EXT_FS1) != 0 { 2 } else { 3 };
+                                if with_irq_off(|| node.midi_cfg.stomps[idx].enabled && node.midi_cfg.stomps[idx].behavior == 1) {
+                                    let prev_fs_mode = node.global.footswitch_mode;
+                                    let out = with_irq_off(|| node.trigger_stomp_slot(idx, false, None, now_ms));
+                                    apply_midi_outcome_side_effects(
+                                        node,
+                                        bt,
+                                        &mut panel,
+                                        &mut pending_bank_save,
+                                        &mut global_save_due_ms,
+                                        &mut ui_dirty,
+                                        &mut full_clear_next,
+                                        now_ms,
+                                        prev_fs_mode,
+                                        &out,
+                                    );
+                                }
+                            }
+                            if node.global.ext_jack_mode == 0
                                 && (rising & controls_uart::SW_EXT_FS1) != 0
+                                && !(node.global.footswitch_mode == 1 && with_irq_off(|| node.midi_cfg.stomps[2].enabled))
                             {
                                 flush_pending_bank_save(node, &mut pending_bank_save);
                                 let prev_s = node.active_slot;
@@ -3964,6 +4028,7 @@ mod bare_metal {
                             }
                             if node.global.ext_jack_mode == 0
                                 && (rising & controls_uart::SW_EXT_FS2) != 0
+                                && !(node.global.footswitch_mode == 1 && with_irq_off(|| node.midi_cfg.stomps[3].enabled))
                             {
                                 flush_pending_bank_save(node, &mut pending_bank_save);
                                 let prev_s = node.active_slot;

@@ -730,6 +730,15 @@ class BleMidiTransport private constructor(
 
     override fun lastErrorMessage(): String? = lastError
 
+    override suspend fun sendRawMidi(bytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        if (txChar == null || gatt == null || !isConnected || bytes.isEmpty()) {
+            return@withContext false
+        }
+        ioMutex.withLock {
+            sendRawMidiSerialized(bytes, isAck = false)
+        }
+    }
+
     override suspend fun bulkTransfer(
         target: BulkTarget,
         slot: Int,
@@ -770,7 +779,7 @@ class BleMidiTransport private constructor(
                 null
             }
         }
-        val res = BulkTransferRunner.run(adapter, target, slot, data, onProgress)
+        val res = BulkTransferRunner.run(adapter, target, slot, data, onProgress = onProgress)
         lastError = res.exceptionOrNull()?.message
         return res
     }

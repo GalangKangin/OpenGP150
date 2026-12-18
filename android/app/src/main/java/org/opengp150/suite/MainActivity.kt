@@ -5,6 +5,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -123,6 +124,13 @@ class MainActivity : ComponentActivity() {
             CompositionLocalProvider(LocalDensity provides boundedDensity) {
             OpenGp150Theme {
                 LaunchedEffect(Unit) { vm.checkForUpdates(silent = true) }
+                LaunchedEffect(vm.otaFlashing) {
+                    if (vm.otaFlashing) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 val blePermLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),

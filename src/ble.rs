@@ -272,6 +272,147 @@ pub fn scan_ble_devices(duration: Duration) -> Result<Vec<BleDeviceInfo>, String
     })
 }
 
+/// Scans for external wireless BT MIDI foot controllers (excluding GP-150 peripherals).
+pub fn scan_ble_controllers(duration: Duration) -> Result<Vec<BleDeviceInfo>, String> {
+    let mut all = scan_ble_devices(duration)?;
+    all.retain(|d| !d.is_gp150);
+    Ok(all)
+}
+
+/// Connects to any standard MMA BLE MIDI wireless foot controller (`03B80E5A-...`) and streams
+/// decoded short raw MIDI events (CC, PC, Note, Real-Time) for immediate forwarding to the GP-150.
+pub struct BleMidiBridge {
+    pub device_name: String,
+    peripheral: Peripheral,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    _worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BleMidiBridge {
+    pub fn connect(filter: Option<&str>, tx: mpsc::Sender<Vec<u8>>) -> Result<Self, String> {
+        let rt = ble_runtime()?;
+        let filter_owned = filter.map(str::to_string);
+        rt.block_on(async move {
+            let adapter = get_default_adapter().await?;
+            let midi_char_uuid =
+                Uuid::parse_str(BLE_MIDI_CHAR_UUID_STR).map_err(|e| e.to_string())?;
+            let mut candidates =
+                find_ble_candidates(&adapter, Duration::from_millis(2400)).await?;
+            candidates.retain(|(_, info)| !info.is_gp150);
+            if let Some(ref f) = filter_owned {
+                let fl = f.to_ascii_lowercase();
+                if let Some(pos) = candidates.iter().position(|(_, info)| {
+                    info.name == *f
+                        || info.id == *f
+                        || info.name.to_ascii_lowercase().contains(&fl)
+                        || info.id.to_ascii_lowercase().contains(&fl)
+                }) {
+                    let chosen = candidates.swap_remove(pos);
+                    candidates = vec![chosen];
+                } else {
+                    candidates.clear();
+                }
+            }
+            let (peripheral, info) = candidates.into_iter().next().ok_or_else(|| {
+                match filter_owned {
+                    Some(f) => format!("No BT MIDI controller matching '{f}' found."),
+                    None => "No external BT MIDI foot controller found nearby.".to_string(),
+                }
+            })?;
+
+            if !peripheral
+                .is_connected()
+                .await
+                .map_err(|e| format!("BLE state check failed: {e}"))?
+            {
+                peripheral
+                    .connect()
+                    .await
+                    .map_err(|e| format!("BLE connect to '{}' failed: {e}", info.name))?;
+            }
+            peripheral
+                .discover_services()
+                .await
+                .map_err(|e| format!("BLE GATT discovery failed: {e}"))?;
+            let midi_char = peripheral
+                .characteristics()
+                .into_iter()
+                .find(|c| c.uuid == midi_char_uuid)
+                .ok_or_else(|| {
+                    format!("'{}' has no BLE-MIDI characteristic ({BLE_MIDI_CHAR_UUID_STR}).", info.name)
+                })?;
+            let mut notif_stream = peripheral
+                .notifications()
+                .await
+                .map_err(|e| format!("BLE notification stream failed: {e}"))?;
+            peripheral
+                .subscribe(&midi_char)
+                .await
+                .map_err(|e| format!("BLE MIDI subscribe failed: {e}"))?;
+
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let mut ble_parser = BleMidiParser::new();
+                let mut midi_parser = opengp150_core::midi::MidiByteParser::new();
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        maybe = notif_stream.next() => {
+                            let Some(notif) = maybe else { break; };
+                            if notif.uuid != midi_char_uuid || notif.value.is_empty() {
+                                continue;
+                            }
+                            let mut raw_stream = Vec::new();
+                            ble_parser.feed_bytes_raw(
+                                &notif.value,
+                                |b| raw_stream.push(b),
+                                |_| {},
+                            );
+                            for b in raw_stream {
+                                if let Some(msg) = midi_parser.feed_byte(b) {
+                                    let (s, d1, d2) = msg.raw_triplet();
+                                    let pkt = if s >= 0xF8 {
+                                        vec![s]
+                                    } else if (s & 0xF0) == 0xC0 || (s & 0xF0) == 0xD0 {
+                                        vec![s, d1]
+                                    } else {
+                                        vec![s, d1, d2]
+                                    };
+                                    let _ = tx.send(pkt);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(Self {
+                device_name: info.name,
+                peripheral,
+                shutdown_tx: Some(shutdown_tx),
+                _worker: Some(handle),
+            })
+        })
+    }
+}
+
+impl Drop for BleMidiBridge {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self._worker.take() {
+            h.abort();
+        }
+        if let Ok(rt) = ble_runtime() {
+            let p = self.peripheral.clone();
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(150), p.disconnect()).await;
+            });
+        }
+    }
+}
+
 pub struct BleMidiTransport {
     pub device_name: String,
     peripheral: Peripheral,

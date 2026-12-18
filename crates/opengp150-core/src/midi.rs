@@ -346,6 +346,9 @@ pub enum StompTargetKind {
     ScenePrev = 12,
     LooperRecPlay = 13,
     LooperStop = 14,
+    MultiBlockBypass = 15,
+    SlotABSwap = 16,
+    LooperUndoClear = 17,
 }
 
 impl StompTargetKind {
@@ -366,6 +369,9 @@ impl StompTargetKind {
             12 => Self::ScenePrev,
             13 => Self::LooperRecPlay,
             14 => Self::LooperStop,
+            15 => Self::MultiBlockBypass,
+            16 => Self::SlotABSwap,
+            17 => Self::LooperUndoClear,
             _ => Self::None,
         }
     }
@@ -387,6 +393,9 @@ impl StompTargetKind {
             Self::ScenePrev => "Scene -",
             Self::LooperRecPlay => "Loop Rec/Ply",
             Self::LooperStop => "Loop Stop",
+            Self::MultiBlockBypass => "Multi-Block",
+            Self::SlotABSwap => "A/B Swap",
+            Self::LooperUndoClear => "Loop Clear",
         }
     }
 }
@@ -413,7 +422,7 @@ impl StompTarget {
     }
 
     pub fn encode(&self, out: &mut [u8]) {
-        out[0] = self.kind.min(14);
+        out[0] = self.kind.min(17);
         out[1] = self.slot.min((BLOCK_COUNT - 1) as u8);
         out[2] = self.param.min((crate::MAX_SLOT_PARAMS - 1) as u8);
         out[3] = u8::from(self.invert);
@@ -421,7 +430,7 @@ impl StompTarget {
 
     pub fn decode(bytes: &[u8]) -> Self {
         Self {
-            kind: bytes.first().copied().unwrap_or(0).min(14),
+            kind: bytes.first().copied().unwrap_or(0).min(17),
             slot: bytes
                 .get(1)
                 .copied()
@@ -446,6 +455,7 @@ pub struct StompAssign {
     pub trigger_num: u8,  // 0..=127 (CC# or Note#)
     pub behavior: u8,     // 0=LatchToggle, 1=MomentaryHold, 2=CcThreshold (>=64 ON / <64 OFF)
     pub led_color: u8,    // 0=AutoCat, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan
+    pub block_mask: u16,  // 12-bit FX slot mask for MultiBlockBypass (`out[6..8]` LE, 0x0FFF)
     pub targets: [StompTarget; STOMP_TARGET_COUNT],
 }
 
@@ -466,6 +476,7 @@ impl StompAssign {
             trigger_num: 0,
             behavior: 0,
             led_color: 0,
+            block_mask: 0,
             targets: [StompTarget::empty(); STOMP_TARGET_COUNT],
         }
     }
@@ -481,6 +492,9 @@ impl StompAssign {
         out[3] = self.trigger_num & 0x7F;
         out[4] = self.behavior.min(2);
         out[5] = self.led_color.min(6);
+        let mask_bytes = (self.block_mask & 0x0FFF).to_le_bytes();
+        out[6] = mask_bytes[0];
+        out[7] = mask_bytes[1];
         for (i, t) in self.targets.iter().enumerate() {
             t.encode(&mut out[8 + i * StompTarget::WIRE_LEN..8 + (i + 1) * StompTarget::WIRE_LEN]);
         }
@@ -501,6 +515,7 @@ impl StompAssign {
             trigger_num: bytes[3] & 0x7F,
             behavior: bytes[4].min(2),
             led_color: bytes[5].min(6),
+            block_mask: u16::from_le_bytes([bytes[6], bytes[7]]) & 0x0FFF,
             targets,
         })
     }
@@ -781,6 +796,56 @@ impl PresetMidiConfig {
             stomps,
             cc_maps: [MidiCcParamMap::zeroed(); MIDI_CC_MAP_COUNT],
         }
+    }
+
+    /// Configures external MIDI slots `SW A..SW D` (`stomps[2..6]`, `CC#20..23`) for
+    /// 4-switch live control (`Tuner`, `Tap Tempo`, `AMP <-> NAM` exclusive swap, `DLY + RVB` toggle).
+    pub fn apply_four_switch_template(&mut self) {
+        let make_sw = |cc: u8, led: u8, mask: u16, t0: StompTarget| {
+            let mut st = StompAssign::zeroed();
+            st.enabled = true;
+            st.trigger_kind = 1;
+            st.midi_ch = 0;
+            st.trigger_num = cc;
+            st.behavior = 0; // Toggle on Press
+            st.led_color = led;
+            st.block_mask = mask & 0x0FFF;
+            st.targets[0] = t0;
+            st
+        };
+        // SW A = CC#20 Tuner
+        self.stomps[2] = make_sw(
+            20,
+            3, // Amber
+            0,
+            StompTarget { kind: StompTargetKind::Tuner as u8, slot: 0, param: 0, invert: false },
+        );
+        // SW B = CC#21 Tap Tempo
+        self.stomps[3] = make_sw(
+            21,
+            6, // Cyan
+            0,
+            StompTarget { kind: StompTargetKind::TapTempo as u8, slot: 9, param: 0, invert: false },
+        );
+        // SW C = CC#22 AMP (slot 4) <-> NAM (slot 3) A/B Swap
+        self.stomps[4] = make_sw(
+            22,
+            1, // Red
+            0,
+            StompTarget { kind: StompTargetKind::SlotABSwap as u8, slot: 4, param: 3, invert: false },
+        );
+        // SW D = CC#23 DLY (slot 9) + RVB (slot 10) Multi-Toggle
+        self.stomps[5] = make_sw(
+            23,
+            4, // Blue
+            (1u16 << 9) | (1u16 << 10),
+            StompTarget {
+                kind: StompTargetKind::MultiBlockBypass as u8,
+                slot: 9,
+                param: 0,
+                invert: false,
+            },
+        );
     }
 
     pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {

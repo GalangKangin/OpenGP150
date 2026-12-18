@@ -14671,6 +14671,343 @@ fn nam_sequential_full_parity_nested_3stage_and_validation() {
     assert_eq!(lin_sum.taps, 3);
 }
 
+#[test]
+fn ble_midi_mma_decoder_single_multi_running_status_and_sysex() {
+    use opengp150_core::bt_proto::{BleMidiParser, BleMidiShortEvent};
+    use opengp150_core::midi::{MidiByteParser, MidiMessage};
+
+    let mut parser = BleMidiParser::new();
+    let mut midi = MidiByteParser::new();
+    let mut raw_msgs = Vec::new();
+    let mut syx_bufs: Vec<Vec<u8>> = Vec::new();
+
+    // 1. Single CC event packet
+    parser.feed_bytes_raw(
+        &[0x80, 0x81, 0xB0, 20, 127],
+        |b| {
+            if let Some(m) = midi.feed_byte(b) {
+                raw_msgs.push(m);
+            }
+        },
+        |s| syx_bufs.push(s.to_vec()),
+    );
+    assert!(syx_bufs.is_empty());
+    assert_eq!(raw_msgs.as_slice(), &[MidiMessage::ControlChange { ch: 0, cc: 20, val: 127 }]);
+    raw_msgs.clear();
+
+    // 2. Multi-event packet with running status + Program Change
+    parser.feed_bytes_raw(
+        &[0x80, 0x82, 0xB0, 21, 127, 0x83, 22, 64, 0x84, 0xC0, 4],
+        |b| {
+            if let Some(m) = midi.feed_byte(b) {
+                raw_msgs.push(m);
+            }
+        },
+        |s| syx_bufs.push(s.to_vec()),
+    );
+    assert_eq!(
+        raw_msgs.as_slice(),
+        &[
+            MidiMessage::ControlChange { ch: 0, cc: 21, val: 127 },
+            MidiMessage::ControlChange { ch: 0, cc: 22, val: 64 },
+            MidiMessage::ProgramChange { ch: 0, pgm: 4 },
+        ]
+    );
+    raw_msgs.clear();
+
+    // 3. Cross-packet running status + SysEx + interleaved RT Clock (0xF8) + trailing CC via feed_bytes
+    let mut short_ev = Vec::new();
+    let mut syx4 = Vec::new();
+    parser.feed_bytes(&[0x80, 0x85, 0xB0, 23, 127], |ev| short_ev.push(ev), |s| syx4.push(s.to_vec()));
+    assert_eq!(short_ev, vec![BleMidiShortEvent::ControlChange(23, 127)]);
+    short_ev.clear();
+    parser.feed_bytes(
+        &[0x80, 0x86, 0xF0, 0x7E, 0x00, 0xF8, 0x06, 0x01, 0x87, 0xF7, 0x88, 0xB0, 24, 127],
+        |ev| short_ev.push(ev),
+        |s| syx4.push(s.to_vec()),
+    );
+    assert_eq!(syx4.len(), 1);
+    assert_eq!(syx4[0].as_slice(), &[0xF0, 0x7E, 0x00, 0x06, 0x01, 0xF7]);
+    assert_eq!(short_ev, vec![BleMidiShortEvent::ControlChange(24, 127)]);
+}
+
+#[test]
+fn unified_multi_block_toggle_and_exclusive_ab_swap_across_trs_usb_ble() {
+    use opengp150_core::effect_id_for_model;
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::midi::{MidiMessage, MidiTransport};
+
+    let mut node = FwNode::default();
+    node.dsp.slots[3].effect_id = effect_id_for_model(3, 0);  // NAM
+    node.dsp.slots[4].effect_id = effect_id_for_model(4, 0);  // AMP
+    node.dsp.slots[9].effect_id = effect_id_for_model(9, 0);  // DLY
+    node.dsp.slots[10].effect_id = effect_id_for_model(10, 0); // RVB
+    node.global.midi_in_source = 3; // All (TRS + USB + BLE)
+    node.global.ext_jack_mode = 2;   // TRS MIDI enabled
+    node.midi_cfg.apply_four_switch_template();
+
+    // Verify 4-Switch MIDI (A-D) template: SW D = slot 5 -> CC#23 toggles DLY (9) + RVB (10)
+    node.dsp.slots[9].enabled = false;
+    node.dsp.slots[10].enabled = false;
+
+    for transport in [MidiTransport::Trs, MidiTransport::Usb, MidiTransport::Ble] {
+        let before_dly = node.dsp.slots[9].enabled;
+        node.process_midi_message(transport, MidiMessage::ControlChange { ch: 0, cc: 23, val: 127 }, 100);
+        assert_eq!(node.dsp.slots[9].enabled, !before_dly, "DLY should toggle via {transport:?}");
+        assert_eq!(node.dsp.slots[10].enabled, !before_dly, "RVB should toggle via {transport:?}");
+        node.process_midi_message(transport, MidiMessage::ControlChange { ch: 0, cc: 23, val: 0 }, 120);
+        assert_eq!(node.dsp.slots[9].enabled, !before_dly, "Release (0) must NOT revert Toggle on Press");
+    }
+
+    // Follow Value (behavior=2): 0..63 = Off, 64..127 = On
+    node.midi_cfg.stomps[5].behavior = 2;
+    node.process_midi_message(MidiTransport::Ble, MidiMessage::ControlChange { ch: 0, cc: 23, val: 127 }, 200);
+    assert!(node.dsp.slots[9].enabled && node.dsp.slots[10].enabled);
+    node.process_midi_message(MidiTransport::Trs, MidiMessage::ControlChange { ch: 0, cc: 23, val: 0 }, 220);
+    assert!(!node.dsp.slots[9].enabled && !node.dsp.slots[10].enabled);
+
+    // Exclusive A/B Swap: SW C = slot 4 (CC#22 swaps AMP(4) <-> NAM(3) with zero overlap)
+    node.dsp.slots[4].enabled = true;
+    node.dsp.slots[3].enabled = false;
+    for transport in [MidiTransport::Usb, MidiTransport::Ble, MidiTransport::Trs] {
+        let was_amp = node.dsp.slots[4].enabled;
+        node.process_midi_message(transport, MidiMessage::ControlChange { ch: 0, cc: 22, val: 127 }, 300);
+        assert_ne!(node.dsp.slots[4].enabled, node.dsp.slots[3].enabled, "AMP/NAM must remain mutually exclusive");
+        assert_eq!(node.dsp.slots[4].enabled, !was_amp);
+        let mut l = [0.05f32; 64];
+        let mut r = [0.05f32; 64];
+        node.dsp.process_stereo_block(&mut l, &mut r);
+        assert!(l.iter().chain(r.iter()).all(|s| s.is_finite()));
+    }
+}
+
+#[test]
+fn midi_cc_tuner_toggle_and_tap_tempo_running_average() {
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::midi::{MidiMessage, MidiTransport};
+    use opengp150_core::effect_id_for_model;
+
+    let mut node = FwNode::default();
+    node.global.midi_in_source = 3;
+    node.global.ext_jack_mode = 2;
+    node.midi_cfg.apply_four_switch_template();
+    node.dsp.slots[9].effect_id = effect_id_for_model(9, 0);
+    node.dsp.slots[9].enabled = true;
+    node.dsp.slots[9].params[3] = 1.0; // Delay Sync = 1/4 note
+    node.dsp.tempo_bpm = 85;
+    node.drum.bpm = 85;
+
+    // 1. Tuner Toggle via SW A (CC#20) on BLE & TRS (Toggle on Press ignores release 0)
+    assert!(!node.tuner.enabled);
+    node.process_midi_message(MidiTransport::Ble, MidiMessage::ControlChange { ch: 0, cc: 20, val: 127 }, 100);
+    assert!(node.tuner.enabled);
+    node.process_midi_message(MidiTransport::Ble, MidiMessage::ControlChange { ch: 0, cc: 20, val: 0 }, 150);
+    assert!(node.tuner.enabled, "Release must not cancel Tuner Toggle");
+    node.process_midi_message(MidiTransport::Trs, MidiMessage::ControlChange { ch: 0, cc: 20, val: 127 }, 200);
+    assert!(!node.tuner.enabled);
+
+    // 2. Tap Tempo via SW B (CC#21): 4 taps spaced 500 ms apart -> 120.0 +/- 0.5 BPM
+    for (idx, t_ms) in [1000u32, 1500, 2000, 2500].into_iter().enumerate() {
+        let tr = if idx % 2 == 0 { MidiTransport::Ble } else { MidiTransport::Trs };
+        node.process_midi_message(tr, MidiMessage::ControlChange { ch: 0, cc: 21, val: 127 }, t_ms);
+        node.process_midi_message(tr, MidiMessage::ControlChange { ch: 0, cc: 21, val: 0 }, t_ms + 40);
+    }
+    assert_eq!(node.dsp.tempo_bpm, 120, "Expected 120 BPM after 500ms taps");
+    assert_eq!(node.drum.bpm, 120);
+
+    // 3. After >2.5s timeout, 4 taps spaced 600 ms apart reset history cleanly -> 100 BPM
+    for (idx, t_ms) in [6000u32, 6600, 7200, 7800].into_iter().enumerate() {
+        let tr = if idx % 2 == 0 { MidiTransport::Usb } else { MidiTransport::Ble };
+        node.process_midi_message(tr, MidiMessage::ControlChange { ch: 0, cc: 21, val: 127 }, t_ms);
+        node.process_midi_message(tr, MidiMessage::ControlChange { ch: 0, cc: 21, val: 0 }, t_ms + 40);
+    }
+    assert_eq!(node.dsp.tempo_bpm, 100, "Expected 100 BPM after 2.5s timeout + 600ms taps");
+}
+
+#[test]
+fn dsp_algorithmic_latency_all_stages() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::nam::A2_LITE_WEIGHT_COUNT;
+    use opengp150_core::{BLOCK_COUNT, SAMPLE_RATE, default_params_for_effect, effect_id_for_model};
+
+    fn measure_impulse(setup: impl FnOnce(&mut DspEngine)) -> (usize, usize, f32) {
+        let mut eng = Box::new(DspEngine::zeroed());
+        eng.reset_defaults();
+        for s in 0..BLOCK_COUNT {
+            eng.slots[s].enabled = false;
+            eng.routes[s] = 0;
+        }
+        setup(&mut eng);
+
+        let mut all = Vec::with_capacity(48 * 64);
+        for b in 0..48usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if b == 0 {
+                l[0] = 0.25;
+                r[0] = 0.25;
+            }
+            eng.process_stereo_block(&mut l, &mut r);
+            all.extend_from_slice(&l);
+        }
+        let mut peak_idx = 0usize;
+        let mut peak_val = 0.0f32;
+        for (i, &s) in all.iter().enumerate() {
+            if s.abs() > peak_val {
+                peak_val = s.abs();
+                peak_idx = i;
+            }
+        }
+        let onset_thresh = (peak_val * 0.1).max(1e-5);
+        let onset_idx = all.iter().position(|&s| s.abs() >= onset_thresh).unwrap_or(0);
+        (onset_idx, peak_idx, peak_val)
+    }
+
+    // 1. Bypass / Dry passthrough -> exact 0-sample latency
+    let (dry_on, dry_pk, _) = measure_impulse(|_| {});
+    assert_eq!(dry_on, 0);
+    assert_eq!(dry_pk, 0);
+
+    // 2. OD (slot 2) + Whitebox Citrus Roar 120 (slot 4, model 3) + 5-Band PEQ (slot 7)
+    let (wb_on, wb_pk, _) = measure_impulse(|eng| {
+        eng.slots[2].enabled = true;
+        eng.slots[2].effect_id = effect_id_for_model(2, 0);
+        eng.slots[2].params = default_params_for_effect(eng.slots[2].effect_id, 2);
+        eng.slots[4].enabled = true;
+        eng.slots[4].effect_id = effect_id_for_model(4, 3);
+        eng.slots[4].params = default_params_for_effect(eng.slots[4].effect_id, 4);
+        eng.slots[7].enabled = true;
+        eng.slots[7].effect_id = effect_id_for_model(7, 0);
+        eng.slots[7].params = default_params_for_effect(eng.slots[7].effect_id, 7);
+    });
+    assert!(wb_on <= 16, "Analog Whitebox chain onset latency too high: {wb_on} samples");
+
+    // 3. NAM A2-Lite (slot 3) causal sample-by-sample dilated WaveNet
+    let mut a2_weights = vec![0.0f32; A2_LITE_WEIGHT_COUNT];
+    for (i, w) in a2_weights.iter_mut().enumerate() {
+        *w = (((i * 37 + 11) % 200) as f32 - 100.0) * 0.002;
+    }
+    a2_weights[A2_LITE_WEIGHT_COUNT - 1] = 1.0;
+    let (nam_on, nam_pk, _) = measure_impulse(|eng| {
+        eng.nam
+            .load_a2_lite_raw_weights(&a2_weights, SAMPLE_RATE, 0.0, 0.0, None, None, None)
+            .expect("load A2-Lite weights");
+        eng.slots[3].enabled = true;
+        eng.slots[3].effect_id = effect_id_for_model(3, 0);
+        eng.slots[3].params = default_params_for_effect(eng.slots[3].effect_id, 3);
+        eng.slots[3].params[6] = 1.0;
+    });
+    assert_eq!(nam_on, 0, "Causal NAM A2-Lite should have 0-sample block latency, got {nam_on}");
+
+    // 4. UPOLS 2048-tap FFT Cabinet IR (Dirac impulse IR) -> exact 0-sample latency
+    let mut ir = vec![0i16; 2048];
+    ir[0] = 20_000;
+    let (cab_on, cab_pk, _) = measure_impulse(|eng| {
+        eng.slots[6].enabled = true;
+        eng.slots[6].effect_id = effect_id_for_model(6, 0);
+        eng.slots[6].params = default_params_for_effect(eng.slots[6].effect_id, 6);
+        eng.slots[6].params[0] = 0.0;
+        eng.slots[6].params[1] = 100.0;
+        eng.slots[6].params[2] = 20_000.0;
+        eng.slots[6].params[3] = 1.0;
+        eng.load_cab_ir_i16(&ir);
+        eng.set_ir_taps(2048);
+    });
+    assert_eq!(cab_on, 0, "UPOLS FFT IR should add 0 samples latency");
+    assert_eq!(cab_pk, 0);
+
+    // 5. Whammy WSOLA Pitch Shifter (+1 Oct, slot 8 model 7) on sustained tone
+    let mut whammy_eng = Box::new(DspEngine::zeroed());
+    whammy_eng.reset_defaults();
+    for s in 0..BLOCK_COUNT {
+        whammy_eng.slots[s].enabled = s == 8;
+        whammy_eng.routes[s] = 0;
+    }
+    whammy_eng.slots[8].effect_id = effect_id_for_model(8, 7);
+    whammy_eng.slots[8].params = default_params_for_effect(whammy_eng.slots[8].effect_id, 8);
+    whammy_eng.slots[8].params[0] = 100.0; // +1 Oct toe down
+    whammy_eng.slots[8].params[2] = 100.0; // 100% wet
+    let mut w_all = Vec::with_capacity(48 * 64);
+    for b in 0..48usize {
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let n = b * 64 + i;
+            if n >= 64 {
+                l[i] = 0.25 * ((n as f32) * 0.06).sin();
+                r[i] = l[i];
+            }
+        }
+        whammy_eng.process_stereo_block(&mut l, &mut r);
+        w_all.extend_from_slice(&l);
+    }
+    let w_onset_abs = w_all.iter().position(|&s| s.abs() > 1e-4).unwrap_or(usize::MAX);
+    let w_latency_samp = w_onset_abs.saturating_sub(64);
+    assert!(w_latency_samp <= 1024, "WSOLA Whammy latency too high: {w_latency_samp} samples");
+
+    let ms = |s: usize| (s as f64) * 1000.0 / (SAMPLE_RATE as f64);
+    println!(
+        "LATENCY_DSP: dry=({dry_on}/{dry_pk} samp, {:.3} ms) | od_amp_peq=({wb_on}/{wb_pk} samp, {:.3} ms) | nam_a2=({nam_on}/{nam_pk} samp, {:.3} ms) | upols_2048=({cab_on}/{cab_pk} samp, {:.3} ms) | whammy_wsola=({w_latency_samp} samp, {:.3} ms)",
+        ms(dry_pk), ms(wb_pk), ms(nam_on), ms(cab_pk), ms(w_latency_samp)
+    );
+}
+
+#[cfg(feature = "hw-tests")]
+#[test]
+fn live_hw_midi_and_dsp_latency_benchmark() {
+    use opengp150::link::{Link, TargetLink};
+    use std::time::Instant;
+
+    let mut link = TargetLink::Hardware(Link::connect(None).expect("connect live GP-150"));
+    // Warm up 2 polls
+    for _ in 0..2 {
+        let _ = link.get_midi_diag().expect("warmup midi_diag");
+    }
+
+    let mut rtts_ms = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let t0 = Instant::now();
+        let _ = link.get_midi_diag().expect("live get_midi_diag");
+        rtts_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    rtts_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let rtt_min = rtts_ms[0];
+    let rtt_med = rtts_ms[rtts_ms.len() / 2];
+    let rtt_p95 = rtts_ms[(rtts_ms.len() * 95) / 100];
+    let rtt_max = rtts_ms[rtts_ms.len() - 1];
+
+    let hw = link.audio_hw_diag().expect("live audio_hw_diag");
+    let rec = hw[1];
+    assert_eq!(rec, 0, "Expected audio rec == 0");
+
+    let nd = link.read_nam_diag().expect("live read_nam_diag");
+    assert_eq!(nd.overrun_skips, 0, "Expected overrun_skips == 0");
+
+    let clk_mhz = if nd.cpu_mhz > 0 { nd.cpu_mhz as f64 } else { 792.0 };
+    let cyc_to_ms = |cyc: u32| (cyc as f64) / (clk_mhz * 1000.0);
+    let block_budget_ms = 64.0 * 1000.0 / 48_000.0;
+    let nam_ms = cyc_to_ms(nd.nam_cycles);
+    let cab_ms = cyc_to_ms(nd.cab_cycles);
+    let isr_ms = cyc_to_ms(nd.isr_cycles);
+    let peak_ms = cyc_to_ms(nd.isr_peak_cycles);
+
+    println!(
+        "LATENCY_HW: clk={}MHz | budget={block_budget_ms:.3}ms | nam={:.3}ms ({} cyc, {:.1}%) | cab={:.3}ms ({} cyc, {:.1}%) | isr={:.3}ms ({:.1}%) | peak={:.3}ms ({:.1}%) | overrun_skips={} | usb_midi_rtt_ms=(min={rtt_min:.2}, med={rtt_med:.2}, p95={rtt_p95:.2}, max={rtt_max:.2})",
+        clk_mhz as u32,
+        nam_ms,
+        nd.nam_cycles,
+        (nam_ms / block_budget_ms) * 100.0,
+        cab_ms,
+        nd.cab_cycles,
+        (cab_ms / block_budget_ms) * 100.0,
+        isr_ms,
+        (isr_ms / block_budget_ms) * 100.0,
+        peak_ms,
+        (peak_ms / block_budget_ms) * 100.0,
+        nd.overrun_skips,
+    );
+}
+
 
 
 

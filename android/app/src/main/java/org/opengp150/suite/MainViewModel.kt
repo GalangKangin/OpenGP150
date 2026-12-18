@@ -32,6 +32,8 @@ import org.opengp150.suite.protocol.PresetSnapshot
 import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
+import org.opengp150.suite.protocol.UsbFirmwareUpdater
+import org.opengp150.suite.transport.BleMidiBridge
 import org.opengp150.suite.transport.BleMidiScanner
 import org.opengp150.suite.transport.BleMidiTransport
 import org.opengp150.suite.transport.DemoTransport
@@ -39,6 +41,8 @@ import org.opengp150.suite.transport.DiscoveredBleDevice
 import org.opengp150.suite.transport.Gp150Transport
 import org.opengp150.suite.transport.TransportKind
 import org.opengp150.suite.transport.UsbMidiTransport
+
+enum class FlashTransportMode { USB_OTG, BLE_OTA }
 
 class MainViewModel : ViewModel() {
     var transport: Gp150Transport = DemoTransport()
@@ -100,6 +104,34 @@ class MainViewModel : ViewModel() {
         private set
     var otaCheckError by mutableStateOf<String?>(null)
         private set
+    var flashTransportMode by mutableStateOf(FlashTransportMode.USB_OTG)
+    val isBootloaderConnected: Boolean
+        get() = connectionKind == TransportKind.USB_OTG && transport.isBootloaderMode
+
+    // BT MIDI Controller Bridge state
+    var btBridgeScanning by mutableStateOf(false)
+        private set
+    var btBridgeDevices by mutableStateOf<List<DiscoveredBleDevice>>(emptyList())
+        private set
+    var btBridgeConnectedName by mutableStateOf<String?>(null)
+        private set
+    var btBridgeRxCount by mutableIntStateOf(0)
+        private set
+    private var btBridgeJob: Job? = null
+    private val btMidiBridge = BleMidiBridge(
+        onShortMidiEvent = { msg ->
+            viewModelScope.launch {
+                if (connectionKind != TransportKind.DEMO && !transport.isBootloaderMode && !otaFlashing) {
+                    if (transport.sendRawMidi(msg)) {
+                        btBridgeRxCount += 1
+                    }
+                }
+            }
+        },
+        onConnectionChanged = { connected, name ->
+            btBridgeConnectedName = if (connected) name else null
+        },
+    )
     private var otaStartupChecked = false
     private var lastBleDevice: BluetoothDevice? = null
     private var lastBleDisplayName: String? = null
@@ -176,7 +208,7 @@ class MainViewModel : ViewModel() {
                 if (!draggingNow && isUserDragging) {
                     isUserDragging = false
                 }
-                if (presetScanActive || draggingNow || isSaving || uploadProgress != null || otaFlashing) continue
+                if (presetScanActive || draggingNow || isSaving || uploadProgress != null || otaFlashing || isBootloaderConnected) continue
                 if (connectionKind != TransportKind.DEMO && installedFwVersion == null) {
                     transport.getCustomInfo()?.displayVersion?.let { installedFwVersion = it }
                 }
@@ -266,6 +298,19 @@ class MainViewModel : ViewModel() {
             return false
         }
         transport.close()
+        if (usb.isBootloaderMode) {
+            transport = usb
+            lastObservedBlocksMask = -1
+            installedFwVersion = null
+            batteryPct = 255
+            batteryCharging = false
+            connectionKind = TransportKind.USB_OTG
+            connectionLabel = usb.label
+            flashTransportMode = FlashTransportMode.USB_OTG
+            connectionGeneration += 1
+            statusText = "GP-150 USB Bootloader (Ready to Flash)"
+            return true
+        }
         usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
         transport = usb
         lastObservedBlocksMask = -1
@@ -274,6 +319,7 @@ class MainViewModel : ViewModel() {
         batteryCharging = false
         connectionKind = TransportKind.USB_OTG
         connectionLabel = usb.label
+        flashTransportMode = FlashTransportMode.USB_OTG
         connectionGeneration += 1
         statusText = "Connected: ${usb.label}"
         viewModelScope.launch {
@@ -355,6 +401,7 @@ class MainViewModel : ViewModel() {
             batteryCharging = false
             connectionKind = TransportKind.BLE_MIDI
             connectionLabel = ble.label
+            flashTransportMode = FlashTransportMode.BLE_OTA
             connectionGeneration += 1
             statusText = "Connected wirelessly: ${ble.label}"
             isBleConnecting = false
@@ -773,6 +820,60 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun applyFourSwitchTemplate() {
+        val next = PresetMidiConfig.fourSwitchTemplate(stomps)
+        stomps = next
+        viewModelScope.launch {
+            for (idx in 2..5) {
+                transport.setStompSlot(idx, next[idx])?.let { (fm, list) ->
+                    global = global.copy(footswitchMode = fm)
+                    stomps = list
+                }
+            }
+            statusText = "Applied 4-Switch MIDI (A-D) quick template across TRS, USB & BLE MIDI"
+        }
+    }
+
+    fun scanBtMidiControllers(context: Context) {
+        if (btBridgeScanning) return
+        btBridgeJob?.cancel()
+        btBridgeScanning = true
+        val appCtx = context.applicationContext
+        btBridgeJob = viewModelScope.launch {
+            val res = BleMidiBridge.scanControllers(appCtx, durationMs = 3500L) { snap ->
+                viewModelScope.launch { btBridgeDevices = snap }
+            }
+            btBridgeScanning = false
+            res.onSuccess { btBridgeDevices = it }
+                .onFailure { statusText = it.message ?: "BT MIDI scan failed" }
+        }
+    }
+
+    fun connectBtMidiController(context: Context, device: DiscoveredBleDevice) {
+        btBridgeJob?.cancel()
+        btBridgeScanning = false
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            statusText = "Connecting BT MIDI controller: ${device.name}..."
+            val ok = btMidiBridge.connect(appCtx, device.device, device.name)
+            statusText = if (ok) {
+                "BT MIDI Bridge active: ${device.name} -> GP-150"
+            } else {
+                "Could not connect BT MIDI controller: ${device.name}"
+            }
+        }
+    }
+
+    fun disconnectBtMidiController() {
+        btMidiBridge.disconnect()
+        statusText = "BT MIDI Controller Bridge disconnected"
+    }
+
+    override fun onCleared() {
+        btMidiBridge.close()
+        super.onCleared()
+    }
+
     fun saveCcMap(idx: Int, map: MidiCcParamMap) {
         val next = ccMaps.toMutableList()
         next[idx.coerceIn(0, 11)] = map
@@ -959,29 +1060,50 @@ class MainViewModel : ViewModel() {
         otaCompleteVersion = null
 
         // Mandatory host-side HTFW safety preflight before transmitting byte 0
-        val app0x62 = HtfwValidator.validateAndExtractApp0x62(binBytes).getOrElse { err ->
+        val verifiedPkg = UsbFirmwareUpdater.verifyFirmwarePackage(binBytes).getOrElse { err ->
             otaFlashError = err.message ?: "Unsafe firmware image rejected"
             statusText = otaFlashError!!
             return
         }
 
-        val wasBle = connectionKind == TransportKind.BLE_MIDI
+        val useUsbOtg = (flashTransportMode == FlashTransportMode.USB_OTG) && (transport is UsbMidiTransport)
+        if (!useUsbOtg && connectionKind == TransportKind.USB_OTG && transport.isBootloaderMode) {
+            otaFlashError = "GP-150 is in USB Bootloader — switch flash method to USB-C OTG."
+            statusText = otaFlashError!!
+            return
+        }
+
+        val wasBle = !useUsbOtg && connectionKind == TransportKind.BLE_MIDI
         val appContext = context.applicationContext
         otaFlashing = true
         otaFlashProgress = 0.01f
-        otaFlashMessage = "Staging verified firmware (${app0x62.size / 1024} KB)..."
+        otaFlashMessage = "Verifying ${verifiedPkg.deviceName} ${verifiedPkg.version} (${verifiedPkg.appRegion.size / 1024} KiB)..."
 
         viewModelScope.launch {
             try {
-                val res = transport.bulkTransfer(BulkTarget.OTA_APP, 0, app0x62) { pct, msg ->
-                    otaFlashProgress = pct.coerceIn(0f, 1f)
-                    otaFlashMessage = msg
-                }
-                res.getOrElse { err ->
-                    otaFlashError = err.message ?: "OTA transfer failed"
-                    otaFlashMessage = "OTA failed: ${otaFlashError}"
-                    statusText = otaFlashMessage
-                    return@launch
+                if (useUsbOtg) {
+                    val usb = transport as UsbMidiTransport
+                    val usbRes = UsbFirmwareUpdater.flashOverUsbOtg(usb, binBytes) { pct, msg ->
+                        otaFlashProgress = pct.coerceIn(0f, 1f)
+                        otaFlashMessage = msg
+                    }
+                    usbRes.getOrElse { err ->
+                        otaFlashError = err.message ?: "USB-C OTG flash failed"
+                        otaFlashMessage = "USB Flash failed: $otaFlashError"
+                        statusText = otaFlashMessage
+                        return@launch
+                    }
+                } else {
+                    val res = transport.bulkTransfer(BulkTarget.OTA_APP, 0, verifiedPkg.appRegion) { pct, msg ->
+                        otaFlashProgress = pct.coerceIn(0f, 1f)
+                        otaFlashMessage = msg
+                    }
+                    res.getOrElse { err ->
+                        otaFlashError = err.message ?: "OTA transfer failed"
+                        otaFlashMessage = "OTA failed: ${otaFlashError}"
+                        statusText = otaFlashMessage
+                        return@launch
+                    }
                 }
 
                 // Expected reboot disconnect: wait up to 30s for normal app mode + verified live version
@@ -1013,7 +1135,7 @@ class MainViewModel : ViewModel() {
                     } else {
                         val dev = UsbMidiTransport.findDevice(appContext)
                         val usb = dev?.let { UsbMidiTransport.open(appContext, it) }
-                        if (usb != null) {
+                        if (usb != null && !usb.isBootloaderMode) {
                             usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
                             transport = usb
                             usb.openSession()
@@ -1022,6 +1144,7 @@ class MainViewModel : ViewModel() {
                             reconnected = true
                             break
                         }
+                        usb?.close()
                     }
                     delay(1200L)
                 }

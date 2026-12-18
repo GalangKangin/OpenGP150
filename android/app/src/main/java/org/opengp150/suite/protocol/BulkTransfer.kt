@@ -127,6 +127,8 @@ object BulkTransferRunner {
         target: BulkTarget,
         slot: Int,
         data: ByteArray,
+        windowChunks: Int = BulkConst.WINDOW_CHUNKS,
+        interChunkDelayMs: Long = 4L,
         onProgress: (Float, String) -> Unit,
     ): Result<BulkStatus> {
         val crc32 = crc32Ieee(data)
@@ -153,6 +155,7 @@ object BulkTransferRunner {
         }
 
         var windowRetries = 0
+        val streamStartMs = System.currentTimeMillis()
         while (offset < data.size) {
             val winStart = offset
             var cursor = winStart
@@ -160,9 +163,9 @@ object BulkTransferRunner {
             var winStatus: BulkStatus? = null
             var txBroken = false
 
-            while (cursor < data.size && sentInWin < BulkConst.WINDOW_CHUNKS) {
+            while (cursor < data.size && sentInWin < windowChunks) {
                 val end = (cursor + BulkConst.CHUNK_SIZE).coerceAtMost(data.size)
-                val isWinEnd = end == data.size || sentInWin + 1 == BulkConst.WINDOW_CHUNKS
+                val isWinEnd = end == data.size || sentInWin + 1 == windowChunks
                 val chunkPayload = ByteArray(6 + (end - cursor))
                 chunkPayload[0] = BulkConst.OP_CHUNK
                 chunkPayload[1] = if (isWinEnd) 1 else 0
@@ -177,7 +180,7 @@ object BulkTransferRunner {
                         txBroken = true
                         break
                     }
-                    delay(4L)
+                    if (interChunkDelayMs > 0L) delay(interChunkDelayMs)
                 }
                 cursor = end
                 sentInWin++
@@ -192,7 +195,7 @@ object BulkTransferRunner {
                 if (windowRetries > BulkConst.MAX_WINDOW_RETRIES) {
                     return Result.failure(
                         IllegalStateException(
-                            "BLE link dropped at $offset/${data.size} B — tap Retry to resume",
+                            "${adapter.transportLabel} link dropped at $offset/${data.size} B — tap Retry to resume",
                         ),
                     )
                 }
@@ -209,9 +212,11 @@ object BulkTransferRunner {
                 offset = confirmed
                 windowRetries = 0
                 val frac = offset.toFloat() / data.size.coerceAtLeast(1)
+                val elapsedSec = ((System.currentTimeMillis() - streamStartMs).coerceAtLeast(1L)) / 1000f
+                val kbPerSec = (offset / 1024f) / elapsedSec
                 onProgress(
                     0.05f + 0.85f * frac,
-                    "Uploading via ${adapter.transportLabel} (${offset / 1024}/${data.size / 1024} KB)...",
+                    "Writing ${offset / 1024} / ${data.size / 1024} KiB via ${adapter.transportLabel} (%.0f KB/s)...".format(kbPerSec),
                 )
             } else {
                 offset = confirmed
@@ -219,7 +224,7 @@ object BulkTransferRunner {
                 if (windowRetries > BulkConst.MAX_WINDOW_RETRIES) {
                     return Result.failure(
                         IllegalStateException(
-                            "BLE chunk loss at $offset/${data.size} B after ${BulkConst.MAX_WINDOW_RETRIES} retries — tap Retry to resume",
+                            "${adapter.transportLabel} chunk loss at $offset/${data.size} B after ${BulkConst.MAX_WINDOW_RETRIES} retries",
                         ),
                     )
                 }
@@ -274,6 +279,23 @@ object BulkTransferRunner {
  * verifies HTFW header CRC-16, LZO1X decompression, per-region CRC-16, device_name == "GP-150",
  * Region 0x62 @ 0x0003_8000, `0xFF*8` CRT0 prefix, ITCM <= 224 KiB, and Cortex-M7 vectors.
  */
+data class HtfwRegion(
+    val index: Int,
+    val crc16Expected: Int,
+    val pad: Int,
+    val kind: Int,
+    val loadAddr: Long,
+    val data: ByteArray,
+)
+
+data class VerifiedHtfwPackage(
+    val deviceName: String,
+    val version: String,
+    val regions: List<HtfwRegion>,
+    val appRegion: ByteArray,
+    val rawBin: ByteArray,
+)
+
 object HtfwValidator {
     fun crc16Modbus(data: ByteArray, off: Int = 0, len: Int = data.size - off): Int {
         var crc = 0xFFFF
@@ -454,7 +476,7 @@ object HtfwValidator {
         return out.toByteArray()
     }
 
-    fun validateAndExtractApp0x62(data: ByteArray): Result<ByteArray> = runCatching {
+    fun verifyAndParsePackage(data: ByteArray): Result<VerifiedHtfwPackage> = runCatching {
         require(data.size >= 0x38) { "Unsafe firmware image: smaller than 56-byte HTFW header" }
         require(
             data[0] == 'H'.code.toByte() &&
@@ -473,6 +495,12 @@ object HtfwValidator {
         val nul = nameBytes.indexOf(0).let { if (it < 0) 16 else it }
         val devName = String(nameBytes, 0, nul, Charsets.UTF_8)
         require(devName == "GP-150") { "Unsafe firmware image: device '$devName' != 'GP-150'" }
+
+        val version = if (data[28] == 'V'.code.toByte()) {
+            "V${data[29].toInt() and 0xFF}.${data[30].toInt() and 0xFF}.${data[31].toInt() and 0xFF}"
+        } else {
+            "${data[28].toInt() and 0xFF}.${data[29].toInt() and 0xFF}.${data[30].toInt() and 0xFF}"
+        }
 
         val compFlag = data[0x21].toInt() and 0xFF
         val regionCount = data[0x22].toInt() and 0xFF
@@ -495,10 +523,12 @@ object HtfwValidator {
             else -> error("Unsupported HTFW compression flag: 0x%02x".format(compFlag))
         }
 
+        val parsedRegions = mutableListOf<HtfwRegion>()
         var appRegion: ByteArray? = null
         for (i in 0 until regionCount) {
             val off = dirBase + i * 16
             val rCrcExp = ((data[off].toInt() and 0xFF) shl 8) or (data[off + 1].toInt() and 0xFF)
+            val pad = data[off + 2].toInt() and 0xFF
             val kind = data[off + 3].toInt() and 0xFF
             val loadAddr = leU32(data, off + 4)
             val streamOff = leU32(data, off + 8).toInt()
@@ -518,6 +548,16 @@ object HtfwValidator {
                 }
                 appRegion = slice
             }
+            parsedRegions.add(
+                HtfwRegion(
+                    index = i,
+                    crc16Expected = rCrcExp,
+                    pad = pad,
+                    kind = kind,
+                    loadAddr = loadAddr,
+                    data = slice,
+                ),
+            )
         }
 
         val app = appRegion ?: error("Unsafe firmware image: missing Region 0x62 @ 0x00038000")
@@ -560,6 +600,15 @@ object HtfwValidator {
             vecOff += 4
         }
         require(irqs >= 5) { "Unsafe firmware image: incomplete NVIC vector table ($irqs handlers)" }
-        app
+        VerifiedHtfwPackage(
+            deviceName = devName,
+            version = version,
+            regions = parsedRegions,
+            appRegion = app,
+            rawBin = data,
+        )
     }
+
+    fun validateAndExtractApp0x62(data: ByteArray): Result<ByteArray> =
+        verifyAndParsePackage(data).map { it.appRegion }
 }

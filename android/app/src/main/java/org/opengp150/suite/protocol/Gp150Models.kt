@@ -239,7 +239,7 @@ data class StompTarget(
     val invert: Boolean = false,
 ) {
     fun encodeTo(out: ByteArray, off: Int) {
-        out[off] = kind.coerceIn(0, 14).toByte()
+        out[off] = kind.coerceIn(0, 17).toByte()
         out[off + 1] = slot.coerceIn(0, 11).toByte()
         out[off + 2] = param.coerceIn(0, 17).toByte()
         out[off + 3] = if (invert) 1 else 0
@@ -248,7 +248,7 @@ data class StompTarget(
     companion object {
         const val WIRE_LEN = 4
         fun decode(bytes: ByteArray, off: Int): StompTarget = StompTarget(
-            kind = (bytes[off].toInt() and 0xFF).coerceIn(0, 14),
+            kind = (bytes[off].toInt() and 0xFF).coerceIn(0, 17),
             slot = (bytes[off + 1].toInt() and 0xFF).coerceIn(0, 11),
             param = (bytes[off + 2].toInt() and 0xFF).coerceIn(0, 17),
             invert = bytes[off + 3].toInt() != 0,
@@ -261,8 +261,9 @@ data class StompAssign(
     val triggerKind: Int = 1, // 0=HW FS, 1=MIDI CC, 2=MIDI Note
     val midiCh: Int = 0,
     val triggerNum: Int = 20,
-    val behavior: Int = 0,    // 0=Latch, 1=Momentary, 2=Threshold
+    val behavior: Int = 0,    // 0=Toggle on Press, 1=Momentary, 2=Follow CC Threshold
     val ledColor: Int = 0,    // 0=AutoCat, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan
+    val blockMask: Int = 0,   // Multi-block toggle bitmask (bits 0..11)
     val targets: List<StompTarget> = listOf(StompTarget(), StompTarget(), StompTarget()),
 ) {
     fun encode(): ByteArray {
@@ -273,6 +274,9 @@ data class StompAssign(
         out[3] = (triggerNum and 0x7F).toByte()
         out[4] = behavior.coerceIn(0, 2).toByte()
         out[5] = ledColor.coerceIn(0, 6).toByte()
+        val masked = blockMask and 0x0FFF
+        out[6] = (masked and 0xFF).toByte()
+        out[7] = ((masked ushr 8) and 0x0F).toByte()
         for (i in 0 until 3) {
             (targets.getOrNull(i) ?: StompTarget()).encodeTo(out, 8 + i * StompTarget.WIRE_LEN)
         }
@@ -284,6 +288,7 @@ data class StompAssign(
         fun decode(bytes: ByteArray, off: Int = 0): StompAssign? {
             if (off + WIRE_LEN > bytes.size) return null
             val t = List(3) { StompTarget.decode(bytes, off + 8 + it * StompTarget.WIRE_LEN) }
+            val mask = leU16(bytes, off + 6) and 0x0FFF
             return StompAssign(
                 enabled = bytes[off].toInt() != 0,
                 triggerKind = (bytes[off + 1].toInt() and 0xFF).coerceIn(0, 2),
@@ -291,6 +296,7 @@ data class StompAssign(
                 triggerNum = bytes[off + 3].toInt() and 0x7F,
                 behavior = (bytes[off + 4].toInt() and 0xFF).coerceIn(0, 2),
                 ledColor = (bytes[off + 5].toInt() and 0xFF).coerceIn(0, 6),
+                blockMask = mask,
                 targets = t,
             )
         }
@@ -431,6 +437,58 @@ data class PresetMidiConfig(
                 1 -> StompAssign(enabled = true, triggerKind = 0, triggerNum = 1, targets = listOf(StompTarget(1, 9), StompTarget(), StompTarget()))
                 else -> StompAssign(enabled = false, triggerKind = 1, triggerNum = 20 + i)
             }
+        }
+
+        /** Quick Setup: 4-Switch MIDI (A-D) across TRS, USB, and BLE MIDI. */
+        fun fourSwitchTemplate(base: List<StompAssign> = defaultStomps()): List<StompAssign> {
+            val out = List(12) { i -> base.getOrNull(i) ?: defaultStomps()[i] }.toMutableList()
+            val emptyTargets = listOf(StompTarget(), StompTarget(), StompTarget())
+            // SW A -> CC#20 Tuner Toggle
+            out[2] = StompAssign(
+                enabled = true,
+                triggerKind = 1,
+                midiCh = 0,
+                triggerNum = 20,
+                behavior = 0,
+                ledColor = 6,
+                blockMask = 0,
+                targets = listOf(StompTarget(kind = 5, slot = 0, param = 0), StompTarget(), StompTarget()),
+            )
+            // SW B -> CC#21 Tap Tempo
+            out[3] = StompAssign(
+                enabled = true,
+                triggerKind = 1,
+                midiCh = 0,
+                triggerNum = 21,
+                behavior = 0,
+                ledColor = 3,
+                blockMask = 0,
+                targets = listOf(StompTarget(kind = 4, slot = 0, param = 0), StompTarget(), StompTarget()),
+            )
+            // SW C -> CC#22 Exclusive AMP (4) <-> NAM (3) A/B Swap
+            out[4] = StompAssign(
+                enabled = true,
+                triggerKind = 1,
+                midiCh = 0,
+                triggerNum = 22,
+                behavior = 0,
+                ledColor = 1,
+                blockMask = 0,
+                targets = listOf(StompTarget(kind = 16, slot = 4, param = 3), StompTarget(), StompTarget()),
+            )
+            // SW D -> CC#23 Multi-Block Toggle DLY (9) + RVB (10)
+            val dlyRvbMask = (1 shl 9) or (1 shl 10)
+            out[5] = StompAssign(
+                enabled = true,
+                triggerKind = 1,
+                midiCh = 0,
+                triggerNum = 23,
+                behavior = 0,
+                ledColor = 4,
+                blockMask = dlyRvbMask,
+                targets = listOf(StompTarget(kind = 15, slot = 9, param = 0)) + emptyTargets.drop(1),
+            )
+            return out
         }
 
         fun decode(bytes: ByteArray): PresetMidiConfig? {

@@ -92,13 +92,15 @@ pub enum BleMidiShortEvent {
     ControlChange(u8, u8),
 }
 
-/// Strips BLE-MIDI RFC 7612 timestamp bytes (`0x80..0xFF` header/timestamp markers) and extracts
-/// both short channel messages (`PC`/`CC`) and complete SysEx frames (`0xF0 .. 0xF7`).
+/// Strips BLE-MIDI RFC 7612 / MMA timestamp bytes (`0x80..0xFF` header/timestamp markers) and extracts
+/// clean MIDI byte streams (`on_midi_byte`, preserving running status & interleaved real-time) plus complete
+/// SysEx frames (`0xF0 .. 0xF7`, `on_sysex`).
 pub struct BleMidiParser {
     sysex_buf: [u8; 1024],
     sysex_len: usize,
     in_sysex: bool,
     status: u8,
+    need_data: u8,
     data0: u8,
     have_data0: bool,
 }
@@ -116,13 +118,31 @@ impl BleMidiParser {
             sysex_len: 0,
             in_sysex: false,
             status: 0,
+            need_data: 0,
             data0: 0,
             have_data0: false,
         }
     }
 
-    /// Strips BLE-MIDI RFC 7612 timestamps and feeds clean raw MIDI bytes (`on_midi_byte`)
+    #[inline]
+    const fn expected_data_len(st: u8) -> u8 {
+        match st & 0xF0 {
+            0xC0 | 0xD0 => 1,
+            0x80 | 0x90 | 0xA0 | 0xB0 | 0xE0 => 2,
+            0xF0 => match st {
+                0xF1 | 0xF3 => 1,
+                0xF2 => 2,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// Strips BLE-MIDI RFC 7612 / MMA timestamps and feeds clean raw MIDI bytes (`on_midi_byte`)
     /// plus complete SysEx frames (`0xF0..0xF7`, `on_sysex`).
+    ///
+    /// Supports single events, multiple events per BLE packet, MMA Running Status
+    /// (`[Hdr, Ts, d0, d1]`), SysEx continuation across packets, and interleaved Real-Time (`0xF8..0xFF`).
     pub fn feed_bytes_raw<FByte, FSysex>(
         &mut self,
         bytes: &[u8],
@@ -135,18 +155,62 @@ impl BleMidiParser {
         if bytes.is_empty() {
             return;
         }
-        // BLE-MIDI packet format (RFC 7612 / Apple BLE-MIDI):
-        // Byte 0: Header byte `10xxxxxx` (`0x80..0xBF`) when first event follows or inside packet.
-        // Byte 1+: Either Timestamp `1xxxxxxx` (`0x80..0xFF`) followed by MIDI Status (`0x80..0xFF`),
-        //          OR MIDI data byte (`0x00..0x7F`, running status / SysEx continuation).
-        let mut i = 0usize;
-        if !self.in_sysex
-            && bytes.len() >= 2
-            && (bytes[0] & 0xC0) == 0x80
-            && ((bytes[1] & 0x80) != 0 || self.status != 0)
-        {
-            i = 1;
+        // Standard MMA BLE-MIDI packets start with a 1-byte Header `10xxxxxx` (`0x80..0xBF`), followed by
+        // either a Timestamp `1xxxxxxx` (normal packet) or SysEx continuation data `0xxxxxxx` (`in_sysex`).
+        let is_ble_pkt = (bytes[0] & 0xC0) == 0x80
+            && (self.in_sysex || (bytes.len() >= 2 && (bytes[1] & 0x80) != 0));
+        if !is_ble_pkt {
+            // Raw serial MIDI fallback (no MMA BLE header/timestamps).
+            for &b in bytes {
+                if b >= 0xF8 {
+                    on_midi_byte(b);
+                } else if b == 0xF0 {
+                    self.in_sysex = true;
+                    self.sysex_len = 1;
+                    self.sysex_buf[0] = 0xF0;
+                    self.status = 0;
+                } else if self.in_sysex {
+                    if b == 0xF7 {
+                        if self.sysex_len < self.sysex_buf.len() {
+                            self.sysex_buf[self.sysex_len] = 0xF7;
+                            self.sysex_len += 1;
+                            on_sysex(&self.sysex_buf[..self.sysex_len]);
+                        }
+                        self.in_sysex = false;
+                        self.sysex_len = 0;
+                    } else if (b & 0x80) == 0 {
+                        if self.sysex_len < self.sysex_buf.len() {
+                            self.sysex_buf[self.sysex_len] = b;
+                            self.sysex_len += 1;
+                        } else {
+                            self.in_sysex = false;
+                            self.sysex_len = 0;
+                        }
+                    } else {
+                        self.in_sysex = false;
+                        self.sysex_len = 0;
+                        if b < 0xF0 {
+                            self.status = b;
+                            self.have_data0 = false;
+                        }
+                        on_midi_byte(b);
+                    }
+                } else {
+                    if (b & 0x80) != 0 && b < 0xF0 {
+                        self.status = b;
+                        self.have_data0 = false;
+                    }
+                    on_midi_byte(b);
+                }
+            }
+            return;
         }
+
+        // Skip Header byte (byte 0).
+        let mut i = 1usize;
+        let mut expect_ts = !self.in_sysex;
+        let mut after_ts = false;
+        let mut need_data = 0u8;
 
         while i < bytes.len() {
             let b = bytes[i];
@@ -154,16 +218,26 @@ impl BleMidiParser {
 
             if b >= 0xF8 {
                 on_midi_byte(b);
+                if self.in_sysex {
+                    continue;
+                }
+                expect_ts = need_data == 0;
+                after_ts = false;
                 continue;
             }
 
-            if b == 0xF0 {
-                self.in_sysex = true;
-                self.sysex_len = 1;
-                self.sysex_buf[0] = 0xF0;
-                continue;
-            }
             if self.in_sysex {
+                if (b & 0x80) == 0 {
+                    if self.sysex_len < self.sysex_buf.len() {
+                        self.sysex_buf[self.sysex_len] = b;
+                        self.sysex_len += 1;
+                    } else {
+                        self.in_sysex = false;
+                        self.sysex_len = 0;
+                    }
+                    continue;
+                }
+                // Status/Timestamp inside SysEx: timestamp before `0xF7` or Real-Time (`0xF8..0xFF`).
                 if b == 0xF7 {
                     if self.sysex_len < self.sysex_buf.len() {
                         self.sysex_buf[self.sysex_len] = 0xF7;
@@ -172,34 +246,72 @@ impl BleMidiParser {
                     }
                     self.in_sysex = false;
                     self.sysex_len = 0;
-                } else if (b & 0x80) == 0 {
-                    if self.sysex_len < self.sysex_buf.len() {
-                        self.sysex_buf[self.sysex_len] = b;
-                        self.sysex_len += 1;
-                    } else {
-                        self.in_sysex = false;
-                        self.sysex_len = 0;
-                    }
-                }
-                continue;
-            }
-
-            if (b & 0x80) != 0 {
-                // If followed immediately by another status byte (`0x80..0xF7` or real-time `0xF8..0xFF`),
-                // `b` is a BLE-MIDI timestamp byte -> skip it.
-                if i < bytes.len() && (bytes[i] & 0x80) != 0 && bytes[i] != 0xF7 {
+                    expect_ts = true;
+                    after_ts = false;
+                    need_data = 0;
                     continue;
                 }
-                if b < 0xF0 {
-                    self.status = b & 0xF0;
-                    self.have_data0 = false;
-                }
-                on_midi_byte(b);
+                // Skip timestamp byte `b`, inspect next byte if it's `0xF7` or Real-Time (`>= 0xF8`).
                 continue;
             }
 
-            on_midi_byte(b);
+            if expect_ts {
+                if (b & 0x80) != 0 {
+                    expect_ts = false;
+                    after_ts = true;
+                    continue;
+                }
+                // Running status payload continuation without repeating timestamp.
+                expect_ts = false;
+            }
+
+            if after_ts {
+                after_ts = false;
+                if b == 0xF0 {
+                    self.in_sysex = true;
+                    self.sysex_len = 1;
+                    self.sysex_buf[0] = 0xF0;
+                    self.status = 0;
+                    self.have_data0 = false;
+                    need_data = 0;
+                    continue;
+                }
+                if (b & 0x80) != 0 {
+                    if b < 0xF0 {
+                        self.status = b;
+                        self.have_data0 = false;
+                    } else {
+                        self.status = 0;
+                    }
+                    need_data = Self::expected_data_len(b);
+                    on_midi_byte(b);
+                    expect_ts = need_data == 0;
+                    continue;
+                }
+                // Running Status after timestamp: `[Hdr, Ts, d0, d1]`: emit data byte(s) against `self.status`.
+                if self.status >= 0x80 && self.status < 0xF0 {
+                    need_data = Self::expected_data_len(self.status).saturating_sub(1);
+                    on_midi_byte(b);
+                    expect_ts = need_data == 0;
+                }
+                continue;
+            }
+
+            if (b & 0x80) == 0 {
+                on_midi_byte(b);
+                if need_data > 0 {
+                    need_data -= 1;
+                }
+                if need_data == 0 {
+                    expect_ts = true;
+                }
+            } else {
+                // Unexpected timestamp before expected data count finished -> re-sync to next timestamp.
+                after_ts = true;
+                need_data = 0;
+            }
         }
+        self.need_data = need_data;
     }
 
     pub fn feed_bytes<FShort, FSysex>(
@@ -211,7 +323,7 @@ impl BleMidiParser {
         FShort: FnMut(BleMidiShortEvent),
         FSysex: FnMut(&[u8]),
     {
-        let mut cur_status = self.status;
+        let mut cur_status = self.status & 0xF0;
         let mut have_d0 = self.have_data0;
         let mut d0 = self.data0;
         self.feed_bytes_raw(
@@ -240,7 +352,9 @@ impl BleMidiParser {
             },
             on_sysex,
         );
-        self.status = cur_status;
+        if cur_status != 0 && (self.status & 0xF0) != cur_status {
+            self.status = cur_status;
+        }
         self.have_data0 = have_d0;
         self.data0 = d0;
     }

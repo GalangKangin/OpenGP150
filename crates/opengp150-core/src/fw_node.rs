@@ -238,6 +238,9 @@ pub struct FwNode {
     looper_host_undo_l: alloc::vec::Vec<i16>,
     pub midi_router: MidiRouter,
     pub last_tap_ms: u32,
+    tap_active: bool,
+    tap_intervals_ms: [u16; 3],
+    tap_count: u8,
     pub fw_status: FwUpdateStatus,
     pub battery_pct: u8,
     pub battery_charging: bool,
@@ -360,6 +363,9 @@ impl FwNode {
             looper_host_undo_l: alloc::vec::Vec::new(),
             midi_router: MidiRouter::new(),
             last_tap_ms: 0,
+            tap_active: false,
+            tap_intervals_ms: [0; 3],
+            tap_count: 0,
             fw_status: FwUpdateStatus::zeroed(),
             battery_pct: 255,
             battery_charging: false,
@@ -438,6 +444,9 @@ impl FwNode {
         }
         self.midi_router = MidiRouter::new();
         self.last_tap_ms = 0;
+        self.tap_active = false;
+        self.tap_intervals_ms = [0; 3];
+        self.tap_count = 0;
         self.fw_status = FwUpdateStatus::zeroed();
         // Real hardware starts at 255 (Calibrating) until BatterySocTracker settles; host demo/virtual stays 100%.
         self.battery_pct = if cfg!(target_os = "none") { 255 } else { 100 };
@@ -2068,11 +2077,42 @@ impl FwNode {
         }
     }
 
+    /// Computes Delay/Global BPM using a running average of the last 3 intervals (up to 4 taps)
+    /// with a `2.5 s` timeout, syncing delays and drum tempo whenever active.
     pub fn apply_tap_tempo(&mut self, _target_slot: usize, now_ms: u32) {
-        let dt = now_ms.saturating_sub(self.last_tap_ms);
+        if !self.tap_active {
+            self.tap_active = true;
+            self.last_tap_ms = now_ms;
+            self.tap_count = 0;
+            return;
+        }
+        let dt = now_ms.wrapping_sub(self.last_tap_ms);
+        if dt > 2500 {
+            self.last_tap_ms = now_ms;
+            self.tap_count = 0;
+            return;
+        }
+        if dt < 240 {
+            return;
+        }
         self.last_tap_ms = now_ms;
-        if (240..=1500).contains(&dt) {
-            let bpm = ((60_000u32 + dt / 2) / dt).clamp(40, 250) as u16;
+        let idx = (self.tap_count as usize).min(2);
+        if (self.tap_count as usize) < 3 {
+            self.tap_intervals_ms[idx] = dt as u16;
+            self.tap_count += 1;
+        } else {
+            self.tap_intervals_ms[0] = self.tap_intervals_ms[1];
+            self.tap_intervals_ms[1] = self.tap_intervals_ms[2];
+            self.tap_intervals_ms[2] = dt as u16;
+        }
+        let cnt = self.tap_count.max(1) as u32;
+        let sum: u32 = self.tap_intervals_ms[..cnt as usize]
+            .iter()
+            .map(|&v| v as u32)
+            .sum();
+        let avg = (sum + cnt / 2) / cnt;
+        if avg >= 240 {
+            let bpm = ((60_000u32 + avg / 2) / avg).clamp(40, 250) as u16;
             self.sync_bpm_to_delays(bpm);
         }
     }
@@ -2121,7 +2161,31 @@ impl FwNode {
                 }
                 StompTargetKind::AmpMixAB => {
                     let mix_slot = self.find_amp_mix_slot().unwrap_or(t0.slot as usize);
-                    let b_on = self.dsp.slots[mix_slot].params[8] >= 50.0;
+                    let b_on = self.dsp.slots[mix_slot].params[12] >= 50.0;
+                    b_on ^ t0.invert
+                }
+                StompTargetKind::MultiBlockBypass => {
+                    let mask = if st.block_mask != 0 {
+                        st.block_mask
+                    } else {
+                        1u16 << (t0.slot as usize).min(BLOCK_COUNT - 1)
+                    };
+                    let mut any_on = false;
+                    for s in 0..BLOCK_COUNT {
+                        if ((mask >> s) & 1) != 0
+                            && !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                            && self.dsp.slots[s].enabled
+                        {
+                            any_on = true;
+                            break;
+                        }
+                    }
+                    any_on ^ t0.invert
+                }
+                StompTargetKind::SlotABSwap => {
+                    let sb = (t0.param as usize).min(BLOCK_COUNT - 1);
+                    let b_on = !crate::is_effect_empty(self.dsp.slots[sb].effect_id)
+                        && self.dsp.slots[sb].enabled;
                     b_on ^ t0.invert
                 }
                 StompTargetKind::Tuner => self.tuner.enabled ^ t0.invert,
@@ -2209,8 +2273,8 @@ impl FwNode {
                         let blend = if b_sel { 100.0 } else { 0.0 };
                         self.dsp.slots[s].enabled = true;
                         self.active_preset[0x84 + s * 0x44] = 1;
-                        self.dsp.queue_midi_smooth_param(s, 8, blend, false);
-                        let off = 0x84 + s * 0x44 + 8 + 8 * 4;
+                        self.dsp.queue_midi_smooth_param(s, 12, blend, false);
+                        let off = preset_param_offset(s, 12);
                         self.active_preset[off..off + 4].copy_from_slice(&blend.to_le_bytes());
                         out.dirty_preset = true;
                     }
@@ -2295,6 +2359,39 @@ impl FwNode {
                 StompTargetKind::LooperStop => {
                     if pressed {
                         self.looper_action(1);
+                    }
+                }
+                StompTargetKind::MultiBlockBypass => {
+                    let mask = if stomp.block_mask != 0 {
+                        stomp.block_mask
+                    } else {
+                        1u16 << (t.slot as usize).min(BLOCK_COUNT - 1)
+                    };
+                    self.dsp.trigger_scene_ramp();
+                    let target_on = want_active ^ t.invert;
+                    for s in 0..BLOCK_COUNT {
+                        if ((mask >> s) & 1) != 0 {
+                            self.set_slot_power(s, target_on);
+                        }
+                    }
+                    out.dirty_preset = true;
+                }
+                StompTargetKind::SlotABSwap => {
+                    let sa = (t.slot as usize).min(BLOCK_COUNT - 1);
+                    let sb = (t.param as usize).min(BLOCK_COUNT - 1);
+                    let state_b = want_active ^ t.invert;
+                    self.dsp.trigger_scene_ramp();
+                    if sa != sb {
+                        self.set_slot_power(sa, !state_b);
+                        self.set_slot_power(sb, state_b);
+                    } else {
+                        self.set_slot_power(sa, state_b);
+                    }
+                    out.dirty_preset = true;
+                }
+                StompTargetKind::LooperUndoClear => {
+                    if pressed {
+                        self.looper_action(2);
                     }
                 }
             }

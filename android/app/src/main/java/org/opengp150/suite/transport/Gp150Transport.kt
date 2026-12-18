@@ -31,6 +31,7 @@ interface Gp150Transport {
     val kind: TransportKind
     val label: String
     val isConnected: Boolean
+    val isBootloaderMode: Boolean get() = false
     var onHardwarePresetChanged: ((Int) -> Unit)?
 
     suspend fun openSession(): Boolean
@@ -80,6 +81,7 @@ interface Gp150Transport {
         data: ByteArray,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): Result<BulkStatus>
+    suspend fun sendRawMidi(bytes: ByteArray): Boolean = false
     fun lastErrorMessage(): String? = null
     fun close()
 }
@@ -299,6 +301,8 @@ class DemoTransport : Gp150Transport {
             ),
         )
     }
+
+    override suspend fun sendRawMidi(bytes: ByteArray): Boolean = bytes.isNotEmpty()
 
     private var demoScene = 0
     private var demoLooper = org.opengp150.suite.protocol.LooperStatus()

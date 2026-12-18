@@ -30,10 +30,12 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -1350,127 +1352,274 @@ private fun SavePresetDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun StompDeckScreen(vm: MainViewModel) {
+    val context = LocalContext.current
+    val isWide = LocalConfiguration.current.screenWidthDp >= 600
+    var visualMode by remember { mutableStateOf(true) }
+    var actionTab by remember { mutableIntStateOf(0) } // 0=FX Multi, 1=A/B Swap, 2=System, 3=Param CC
+    var swapPickSide by remember { mutableIntStateOf(0) } // 0=Source A, 1=Source B
+
     val stomps = vm.stomps
     val activeMask = vm.midiDiag.stompActiveMask
-    Column(modifier = Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            StudioSegmentedControl(
-                options = listOf("Patch", "Stomp", "Scenes", "Hybrid"),
-                selectedIndex = vm.global.footswitchMode.coerceIn(0, 3),
-                onSelect = { vm.setFootswitchMode(it) },
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                if (vm.midiDiag.clockLocked) "${vm.midiDiag.clockBpm} BPM" else "CLK --",
-                color = if (vm.midiDiag.clockLocked) StudioColors.Green else StudioColors.Muted,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        LearnBanner(vm)
+    val md = vm.midiDiag
+    val rxTotal = md.usbMidiRx + md.bleMidiRx + md.trsMidiRx
 
-        // 3x4 Stomp Deck Grid
-        for (r in 0 until 3) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (c in 0 until 4) {
-                    val idx = r * 4 + c
-                    val st = stomps[idx]
-                    val active = st.enabled && ((activeMask ushr idx) and 1) != 0
-                    val sel = vm.selectedStomp == idx
-                    val colTint = when (st.ledColor) {
-                        1 -> StudioColors.Red; 2 -> StudioColors.Green; 3 -> StudioColors.Amber
-                        4 -> StudioColors.Accent; 5 -> StudioColors.Magenta; 6 -> Color(0xFF26A69A)
-                        else -> BlockCatalog.slotColor(st.targets.firstOrNull()?.slot ?: 2)
-                    }
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (active) StudioColors.CardDark else StudioColors.SurfaceDark,
-                        ),
-                        border = BorderStroke(
-                            width = if (sel) 2.dp else 1.dp,
-                            color = if (sel) StudioColors.Text else if (active) colTint else StudioColors.Border,
-                        ),
-                        modifier = Modifier.weight(1f).clickable { vm.selectedStomp = idx },
-                    ) {
-                        Column(Modifier.padding(8.dp)) {
-                            Box(
-                                Modifier.fillMaxWidth().height(5.dp).background(
-                                    if (!st.enabled) StudioColors.Border else if (active) colTint else colTint.copy(alpha = 0.3f)
+    val sIdx = vm.selectedStomp.coerceIn(0, 11)
+    val cur = stomps.getOrElse(sIdx) { org.opengp150.suite.protocol.StompAssign() }
+    val t0 = cur.targets.firstOrNull() ?: StompTarget()
+
+    fun effectiveBlockMask(st: org.opengp150.suite.protocol.StompAssign): Int {
+        if (st.blockMask != 0) return st.blockMask
+        var m = 0
+        for (t in st.targets) {
+            if (t.kind == 1) m = m or (1 shl t.slot.coerceIn(0, 11))
+        }
+        return m
+    }
+
+    fun slotTileLabel(slotIdx: Int): String {
+        val mod = vm.preset.modules.getOrNull(slotIdx)
+        if (mod != null && BlockCatalog.categoryFromId(slotIdx, mod.effectId) == BlockCatalog.CAT_AMP_MIX) {
+            return "AMIX"
+        }
+        return BlockCatalog.SLOT_NAMES.getOrElse(slotIdx) { "BLK" }
+    }
+
+    fun summaryPill(st: org.opengp150.suite.protocol.StompAssign): String {
+        if (!st.enabled) return "OFF"
+        val t = st.targets.firstOrNull() ?: return "NONE"
+        return when (t.kind) {
+            1 -> BlockCatalog.SLOT_NAMES.getOrElse(t.slot) { "BLK" }
+            2 -> "AMIX A/B"
+            4 -> "TAP"
+            5 -> "TUNER"
+            7 -> "PST +"
+            8 -> "PST -"
+            10 -> "SCENE S${(t.param % 4) + 1}"
+            11 -> "SCENE +"
+            13 -> "LOOP REC"
+            14 -> "LOOP STP"
+            15 -> {
+                val mask = effectiveBlockMask(st)
+                val names = (0 until 12).filter { ((mask ushr it) and 1) != 0 }.map { BlockCatalog.SLOT_NAMES[it] }
+                if (names.isEmpty()) "MULTI" else names.take(3).joinToString("·")
+            }
+            16 -> "${BlockCatalog.SLOT_NAMES.getOrElse(t.slot) { "A" }}↔${BlockCatalog.SLOT_NAMES.getOrElse(t.param) { "B" }}"
+            17 -> "LOOP CLR"
+            else -> BlockCatalog.STOMP_TARGET_LABELS.getOrElse(t.kind) { "NONE" }
+        }
+    }
+
+    @Composable
+    fun ControllerStripCard(modifier: Modifier = Modifier) {
+        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "GP-150 HARDWARE FOOTSWITCHES & EXTERNAL MIDI BANK",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = StudioColors.Muted,
+            )
+            for (r in 0 until 3) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (c in 0 until 4) {
+                        val idx = r * 4 + c
+                        val st = stomps[idx]
+                        val active = st.enabled && ((activeMask ushr idx) and 1) != 0
+                        val sel = vm.selectedStomp == idx
+                        val colTint = when (st.ledColor) {
+                            1 -> StudioColors.Red; 2 -> StudioColors.Green; 3 -> StudioColors.Amber
+                            4 -> StudioColors.Accent; 5 -> StudioColors.Magenta; 6 -> StudioColors.Teal
+                            else -> BlockCatalog.slotColor(st.targets.firstOrNull()?.slot ?: 2)
+                        }
+                        val swTitle = when (idx) {
+                            0 -> "FS A"
+                            1 -> "FS B"
+                            2 -> "SW A"
+                            3 -> "SW B"
+                            4 -> "SW C"
+                            5 -> "SW D"
+                            else -> "M${idx + 1}"
+                        }
+                        val trig = when {
+                            st.triggerKind == 0 && idx < 2 -> "HW FS"
+                            st.triggerKind == 2 -> "N#${st.triggerNum}"
+                            else -> "CC#${st.triggerNum}"
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (sel) StudioColors.CardElevated else if (active) StudioColors.CardDark else StudioColors.SurfaceDark,
+                            ),
+                            border = BorderStroke(
+                                width = if (sel) 2.dp else 1.dp,
+                                color = if (sel) StudioColors.Accent else if (active) colTint else StudioColors.Border,
+                            ),
+                            modifier = Modifier.weight(1f).clickable {
+                                vm.selectedStomp = idx
+                                actionTab = when (st.targets.firstOrNull()?.kind ?: 0) {
+                                    16 -> 1
+                                    in listOf(4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 17) -> 2
+                                    else -> 0
+                                }
+                            },
+                        ) {
+                            Column(Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Box(
+                                    Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(
+                                        if (!st.enabled) StudioColors.Border else if (active) colTint else colTint.copy(alpha = 0.35f)
+                                    )
                                 )
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                when (idx) { 0 -> "FS A"; 1 -> "FS B"; else -> "M${idx + 1}" },
-                                fontWeight = FontWeight.Bold,
-                                color = StudioColors.Amber,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                            val trig = when {
-                                st.triggerKind == 0 && idx < 2 -> "HW FS"
-                                st.triggerKind == 2 -> "N#${st.triggerNum}"
-                                else -> "CC#${st.triggerNum}"
-                            }
-                            Text(trig, style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
-                            Spacer(Modifier.height(4.dp))
-                            Button(
-                                onClick = { vm.triggerStomp(idx) },
-                                enabled = st.enabled,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (active) colTint else StudioColors.CardElevated,
-                                    disabledContainerColor = StudioColors.Canvas,
-                                    contentColor = if (active) StudioColors.Canvas else StudioColors.Text,
-                                    disabledContentColor = StudioColors.Muted,
-                                ),
-                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
-                                modifier = Modifier.fillMaxWidth().height(28.dp),
-                            ) {
-                                Text(
-                                    if (!st.enabled) "OFF" else if (active) "ON" else "BYP",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        swTitle,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (idx < 2) StudioColors.Amber else StudioColors.Text,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        trig,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioColors.Accent,
+                                        maxLines = 1,
+                                    )
+                                }
+                                Surface(
+                                    color = StudioColors.Canvas,
+                                    shape = RoundedCornerShape(4.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        summaryPill(st),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (st.enabled) StudioColors.Text else StudioColors.Muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                    )
+                                }
+                                if (idx >= 2) {
+                                    Text(
+                                        "TRS/USB/BT",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioColors.Muted,
+                                        maxLines = 1,
+                                    )
+                                } else {
+                                    Button(
+                                        onClick = { vm.triggerStomp(idx) },
+                                        enabled = st.enabled,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (active) colTint else StudioColors.CardDark,
+                                            contentColor = if (active) StudioColors.Canvas else StudioColors.Text,
+                                        ),
+                                        contentPadding = PaddingValues(0.dp),
+                                        modifier = Modifier.fillMaxWidth().height(22.dp),
+                                    ) {
+                                        Text(
+                                            if (active) "ON" else "BYP",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(6.dp))
-        }
 
-        // Inspector for Selected Stomp
-        val sIdx = vm.selectedStomp.coerceIn(0, 11)
-        val cur = stomps[sIdx]
+            Card(
+                colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                border = BorderStroke(1.dp, StudioColors.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("BT MIDI CONTROLLER BRIDGE", fontWeight = FontWeight.Bold, color = StudioColors.Accent, style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                vm.btBridgeConnectedName?.let { "Bridged: $it (${vm.btBridgeRxCount} fwd)" }
+                                    ?: "Pair wireless BLE MIDI foot controller -> GP-150",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (vm.btBridgeConnectedName != null) StudioColors.Green else StudioColors.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (vm.btBridgeConnectedName != null) {
+                            OutlinedButton(
+                                onClick = { vm.disconnectBtMidiController() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) { Text("Disconnect", style = MaterialTheme.typography.labelSmall) }
+                        } else {
+                            OutlinedButton(
+                                onClick = { vm.scanBtMidiControllers(context) },
+                                enabled = !vm.btBridgeScanning,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) { Text(if (vm.btBridgeScanning) "Scanning..." else "Scan BT Pedal", style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                    if (vm.btBridgeDevices.isNotEmpty() && vm.btBridgeConnectedName == null) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            for (dev in vm.btBridgeDevices.take(4)) {
+                                OutlinedButton(
+                                    onClick = { vm.connectBtMidiController(context, dev) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(26.dp),
+                                ) {
+                                    Text("${dev.name} (${dev.rssi}dBm)", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun VisualTargetPickerCard(modifier: Modifier = Modifier) {
+        val swName = when (sIdx) {
+            0 -> "FS A"; 1 -> "FS B"; 2 -> "SW A"; 3 -> "SW B"; 4 -> "SW C"; 5 -> "SW D"; else -> "M${sIdx + 1}"
+        }
         Card(
             colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
             border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = modifier.fillMaxWidth(),
         ) {
-            Column(Modifier.padding(12.dp)) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        "Inspect Stomp #${sIdx + 1}",
-                        fontWeight = FontWeight.Bold,
-                        color = StudioColors.Accent,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "$swName  (${if (cur.triggerKind == 0 && sIdx < 2) "Hardware FS" else "CC#${cur.triggerNum}"})",
+                            fontWeight = FontWeight.Bold,
+                            color = StudioColors.Accent,
+                        )
+                        Text(
+                            "Channel: ${if (cur.midiCh == 0) "Omni" else "Ch ${cur.midiCh}"} | TRS + USB + BT MIDI",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioColors.Muted,
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(
                             onClick = { vm.armLearnStomp(sIdx) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp),
-                        ) { Text("MIDI Learn", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
+                        ) { Text("MIDI Learn", style = MaterialTheme.typography.labelSmall) }
                         StudioCompactSwitch(
                             checked = cur.enabled,
                             onCheckedChange = { vm.saveStompSlot(sIdx, cur.copy(enabled = it)) },
@@ -1478,46 +1627,343 @@ fun StompDeckScreen(vm: MainViewModel) {
                         )
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+
+                val uiBehaviorIdx = when (cur.behavior) {
+                    0 -> 0
+                    2 -> 1
+                    else -> 2
+                }
                 StudioSegmentedControl(
-                    options = listOf("Latch", "Momentary", "CC Thresh"),
-                    selectedIndex = cur.behavior.coerceIn(0, 2),
-                    onSelect = { b -> vm.saveStompSlot(sIdx, cur.copy(behavior = b)) },
+                    options = listOf("Toggle on Press", "Follow CC (0/127)", "Momentary"),
+                    selectedIndex = uiBehaviorIdx,
+                    onSelect = { idx ->
+                        val fwBeh = when (idx) {
+                            0 -> 0
+                            1 -> 2
+                            else -> 1
+                        }
+                        vm.saveStompSlot(sIdx, cur.copy(behavior = fwBeh, enabled = true))
+                    },
+                    accentColor = StudioColors.Teal,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
-                val t0 = cur.targets.firstOrNull() ?: StompTarget()
-                Row(
+
+                StudioSegmentedControl(
+                    options = listOf("FX Multi-Toggle", "A/B Swap", "System", "Param CC"),
+                    selectedIndex = actionTab.coerceIn(0, 3),
+                    onSelect = { actionTab = it },
+                    accentColor = StudioColors.Accent,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "Target 1: ${BlockCatalog.STOMP_TARGET_LABELS.getOrElse(t0.kind) { "None" }}",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = {
-                            val nextKind = (t0.kind + 1) % BlockCatalog.STOMP_TARGET_LABELS.size
-                            val updated = listOf(t0.copy(kind = nextKind)) + cur.targets.drop(1)
-                            vm.saveStompSlot(sIdx, cur.copy(targets = updated))
-                        }) { Text("Cycle Action") }
-                        OutlinedButton(onClick = {
-                            if (t0.kind == 10) {
-                                val nextScn = (t0.param + 1) % 4
-                                val updated = listOf(t0.copy(param = nextScn)) + cur.targets.drop(1)
-                                vm.saveStompSlot(sIdx, cur.copy(targets = updated))
-                            } else {
-                                val nextSlot = (t0.slot + 1) % 12
-                                val updated = listOf(t0.copy(slot = nextSlot)) + cur.targets.drop(1)
-                                vm.saveStompSlot(sIdx, cur.copy(targets = updated))
+                )
+
+                when (actionTab) {
+                    0 -> {
+                        val curMask = effectiveBlockMask(cur)
+                        Text(
+                            "Tap modules to multi-toggle with one press (e.g. DLY + RVB):",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioColors.Muted,
+                        )
+                        for (row in 0 until 2) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (col in 0 until 6) {
+                                    val slot = row * 6 + col
+                                    val selected = ((curMask ushr slot) and 1) != 0
+                                    val accent = BlockCatalog.slotColor(slot)
+                                    val lbl = slotTileLabel(slot)
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(52.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (selected) accent.copy(alpha = 0.22f) else StudioColors.SurfaceDark)
+                                            .border(
+                                                width = if (selected) 1.5.dp else 1.dp,
+                                                color = if (selected) StudioColors.Accent else StudioColors.Border,
+                                                shape = RoundedCornerShape(6.dp),
+                                            )
+                                            .clickable {
+                                                val nextMask = curMask xor (1 shl slot)
+                                                val firstSlot = (0 until 12).firstOrNull { ((nextMask ushr it) and 1) != 0 } ?: slot
+                                                val popCount = Integer.bitCount(nextMask)
+                                                val newTarget = if (popCount <= 1) {
+                                                    StompTarget(kind = 1, slot = firstSlot)
+                                                } else {
+                                                    StompTarget(kind = 15, slot = firstSlot)
+                                                }
+                                                vm.saveStompSlot(
+                                                    sIdx,
+                                                    cur.copy(
+                                                        enabled = true,
+                                                        blockMask = nextMask,
+                                                        targets = listOf(newTarget) + cur.targets.drop(1),
+                                                    ),
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Box(
+                                                Modifier.width(22.dp).height(3.dp).background(accent, RoundedCornerShape(2.dp)),
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(
+                                                lbl,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (selected) StudioColors.Text else StudioColors.Muted,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        if (selected) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(3.dp)
+                                                    .size(14.dp)
+                                                    .clip(CircleShape)
+                                                    .background(StudioColors.Accent),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.Check,
+                                                    contentDescription = "Selected",
+                                                    tint = StudioColors.Canvas,
+                                                    modifier = Modifier.size(10.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }) {
+                        }
+                    }
+
+                    1 -> {
+                        val slotA = if (t0.kind == 16) t0.slot.coerceIn(0, 11) else 4
+                        val slotB = if (t0.kind == 16) t0.param.coerceIn(0, 11) else 3
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = { swapPickSide = 0 },
+                                border = BorderStroke(if (swapPickSide == 0) 2.dp else 1.dp, if (swapPickSide == 0) StudioColors.Accent else StudioColors.Border),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Source A: ${slotTileLabel(slotA)}", fontWeight = FontWeight.Bold) }
+                            Text("↔", color = StudioColors.Accent, fontWeight = FontWeight.Bold)
+                            OutlinedButton(
+                                onClick = { swapPickSide = 1 },
+                                border = BorderStroke(if (swapPickSide == 1) 2.dp else 1.dp, if (swapPickSide == 1) StudioColors.Accent else StudioColors.Border),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Source B: ${slotTileLabel(slotB)}", fontWeight = FontWeight.Bold) }
+                        }
+                        for (row in 0 until 2) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (col in 0 until 6) {
+                                    val slot = row * 6 + col
+                                    val isA = slot == slotA
+                                    val isB = slot == slotB
+                                    val accent = BlockCatalog.slotColor(slot)
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (isA || isB) accent.copy(alpha = 0.24f) else StudioColors.SurfaceDark)
+                                            .border(
+                                                width = if (isA || isB) 1.5.dp else 1.dp,
+                                                color = if (isA || isB) StudioColors.Accent else StudioColors.Border,
+                                                shape = RoundedCornerShape(6.dp),
+                                            )
+                                            .clickable {
+                                                val nextA = if (swapPickSide == 0) slot else slotA
+                                                val nextB = if (swapPickSide == 1) slot else slotB
+                                                vm.saveStompSlot(
+                                                    sIdx,
+                                                    cur.copy(
+                                                        enabled = true,
+                                                        blockMask = 0,
+                                                        targets = listOf(StompTarget(kind = 16, slot = nextA, param = nextB)) + cur.targets.drop(1),
+                                                    ),
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            when {
+                                                isA -> "A:${slotTileLabel(slot)}"
+                                                isB -> "B:${slotTileLabel(slot)}"
+                                                else -> slotTileLabel(slot)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isA || isB) StudioColors.Text else StudioColors.Muted,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    2 -> {
+                        data class SysTile(val label: String, val kind: Int, val param: Int = 0)
+                        val tiles = listOf(
+                            SysTile("Tuner", 5, 0),
+                            SysTile("Tap Tempo", 4, 0),
+                            SysTile("Scene S1", 10, 0),
+                            SysTile("Scene S2", 10, 1),
+                            SysTile("Scene S3", 10, 2),
+                            SysTile("Scene Next", 11, 0),
+                            SysTile("Preset -", 8, 0),
+                            SysTile("Preset +", 7, 0),
+                            SysTile("Loop Rec/Ply", 13, 0),
+                            SysTile("Loop Stop", 14, 0),
+                            SysTile("Loop Clear", 17, 0),
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (tile in tiles) {
+                                val selected = t0.kind == tile.kind && (tile.kind != 10 || t0.param == tile.param)
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.saveStompSlot(
+                                            sIdx,
+                                            cur.copy(
+                                                enabled = true,
+                                                blockMask = 0,
+                                                targets = listOf(StompTarget(kind = tile.kind, slot = 0, param = tile.param)) + cur.targets.drop(1),
+                                            ),
+                                        )
+                                    },
+                                    border = BorderStroke(
+                                        if (selected) 1.5.dp else 1.dp,
+                                        if (selected) StudioColors.Accent else StudioColors.Border,
+                                    ),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (selected) StudioColors.Accent.copy(alpha = 0.2f) else StudioColors.SurfaceDark,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Text(
+                                        tile.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) StudioColors.Accent else StudioColors.Text,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val mIdx = sIdx.coerceIn(0, 11)
+                        val m = vm.ccMaps.getOrElse(mIdx) { MidiCcParamMap() }
+                        Text("CC Map #${mIdx + 1}: CC#${m.ccNum} -> ${BlockCatalog.SLOT_NAMES.getOrElse(m.blockSlot) { "BLK" }} P${m.paramIdx + 1}", fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = { vm.armLearnParam(m.blockSlot, m.paramIdx) }) { Text("Learn Param CC") }
+                            OutlinedButton(onClick = { vm.saveCcMap(mIdx, m.copy(blockSlot = (m.blockSlot + 1) % 12, enabled = true)) }) {
+                                Text("Slot: ${BlockCatalog.SLOT_NAMES.getOrElse(m.blockSlot) { "BLK" }}")
+                            }
+                            OutlinedButton(onClick = { vm.saveCcMap(mIdx, m.copy(paramIdx = (m.paramIdx + 1) % 15, enabled = true)) }) {
+                                Text("Param P${m.paramIdx + 1}")
+                            }
+                            OutlinedButton(onClick = { vm.saveCcMap(mIdx, m.copy(ccNum = (m.ccNum + 1) and 0x7F, enabled = true)) }) {
+                                Text("CC#${m.ccNum} +1")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StudioSegmentedControl(
+                options = listOf("Visual", "List"),
+                selectedIndex = if (visualMode) 0 else 1,
+                onSelect = { visualMode = (it == 0) },
+                accentColor = StudioColors.Accent,
+                modifier = Modifier.width(136.dp),
+            )
+            OutlinedButton(
+                onClick = { vm.applyFourSwitchTemplate() },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.height(32.dp).weight(1f),
+            ) {
+                Text("Quick Setup: 4-Switch MIDI (A-D)", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(
+                    Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(if (rxTotal > 0) StudioColors.Accent else StudioColors.Border),
+                )
+                Text(
+                    if (md.clockLocked) "${md.clockBpm} BPM" else "RX $rxTotal",
+                    color = if (md.clockLocked || rxTotal > 0) StudioColors.Accent else StudioColors.Muted,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        StudioSegmentedControl(
+            options = listOf("Patch", "Stomp", "Scenes", "Hybrid"),
+            selectedIndex = vm.global.footswitchMode.coerceIn(0, 3),
+            onSelect = { vm.setFootswitchMode(it) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        LearnBanner(vm)
+
+        if (visualMode) {
+            if (isWide) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ControllerStripCard(modifier = Modifier.weight(1f))
+                    VisualTargetPickerCard(modifier = Modifier.weight(1f))
+                }
+            } else {
+                ControllerStripCard()
+                VisualTargetPickerCard()
+            }
+        } else {
+            for (idx in 0 until 12) {
+                val st = stomps[idx]
+                val title = when (idx) { 0 -> "FS A"; 1 -> "FS B"; 2 -> "SW A"; 3 -> "SW B"; 4 -> "SW C"; 5 -> "SW D"; else -> "M${idx + 1}" }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                    border = BorderStroke(1.dp, if (vm.selectedStomp == idx) StudioColors.Accent else StudioColors.Border),
+                    modifier = Modifier.fillMaxWidth().clickable { vm.selectedStomp = idx },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
                             Text(
-                                if (t0.kind == 10) "Scene: S${(t0.param % 4) + 1}"
-                                else "Slot: ${BlockCatalog.SLOT_NAMES[t0.slot.coerceIn(0, 11)]}"
+                                "$title  |  ${if (st.triggerKind == 0 && idx < 2) "HW FS" else "CC#${st.triggerNum}"} -> ${summaryPill(st)}",
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (st.enabled) StudioColors.Text else StudioColors.Muted,
+                            )
+                            Text(
+                                "Mode: ${when (st.behavior) { 0 -> "Toggle on Press"; 2 -> "Follow CC"; else -> "Momentary" }} | Ch: ${if (st.midiCh == 0) "Omni" else st.midiCh}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioColors.Muted,
                             )
                         }
+                        StudioCompactSwitch(
+                            checked = st.enabled,
+                            onCheckedChange = { vm.saveStompSlot(idx, st.copy(enabled = it)) },
+                        )
                     }
                 }
             }
@@ -1869,6 +2315,9 @@ fun SettingsTunerScreen(
                 }
             }
         }
+
+        Spacer(Modifier.height(10.dp))
+        OtaCard(vm)
 
         Spacer(Modifier.height(10.dp))
         Card(
