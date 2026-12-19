@@ -112,13 +112,37 @@ pub fn unpack_uac2_out_packet(
     out_l: &mut [f32],
     out_r: &mut [f32],
 ) -> usize {
+    visit_out_frames(pkt, channels, bits, out_l.len().min(out_r.len()), |i, frame| {
+        [out_l[i], out_r[i]] = mix_playback_pairs(frame);
+    })
+}
+
+#[inline]
+pub fn mix_playback_pairs([l, r, aux_l, aux_r]: [f32; 4]) -> [f32; 2] {
+    [(l + aux_l).clamp(-1.0, 1.0), (r + aux_r).clamp(-1.0, 1.0)]
+}
+
+/// Decodes both playback pairs without mixing them. Stereo packets leave the second pair at zero.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+pub fn unpack_uac2_out_frames(pkt: &[u8], channels: usize, bits: u8, out: &mut [[f32; 4]]) -> usize {
+    visit_out_frames(pkt, channels, bits, out.len(), |i, frame| out[i] = frame)
+}
+
+#[inline(always)]
+fn visit_out_frames(
+    pkt: &[u8],
+    channels: usize,
+    bits: u8,
+    limit: usize,
+    mut write: impl FnMut(usize, [f32; 4]),
+) -> usize {
     let ch = channels.clamp(2, 4);
     let bytes_per_sample = if bits <= 16 { 2usize } else { 4usize };
     let frame_bytes = ch * bytes_per_sample;
     if frame_bytes == 0 || pkt.len() < frame_bytes {
         return 0;
     }
-    let frames = (pkt.len() / frame_bytes).min(out_l.len()).min(out_r.len());
+    let frames = (pkt.len() / frame_bytes).min(limit);
     const INV_I16: f32 = 1.0 / 32_768.0;
     const INV_I32: f32 = 1.0 / 2_147_483_648.0;
 
@@ -135,8 +159,7 @@ pub fn unpack_uac2_out_packet(
             } else {
                 (0.0, 0.0)
             };
-            out_l[f] = (l0 + l1).clamp(-1.0, 1.0);
-            out_r[f] = (r0 + r1).clamp(-1.0, 1.0);
+            write(f, [l0, r0, l1, r1]);
         } else {
             let l0 = i32::from_le_bytes([pkt[base], pkt[base + 1], pkt[base + 2], pkt[base + 3]])
                 as f32
@@ -165,8 +188,7 @@ pub fn unpack_uac2_out_packet(
             } else {
                 (0.0, 0.0)
             };
-            out_l[f] = (l0 + l1).clamp(-1.0, 1.0);
-            out_r[f] = (r0 + r1).clamp(-1.0, 1.0);
+            write(f, [l0, r0, l1, r1]);
         }
     }
     frames

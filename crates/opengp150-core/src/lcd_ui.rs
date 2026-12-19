@@ -235,6 +235,10 @@ pub struct LcdUiState<'a> {
     pub param_scroll: u8,
     pub param_editing: bool,
     pub global: &'a crate::GlobalSettings,
+    pub usb_loop_status: u8,
+    pub usb_loop_diag: (u32, u32),
+    pub ext_host: crate::ext_host::HostView,
+    pub ext_host_cursor: u8,
     pub global_cursor: u8,
     pub global_eq_cursor: u8,
     pub exp_cursor: u8,
@@ -280,9 +284,9 @@ pub const fn dim_rgb565(c: u16) -> u16 {
     (r << 11) | (g << 5) | b
 }
 
-/// Flash-resident 16x12 1-bit monochrome vector glyphs (`0..11` = PRE..VOL, `12` = Amp Mix, `13` = Empty).
+/// Flash-resident 16x12 1-bit monochrome vector glyphs.
 #[rustfmt::skip]
-const BLOCK_ICONS_16X12: [[u16; 12]; 14] = [
+const BLOCK_ICONS_16X12: [[u16; 12]; crate::CATEGORY_COUNT + 1] = [
     // 0: PRE / Comp (compression knee + threshold floor)
     [0x000C, 0x001C, 0x0030, 0x0060, 0x00C0, 0x0380, 0x0400, 0x0800, 0x1000, 0x2000, 0x4000, 0x7FFE],
     // 1: WAH (resonant rocker curve)
@@ -309,7 +313,9 @@ const BLOCK_ICONS_16X12: [[u16; 12]; 14] = [
     [0x0000, 0x0006, 0x001E, 0x007E, 0x01FE, 0x07FE, 0x1FFE, 0x7FFE, 0x0000, 0x7FFE, 0x0000, 0x0000],
     // 12: AMP MIX (dual parallel split/rejoin)
     [0x0000, 0x07E0, 0x0810, 0x1008, 0xE007, 0x0000, 0xE007, 0x1008, 0x0810, 0x07E0, 0x0000, 0x0000],
-    // 13: EMPTY (+ subtle crosshair)
+    // 13: USB send/return
+    [0x0000, 0x0080, 0x0040, 0x7FE0, 0x0040, 0x0080, 0x0100, 0x0200, 0x07FE, 0x0200, 0x0100, 0x0000],
+    // Empty
     [0x0000, 0x0000, 0x0000, 0x0180, 0x0180, 0x07E0, 0x07E0, 0x0180, 0x0180, 0x0000, 0x0000, 0x0000],
 ];
 
@@ -449,6 +455,10 @@ struct CachedUiState {
     param_scroll: u8,
     param_editing: bool,
     global: crate::GlobalSettings,
+    usb_loop_status: u8,
+    usb_loop_diag: (u32, u32),
+    ext_host: crate::ext_host::HostView,
+    ext_host_cursor: u8,
     global_cursor: u8,
     global_eq_cursor: u8,
     exp_cursor: u8,
@@ -1022,12 +1032,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
     const RED: u16 = rgb565(229, 57, 53);        // #E53935 Amp / Critical
     const DIM_PILL: u16 = rgb565(16, 18, 22);
 
-    // Order MUST match categories 0..12 (`PRE..VOL`, `12=AMIX`) & Suite category palette.
-    const BLOCK_NAMES: [&[u8; 3]; 13] = [
+    use crate::{CAT_USB_FX_LOOP, CATEGORY_COUNT, USB_MODE_FX_LOOP};
+    const BLOCK_NAMES: [&[u8; 3]; CATEGORY_COUNT] = [
         b"PRE", b"WAH", b"DST", b"NAM", b"AMP", b"NR ", b"CAB", b"EQ ", b"MOD", b"DLY", b"RVB",
-        b"VOL", b"MIX",
+        b"VOL", b"MIX", b"USB",
     ];
-    const BLOCK_COLORS: [u16; 13] = [
+    const BLOCK_COLORS: [u16; CATEGORY_COUNT] = [
         rgb565(232, 197, 71),  // PRE/Comp  #E8C547
         rgb565(232, 197, 71),  // WAH       #E8C547
         rgb565(245, 130, 32),  // DST/Drive #F58220
@@ -1041,13 +1051,14 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         rgb565(255, 112, 67),  // RVB       #FF7043
         rgb565(156, 163, 175), // VOL       #9CA3AF
         AMP_MIX_COL,           // AMP MIX   #EC407A
+        rgb565(64, 230, 214),  // USB loop
     ];
     const NOTE_NAMES: [&[u8; 2]; 12] = [
         b"C ", b"C#", b"D ", b"D#", b"E ", b"F ", b"F#", b"G ", b"G#", b"A ", b"A#", b"B ",
     ];
 
     let sel = (state.selected_block as usize).min(11);
-    let sel_cat = (state.block_categories[sel] as usize).min(12);
+    let sel_cat = (state.block_categories[sel] as usize).min(CATEGORY_COUNT - 1);
     let preset_name = extract_preset_name(state.preset_name);
     let preview_vals = extract_preview_vals(state.selected_effect_id, sel, state.block_params);
     let cur_snap = CachedUiState {
@@ -1086,6 +1097,10 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         param_scroll: state.param_scroll,
         param_editing: state.param_editing,
         global: *state.global,
+        usb_loop_status: state.usb_loop_status,
+        usb_loop_diag: state.usb_loop_diag,
+        ext_host: state.ext_host,
+        ext_host_cursor: state.ext_host_cursor,
         global_cursor: state.global_cursor,
         global_eq_cursor: state.global_eq_cursor,
         exp_cursor: state.exp_cursor,
@@ -1408,7 +1423,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let by = 34 + row * 56;
 
                     let slot = (state.order[pos] as usize).min(11);
-                    let cat = (state.block_categories[slot] as usize).min(12);
+                    let cat = (state.block_categories[slot] as usize).min(CATEGORY_COUNT - 1);
                     let route = state.block_routes[slot].min(2);
                     let is_empty = ((state.empty_mask >> slot) & 1) != 0;
                     let is_mix = !is_empty && ((state.amp_mix_mask >> slot) & 1) != 0;
@@ -1416,7 +1431,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let is_sel = slot == sel;
 
                     let p_slot = (prev.order[pos] as usize).min(11);
-                    let p_cat = (prev.block_categories[p_slot] as usize).min(12);
+                    let p_cat = (prev.block_categories[p_slot] as usize).min(CATEGORY_COUNT - 1);
                     let p_route = prev.block_routes[p_slot].min(2);
                     let was_empty = ((prev.empty_mask >> p_slot) & 1) != 0;
                     let was_mix = !was_empty && ((prev.amp_mix_mask >> p_slot) & 1) != 0;
@@ -1434,7 +1449,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         if is_empty {
                             lcd_draw_rect(sink, bx, by, 44, 38, BG);
                             draw_box_outline(sink, bx, by, 44, 38, 1, EMPTY_COL);
-                            lcd_draw_icon_16x12(sink, bx + 14, by + 10, &BLOCK_ICONS_16X12[13], EMPTY_COL, BG);
+                            lcd_draw_icon_16x12(sink, bx + 14, by + 10, &BLOCK_ICONS_16X12[CATEGORY_COUNT], EMPTY_COL, BG);
                             lcd_draw_bytes(sink, bx + 13, by + 26, b"---", EMPTY_COL, BG, 1);
                         } else {
                             let base_col = if is_mix { AMP_MIX_COL } else { BLOCK_COLORS[cat] };
@@ -1492,7 +1507,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
                 let prev_sel_on = !prev_sel_empty && ((prev.active_mask >> prev_sel) & 1) != 0;
                 let sel_route = state.block_routes[sel].min(2);
-                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(12);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(CATEGORY_COUNT - 1);
                 let prev_sel_route = prev.block_routes[prev_sel].min(2);
                 let sel_is_mix = !sel_empty && ((state.amp_mix_mask >> sel) & 1) != 0;
                 let sel_accent = if sel_empty {
@@ -1533,7 +1548,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         if !sel_on {
                             st[1..4].copy_from_slice(b"BYP");
                         }
-                        st[6..9].copy_from_slice(route_badge_3(sel_route));
+                        st[6..9].copy_from_slice(if sel_cat == CAT_USB_FX_LOOP { b"L+R" } else { route_badge_3(sel_route) });
                         lcd_draw_bytes(sink, 248, 146, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
                     }
                     let scene_colors = [CYAN, AMBER, AMP_MIX_COL, GREEN];
@@ -1771,7 +1786,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             }
             UiPage::BlockParams => {
                 let prev_sel = (prev.selected_block as usize).min(11);
-                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(12);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(CATEGORY_COUNT - 1);
                 let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
                 let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
                 let sel_on = !sel_empty && ((state.active_mask >> sel) & 1) != 0;
@@ -1810,7 +1825,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || *state.selected_model_label != prev.selected_model_label
                 {
                     lcd_draw_rect(sink, 8, 32, 4, 30, block_col);
-                    let icon_idx = if sel_empty { 13 } else if sel_is_mix { 12 } else { sel_cat };
+                    let icon_idx = if sel_empty { CATEGORY_COUNT } else if sel_is_mix { 12 } else { sel_cat };
                     lcd_draw_icon_16x12(sink, 16, 41, &BLOCK_ICONS_16X12[icon_idx], block_col, CARD_BG);
                     if sel_empty {
                         lcd_draw_bytes(sink, 38, 40, b"Empty Slot    ", MUTED, CARD_BG, 2);
@@ -1839,7 +1854,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         if !sel_on {
                             st[1..4].copy_from_slice(b"BYP");
                         }
-                        st[6..9].copy_from_slice(route_badge_3(sel_route));
+                        st[6..9].copy_from_slice(if sel_cat == CAT_USB_FX_LOOP { b"L+R" } else { route_badge_3(sel_route) });
                         lcd_draw_bytes(sink, 212, 43, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
                     }
                 }
@@ -1887,7 +1902,99 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 let prev_nam_pwr_val = prev.block_params[crate::NAM_PWR_AMP_PARAM_IDX];
                 let nam_pwr_toggled = sel_cat == 3
                     && ((nam_pwr_val >= 0.5) != (prev_nam_pwr_val >= 0.5));
-                if sel_empty || count == 0 {
+                if !sel_empty && sel_cat == CAT_USB_FX_LOOP {
+                    if redraw_all
+                        || effect_changed
+                        || sel_on != prev_sel_on
+                        || state.global.usb_mode != prev.global.usb_mode
+                        || state.usb_loop_status != prev.usb_loop_status
+                    {
+                        let (label, color): (&[u8], u16) = if state.global.usb_mode != USB_MODE_FX_LOOP {
+                            (b"Set USB Mode: FX Loop", AMBER)
+                        } else if !sel_on {
+                            (b"Bypassed", MUTED)
+                        } else {
+                            match state.usb_loop_status {
+                                2 => (b"Ready", GREEN),
+                                3 => (b"Return lost", AMBER),
+                                4 => (b"Needs High Speed / 48 kHz", AMBER),
+                                _ => (b"Waiting for return", MUTED),
+                            }
+                        };
+                        lcd_draw_rect(sink, 8, 68, 304, 12, BG);
+                        lcd_draw_bytes(sink, 16, 71, b"USB AUDIO:", MUTED, BG, 1);
+                        lcd_draw_bytes(sink, 88, 71, label, color, BG, 1);
+                    }
+                    if redraw_all || effect_changed || state.usb_loop_diag != prev.usb_loop_diag {
+                        let mut diag = *b"Underruns:00000  Dropped:00000";
+                        format_u16_pad(
+                            state.usb_loop_diag.0.min(u16::MAX as u32) as u16,
+                            &mut diag[10..15],
+                            5,
+                        );
+                        format_u16_pad(
+                            state.usb_loop_diag.1.min(u16::MAX as u32) as u16,
+                            &mut diag[25..30],
+                            5,
+                        );
+                        lcd_draw_bytes(sink, 16, 225, &diag, MUTED, BG, 1);
+                    }
+                    use crate::ext_host::{HostView, Notice};
+                    let host = &state.ext_host;
+                    let redraw_host = redraw_all
+                        || effect_changed
+                        || (HostView { load_pct: prev.ext_host.load_pct, ..*host }) != prev.ext_host
+                        || state.ext_host_cursor != prev.ext_host_cursor;
+                    if redraw_host {
+                        lcd_draw_rect(sink, 8, 81, 304, 138, BG);
+                        if !host.online {
+                            lcd_draw_bytes(sink, 16, 93, b"EXT HOST: Waiting for USB MIDI bridge", MUTED, BG, 1);
+                            lcd_draw_bytes(sink, 16, 108, b"Audio loop also works without a bridge", MUTED, BG, 1);
+                        } else {
+                            lcd_draw_bytes(sink, 16, 86, b"ACTIVE:", GREEN, BG, 1);
+                            lcd_draw_bytes(sink, 64, 86, &host.active, WHITE, BG, 1);
+                            let model_bg = if state.ext_host_cursor == 0 { ROW_SEL_BG } else { CARD_BG };
+                            lcd_draw_rect(sink, 12, 100, 296, 16, model_bg);
+                            lcd_draw_bytes(sink, 16, 104, b"MODEL", AMBER, model_bg, 1);
+                            let selected: &[u8] = if host.model_count == 0 { b"No models found" } else { &host.selected };
+                            lcd_draw_bytes(sink, 64, 104, selected, WHITE, model_bg, 1);
+                            if host.model_count != 0 {
+                                let mut page = *b"00000/00000";
+                                format_u16_pad(host.cursor + 1, &mut page[..5], 5);
+                                format_u16_pad(host.model_count, &mut page[6..], 5);
+                                lcd_draw_bytes(sink, 234, 104, &page, MUTED, model_bg, 1);
+                            }
+                            let mut y = 118;
+                            for (i, control) in host.controls.iter().enumerate() {
+                                if control.value > 100 {
+                                    continue;
+                                }
+                                let row_bg = if usize::from(state.ext_host_cursor) == i + 1 { ROW_SEL_BG } else { CARD_BG };
+                                lcd_draw_rect(sink, 12, y, 296, 14, row_bg);
+                                lcd_draw_bytes(sink, 16, y + 3, &control.label, WHITE, row_bg, 1);
+                                lcd_draw_bytes(sink, 256, y + 3, &fmt_pct_8(control.value), AMBER, row_bg, 1);
+                                y += 15;
+                            }
+                            let hint: &[u8] = match host.notice {
+                                Notice::None => b"PARA select | K1 adjust | PARA push load",
+                                Notice::Loading => b"Loading model...",
+                                Notice::LoadFailed => b"Host could not load model",
+                                Notice::LoadUnconfirmed => b"Host did not confirm load; check bridge",
+                                Notice::ControlFailed => b"Host did not apply control",
+                            };
+                            lcd_draw_bytes(sink, 16, 204, hint, MUTED, BG, 1);
+                        }
+                    }
+                    if host.online && (redraw_host || host.load_pct != prev.ext_host.load_pct) {
+                        if host.load_pct <= 100 {
+                            let mut load = *b"DSP:000%";
+                            format_u16_pad(u16::from(host.load_pct), &mut load[4..7], 3);
+                            lcd_draw_bytes(sink, 252, 86, &load, MUTED, BG, 1);
+                        } else if !redraw_host {
+                            lcd_draw_rect(sink, 252, 86, 48, 8, BG);
+                        }
+                    }
+                } else if sel_empty || count == 0 {
                     if redraw_all || effect_changed {
                         lcd_draw_bytes(sink, 100, 124, b"EMPTY SLOT", MUTED, BG, 2);
                         lcd_draw_bytes(sink, 88, 150, b"Hold EDIT to assign FX", MUTED, BG, 1);
@@ -2300,7 +2407,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             }
             UiPage::EditChain => {
                 let prev_sel = (prev.selected_block as usize).min(11);
-                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(12);
+                let prev_sel_cat = (prev.block_categories[prev_sel] as usize).min(CATEGORY_COUNT - 1);
                 let prev_sel_route = prev.block_routes[prev_sel].min(2);
                 let sel_empty = ((state.empty_mask >> sel) & 1) != 0;
                 let prev_sel_empty = ((prev.empty_mask >> prev_sel) & 1) != 0;
@@ -2333,7 +2440,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let by = 60 + row * 36;
 
                     let slot = (state.order[pos] as usize).min(11);
-                    let cat = (state.block_categories[slot] as usize).min(12);
+                    let cat = (state.block_categories[slot] as usize).min(CATEGORY_COUNT - 1);
                     let route = state.block_routes[slot].min(2);
                     let is_empty = ((state.empty_mask >> slot) & 1) != 0;
                     let is_mix = !is_empty && ((state.amp_mix_mask >> slot) & 1) != 0;
@@ -2341,7 +2448,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let is_sel = slot == sel;
 
                     let p_slot = (prev.order[pos] as usize).min(11);
-                    let p_cat = (prev.block_categories[p_slot] as usize).min(12);
+                    let p_cat = (prev.block_categories[p_slot] as usize).min(CATEGORY_COUNT - 1);
                     let p_route = prev.block_routes[p_slot].min(2);
                     let was_empty = ((prev.empty_mask >> p_slot) & 1) != 0;
                     let was_mix = !was_empty && ((prev.amp_mix_mask >> p_slot) & 1) != 0;
@@ -2393,7 +2500,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || sel_pos != prev_pos
                     || sel_empty != prev_sel_empty
                 {
-                    let icon_idx = if sel_empty { 13 } else if sel_is_mix { 12 } else { sel_cat };
+                    let icon_idx = if sel_empty { CATEGORY_COUNT } else if sel_is_mix { 12 } else { sel_cat };
                     lcd_draw_icon_16x12(sink, 16, 146, &BLOCK_ICONS_16X12[icon_idx], sel_accent, CARD_BG);
                     let mut hdr = *b"POS:01/12  SLOT:01  [ON ]  ";
                     format_u16_pad((sel_pos + 1) as u16, &mut hdr[4..6], 2);
@@ -2510,7 +2617,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         1 => (b"Output Vol", fmt_i32_8(g.output_vol as i32)),
                         2 => (b"No-Cab L  ", fmt_bool_8(g.no_cab_left)),
                         3 => (b"No-Cab R  ", fmt_bool_8(g.no_cab_right)),
-                        4 => (b"USB Mode  ", match g.usb_mode { 0 => *b"Normal  ", 1 => *b"DryOut  ", _ => *b"Reamp   " }),
+                        4 => (b"USB Mode  ", match g.usb_mode {
+                            0 => *b"Normal  ",
+                            1 => *b"DryOut  ",
+                            USB_MODE_FX_LOOP => *b"FX Loop ",
+                            _ => *b"Reamp   ",
+                        }),
                         5 => (b"USB Play  ", fmt_i32_8(g.usb_audio_vol as i32)),
                         6 => (b"USB Rec   ", fmt_i32_8(g.usb_rec_vol as i32)),
                         7 => (b"Bluetooth ", fmt_bool_8(state.bt_active)),
@@ -2996,7 +3108,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         5 => AMP_MIX_COL,
                         6 => CYAN,
                         _ => match t0.kind {
-                            1 | 2 | 3 => BLOCK_COLORS[(state.block_categories[t0.slot.min(11) as usize] as usize).min(12)],
+                            1 | 2 | 3 => BLOCK_COLORS[
+                                (state.block_categories[t0.slot.min(11) as usize] as usize).min(CATEGORY_COUNT - 1)
+                            ],
                             4 | 9 => GREEN,
                             5 => AMBER,
                             _ => CYAN,
@@ -3049,7 +3163,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     } else {
                         match t0.kind {
                             1 => {
-                                let bname = BLOCK_NAMES[(state.block_categories[t0.slot.min(11) as usize] as usize).min(12)];
+                                let category = state.block_categories[t0.slot.min(11) as usize] as usize;
+                                let bname = BLOCK_NAMES[category.min(CATEGORY_COUNT - 1)];
                                 short3.copy_from_slice(bname);
                                 let extra = stomp.targets[1..].iter().filter(|t| t.kind != 0).count();
                                 if extra > 0 {

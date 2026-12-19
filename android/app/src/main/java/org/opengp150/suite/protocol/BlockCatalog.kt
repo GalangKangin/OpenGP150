@@ -18,7 +18,8 @@ object BlockCatalog {
     const val EFFECT_ID_EMPTY: Long = 0xE4FF0000L
     const val CAT_EQ: Int = 7
     const val CAT_AMP_MIX: Int = 12
-    const val CATEGORY_COUNT: Int = 13
+    const val CAT_USB_FX_LOOP: Int = 13
+    const val CATEGORY_COUNT: Int = 14
     const val MAX_SLOT_PARAMS: Int = 18
 
     const val EQ_PARA5: Int = 0
@@ -32,7 +33,7 @@ object BlockCatalog {
         "CAB", "EQ", "MOD", "DLY", "RVB", "VOL"
     )
 
-    val CATEGORY_NAMES = SLOT_NAMES + "AMIX"
+    val CATEGORY_NAMES = SLOT_NAMES + listOf("AMIX", "USB")
 
     val CAB_MODEL_NAMES = listOf(
         "Matched Cab", "2x12 Double Clean", "2x12 Brit Blue", "4x12 Brit V30",
@@ -138,6 +139,7 @@ object BlockCatalog {
             9 -> Color(0xFF43D158)       // Green (Delay)
             10 -> Color(0xFFFF7043)      // Coral (Reverb)
             CAT_AMP_MIX -> Color(0xFFEC407A) // Magenta (Amp Mix)
+            CAT_USB_FX_LOOP -> Color(0xFF40E6D6)
             else -> Color(0xFF9CA3AF)    // Silver (Vol)
         }
     }
@@ -170,6 +172,7 @@ object BlockCatalog {
         9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo", "Stereo Delay")
         10 -> listOf("Tight Room", "Concert Hall", "Studio Plate", "Spring Tank", "Shimmer FDN")
         CAT_AMP_MIX -> listOf("Dual Amp Mix A/B")
+        CAT_USB_FX_LOOP -> listOf("USB FX Loop")
         else -> listOf("Master Volume")
     }
 
@@ -419,6 +422,7 @@ object BlockCatalog {
                 ParamSpec(13, "Align B", 0f, 5f, 0.05f, "ms"),
                 ParamSpec(14, "Phs/Rte", 0f, 3f, 1f, "", true),
             )
+            CAT_USB_FX_LOOP -> emptyList()
             else -> listOf(
                 ParamSpec(0, "Volume", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Min Vol", 0f, 100f, 0.1f, "%"),

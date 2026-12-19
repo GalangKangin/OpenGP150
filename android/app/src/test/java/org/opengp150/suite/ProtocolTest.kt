@@ -10,6 +10,18 @@ import org.junit.Test
 
 class ProtocolTest {
     @Test
+    fun usbFxLoopModeAndCatalogMatchFirmware() {
+        val wire = GlobalSettings(usbMode = 3).encode()
+        assertEquals(3, wire[6].toInt())
+        assertEquals(3, GlobalSettings.decode(wire)?.usbMode)
+        val category = BlockCatalog.CAT_USB_FX_LOOP
+        val id = BlockCatalog.effectIdForModel(category, 0)
+        assertEquals(0xE40D0001L, id)
+        assertEquals(category, BlockCatalog.categoryFromId(0, id))
+        assertTrue(BlockCatalog.paramSpecs(0, id).isEmpty())
+    }
+
+    @Test
     fun globalSettingsRoundtripAndLegacy34ByteMigration() {
         val g = GlobalSettings(
             outputVol = 72,

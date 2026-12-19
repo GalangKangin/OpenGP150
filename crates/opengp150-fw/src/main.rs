@@ -515,7 +515,45 @@ mod bare_metal {
     static BT_CORR_PACKED: AtomicU32 = AtomicU32::new(0);
     static BT_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
     static USB_PB_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
+    static USB_REC_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
+    static USB_LOOP_MODE: AtomicBool = AtomicBool::new(false);
+    static USB_LOOP_STATUS: AtomicU8 = AtomicU8::new(0);
+    // Audio DMA ISR is the only owner of the transition state.
+    static USB_LOOP_OUTPUT: StaticCell<UsbLoopOutput> = StaticCell::new(UsbLoopOutput::new());
     static OUT_TRIM_BITS: AtomicU32 = AtomicU32::new(0x3D99_999A); // 0.075f32 (vol=6/80)
+
+    struct UsbLoopOutput {
+        status: u8,
+        settled_blocks: u8,
+        stream_epoch: u32,
+        last: [f32; 2],
+    }
+
+    impl UsbLoopOutput {
+        const fn new() -> Self {
+            Self { status: 0, settled_blocks: 0, stream_epoch: 0, last: [0.0; 2] }
+        }
+
+        fn render(&mut self, status: u8, left: &mut [f32], right: &mut [f32]) {
+            let mute = matches!(status, 1 | 3 | 4);
+            let was_muted = matches!(self.status, 1 | 3 | 4);
+            let fade = (status != self.status) && (mute || was_muted || status == 2 || self.status == 2);
+            if mute {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+            if fade {
+                for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+                    let t = (i + 1) as f32 * (1.0 / AUDIO_BLOCK_SAMPLES as f32);
+                    *l = self.last[0] * (1.0 - t) + *l * t;
+                    *r = self.last[1] * (1.0 - t) + *r * t;
+                }
+            }
+            self.last = [left[left.len() - 1], right[right.len() - 1]];
+            self.status = status;
+            USB_LOOP_STATUS.store(status, Ordering::Relaxed);
+        }
+    }
 
     #[unsafe(no_mangle)]
     #[unsafe(link_section = ".text.itcm_irq")]
@@ -590,8 +628,12 @@ mod bare_metal {
                 } else {
                     0.0
                 };
-                let usb_mix_gain =
-                    f32::from_bits(USB_PB_GAIN_BITS.load(Ordering::Relaxed)) * out_trim;
+                let loop_mode = USB_LOOP_MODE.load(Ordering::Relaxed);
+                let usb_mix_gain = if loop_mode {
+                    0.0
+                } else {
+                    f32::from_bits(USB_PB_GAIN_BITS.load(Ordering::Relaxed)) * out_trim
+                };
                 let mut loop_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let mut loop_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 for i in 0..AUDIO_BLOCK_SAMPLES {
@@ -603,7 +645,11 @@ mod bare_metal {
                     tx[tx_half + i * 2 + 1] = (soft_limit_dac(mr) * DAC_FULL_SCALE) as i32;
                 }
                 let zeros = [0.0f32; AUDIO_BLOCK_SAMPLES];
-                usb1::uac2_push_capture(&zeros, &zeros, &dry_l, &dry_l, &loop_l, &loop_r, 0.8);
+                let (rec_l, rec_r) = if loop_mode { (&zeros, &zeros) } else { (&loop_l, &loop_r) };
+                let rec_gain = f32::from_bits(USB_REC_GAIN_BITS.load(Ordering::Relaxed));
+                usb1::uac2_push_capture(&zeros, &zeros, &dry_l, &dry_l, rec_l, rec_r, rec_gain);
+                *USB_LOOP_OUTPUT.borrow_mut() = UsbLoopOutput::new();
+                USB_LOOP_STATUS.store(0, Ordering::Relaxed);
                 MUTED_ZERO_BLOCKS.fetch_add(1, Ordering::Release);
                 sai_codec::clear_sai1_errors();
                 hal::dsb();
@@ -630,7 +676,15 @@ mod bare_metal {
                 let mut dummy_pb_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let _ = usb1::uac2_pop_playback(&mut dummy_pb_l, &mut dummy_pb_r);
                 let zeros = [0.0f32; AUDIO_BLOCK_SAMPLES];
-                usb1::uac2_push_capture(&zeros, &zeros, &zeros, &zeros, &drum_l, &drum_r, 0.8);
+                let (rec_l, rec_r) = if USB_LOOP_MODE.load(Ordering::Relaxed) {
+                    (&zeros, &zeros)
+                } else {
+                    (&drum_l, &drum_r)
+                };
+                let rec_gain = f32::from_bits(USB_REC_GAIN_BITS.load(Ordering::Relaxed));
+                usb1::uac2_push_capture(&zeros, &zeros, &zeros, &zeros, rec_l, rec_r, rec_gain);
+                *USB_LOOP_OUTPUT.borrow_mut() = UsbLoopOutput::new();
+                USB_LOOP_STATUS.store(0, Ordering::Relaxed);
                 sai_codec::clear_sai1_errors();
                 hal::dsb();
                 return;
@@ -643,9 +697,20 @@ mod bare_metal {
             let mut dry_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
             let mut bt_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
             let mut bt_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let mut usb_pb_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let mut usb_pb_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let usb_popped = usb1::uac2_pop_playback(&mut usb_pb_l, &mut usb_pb_r);
+            let usb_mode = node.global.usb_mode;
+            let loop_mode = usb_mode == opengp150_core::USB_MODE_FX_LOOP;
+            let loop_output = USB_LOOP_OUTPUT.borrow_mut();
+            if USB_LOOP_MODE.swap(loop_mode, Ordering::Relaxed) != loop_mode {
+                usb1::uac2_reset_loop_queues();
+                loop_output.settled_blocks = 0;
+            }
+            let mut usb_playback = [[0.0; AUDIO_BLOCK_SAMPLES]; 2];
+            let [usb_pb_l, usb_pb_r] = &mut usb_playback;
+            let (usb_popped, return_ready) = if loop_mode {
+                (0, usb1::uac2_pop_loop_return(usb_pb_l, usb_pb_r))
+            } else {
+                (usb1::uac2_pop_playback(usb_pb_l, usb_pb_r), false)
+            };
 
             let bt_active = BT_AUDIO_ACTIVE.load(Ordering::Relaxed);
             let mut bt_blk_pk = 0.0f32;
@@ -686,13 +751,12 @@ mod bare_metal {
                 BT_CORR_PACKED.store(0, Ordering::Relaxed);
             }
 
-            let usb_mode = node.global.usb_mode.min(2);
             let mut l_blk = [0.0f32; AUDIO_BLOCK_SAMPLES];
             let mut r_blk = [0.0f32; AUDIO_BLOCK_SAMPLES];
             if usb_mode == 2 && usb_popped > 0 {
                 // Reamp mode (`usb_mode == 2`): feed USB host playback into DSP chain
-                l_blk.copy_from_slice(&usb_pb_l);
-                r_blk.copy_from_slice(&usb_pb_r);
+                l_blk.copy_from_slice(usb_pb_l);
+                r_blk.copy_from_slice(usb_pb_r);
             } else {
                 l_blk.copy_from_slice(&dry_l);
                 r_blk.copy_from_slice(&dry_r);
@@ -706,7 +770,48 @@ mod bare_metal {
                 }
                 SCENE_UI_DIRTY.store(true, Ordering::Release);
             }
-            node.service_stereo_audio_block(&mut l_blk, &mut r_blk);
+            let mut loop_send = [[0.0; AUDIO_BLOCK_SAMPLES]; 2];
+            if loop_mode {
+                // Allow old PCM already queued on the host to drain while the new send starts.
+                const SETTLING_BLOCKS: u8 = 8;
+                let epoch = usb1::uac2_audio_epoch();
+                let same_stream = loop_output.stream_epoch == epoch;
+                if !same_stream {
+                    loop_output.settled_blocks = 0;
+                    loop_output.stream_epoch = epoch;
+                }
+                let return_ready = return_ready && same_stream;
+                let ready = return_ready && loop_output.settled_blocks >= SETTLING_BLOCKS;
+                let mut insert = opengp150_core::dsp::UsbFxLoopBlock::new(&mut loop_send, ready.then_some(&usb_playback));
+                node.service_stereo_audio_block_with_usb_loop(&mut l_blk, &mut r_blk, Some(&mut insert));
+                let status = if !insert.visited() {
+                    loop_output.settled_blocks = 0;
+                    0
+                } else if !usb1::uac2_loop_format_supported() && usb1::uac2_stream_open() {
+                    loop_output.settled_blocks = 0;
+                    4
+                } else if ready {
+                    2
+                } else if matches!(loop_output.status, 2 | 3) {
+                    3
+                } else {
+                    1
+                };
+                if !usb1::uac2_loop_format_supported() {
+                    loop_send.fill([0.0; AUDIO_BLOCK_SAMPLES]);
+                }
+                if return_ready && matches!(status, 1 | 2 | 3) {
+                    loop_output.settled_blocks = loop_output.settled_blocks.saturating_add(1);
+                } else {
+                    loop_output.settled_blocks = 0;
+                }
+                loop_output.render(status, &mut l_blk, &mut r_blk);
+            } else {
+                node.service_stereo_audio_block(&mut l_blk, &mut r_blk);
+                if loop_output.status != 0 {
+                    loop_output.render(0, &mut l_blk, &mut r_blk);
+                }
+            }
             node.dsp.raw_adc_peak = opengp150_core::dsp::sanitize_meter_peak(adc.raw_adc_peak);
 
             // Apply smooth 8 ms (384-sample) lock-free switch fade-out / fade-in right on the DSP wet bus.
@@ -751,7 +856,7 @@ mod bare_metal {
 
             let wet_l = l_blk;
             let wet_r = r_blk;
-            let usb_pb_gain = if usb_mode == 2 {
+            let usb_pb_gain = if loop_mode || usb_mode == 2 {
                 0.0
             } else {
                 (node.global.usb_audio_vol.min(100) as f32) * 0.01
@@ -774,9 +879,9 @@ mod bare_metal {
             let mut pre_clip = false;
             for i in 0..AUDIO_BLOCK_SAMPLES {
                 let mut mix_l = wet_l[i]
-                    + (drum_l[i] + usb_pb_l[i] * usb_pb_gain + bt_l[i] * bt_gain) * out_trim;
+                    + (drum_l[i] + usb_playback[0][i] * usb_pb_gain + bt_l[i] * bt_gain) * out_trim;
                 let mut mix_r = wet_r[i]
-                    + (drum_r[i] + usb_pb_r[i] * usb_pb_gain + bt_r[i] * bt_gain) * out_trim;
+                    + (drum_r[i] + usb_playback[1][i] * usb_pb_gain + bt_r[i] * bt_gain) * out_trim;
                 if main_out_mode == 1 {
                     let m = 0.5 * (mix_l + mix_r);
                     mix_l = m;
@@ -800,7 +905,10 @@ mod bare_metal {
             // - Ch 3/4: Dedicated Dry Guitar DI
             // - Ch 5/6: Full stereo loopback mix (Wet + USB Playback + Bluetooth Audio)
             let usb_rec_gain = (node.global.usb_rec_vol.min(100) as f32) * 0.01;
-            if usb_mode == 1 {
+            USB_REC_GAIN_BITS.store(usb_rec_gain.to_bits(), Ordering::Relaxed);
+            if loop_mode {
+                usb1::uac2_push_loop_capture(&loop_send, [&dry_l, &dry_r, &wet_l, &wet_r], usb_rec_gain);
+            } else if usb_mode == 1 {
                 usb1::uac2_push_capture(&dry_l, &dry_r, &dry_l, &dry_r, &l_blk, &r_blk, usb_rec_gain);
             } else {
                 usb1::uac2_push_capture(&wet_l, &wet_r, &dry_l, &dry_r, &l_blk, &r_blk, usb_rec_gain);
@@ -1616,6 +1724,8 @@ mod bare_metal {
 
     struct PanelUiState {
         page: lpspi::UiPage,
+        ext_host: opengp150_core::ext_host::HostSession,
+        ext_host_cursor: u8,
         selected_block: u8,
         param_cursor: u8,
         param_scroll: u8,
@@ -2040,6 +2150,10 @@ mod bare_metal {
             param_scroll: panel.param_scroll,
             param_editing: panel.param_editing,
             global: &ui_global,
+            usb_loop_status: USB_LOOP_STATUS.load(Ordering::Relaxed),
+            usb_loop_diag: usb1::uac2_loop_diag(),
+            ext_host: panel.ext_host.view(),
+            ext_host_cursor: panel.ext_host_cursor,
             global_cursor: panel.global_cursor,
             global_eq_cursor: panel.global_eq_cursor,
             exp_cursor: panel.exp_cursor,
@@ -2169,7 +2283,7 @@ mod bare_metal {
                 g.no_cab_right = !g.no_cab_right;
                 node.dsp.no_cab_right = g.no_cab_right;
             }
-            4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(3) as u8,
+            4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(4) as u8,
             5 => g.usb_audio_vol = (g.usb_audio_vol as i32 + d).clamp(0, 100) as u8,
             6 => g.usb_rec_vol = (g.usb_rec_vol as i32 + d).clamp(0, 100) as u8,
             8 => g.bt_vol = (g.bt_vol as i32 + d).clamp(0, 100) as u8,
@@ -2499,6 +2613,8 @@ mod bare_metal {
                 0,
             );
             // Priority 2 for SAI1 1.33 ms audio block ISR so USB_OTG1 (priority 1) can service 125 us ISO uframes.
+            USB_LOOP_MODE.store(node.global.usb_mode == opengp150_core::USB_MODE_FX_LOOP, Ordering::Relaxed);
+            USB_REC_GAIN_BITS.store(((node.global.usb_rec_vol.min(100) as f32) * 0.01).to_bits(), Ordering::Relaxed);
             hal::nvic_enable_irq(10, 2, 0);
             lpspi::lcd_draw_boot_progress(92);
             usb1::init();
@@ -2562,6 +2678,8 @@ mod bare_metal {
             controls_uart::set_panel_led(false);
             let mut panel = PanelUiState {
                 page: lpspi::UiPage::Home,
+                ext_host: opengp150_core::ext_host::HostSession::new(),
+                ext_host_cursor: 0,
                 selected_block: 3, // NAM default focus
                 param_cursor: 0,
                 param_scroll: 0,
@@ -2986,6 +3104,15 @@ mod bare_metal {
                         }
                         if b == 0xF7 && in_sysex {
                             in_sysex = false;
+                            let frame = &sysex_buf[..sysex_len];
+                            if opengp150_core::ext_host::owns_frame(frame) {
+                                let prev = panel.ext_host.view();
+                                panel.ext_host.receive(frame, TICK_MS.load(Ordering::Relaxed));
+                                panel.ext_host_cursor = panel.ext_host.view().panel_row(panel.ext_host_cursor, 0);
+                                ui_dirty |= panel.page == lpspi::UiPage::BlockParams && panel.ext_host.view() != prev;
+                                sysex_len = 0;
+                                continue;
+                            }
                             let is_preset_sw = with_irq_off(|| {
                                 FwSysExReceiver::sysex_needs_muted_switch_for_node(
                                     node,
@@ -3151,6 +3278,13 @@ mod bare_metal {
                 if now_ms.wrapping_sub(last_poll_ms) >= 10 {
                     did_work = true;
                     last_poll_ms = now_ms;
+                    let prev_host = panel.ext_host.view();
+                    let host_enabled = node.global.usb_mode == opengp150_core::USB_MODE_FX_LOOP && usb1::is_configured();
+                    if let Some(request) = panel.ext_host.poll(now_ms, host_enabled) {
+                        let _ = usb1::send_midi_sysex(request.as_bytes());
+                    }
+                    panel.ext_host_cursor = panel.ext_host.view().panel_row(panel.ext_host_cursor, 0);
+                    ui_dirty |= panel.page == lpspi::UiPage::BlockParams && panel.ext_host.view() != prev_host;
 
                     // MASTER volume knob (`adc[0]`: ADC1 ch 12, stock `0x29e8d`) + EXP1 (`adc[1]`: ADC1 ch 10, stock `0x29e25`)
                     let adc = controls_uart::read_adc_etc_channels();
@@ -3310,6 +3444,10 @@ mod bare_metal {
                     let [d_para, d_k1, d_k2, d_k3] =
                         controls_uart::read_encoder_deltas(&mut enc_filters);
                     let d_para_menu = d_para.signum();
+                    let external_page = panel.page == lpspi::UiPage::BlockParams && {
+                        let slot = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                        with_irq_off(|| effect_category_from_id(node.dsp.slots[slot].effect_id, slot) == opengp150_core::CAT_USB_FX_LOOP)
+                    };
                     if d_para != 0 {
                         match panel.page {
                             lpspi::UiPage::Home | lpspi::UiPage::EditChain => {
@@ -3319,6 +3457,9 @@ mod bare_metal {
                                 });
                                 panel.selected_block = next_blk;
                                 sync_panel_param_menu_eid(&mut panel, next_eid, false);
+                            }
+                            lpspi::UiPage::BlockParams if external_page => {
+                                panel.ext_host_cursor = panel.ext_host.view().panel_row(panel.ext_host_cursor, d_para_menu as i8);
                             }
                             lpspi::UiPage::BlockParams => {
                                 let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
@@ -3550,6 +3691,13 @@ mod bare_metal {
                                         Some((node.active_slot, now_ms.wrapping_add(600)));
                                 }
                             }
+                            lpspi::UiPage::BlockParams if external_page => {
+                                if panel.ext_host_cursor == 0 {
+                                    panel.ext_host.browse(i32::from(d_k1));
+                                } else if d_k1 != 0 {
+                                    panel.ext_host.tweak(usize::from(panel.ext_host_cursor - 1), i32::from(d_k1));
+                                }
+                            }
                             lpspi::UiPage::BlockParams => {
                                 let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
                                 let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
@@ -3634,9 +3782,13 @@ mod bare_metal {
                                                 sel,
                                             ) as i16
                                         };
-                                        let next_state = (cur_state + d_k2 as i16)
-                                            .rem_euclid((opengp150_core::CATEGORY_COUNT + 1) as i16)
-                                            as usize;
+                                        let categories = (opengp150_core::CATEGORY_COUNT + 1) as i16;
+                                        let mut next_state = (cur_state + d_k2 as i16).rem_euclid(categories) as usize;
+                                        if next_state == opengp150_core::CAT_USB_FX_LOOP
+                                            && !node.can_set_slot_effect(sel, default_effect_id_for_category(next_state))
+                                        {
+                                            next_state = (next_state as i16 + (d_k2 as i16).signum()).rem_euclid(categories) as usize;
+                                        }
                                         if next_state >= opengp150_core::CATEGORY_COUNT {
                                             node.set_slot_effect_id(
                                                 sel,
@@ -3652,7 +3804,9 @@ mod bare_metal {
                                             }
                                         }
                                     }
-                                    if d_k3 != 0 {
+                                    if d_k3 != 0
+                                        && effect_category_from_id(node.dsp.slots[sel].effect_id, sel) != opengp150_core::CAT_USB_FX_LOOP
+                                    {
                                         let cur_r = node.dsp.routes[sel].min(2) as i16;
                                         let next_r = (cur_r + d_k3 as i16).rem_euclid(3) as u8;
                                         node.set_slot_route(sel, next_r);
@@ -4385,11 +4539,17 @@ mod bare_metal {
                                             panel.page = lpspi::UiPage::BlockParams;
                                             panel.param_cursor = 0;
                                             panel.param_scroll = 0;
+                                            panel.ext_host_cursor = 0;
                                             panel.param_editing = false;
                                             let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
                                             let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                                             sync_panel_param_menu_eid(&mut panel, eid, false);
                                             full_clear_next = true;
+                                        }
+                                        lpspi::UiPage::BlockParams if external_page => {
+                                            if panel.ext_host_cursor == 0 {
+                                                panel.ext_host.load_selected();
+                                            }
                                         }
                                         lpspi::UiPage::BlockParams => {
                                             panel.param_editing = !panel.param_editing;

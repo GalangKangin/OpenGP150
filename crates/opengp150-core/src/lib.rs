@@ -12,6 +12,7 @@ pub mod dataxfer;
 pub mod drum_kit_data;
 pub mod drums;
 pub mod dsp;
+pub mod ext_host;
 pub mod fcb;
 pub mod fs_ctrl;
 pub mod fw_node;
@@ -34,9 +35,11 @@ pub use cab_sim::{CabMicModel, CabRoomType, WhiteboxCabId};
 pub const DEVICE_ID_GP150: u16 = 0x1500;
 pub const PRESET_LEN: usize = 0x468; // 1128 bytes
 pub const BLOCK_COUNT: usize = 12;
-pub const CATEGORY_COUNT: usize = 13;
+pub const CATEGORY_COUNT: usize = 14;
 pub const CAT_EQ: usize = 7;
 pub const CAT_AMP_MIX: usize = 12;
+pub const CAT_USB_FX_LOOP: usize = 13;
+pub const USB_MODE_FX_LOOP: u8 = 3;
 pub const MAX_SLOT_PARAMS: usize = 18;
 pub const MODEL_SELECT_PARAM_IDX: usize = 18;
 pub const PRESET_EXT_PARAMS_OFFSET: usize = 0x3B4;
@@ -155,6 +158,7 @@ pub fn crc8(data: &[u8]) -> u8 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomFwInfo {
     pub version: [u8; 3],
+    pub capabilities: u8,
     pub sample_rate: u32,
     pub block_samples: u16,
     pub banner: [u8; 16],
@@ -372,6 +376,7 @@ impl CustomFwInfo {
     pub const LEGACY_WIRE_LEN: usize = 44;
     pub const V2_WIRE_LEN: usize = 64;
     pub const WIRE_LEN: usize = 76;
+    pub const USB_FX_LOOP: u8 = 1 << 1;
 
     pub fn open_default() -> Self {
         let mut banner = [0u8; 16];
@@ -389,6 +394,7 @@ impl CustomFwInfo {
 
         Self {
             version: FW_VERSION,
+            capabilities: 1, // clean-room custom firmware
             sample_rate: SAMPLE_RATE,
             block_samples: AUDIO_BLOCK_SAMPLES as u16,
             banner,
@@ -423,7 +429,7 @@ impl CustomFwInfo {
         out.fill(0);
         out[0..4].copy_from_slice(b"OGPF");
         out[4..7].copy_from_slice(&self.version);
-        out[7] = 1; // clean-room custom firmware capability flag
+        out[7] = self.capabilities;
         out[8..12].copy_from_slice(&self.sample_rate.to_le_bytes());
         out[12..14].copy_from_slice(&self.block_samples.to_le_bytes());
         out[14..30].copy_from_slice(&self.banner);
@@ -457,6 +463,7 @@ impl CustomFwInfo {
         };
         Some(Self {
             version: [bytes[4], bytes[5], bytes[6]],
+            capabilities: bytes[7],
             sample_rate: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
             block_samples: u16::from_le_bytes([bytes[12], bytes[13]]),
             banner,
@@ -1315,7 +1322,7 @@ pub struct GlobalSettings {
     pub no_cab_right: bool,
     pub usb_audio_vol: u8,
     pub usb_rec_vol: u8,
-    pub usb_mode: u8, // 0=Normal, 1=Dry, 2=Reamp
+    pub usb_mode: u8, // 0=Normal, 1=Dry, 2=Reamp, 3=FX Loop
     pub bt_vol: u8,
     pub midi_channel: u8,   // 0=Omni, 1..=16
     pub midi_in_source: u8, // 0=TRS, 1=USB, 2=BLE, 3=All (USB+BLE+TRS)
@@ -1491,7 +1498,7 @@ impl GlobalSettings {
         out[3] = u8::from(self.no_cab_right);
         out[4] = self.usb_audio_vol.min(100);
         out[5] = self.usb_rec_vol.min(100);
-        out[6] = self.usb_mode.min(2);
+        out[6] = self.usb_mode.min(USB_MODE_FX_LOOP);
         out[7] = self.bt_vol.min(100);
         out[8] = self.midi_channel.min(16);
         out[9] = self.midi_in_source.min(3);
@@ -1608,7 +1615,7 @@ impl GlobalSettings {
             no_cab_right: bytes[3] != 0,
             usb_audio_vol: bytes[4].min(100),
             usb_rec_vol: bytes[5].min(100),
-            usb_mode: bytes[6].min(2),
+            usb_mode: bytes[6].min(USB_MODE_FX_LOOP),
             bt_vol: bytes[7].min(100),
             midi_channel: bytes[8].min(16),
             midi_in_source: if bytes.len() < 35 {
@@ -2161,6 +2168,7 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
     &[("VOLUME", "Volume")],
     &[("AMPMIX", "Amp Mix (Dual Amp / Dual NAM)")],
+    &[("USB FX", "USB FX Loop")],
 ];
 
 pub const fn model_count(cat: usize) -> usize {
@@ -3084,6 +3092,7 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (10, 4) => &PARAMS_RVB_SHIMMER,
         (10, _) => &PARAMS_RVB_STD,
         (12, _) => &PARAMS_AMP_MIX,
+        (CAT_USB_FX_LOOP, _) => &[],
         _ => &PARAMS_VOL,
     }
 }

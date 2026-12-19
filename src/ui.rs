@@ -346,6 +346,7 @@ pub fn block_color(effect_id: u32, slot_idx: usize) -> Color32 {
         9 => Color32::from_rgb(0x43, 0xD1, 0x58),         // Delay
         10 => Color32::from_rgb(0xFF, 0x70, 0x43),        // Reverb
         12 => Color32::from_rgb(0xEC, 0x40, 0x7A),        // Amp Mix
+        opengp150_core::CAT_USB_FX_LOOP => Color32::from_rgb(64, 230, 214),
         _ => Color32::from_rgb(0x9C, 0xA3, 0xAF),         // Volume
     }
 }
@@ -364,6 +365,7 @@ fn category_group_title(cat: usize) -> &'static str {
         9 => "Delay",
         10 => "Reverb",
         12 => "Amp Mix (Dual A/B)",
+        opengp150_core::CAT_USB_FX_LOOP => "USB FX Loop",
         _ => "Volume",
     }
 }
@@ -1654,12 +1656,27 @@ impl OpenGp150App {
         }
     }
 
+    fn supports_usb_fx_loop(&self) -> bool {
+        self.custom_info.as_ref().is_some_and(|info| info.capabilities & CustomFwInfo::USB_FX_LOOP != 0)
+    }
+
+    fn can_select_category(&self, slot: usize, cat: usize) -> bool {
+        cat != opengp150_core::CAT_USB_FX_LOOP
+            || (self.supports_usb_fx_loop() && !self.preset.modules.iter().enumerate().any(|(i, m)| {
+                i != slot && effect_category_from_id(m.effect_id, i) == cat
+            }))
+    }
+
     fn send_fx_select(&mut self, slot_idx: usize, fx: &EffectDef) {
+        let cat = effect_category_from_id(fx.id, slot_idx);
+        if !self.can_select_category(slot_idx, cat) {
+            self.status_msg = "USB FX Loop requires compatible firmware and one loop block per preset.".into();
+            return;
+        }
         self.push_undo();
         self.last_ui_edit_at = Some(std::time::Instant::now());
         self.preset.modules[slot_idx].effect_id = fx.id;
         let mut params = default_params_for(fx);
-        let cat = effect_category_from_id(fx.id, slot_idx);
         if cat == 3 && params[opengp150_core::NAM_SLOT_PARAM_IDX] < 0.5 {
             if let Some(idx) = self
                 .nam_slot_names
@@ -3849,6 +3866,9 @@ impl OpenGp150App {
                             }
                             ui.separator();
                             for (c_idx, &short) in CATEGORY_SHORT_NAMES.iter().enumerate() {
+                                if !self.can_select_category(slot_idx, c_idx) {
+                                    continue;
+                                }
                                 if ui
                                     .selectable_label(!is_empty && c_idx == cat, format!("{short} · {}", category_group_title(c_idx)))
                                     .clicked()
@@ -3970,7 +3990,8 @@ impl OpenGp150App {
                             });
 
                         // Segmented Route pill (L+R | L | R)
-                        let cur_route = self.preset.routes[slot_idx].min(2);
+                        let loop_block = cat == opengp150_core::CAT_USB_FX_LOOP;
+                        let cur_route = if loop_block { 0 } else { self.preset.routes[slot_idx].min(2) };
                         Frame::new()
                             .fill(pal.canvas)
                             .corner_radius(CornerRadius::same(4))
@@ -3994,7 +4015,7 @@ impl OpenGp150App {
                                         )
                                         .fill(if sel { rcol } else { Color32::TRANSPARENT })
                                         .frame(sel);
-                                        if ui.add(btn).clicked() && !sel {
+                                        if ui.add_enabled(!loop_block, btn).clicked() && !sel {
                                             self.push_undo();
                                             self.preset.routes[slot_idx] = r_idx;
                                             self.send_slot_routes();
@@ -4062,6 +4083,9 @@ impl OpenGp150App {
                     let mut insert_cat: Option<usize> = None;
                     ui.horizontal_wrapped(|ui| {
                         for (c_idx, &short) in CATEGORY_SHORT_NAMES.iter().enumerate() {
+                            if !self.can_select_category(slot_idx, c_idx) {
+                                continue;
+                            }
                             let cat_id = default_cat_id_preview(c_idx);
                             let ccol = block_color(cat_id, c_idx);
                             let btn = egui::Button::new(
@@ -8941,10 +8965,11 @@ impl OpenGp150App {
                     };
                     draw_pill(hp_rect, hp_lbl, pal.accent, true);
 
-                    const USB_MODES: [&str; 3] = ["Normal", "Dry", "Reamp"];
+                    let usb_modes = if self.supports_usb_fx_loop() { 4 } else { 3 };
+                    const USB_MODES: [&str; 4] = ["Normal", "Dry", "Reamp", "FX Loop"];
                     let usb_lbl = format!(
                         "USB-C UAC2: {}  (Play {}% / Rec {}%)",
-                        USB_MODES[(self.global.usb_mode as usize).min(2)],
+                        USB_MODES[(self.global.usb_mode as usize).min(USB_MODES.len() - 1)],
                         self.global.usb_audio_vol,
                         self.global.usb_rec_vol
                     );
@@ -8980,7 +9005,7 @@ impl OpenGp150App {
                         changed = true;
                     }
                     if ui.interact(usb_rect, ui.id().with("io_usb"), Sense::click()).clicked() {
-                        self.global.usb_mode = (self.global.usb_mode + 1) % 3;
+                        self.global.usb_mode = (self.global.usb_mode + 1) % usb_modes;
                         changed = true;
                     }
                     if ui.interact(bt_rect, ui.id().with("io_bt"), Sense::click()).clicked() {

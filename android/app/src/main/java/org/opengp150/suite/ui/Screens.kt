@@ -603,6 +603,15 @@ fun RigScreen(vm: MainViewModel) {
                                         },
                                     )
                                 }
+                                if (cat != BlockCatalog.CAT_USB_FX_LOOP && vm.canAddUsbFxLoop(mod.slot)) {
+                                    DropdownMenuItem(
+                                        text = { Text("USB FX Loop", color = Color(0xFF40E6D6)) },
+                                        onClick = {
+                                            modelMenuExpanded = false
+                                            vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(BlockCatalog.CAT_USB_FX_LOOP, 0))
+                                        },
+                                    )
+                                }
                                 if (cat != 11) {
                                     DropdownMenuItem(
                                         text = { Text("Empty (Bypass Slot)", color = StudioColors.Muted) },
@@ -2381,6 +2390,16 @@ fun SettingsTunerScreen(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                if (vm.supportsUsbFxLoop) {
+                    Text("USB Audio Mode:", style = MaterialTheme.typography.labelMedium)
+                    StudioSegmentedControl(
+                        options = listOf("Normal", "Dry", "Reamp", "FX Loop"),
+                        selectedIndex = g.usbMode,
+                        onSelect = { mode -> vm.updateGlobal(g.copy(usbMode = mode)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 Text("MIDI Input Source:", style = MaterialTheme.typography.labelMedium)
                 StudioSegmentedControl(

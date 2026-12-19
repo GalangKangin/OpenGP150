@@ -22,7 +22,7 @@ pub const SLOT_SHORT_NAMES: [&str; 12] = [
 ];
 
 pub const CATEGORY_SHORT_NAMES: [&str; opengp150_core::CATEGORY_COUNT] = [
-    "PRE", "WAH", "DST", "NAM", "AMP", "NR", "CAB", "EQ", "MOD", "DLY", "RVB", "VOL", "AMIX",
+    "PRE", "WAH", "DST", "NAM", "AMP", "NR", "CAB", "EQ", "MOD", "DLY", "RVB", "VOL", "AMIX", "USB",
 ];
 
 fn default_unit() -> ParamUnit {
@@ -74,7 +74,7 @@ fn build_effects_db() -> EffectsDb {
         CAB_IR_BANK, CATEGORY_COUNT, MODELS, NAM_BANK, ParamUnit, effect_id_for_model,
         effect_param_descs,
     };
-    const WEIGHTS: [f32; CATEGORY_COUNT] = [3.0, 3.0, 3.0, 8.0, 6.0, 2.0, 10.0, 2.5, 4.5, 4.0, 5.5, 1.0, 7.5];
+    const WEIGHTS: [f32; CATEGORY_COUNT] = [3.0, 3.0, 3.0, 8.0, 6.0, 2.0, 10.0, 2.5, 4.5, 4.0, 5.5, 1.0, 7.5, 0.0];
     let groups = (0..CATEGORY_COUNT)
         .map(|cat| {
             MODELS[cat]

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use crate::clocks;
 use crate::hal::{dsb, mmio_modify32, mmio_read32, mmio_write32, nvic_enable_irq, spin_wait_mask32};
-use opengp150_core::uac2::{Uac2InScheduler, pack_uac2_in_packet, unpack_uac2_out_packet};
+use opengp150_core::uac2::{Uac2InScheduler, mix_playback_pairs, pack_uac2_in_packet, unpack_uac2_out_frames};
 
 pub const USB1_BASE: usize = 0x402E_0000;
 pub const USBPHY1_BASE: usize = 0x400D_9000;
@@ -240,8 +240,8 @@ static EP1_IN_BUFS: SyncCell<[IsoBuf; ISO_CHAIN_LEN]> =
 const UAC2_AUDIO_RING_FRAMES: usize = 512;
 const UAC2_AUDIO_RING_MASK: usize = UAC2_AUDIO_RING_FRAMES - 1;
 #[unsafe(link_section = ".sdram_bss")]
-static USB_OUT_RING: SyncCell<[[f32; 2]; UAC2_AUDIO_RING_FRAMES]> =
-    SyncCell::new([[0.0; 2]; UAC2_AUDIO_RING_FRAMES]);
+static USB_OUT_RING: SyncCell<[[f32; 4]; UAC2_AUDIO_RING_FRAMES]> =
+    SyncCell::new([[0.0; 4]; UAC2_AUDIO_RING_FRAMES]);
 static USB_OUT_HEAD: AtomicU16 = AtomicU16::new(0);
 static USB_OUT_TAIL: AtomicU16 = AtomicU16::new(0);
 
@@ -260,6 +260,9 @@ static UAC2_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
 static UAC2_IN_PKTS: AtomicU32 = AtomicU32::new(0);
 static UAC2_OUT_PKTS: AtomicU32 = AtomicU32::new(0);
 static USB_OUT_PRIMED: AtomicBool = AtomicBool::new(false);
+static USB_OUT_DROPPED_FRAMES: AtomicU32 = AtomicU32::new(0);
+static USB_LOOP_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
+static USB_AUDIO_EPOCH: AtomicU32 = AtomicU32::new(0);
 static EP0_PENDING_OUT_ENTITY: AtomicU8 = AtomicU8::new(0);
 static EP0_PENDING_OUT_CS: AtomicU8 = AtomicU8::new(0);
 static EP0_PENDING_OUT_LEN: AtomicU16 = AtomicU16::new(0);
@@ -496,6 +499,7 @@ unsafe fn prepare_ep1_out_dtd(idx: usize) {
 }
 
 unsafe fn configure_ep1_in(alt: u8) {
+    USB_AUDIO_EPOCH.fetch_add(1, Ordering::Relaxed);
     const EP1_IN_BIT: u32 = 1 << 17;
     unsafe {
         mmio_write32(ENDPTFLUSH, EP1_IN_BIT);
@@ -542,6 +546,7 @@ unsafe fn configure_ep1_in(alt: u8) {
 }
 
 unsafe fn configure_ep1_out(alt: u8) {
+    USB_AUDIO_EPOCH.fetch_add(1, Ordering::Relaxed);
     const EP1_OUT_BIT: u32 = 1 << 1;
     unsafe {
         mmio_write32(ENDPTFLUSH, EP1_OUT_BIT);
@@ -661,8 +666,7 @@ unsafe fn process_ep1_out_complete() {
     let ring = unsafe { USB_OUT_RING.get_mut() };
     let mut head_idx = (EP1_OUT_HEAD_IDX.load(Ordering::Relaxed) as usize) & (ISO_CHAIN_LEN - 1);
     let mut retired = 0usize;
-    let mut out_l = [0.0f32; 64];
-    let mut out_r = [0.0f32; 64];
+    let mut frames = [[0.0f32; 4]; 32];
 
     while retired < ISO_CHAIN_LEN && (dtds[head_idx].token & DTD_ACTIVE) == 0 {
         let token = dtds[head_idx].token;
@@ -671,20 +675,16 @@ unsafe fn process_ep1_out_complete() {
         // Bit 6 = Halted, Bit 5 = Data Buffer Error, Bit 3 = Transaction Error (0x68).
         if (token & 0x68) == 0 && rx_len > 0 {
             UAC2_OUT_PKTS.fetch_add(1, Ordering::Relaxed);
-            let n = unpack_uac2_out_packet(
-                &bufs[head_idx].0[..rx_len],
-                channels,
-                bits,
-                &mut out_l,
-                &mut out_r,
-            );
+            let n = unpack_uac2_out_frames(&bufs[head_idx].0[..rx_len], channels, bits, &mut frames);
             let mut w_head = USB_OUT_HEAD.load(Ordering::Relaxed) as usize;
             let r_tail = USB_OUT_TAIL.load(Ordering::Acquire) as usize;
-            for i in 0..n {
+            for frame in &frames[..n] {
                 let next = (w_head + 1) & UAC2_AUDIO_RING_MASK;
                 if next != r_tail {
-                    ring[w_head] = [out_l[i], out_r[i]];
+                    ring[w_head] = *frame;
                     w_head = next;
+                } else {
+                    USB_OUT_DROPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
                 }
             }
             USB_OUT_HEAD.store(w_head as u16, Ordering::Release);
@@ -731,6 +731,38 @@ fn uac2_vol_q8_to_gain(vol_raw: u16) -> f32 {
 /// Waits for `64` frames (1.33 ms) initial prefill to absorb USB microframe jitter without dropouts.
 #[unsafe(link_section = ".text.itcm_irq")]
 pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
+    pop_playback(left, right, false)
+}
+
+pub fn uac2_pop_loop_return(left: &mut [f32], right: &mut [f32]) -> bool {
+    let n = left.len().min(right.len());
+    n != 0 && pop_playback(left, right, true) == n
+}
+
+pub fn uac2_loop_format_supported() -> bool {
+    (unsafe { ((mmio_read32(PORTSC1) >> 9) & 1) != 0 })
+        && UAC2_SAMPLE_RATE.load(Ordering::Relaxed) == 48_000
+}
+
+pub fn uac2_audio_epoch() -> u32 {
+    USB_AUDIO_EPOCH.load(Ordering::Relaxed)
+}
+
+pub fn uac2_stream_open() -> bool {
+    EP1_IN_ALT.load(Ordering::Acquire) != 0 || EP1_OUT_ALT.load(Ordering::Acquire) != 0
+}
+
+/// Discard software-queued audio from the previous routing mode.
+pub fn uac2_reset_loop_queues() {
+    with_usb_irq_masked(|| {
+        USB_OUT_TAIL.store(USB_OUT_HEAD.load(Ordering::Acquire), Ordering::Release);
+        USB_IN_HEAD.store(USB_IN_TAIL.load(Ordering::Acquire), Ordering::Release);
+        USB_OUT_PRIMED.store(false, Ordering::Relaxed);
+    });
+}
+
+#[unsafe(link_section = ".text.itcm_irq")]
+fn pop_playback(left: &mut [f32], right: &mut [f32], loop_return: bool) -> usize {
     let n = left.len().min(right.len());
     if EP1_OUT_ALT.load(Ordering::Acquire) == 0 {
         left[..n].fill(0.0);
@@ -738,7 +770,9 @@ pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
         return 0;
     }
     with_usb_irq_masked(|| {
-        if EP1_OUT_ALT.load(Ordering::Acquire) == 0 {
+        if EP1_OUT_ALT.load(Ordering::Acquire) == 0
+            || (loop_return && (!uac2_loop_format_supported() || EP1_IN_ALT.load(Ordering::Acquire) == 0))
+        {
             left[..n].fill(0.0);
             right[..n].fill(0.0);
             return 0;
@@ -747,6 +781,15 @@ pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
         let mut tail = USB_OUT_TAIL.load(Ordering::Relaxed) as usize;
         let head = USB_OUT_HEAD.load(Ordering::Acquire) as usize;
         let avail = (head + UAC2_AUDIO_RING_FRAMES - tail) & UAC2_AUDIO_RING_MASK;
+        if loop_return && avail < n {
+            if USB_OUT_PRIMED.swap(false, Ordering::Relaxed) {
+                USB_LOOP_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+                USB_OUT_TAIL.store(head as u16, Ordering::Release);
+            }
+            left[..n].fill(0.0);
+            right[..n].fill(0.0);
+            return 0;
+        }
         if !USB_OUT_PRIMED.load(Ordering::Relaxed) {
             if avail < 64 {
                 left[..n].fill(0.0);
@@ -758,11 +801,13 @@ pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
         // Re-center ring to 192 frames (4.0 ms) if clock drift builds excessive latency (> 384 frames).
         if avail > 384 {
             tail = (tail + (avail - 192)) & UAC2_AUDIO_RING_MASK;
+            USB_OUT_DROPPED_FRAMES.fetch_add((avail - 192) as u32, Ordering::Relaxed);
         }
         let mut popped = 0usize;
         for i in 0..n {
             if tail != head {
-                let [l, r] = ring[tail];
+                let frame = ring[tail];
+                let [l, r] = if loop_return { [frame[0], frame[1]] } else { mix_playback_pairs(frame) };
                 left[i] = l;
                 right[i] = r;
                 tail = (tail + 1) & UAC2_AUDIO_RING_MASK;
@@ -804,6 +849,29 @@ pub fn uac2_push_capture(
     ch5_loop_r: &[f32],
     gain: f32,
 ) {
+    push_capture(ch0_l, ch1_r, ch2_dry_l, ch3_dry_r, ch4_loop_l, ch5_loop_r, gain, gain);
+}
+
+pub fn uac2_push_loop_capture(
+    send: &[[f32; opengp150_core::AUDIO_BLOCK_SAMPLES]; 2],
+    record: [&[f32]; 4],
+    record_gain: f32,
+) {
+    let [dry_l, dry_r, wet_l, wet_r] = record;
+    push_capture(&send[0], &send[1], dry_l, dry_r, wet_l, wet_r, 1.0, record_gain);
+}
+
+#[unsafe(link_section = ".text.itcm_irq")]
+fn push_capture(
+    ch0_l: &[f32],
+    ch1_r: &[f32],
+    ch2_dry_l: &[f32],
+    ch3_dry_r: &[f32],
+    ch4_loop_l: &[f32],
+    ch5_loop_r: &[f32],
+    main_gain: f32,
+    record_gain: f32,
+) {
     if EP1_IN_ALT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -814,11 +882,13 @@ pub fn uac2_push_capture(
         .min(ch3_dry_r.len())
         .min(ch4_loop_l.len())
         .min(ch5_loop_r.len());
-    let eff_gain = if FU09_MUTE.load(Ordering::Relaxed) != 0 {
+    let class_gain = if FU09_MUTE.load(Ordering::Relaxed) != 0 {
         0.0
     } else {
-        gain * uac2_vol_q8_to_gain(FU09_VOL.load(Ordering::Relaxed))
+        uac2_vol_q8_to_gain(FU09_VOL.load(Ordering::Relaxed))
     };
+    let main_gain = main_gain * class_gain;
+    let eff_gain = record_gain * class_gain;
     with_usb_irq_masked(|| {
         if EP1_IN_ALT.load(Ordering::Acquire) == 0 {
             return;
@@ -833,8 +903,8 @@ pub fn uac2_push_capture(
         }
         for i in 0..n {
             ring[head] = [
-                ch0_l[i] * eff_gain,
-                ch1_r[i] * eff_gain,
+                ch0_l[i] * main_gain,
+                ch1_r[i] * main_gain,
                 ch2_dry_l[i] * eff_gain,
                 ch3_dry_r[i] * eff_gain,
                 ch4_loop_l[i] * eff_gain,
@@ -854,6 +924,10 @@ pub fn uac2_diag() -> (u8, u8, u32, u32) {
         UAC2_IN_PKTS.load(Ordering::Relaxed),
         UAC2_OUT_PKTS.load(Ordering::Relaxed),
     )
+}
+
+pub fn uac2_loop_diag() -> (u32, u32) {
+    (USB_LOOP_UNDERRUNS.load(Ordering::Relaxed), USB_OUT_DROPPED_FRAMES.load(Ordering::Relaxed))
 }
 
 unsafe fn handle_setup_packet() {
@@ -1227,6 +1301,7 @@ pub unsafe fn handle_irq() {
 
     // USB Reset (URI bit 6)
     if (sts & (1 << 6)) != 0 {
+        USB_AUDIO_EPOCH.fetch_add(1, Ordering::Relaxed);
         unsafe {
             let setup_stat = mmio_read32(ENDPTSETUPSTAT);
             mmio_write32(ENDPTSETUPSTAT, setup_stat);
@@ -1263,7 +1338,9 @@ pub unsafe fn handle_irq() {
                         (0x11, 0x01) if rx_buf.len() >= 4 => {
                             let sr = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
                             if sr == 44_100 || sr == 48_000 {
-                                UAC2_SAMPLE_RATE.store(sr, Ordering::Release);
+                                if UAC2_SAMPLE_RATE.swap(sr, Ordering::AcqRel) != sr {
+                                    USB_AUDIO_EPOCH.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                         (0x09, 0x01) if !rx_buf.is_empty() => {

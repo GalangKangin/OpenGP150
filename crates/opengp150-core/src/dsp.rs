@@ -83,6 +83,44 @@ pub const FULL_SCALE_24_IN_32: f32 = 2_147_483_648.0;
 /// Glitch-free preset-switch fade-out / fade-in length in samples (`384` samples = 8.0 ms @ 48 kHz).
 pub const SWITCH_FADE_SAMPLES: u16 = 384;
 
+/// One stereo exchange at the first enabled USB FX Loop slot. Missing return means silence, not dry pass-through.
+pub struct UsbFxLoopBlock<'a> {
+    send: &'a mut [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2],
+    returns: Option<&'a [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2]>,
+    visited: bool,
+}
+
+impl<'a> UsbFxLoopBlock<'a> {
+    pub fn new(
+        send: &'a mut [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2],
+        returns: Option<&'a [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2]>,
+    ) -> Self {
+        send.fill([0.0; crate::AUDIO_BLOCK_SAMPLES]);
+        Self { send, returns, visited: false }
+    }
+
+    pub fn visited(&self) -> bool {
+        self.visited
+    }
+
+    fn exchange(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.visited {
+            return;
+        }
+        self.visited = true;
+        let n = left.len();
+        self.send[0][..n].copy_from_slice(left);
+        self.send[1][..n].copy_from_slice(right);
+        if let Some(returns) = self.returns {
+            left.copy_from_slice(&returns[0][..n]);
+            right.copy_from_slice(&returns[1][..n]);
+        } else {
+            left.fill(0.0);
+            right.fill(0.0);
+        }
+    }
+}
+
 /// Dual-gain ADC input front-end matching GP-150 hardware (`ES7243`/`ES7243E` Left `0 dB`, Right `+20 dB`).
 /// DC-blocks both channels and smoothly crossfades from `Right / 10.01` (low noise floor) to
 /// `Left` (high headroom) based on `env(|Left|)` with a smooth clip guard on `Right`.
@@ -2558,8 +2596,17 @@ impl DspEngine {
     }
 
     /// Processes stereo `(left, right)` blocks (`<= 64` samples) through the 12-slot signal chain.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_stereo_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_stereo_block_with_usb_loop(left, right, None);
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn process_stereo_block_with_usb_loop(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        mut usb_loop: Option<&mut UsbFxLoopBlock<'_>>,
+    ) {
         self.step_midi_param_smoothers();
         let n = left.len().min(right.len()).min(64);
         let left = &mut left[..n];
@@ -2668,6 +2715,16 @@ impl DspEngine {
                         amp_bank += 1;
                     } else if cat == 8 {
                         mod_bank += 1;
+                    }
+                    continue;
+                }
+                if cat == crate::CAT_USB_FX_LOOP {
+                    if let Some(loop_block) = usb_loop.as_deref_mut() {
+                        if !is_stereo {
+                            right.copy_from_slice(left);
+                        }
+                        loop_block.exchange(left, right);
+                        is_stereo = true;
                     }
                     continue;
                 }

@@ -98,7 +98,7 @@ class StudioUiTest {
     @Test
     fun ampMixCategoryDualMicCabAndAmpCabMatchContracts() {
         val catMix = org.opengp150.suite.protocol.BlockCatalog.CAT_AMP_MIX
-        assertEquals(13, org.opengp150.suite.protocol.BlockCatalog.CATEGORY_COUNT)
+        assertEquals(14, org.opengp150.suite.protocol.BlockCatalog.CATEGORY_COUNT)
         assertEquals("AMIX", org.opengp150.suite.protocol.BlockCatalog.categoryShortName(catMix))
 
         val mixId = org.opengp150.suite.protocol.BlockCatalog.effectIdForModel(catMix, 0)
