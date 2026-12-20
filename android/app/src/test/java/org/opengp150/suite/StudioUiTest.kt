@@ -2,6 +2,10 @@
 package org.opengp150.suite
 
 import androidx.compose.ui.graphics.toArgb
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,10 +13,63 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.opengp150.suite.protocol.CmdBuilders
+import org.opengp150.suite.protocol.GlobalSettings
+import org.opengp150.suite.transport.DemoTransport
+import org.opengp150.suite.transport.Gp150Transport
 import org.opengp150.suite.ui.KnobMath
 import org.opengp150.suite.ui.StudioColors
 
 class StudioUiTest {
+    @Test
+    fun usbModeRequiresConfirmationAndRecoversAfterTimeout() = runBlocking {
+        val session = GlobalSettingsSession()
+        val initial = GlobalSettings(outputVol = 42)
+        val loop = initial.copy(usbMode = GlobalSettings.USB_MODE_FX_LOOP)
+        var live: GlobalSettings? = initial
+        val device = object : Gp150Transport by DemoTransport() {
+            override suspend fun getGlobal() = live
+            override suspend fun setGlobal(g: GlobalSettings): GlobalSettings? {
+                assertEquals(GlobalSync.CHANGING_MODE, session.state)
+                assertEquals(initial, session.settings)
+                return null
+            }
+        }
+        session.read(device)
+        assertNotNull(session.write(device, loop))
+        assertEquals(initial, session.settings)
+        live = null
+        assertNotNull(session.write(device, loop))
+        assertEquals(GlobalSync.UNAVAILABLE, session.state)
+        live = loop
+        session.read(device)
+        assertEquals(GlobalSync.READY, session.state)
+        assertEquals(loop, session.settings)
+    }
+
+    @Test
+    fun reconnectDiscardsPendingRepliesAndBlocksWritesUntilRead() = runBlocking {
+        val session = GlobalSettingsSession()
+        val delayed = CompletableDeferred<GlobalSettings>()
+        val previous = object : Gp150Transport by DemoTransport() {
+            override suspend fun getGlobal() = GlobalSettings(outputVol = 10)
+            override suspend fun setGlobal(g: GlobalSettings) = delayed.await()
+        }
+        session.read(previous)
+        val loop = session.settings.copy(usbMode = GlobalSettings.USB_MODE_FX_LOOP)
+        val pending = launch(start = CoroutineStart.UNDISPATCHED) { session.write(previous, loop) }
+        session.reset()
+        val current = object : Gp150Transport by DemoTransport() {
+            override suspend fun getGlobal(): GlobalSettings? = null
+            override suspend fun setGlobal(g: GlobalSettings): GlobalSettings = error("Unexpected write")
+        }
+        session.read(current)
+        delayed.complete(loop)
+        pending.join()
+        assertEquals(GlobalSync.UNAVAILABLE, session.state)
+        assertEquals(GlobalSettings(), session.settings)
+        assertNotNull(session.write(current, loop))
+    }
+
     @Test
     fun studioPaletteHasZeroMaterialPurple() {
         val m3PurpleArgb = setOf(

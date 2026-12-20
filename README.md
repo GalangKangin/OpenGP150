@@ -65,6 +65,11 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 3. If recording, capture **5–6** on that same host, with monitoring disabled for those tracks. Never route the wet recording pair back to
    outputs **1–2**: that creates a feedback loop. Stop the host routing before switching the pedal back to Normal, Dry, or Reamp.
 
+In the Android Suite, select **Setup → Global MIDI & Hardware I/O → USB Audio Mode → FX Loop**. In **Rig**, select the slot you want
+to replace, open its effect menu, and choose **Load USB FX Loop**. These options appear when the connected GP-150 reports support. Use
+BLE MIDI to edit from Android while a separate USB host handles the audio.
+Android checks the pedal's USB mode after a change. If settings cannot be confirmed, use **Setup → Retry** before editing them again.
+
 | Host channels | FX Loop mode |
 | --- | --- |
 | Inputs 1–2 | Insert send; silent if the block is bypassed, suspended, or absent |

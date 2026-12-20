@@ -204,6 +204,7 @@ class OtaUpdaterTest {
         val wire64 = ByteArray(64)
         "OGPF".toByteArray().copyInto(wire64, 0)
         wire64[4] = 0; wire64[5] = 4; wire64[6] = 0
+        wire64[7] = 0x01 // custom firmware without the USB FX Loop bit
         wire64[8] = 0x80.toByte(); wire64[9] = 0xBB.toByte() // 48000 LE
         wire64[12] = 64
         "OpenGP150-FW".toByteArray().copyInto(wire64, 14)
@@ -214,6 +215,7 @@ class OtaUpdaterTest {
         assertEquals("0.4.0-alpha", dec64!!.displayVersion)
         assertEquals(48000, dec64.sampleRate)
         assertEquals(64, dec64.blockSamples)
+        assertFalse(dec64.supportsUsbFxLoop)
 
         val wire44 = wire64.copyOfRange(0, 44)
         val dec44 = CustomFwInfoSnapshot.decode(wire44)
@@ -221,6 +223,7 @@ class OtaUpdaterTest {
         assertNull(dec44!!.versionStr)
         assertEquals(0L, dec44.buildId)
         assertEquals("0.4.0", dec44.displayVersion)
+        assertFalse(dec44.supportsUsbFxLoop)
 
         val wire76 = ByteArray(76)
         wire64.copyInto(wire76, 0)
@@ -266,5 +269,10 @@ class OtaUpdaterTest {
         // Matching git_hash (no build_id) reports UpToDate
         val sameHash = OtaUpdater.evaluateOtaCheckWithIdentity("0.5.2", 0L, "deadbeef", Result.success(rel.copy(buildId = null)))
         assertTrue(sameHash is OtaCheckState.UpToDate)
+
+        wire64[7] = 0x03
+        assertTrue(CustomFwInfoSnapshot.decode(wire64)!!.supportsUsbFxLoop)
+        wire64[7] = 0x05 // unrelated capability bit
+        assertFalse(CustomFwInfoSnapshot.decode(wire64)!!.supportsUsbFxLoop)
     }
 }
