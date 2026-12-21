@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.0](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2...v0.6.0) (2026-12-21)
+
+
+### Features
+
+* **midi,ui,android,tests:** unified multi-action MIDI engine, visual MIDI GUI, Android USB-C OTG updater & latency benchmarks ([d980734](https://github.com/GalangKangin/OpenGP150/commit/d980734df8b5fba8a6f1dcbbf92fc249aaeca01e))
+
+
+### Bug Fixes
+
+* hotfix 1 for 0.5.2 (unified TRS/USB/BLE MIDI engine, visual MIDI GUI, Android USB-C OTG updater & latency benchmarks) ([041e92f](https://github.com/GalangKangin/OpenGP150/commit/041e92f7ebbed1675f28ee42a10d12ac14a44cfb))
+* hotfix 2 for 0.5.2 (main out fix, Build-ID OTA, 4 scenes, stomp deck, poly drop, factory CC, emulator & audit fixes) ([322ce0f](https://github.com/GalangKangin/OpenGP150/commit/322ce0f2551c44318fc9a63e691c22ffda085bc0))
+
 ## [0.5.2-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2...v0.5.2-hotfix.1) (2026-12-18)
 
 ### Features & Fixes
