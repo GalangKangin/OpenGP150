@@ -224,6 +224,10 @@ class OtaUpdaterTest {
         assertEquals(0L, dec44.buildId)
         assertEquals("0.4.0", dec44.displayVersion)
         assertFalse(dec44.supportsUsbFxLoop)
+        wire64[7] = 0x03
+        assertTrue(CustomFwInfoSnapshot.decode(wire64)!!.supportsUsbFxLoop)
+        wire64[7] = 0x05 // unrelated capability bit
+        assertFalse(CustomFwInfoSnapshot.decode(wire64)!!.supportsUsbFxLoop)
 
         val wire76 = ByteArray(76)
         wire64.copyInto(wire76, 0)
@@ -269,10 +273,5 @@ class OtaUpdaterTest {
         // Matching git_hash (no build_id) reports UpToDate
         val sameHash = OtaUpdater.evaluateOtaCheckWithIdentity("0.5.2", 0L, "deadbeef", Result.success(rel.copy(buildId = null)))
         assertTrue(sameHash is OtaCheckState.UpToDate)
-
-        wire64[7] = 0x03
-        assertTrue(CustomFwInfoSnapshot.decode(wire64)!!.supportsUsbFxLoop)
-        wire64[7] = 0x05 // unrelated capability bit
-        assertFalse(CustomFwInfoSnapshot.decode(wire64)!!.supportsUsbFxLoop)
     }
 }
