@@ -13,7 +13,9 @@ pub mod drum_kit_data;
 pub mod drums;
 pub mod dsp;
 pub mod fcb;
+pub mod fs_ctrl;
 pub mod fw_node;
+pub mod lcd_ui;
 pub mod looper;
 pub mod midi;
 pub mod nam;
@@ -52,6 +54,7 @@ pub const PRESET_SCHEMA_V5: u16 = 0x0005;
 pub const PRESET_SCHEMA_V6: u16 = 0x0006;
 pub const PRESET_SCHEMA_V7: u16 = 0x0007;
 pub const PRESET_SCHEMA_V8: u16 = 0x0008;
+pub const PRESET_SCHEMA_V9: u16 = 0x0009;
 
 /// Byte offset inside a `PRESET_LEN` (1128 B) binary preset for `slot` (`0..12`), `param_idx` (`0..18`).
 #[inline]
@@ -156,8 +159,12 @@ pub struct CustomFwInfo {
     pub block_samples: u16,
     pub banner: [u8; 16],
     pub arch: [u8; 16],
-    /// Full SemVer string (e.g., `"0.4.0-alpha"`), NUL-padded UTF-8. Zeroed on legacy 44-byte replies.
+    /// Full SemVer string (e.g., `"0.5.2-hotfix.1"`), NUL-padded UTF-8. Zeroed on legacy 44-byte replies.
     pub version_str: [u8; 20],
+    /// Monotonic compile-time build identifier (`0` on legacy 44/64-byte replies).
+    pub build_id: u32,
+    /// Short 8-char ASCII git commit SHA (zeroed on legacy 44/64-byte replies).
+    pub git_hash: [u8; 8],
 }
 
 const fn parse_pkg_ver_u8(s: &str) -> u8 {
@@ -179,6 +186,61 @@ const fn pkg_pre_suffix(pre: &str) -> u8 {
     if b.is_empty() { b' ' } else { b[0] }
 }
 
+const fn parse_u32_env(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let mut val = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            val = val.wrapping_mul(10).wrapping_add((b - b'0') as u32);
+        }
+        i += 1;
+    }
+    val
+}
+
+const fn hash_bytes_8(s: &str) -> [u8; 8] {
+    let b = s.as_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 8 && i < b.len() {
+        out[i] = b[i];
+        i += 1;
+    }
+    out
+}
+
+const fn ver_bytes_24(s: &str) -> [u8; 24] {
+    let b = s.as_bytes();
+    let mut out = [0u8; 24];
+    let mut i = 0;
+    while i < 24 && i < b.len() {
+        out[i] = b[i];
+        i += 1;
+    }
+    out
+}
+
+pub const fn crc32_ieee_const(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut i = 0;
+    while i < data.len() {
+        crc ^= data[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
 /// Wire/HTFW numeric `[major, minor, patch]` automatically synced to Cargo package version.
 pub const FW_VERSION: [u8; 3] = [
     parse_pkg_ver_u8(env!("CARGO_PKG_VERSION_MAJOR")),
@@ -195,11 +257,121 @@ const FW_VER_BYTES_VAL: [u8; 7] = [
     pkg_pre_suffix(env!("CARGO_PKG_VERSION_PRE")),
 ];
 pub const FW_VERSION_BYTES: &[u8; 7] = &FW_VER_BYTES_VAL;
-pub const FW_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+pub const FW_BUILD_ID: u32 = parse_u32_env(env!("OPENGP150_RESOLVED_BUILD_ID"));
+pub const FW_GIT_HASH: &str = env!("OPENGP150_RESOLVED_GIT_HASH");
+pub const FW_FULL_VERSION_STR: &str = env!("OPENGP150_RESOLVED_FULL_VERSION");
+pub const FW_VERSION_STR: &str = FW_FULL_VERSION_STR;
+
+/// Bootloader-transparent 48-byte `OGPB` build identity block embedded in firmware `.rodata`.
+pub const OGPB_BLOCK_LEN: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FwBuildIdentity {
+    pub build_id: u32,
+    pub git_hash: [u8; 8],
+    pub version_str: [u8; 24],
+}
+
+impl FwBuildIdentity {
+    pub const fn current_block() -> [u8; OGPB_BLOCK_LEN] {
+        let mut out = [0u8; OGPB_BLOCK_LEN];
+        out[0] = b'O';
+        out[1] = b'G';
+        out[2] = b'P';
+        out[3] = b'B';
+        out[4] = 1; // format v1
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        let bid = FW_BUILD_ID.to_le_bytes();
+        out[8] = bid[0];
+        out[9] = bid[1];
+        out[10] = bid[2];
+        out[11] = bid[3];
+        let gh = hash_bytes_8(FW_GIT_HASH);
+        let mut i = 0;
+        while i < 8 {
+            out[12 + i] = gh[i];
+            i += 1;
+        }
+        let vs = ver_bytes_24(FW_FULL_VERSION_STR);
+        let mut j = 0;
+        while j < 24 {
+            out[20 + j] = vs[j];
+            j += 1;
+        }
+        let mut prefix = [0u8; 44];
+        let mut k = 0;
+        while k < 44 {
+            prefix[k] = out[k];
+            k += 1;
+        }
+        let crc = crc32_ieee_const(&prefix).to_le_bytes();
+        out[44] = crc[0];
+        out[45] = crc[1];
+        out[46] = crc[2];
+        out[47] = crc[3];
+        out
+    }
+
+    pub fn scan_in_bytes(data: &[u8]) -> Option<Self> {
+        if data.len() < OGPB_BLOCK_LEN {
+            return None;
+        }
+        let limit = data.len() - OGPB_BLOCK_LEN;
+        let mut i = 0;
+        while i <= limit {
+            if &data[i..i + 4] == b"OGPB" {
+                let fmt = u16::from_le_bytes([data[i + 4], data[i + 5]]);
+                if fmt == 1 {
+                    let expected_crc = u32::from_le_bytes([
+                        data[i + 44],
+                        data[i + 45],
+                        data[i + 46],
+                        data[i + 47],
+                    ]);
+                    let actual_crc = crc32_ieee_const(&data[i..i + 44]);
+                    if actual_crc == expected_crc {
+                        let build_id = u32::from_le_bytes([
+                            data[i + 8],
+                            data[i + 9],
+                            data[i + 10],
+                            data[i + 11],
+                        ]);
+                        let mut git_hash = [0u8; 8];
+                        git_hash.copy_from_slice(&data[i + 12..i + 20]);
+                        let mut version_str = [0u8; 24];
+                        version_str.copy_from_slice(&data[i + 20..i + 44]);
+                        return Some(Self {
+                            build_id,
+                            git_hash,
+                            version_str,
+                        });
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn git_hash_opt(&self) -> Option<&str> {
+        let end = self.git_hash.iter().position(|&b| b == 0).unwrap_or(self.git_hash.len());
+        let s = core::str::from_utf8(&self.git_hash[..end]).ok()?.trim();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn version_str_opt(&self) -> Option<&str> {
+        let end = self.version_str.iter().position(|&b| b == 0).unwrap_or(self.version_str.len());
+        let s = core::str::from_utf8(&self.version_str[..end]).ok()?.trim();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
 
 impl CustomFwInfo {
     pub const LEGACY_WIRE_LEN: usize = 44;
-    pub const WIRE_LEN: usize = 64;
+    pub const V2_WIRE_LEN: usize = 64;
+    pub const WIRE_LEN: usize = 76;
 
     pub fn open_default() -> Self {
         let mut banner = [0u8; 16];
@@ -222,6 +394,8 @@ impl CustomFwInfo {
             banner,
             arch,
             version_str,
+            build_id: FW_BUILD_ID,
+            git_hash: hash_bytes_8(FW_GIT_HASH),
         }
     }
 
@@ -235,6 +409,16 @@ impl CustomFwInfo {
         if s.is_empty() { None } else { Some(s) }
     }
 
+    pub fn git_hash_opt(&self) -> Option<&str> {
+        let end = self
+            .git_hash
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.git_hash.len());
+        let s = core::str::from_utf8(&self.git_hash[..end]).ok()?.trim();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
     pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {
         out.fill(0);
         out[0..4].copy_from_slice(b"OGPF");
@@ -245,6 +429,8 @@ impl CustomFwInfo {
         out[14..30].copy_from_slice(&self.banner);
         out[30..44].copy_from_slice(&self.arch[..14]);
         out[44..64].copy_from_slice(&self.version_str);
+        out[64..68].copy_from_slice(&self.build_id.to_le_bytes());
+        out[68..76].copy_from_slice(&self.git_hash);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -256,9 +442,19 @@ impl CustomFwInfo {
         let mut arch = [0u8; 16];
         arch[..14].copy_from_slice(&bytes[30..44]);
         let mut version_str = [0u8; 20];
-        if bytes.len() >= Self::WIRE_LEN {
+        if bytes.len() >= Self::V2_WIRE_LEN {
             version_str.copy_from_slice(&bytes[44..64]);
         }
+        let (build_id, git_hash) = if bytes.len() >= Self::WIRE_LEN {
+            let mut gh = [0u8; 8];
+            gh.copy_from_slice(&bytes[68..76]);
+            (
+                u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]),
+                gh,
+            )
+        } else {
+            (0, [0u8; 8])
+        };
         Some(Self {
             version: [bytes[4], bytes[5], bytes[6]],
             sample_rate: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
@@ -266,6 +462,8 @@ impl CustomFwInfo {
             banner,
             arch,
             version_str,
+            build_id,
+            git_hash,
         })
     }
 }
@@ -655,6 +853,15 @@ pub struct CustomExtDiag {
     pub pmu_chg_ma: i16, // CHG_MA_UNAVAILABLE (i16::MIN) when no shunt readout
     pub exp1_raw: u16,   // Live filtered 12-bit ADC raw reading (0..=4095, 0xFFFF = unavailable)
     pub exp2_raw: u16,   // Live filtered 12-bit ext EXP2 ADC reading (0..=4095, 0xFFFF = unavailable)
+    pub raw_adc_peak: f32,  // Raw 24-bit ADC input peak normalized to 2^31 full scale
+    pub post_dsp_peak: f32, // Post-DSP output peak normalized to 2^31 full scale
+    pub input_trim_db: i8,  // Global input trim setting in dB
+    pub codec_regs: [u8; 4], // [es8156_reg12, es8156_reg13, adc_pga_reg, adc_ctl1_reg]
+    /// Live output-mute & power-rail GPIO bitmask (`bit0=GPIO2[27]`, `bit1=GPIO2[13]`,
+    /// `bit2=GPIO2[10]`, `bit3=GPIO2[4]`, `bit4=GPIO1[27]`, `bit5=GPIO2[5]`, `bit6=GPIO1[22]`, `bit7=1` valid).
+    pub mute_gpio_state: u8,
+    /// Global Main Output routing mode (`0=Stereo`, `1=Mono Sum (L+R)`, `2=Left Only`).
+    pub main_out_mode: u8,
 }
 
 impl Default for CustomExtDiag {
@@ -664,7 +871,8 @@ impl Default for CustomExtDiag {
 }
 
 impl CustomExtDiag {
-    pub const WIRE_LEN: usize = 66;
+    pub const LEGACY_WIRE_LEN: usize = 66;
+    pub const WIRE_LEN: usize = 81;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -690,6 +898,12 @@ impl CustomExtDiag {
             pmu_chg_ma: pmu::CHG_MA_UNAVAILABLE,
             exp1_raw: 0xFFFF,
             exp2_raw: 0xFFFF,
+            raw_adc_peak: 0.0,
+            post_dsp_peak: 0.0,
+            input_trim_db: 0,
+            codec_regs: [0xFF; 4],
+            mute_gpio_state: 0,
+            main_out_mode: 0,
         }
     }
 
@@ -720,6 +934,12 @@ impl CustomExtDiag {
         out[60..62].copy_from_slice(&self.pmu_chg_ma.to_le_bytes());
         out[62..64].copy_from_slice(&self.exp1_raw.to_le_bytes());
         out[64..66].copy_from_slice(&self.exp2_raw.to_le_bytes());
+        out[66..70].copy_from_slice(&self.raw_adc_peak.to_le_bytes());
+        out[70..74].copy_from_slice(&self.post_dsp_peak.to_le_bytes());
+        out[74] = self.input_trim_db as u8;
+        out[75..79].copy_from_slice(&self.codec_regs);
+        out[79] = self.mute_gpio_state;
+        out[80] = self.main_out_mode.min(2);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -753,6 +973,21 @@ impl CustomExtDiag {
         } else {
             (0xFFFF, 0xFFFF)
         };
+        let (raw_adc_peak, post_dsp_peak, input_trim_db, codec_regs) = if bytes.len() >= 79 {
+            (
+                f32::from_le_bytes([bytes[66], bytes[67], bytes[68], bytes[69]]),
+                f32::from_le_bytes([bytes[70], bytes[71], bytes[72], bytes[73]]),
+                bytes[74] as i8,
+                [bytes[75], bytes[76], bytes[77], bytes[78]],
+            )
+        } else {
+            (0.0, 0.0, 0, [0xFF; 4])
+        };
+        let (mute_gpio_state, main_out_mode) = if bytes.len() >= Self::WIRE_LEN {
+            (bytes[79], bytes[80].min(2))
+        } else {
+            (0, 0)
+        };
         Some(Self {
             pmu_raw,
             pmu_raw_len: bytes[8],
@@ -776,6 +1011,12 @@ impl CustomExtDiag {
             pmu_chg_ma,
             exp1_raw,
             exp2_raw,
+            raw_adc_peak,
+            post_dsp_peak,
+            input_trim_db,
+            codec_regs,
+            mute_gpio_state,
+            main_out_mode,
         })
     }
 }
@@ -889,6 +1130,45 @@ impl SceneState {
             self.override_count = (n + 1) as u8;
         }
     }
+
+    pub fn remove_param_override(&mut self, slot_idx: u8, param_idx: u8) {
+        let n = (self.override_count as usize).min(SCENE_MAX_OVERRIDES);
+        for i in 0..n {
+            if self.overrides[i].slot_idx == slot_idx && self.overrides[i].param_idx == param_idx {
+                for j in i..n.saturating_sub(1) {
+                    self.overrides[j] = self.overrides[j + 1];
+                }
+                self.overrides[n - 1] = SceneParamOverride::empty();
+                self.override_count = (n - 1) as u8;
+                return;
+            }
+        }
+    }
+
+    /// Returns the scene-specific NAM bank slot override (`0..=NAM_BANK`) for `chain_nam_slot`, if set.
+    pub fn nam_slot_idx(&self, chain_nam_slot: usize) -> Option<u8> {
+        let s = chain_nam_slot as u8;
+        let p = NAM_SLOT_PARAM_IDX as u8;
+        let n = (self.override_count as usize).min(SCENE_MAX_OVERRIDES);
+        for i in 0..n {
+            let ov = self.overrides[i];
+            if ov.slot_idx == s && ov.param_idx == p {
+                let idx = ((ov.value_tenths.max(0) as i32 + 5) / 10).min(NAM_BANK as i32);
+                return Some(idx as u8);
+            }
+        }
+        None
+    }
+
+    /// Sets or clears a scene-specific NAM bank slot override (`OGS1`-compatible, zero wire expansion).
+    pub fn set_nam_slot_idx(&mut self, chain_nam_slot: usize, nam_idx: Option<u8>) {
+        let s = chain_nam_slot as u8;
+        let p = NAM_SLOT_PARAM_IDX as u8;
+        match nam_idx {
+            Some(idx) => self.set_param_override(s, p, idx.min(NAM_BANK as u8) as f32),
+            None => self.remove_param_override(s, p),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,17 +1239,28 @@ impl PresetScenes {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::WIRE_LEN || &bytes[0..4] != b"OGS1" || bytes[4] != 1 {
+        const SCENE_STRIDE: usize = 2 + BLOCK_COUNT + 1 + SCENE_MAX_OVERRIDES * 4;
+        const LEGACY_3_LEN: usize = 6 + 3 * SCENE_STRIDE + 2;
+        if bytes.len() < LEGACY_3_LEN || &bytes[0..4] != b"OGS1" || bytes[4] != 1 {
             return None;
         }
-        let expected_crc = u16::from_le_bytes([bytes[Self::WIRE_LEN - 2], bytes[Self::WIRE_LEN - 1]]);
-        if crc16_modbus(&bytes[..Self::WIRE_LEN - 2]) != expected_crc {
-            return None;
-        }
+        let scene_count_wire = if bytes.len() >= Self::WIRE_LEN {
+            let expected_crc = u16::from_le_bytes([bytes[Self::WIRE_LEN - 2], bytes[Self::WIRE_LEN - 1]]);
+            if crc16_modbus(&bytes[..Self::WIRE_LEN - 2]) != expected_crc {
+                return None;
+            }
+            SCENE_COUNT
+        } else {
+            let expected_crc = u16::from_le_bytes([bytes[LEGACY_3_LEN - 2], bytes[LEGACY_3_LEN - 1]]);
+            if crc16_modbus(&bytes[..LEGACY_3_LEN - 2]) != expected_crc {
+                return None;
+            }
+            3
+        };
         let mut out = Self::zeroed();
         out.active_scene = bytes[5].min((SCENE_COUNT - 1) as u8);
         let mut off = 6usize;
-        for sc in &mut out.scenes {
+        for sc in out.scenes.iter_mut().take(scene_count_wire) {
             sc.bypass_mask = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
             off += 2;
             sc.slot_model_overrides.copy_from_slice(&bytes[off..off + BLOCK_COUNT]);
@@ -984,6 +1275,10 @@ impl PresetScenes {
                 };
                 off += 4;
             }
+        }
+        if scene_count_wire == 3 {
+            // Backward-compatible migration: initialize S4 cleanly from S1.
+            out.scenes[3] = out.scenes[0];
         }
         Some(out)
     }
@@ -1024,6 +1319,7 @@ pub struct GlobalSettings {
     pub bt_vol: u8,
     pub midi_channel: u8,   // 0=Omni, 1..=16
     pub midi_in_source: u8, // 0=TRS, 1=USB, 2=BLE, 3=All (USB+BLE+TRS)
+    pub midi_cc_profile: u8, // 0=Factory CC Map, 1=Custom
     pub eq_enabled: bool,
     pub eq_post: bool,
     pub eq_low_cut_hz: u16,  // 0=Off, else 20..=500 Hz
@@ -1031,6 +1327,7 @@ pub struct GlobalSettings {
     pub eq_band_types: u8,   // bit0: Band 1 (0=LowShelf, 1=Peak); bit1: Band 4 (0=HighShelf, 1=Peak)
     pub eq_bands: [GlobalEqBand; 4],
     pub hp_mode: u8,    // 0=TRS, 1=TRRS
+    pub main_out_mode: u8, // 0=Stereo, 1=Mono Sum (L+R), 2=Left Only
     pub usb_charge: u8, // 0=Charge, 1=No Power, 2=Reverse
     pub exp_cal_min: u16,
     pub exp_cal_max: u16,
@@ -1104,6 +1401,7 @@ impl GlobalSettings {
             bt_vol: 0,
             midi_channel: 0,
             midi_in_source: 0,
+            midi_cc_profile: 0,
             eq_enabled: false,
             eq_post: false,
             eq_low_cut_hz: 0,
@@ -1111,6 +1409,7 @@ impl GlobalSettings {
             eq_band_types: 0,
             eq_bands: GlobalEqBand::default_bands(),
             hp_mode: 0,
+            main_out_mode: 0,
             usb_charge: 0,
             exp_cal_min: 0,
             exp_cal_max: 0,
@@ -1149,6 +1448,7 @@ impl GlobalSettings {
             bt_vol: 80,
             midi_channel: 0,
             midi_in_source: 3, // All (USB + BLE + TRS)
+            midi_cc_profile: 0,
             eq_enabled: false,
             eq_post: true,
             eq_low_cut_hz: 0,
@@ -1156,6 +1456,7 @@ impl GlobalSettings {
             eq_band_types: 0,
             eq_bands: GlobalEqBand::default_bands(),
             hp_mode: 0,
+            main_out_mode: 0,
             usb_charge: 0,
             exp_cal_min: 32,
             exp_cal_max: 4060,
@@ -1196,8 +1497,8 @@ impl GlobalSettings {
         out[9] = self.midi_in_source.min(3);
         out[10] = u8::from(self.eq_enabled);
         out[11] = u8::from(self.eq_post);
-        out[12] = 0;
-        out[13] = 0;
+        out[12] = self.main_out_mode.min(2);
+        out[13] = self.midi_cc_profile.min(1);
         out[14] = 0;
         out[15] = self.hp_mode.min(1);
         out[16..18].copy_from_slice(&self.exp_cal_min.to_le_bytes());
@@ -1322,6 +1623,8 @@ impl GlobalSettings {
             eq_band_types,
             eq_bands,
             hp_mode: u8::from(bytes[15] != 0),
+            main_out_mode: if bytes.len() >= 61 { bytes[12].min(2) } else { 0 },
+            midi_cc_profile: if bytes.len() >= 61 { bytes[13].min(1) } else { 0 },
             usb_charge: bytes[20].min(2),
             exp_cal_min: u16::from_le_bytes([bytes[16], bytes[17]]),
             exp_cal_max: u16::from_le_bytes([bytes[18], bytes[19]]),
@@ -1722,6 +2025,21 @@ pub const SLOT_LABELS: [&str; BLOCK_COUNT] = [
 pub const MODEL_PARAM_IDX: usize = 14;
 /// CAB block parameter index selecting the IR slot (`0` = built-in, `1..=CAB_IR_BANK` = user IR).
 pub const CAB_IR_SLOT_PARAM_IDX: usize = 3;
+/// CAB block parameter index selecting UPOLS FFT IR resolution (`0` = 512, `1` = 1024, `2` = 2048 taps).
+pub const CAB_IR_RES_PARAM_IDX: usize = 16;
+
+/// Converts `CAB_IR_RES_PARAM_IDX` value (`0..=2`) to UPOLS FFT tap count (`512 | 1024 | 2048`).
+#[inline]
+pub fn ir_res_index_to_taps(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 1024;
+    }
+    match (v.clamp(0.0, 2.0) + 0.5) as u8 {
+        0 => 512,
+        2 => 2048,
+        _ => 1024,
+    }
+}
 /// CAB block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; active for Built-in Cab & User IR).
 pub const CAB_MODE_PARAM_IDX: usize = 15;
 /// MOD block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; default `1` = Stereo).
@@ -1821,7 +2139,7 @@ pub const fn nam_slot_flash_addr(bank_idx: usize) -> Option<u32> {
 
 /// Distinct DSP models per category: `(short LCD name <= 6 chars, full name)`.
 pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
-    &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz")],
+    &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz"), ("PDROP", "Poly Drop")],
     &[("CRYWEE", "Weeping Wah"), ("BRTWAH", "Brit 847 Wah"), ("AUTO", "Envelope Auto-Wah")],
     &[("GRNSK9", "Green Skreamer 9"), ("RODENT", "Alley Rodent Dist"), ("YLWOD1", "Yellow Super OD-1"), ("PIFUZZ", "Giant Pie Fuzz"), ("MYTHOS", "Golden Mythos OD"), ("ROUNDZ", "Round Fuzz 69"), ("ORGDST", "Tangerine Dist-1"), ("MTLZNE", "Iron Zone Metal"), ("BPREAM", "Blue Box Preamp"), ("OBSESS", "Obsessive Drive"), ("SK808", "Green Skreamer 808"), ("BLUBRK", "Brit Blues Cracker"), ("DAWNOD", "Dawn Glory OD")],
     &[("NAM", "NAM A2 Lite Loader")],
@@ -1974,6 +2292,7 @@ pub enum ParamUnit {
     NamPowerAmp,
     CabModel,
     CabMode,
+    CabIrRes,
     CabMic,
     CabMicFlags,
     CabRoomType,
@@ -1986,6 +2305,8 @@ pub enum ParamUnit {
     TransistorGeSi,
     OctMode,
     OctVoice,
+    PolyDropInterval,
+    PolyDropTrack,
     WahVoice,
     AutoWahDir,
     AutoWahMode,
@@ -2075,28 +2396,35 @@ const PARAMS_PRE_COMP: [BlockParamDesc; 10] = [
     pdesc(6, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::CompMode, ParamTaper::Linear),
     pdesc(8, "AllBtn/Lim", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_BOOST: [BlockParamDesc; 5] = [
     pdesc(0, "Drive", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Voicing", 0.0, 2.0, 1.0, 0.0, ParamUnit::BoostVoice, ParamTaper::Linear),
     pdesc(3, "Rail", 0.0, 1.0, 1.0, 0.0, ParamUnit::Voltage918, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_TREBLE: [BlockParamDesc; 5] = [
     pdesc(0, "Drive", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Range", 0.0, 2.0, 1.0, 0.0, ParamUnit::TrebleRange, ParamTaper::Linear),
     pdesc(3, "Transistr", 0.0, 1.0, 1.0, 0.0, ParamUnit::TransistorGeSi, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_OCTUP: [BlockParamDesc; 5] = [
     pdesc(0, "Drive", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Octave", 0.0, 1.0, 1.0, 0.0, ParamUnit::OctMode, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::OctVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 3.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_PRE_POLY_DROP: [BlockParamDesc; 5] = [
+    pdesc(0, "Drop", 0.0, 12.0, 1.0, 1.0, ParamUnit::PolyDropInterval, ParamTaper::Linear),
+    pdesc(1, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Tracking", 0.0, 1.0, 1.0, 0.0, ParamUnit::PolyDropTrack, ParamTaper::Linear),
+    pdesc(3, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_WAH_PEDAL: [BlockParamDesc; 5] = [
     pdesc(0, "Position", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2338,9 +2666,10 @@ const PARAMS_NR: [BlockParamDesc; 6] = [
     pdesc(4, "Range", -80.0, -6.0, 1.0, -60.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 1.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_CAB: [BlockParamDesc; 16] = [
+const PARAMS_CAB: [BlockParamDesc; 17] = [
     pdesc(CAB_MODE_PARAM_IDX as u8, "Mode", 0.0, 1.0, 1.0, 0.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(3, "IR Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
+    pdesc(CAB_IR_RES_PARAM_IDX as u8, "IR Res", 0.0, 2.0, 1.0, 0.0, ParamUnit::CabIrRes, ParamTaper::Linear),
     pdesc(6, "Cab Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::CabModel, ParamTaper::Linear),
     pdesc(7, "Mic A Type", 0.0, 3.0, 1.0, 0.0, ParamUnit::CabMic, ParamTaper::Linear),
     pdesc(4, "Mic A Vol", 0.0, 100.0, 0.1, 80.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2702,7 +3031,8 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (0, 0) => &PARAMS_PRE_COMP,
         (0, 1) => &PARAMS_PRE_BOOST,
         (0, 2) => &PARAMS_PRE_TREBLE,
-        (0, _) => &PARAMS_PRE_OCTUP,
+        (0, 3) => &PARAMS_PRE_OCTUP,
+        (0, _) => &PARAMS_PRE_POLY_DROP,
         (1, 2) => &PARAMS_WAH_AUTO,
         (1, _) => &PARAMS_WAH_PEDAL,
         (2, 1) => &PARAMS_DST_RODENT,
@@ -3363,6 +3693,14 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             let s = WhiteboxCabId::from_u8((v + 0.5) as u8).short_label();
             push_bytes(out, &mut pos, s);
         }
+        ParamUnit::CabIrRes => {
+            let s = match (v + 0.5) as usize {
+                0 => b"512" as &[u8],
+                2 => b"2048",
+                _ => b"1024",
+            };
+            push_bytes(out, &mut pos, s);
+        }
         ParamUnit::CabMode => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"Stereo" } else { b"Mono" });
         }
@@ -3439,6 +3777,27 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         }
         ParamUnit::AutoWahMode => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"LP" } else { b"BP" });
+        }
+        ParamUnit::PolyDropInterval => {
+            let s = match (v + 0.5) as usize {
+                0 => b"-1 st" as &[u8],
+                1 => b"-2 st",
+                2 => b"-3 st",
+                3 => b"-4 st",
+                4 => b"-5 st",
+                5 => b"-6 st",
+                6 => b"-7 st",
+                7 => b"-8 st",
+                8 => b"-9 st",
+                9 => b"-10 st",
+                10 => b"-11 st",
+                11 => b"-12 st",
+                _ => b"Oct+Dry",
+            };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::PolyDropTrack => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"Smooth" } else { b"Fast" });
         }
         ParamUnit::G9Clip => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"ASYM3" } else { b"SYM2" });
@@ -3592,10 +3951,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
                     push_fixed2(out, &mut pos, sec);
                 }
                 push_bytes(out, &mut pos, b"s");
-            } else if v < 100.0 && desc.taper == ParamTaper::Linear {
-                push_fixed1(out, &mut pos, v, false);
-                push_bytes(out, &mut pos, b"ms");
-            } else if v < 10.0 {
+            } else if (v < 100.0 && desc.taper == ParamTaper::Linear) || v < 10.0 {
                 push_fixed1(out, &mut pos, v, false);
                 push_bytes(out, &mut pos, b"ms");
             } else {
@@ -3690,7 +4046,7 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
         return false;
     }
     let ver = u16::from_le_bytes([preset[PRESET_SCHEMA_OFFSET], preset[PRESET_SCHEMA_OFFSET + 1]]);
-    if ver >= PRESET_SCHEMA_V8 {
+    if ver >= PRESET_SCHEMA_V9 {
         return false;
     }
     let read_f32 = |buf: &[u8; PRESET_LEN], slot: usize, p: usize| -> f32 {
@@ -3954,9 +4310,18 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
                 }
             }
         }
+        if ver < PRESET_SCHEMA_V9 && effect_category_from_id(
+            u32::from_le_bytes([preset[base + 4], preset[base + 5], preset[base + 6], preset[base + 7]]),
+            s,
+        ) == 6 {
+            let cur_res = read_f32(preset, s, CAB_IR_RES_PARAM_IDX);
+            if !cur_res.is_finite() || cur_res > 2.0 {
+                write_f32(preset, s, CAB_IR_RES_PARAM_IDX, 0.0); // default 512 taps (IR_TAPS)
+            }
+        }
     }
     preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-        .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
+        .copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
     true
 }
 

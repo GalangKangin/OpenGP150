@@ -179,10 +179,31 @@ object UsbFirmwareUpdater {
         onProgress: (Float, String) -> Unit,
     ): Result<String> {
         val headPayload = buildMode2FwHead(pkg.rawBin).getOrElse { return Result.failure(it) }
+        onProgress(0.02f, "Mode 2 bootloader handshake (SYN/SYN-ACK)...")
+        val hsDiag = transport.mode2Handshake(1200)
+
         onProgress(0.03f, "Sending HTFW header (0x00070)...")
-        val headPkt = transport.exchangeRawPacket(0, ProtocolConst.CMD_MODE2_FW_HEAD, headPayload, expectReply = true, timeoutMs = 5000)
-        validateMode2StepReply("header", ProtocolConst.CMD_MODE2_FW_HEAD, headPkt, requirePacket = true)
-            .getOrElse { return Result.failure(it) }
+        suspend fun sendHeadOnce(): Result<Unit> {
+            val res = transport.exchangeMode2Step(0, ProtocolConst.CMD_MODE2_FW_HEAD, headPayload, expectReply = false, timeoutMs = 5000)
+            if (res.rejectedNack) {
+                return Result.failure(IllegalStateException("Bootloader NACKed header (0x00070): ${res.diagHex}"))
+            }
+            if (!res.acked && res.packet == null) {
+                return Result.failure(IllegalStateException("Bootloader rejected header (0x00070): no reply ($hsDiag | ${res.diagHex})"))
+            }
+            return validateMode2StepReply("header", ProtocolConst.CMD_MODE2_FW_HEAD, res.packet, requirePacket = false)
+        }
+        val firstHead = sendHeadOnce()
+        if (firstHead.isFailure) {
+            // Clear any stale aborted bootloader update state and retry header once cleanly.
+            runCatching {
+                transport.exchangeMode2Step(0, ProtocolConst.CMD_MODE2_FW_CLOSE, byteArrayOf(0x40, 0x00, 0x02, 0x00), expectReply = false, timeoutMs = 400)
+            }
+            delay(150L)
+            transport.mode2Handshake(800)
+            onProgress(0.035f, "Retrying HTFW header (0x00070)...")
+            sendHeadOnce().getOrElse { return Result.failure(firstHead.exceptionOrNull() ?: it) }
+        }
 
         val regions = pkg.regions.ifEmpty {
             listOf(HtfwRegion(0, HtfwValidator.crc16Modbus(pkg.appRegion), 0xFF, 0x62, 0x0003_8000L, pkg.appRegion))
@@ -199,9 +220,10 @@ object UsbFirmwareUpdater {
                     "Erasing region ${ri + 1}/${regions.size} (kind 0x%02X @ 0x%08X)...".format(r.kind, r.loadAddr),
                 )
                 val spec = buildMode2RegionSpec(r.kind, r.crc16Expected, r.pad, r.loadAddr, r.data.size)
-                val specReply = transport.exchangeRawPacket(1, ProtocolConst.CMD_MODE2_FW_SPEC, spec, expectReply = true, timeoutMs = 15_000)
-                validateMode2StepReply("region ${ri + 1} erase/spec", ProtocolConst.CMD_MODE2_FW_SPEC, specReply, requirePacket = true)
-                    .getOrThrow()
+                val specRes = transport.exchangeMode2Step(1, ProtocolConst.CMD_MODE2_FW_SPEC, spec, expectReply = true, timeoutMs = 15_000)
+                if (specRes.rejectedNack) error("Bootloader NACKed region ${ri + 1} spec: ${specRes.diagHex}")
+                validateMode2StepReply("region ${ri + 1} erase/spec", ProtocolConst.CMD_MODE2_FW_SPEC, specRes.packet, requirePacket = true)
+                    .getOrElse { err -> error("${err.message} (${specRes.diagHex})") }
 
                 val regBlocks = (r.data.size + MODE2_FW_BLOCK_SIZE - 1) / MODE2_FW_BLOCK_SIZE
                 var offset = 0
@@ -214,15 +236,19 @@ object UsbFirmwareUpdater {
                     var lastErr: Throwable? = null
                     for (attempt in 0 until 3) {
                         if (attempt > 0) delay(50L)
-                        val rPkt = transport.exchangeRawPacket(1, ProtocolConst.CMD_MODE2_FW_BLOCK, blockPayload, expectReply = true, timeoutMs = 8000)
-                        val vRes = validateMode2StepReply(
-                            "region ${ri + 1} block ${bi + 1}/$regBlocks",
-                            ProtocolConst.CMD_MODE2_FW_BLOCK,
-                            rPkt,
-                            requirePacket = true,
-                        )
+                        val rRes = transport.exchangeMode2Step(1, ProtocolConst.CMD_MODE2_FW_BLOCK, blockPayload, expectReply = true, timeoutMs = 8000)
+                        val vRes = if (rRes.rejectedNack) {
+                            Result.failure(IllegalStateException("Bootloader NACKed block ${bi + 1}/$regBlocks (${rRes.diagHex})"))
+                        } else {
+                            validateMode2StepReply(
+                                "region ${ri + 1} block ${bi + 1}/$regBlocks",
+                                ProtocolConst.CMD_MODE2_FW_BLOCK,
+                                rRes.packet,
+                                requirePacket = true,
+                            ).recoverCatching { err -> throw IllegalStateException("${err.message} (${rRes.diagHex})") }
+                        }
                         if (vRes.isSuccess) {
-                            blockReply = rPkt
+                            blockReply = rRes.packet
                             lastErr = null
                             break
                         } else {
@@ -244,20 +270,20 @@ object UsbFirmwareUpdater {
                 }
 
                 onProgress(0.96f, "Verifying CRC on region ${ri + 1}/${regions.size}...")
-                val verifyReply = transport.exchangeRawPacket(
+                val verifyRes = transport.exchangeMode2Step(
                     1,
                     ProtocolConst.CMD_MODE2_FW_VERIFY,
                     byteArrayOf(0x50, 0x00, 0x02, 0x00),
                     expectReply = true,
                     timeoutMs = 10_000,
                 )
-                validateMode2StepReply("region ${ri + 1} verify", ProtocolConst.CMD_MODE2_FW_VERIFY, verifyReply, requirePacket = true)
-                    .getOrThrow()
+                validateMode2StepReply("region ${ri + 1} verify", ProtocolConst.CMD_MODE2_FW_VERIFY, verifyRes.packet, requirePacket = true)
+                    .getOrElse { err -> error("${err.message} (${verifyRes.diagHex})") }
             }
 
             if (stepRes.isFailure) {
                 runCatching {
-                    transport.exchangeRawPacket(0, ProtocolConst.CMD_MODE2_FW_CLOSE, byteArrayOf(0x40, 0x00, 0x02, 0x00), expectReply = false, timeoutMs = 500)
+                    transport.exchangeMode2Step(0, ProtocolConst.CMD_MODE2_FW_CLOSE, byteArrayOf(0x40, 0x00, 0x02, 0x00), expectReply = false, timeoutMs = 500)
                 }
                 return Result.failure(stepRes.exceptionOrNull() ?: IllegalStateException("Mode 2 flash failed"))
             }
@@ -265,7 +291,7 @@ object UsbFirmwareUpdater {
 
         onProgress(0.99f, "Rebooting GP-150...")
         runCatching {
-            transport.exchangeRawPacket(0, ProtocolConst.CMD_MODE2_FW_FINISH, byteArrayOf(0x60, 0x00, 0x02, 0x00), expectReply = false, timeoutMs = 1500)
+            transport.exchangeMode2Step(0, ProtocolConst.CMD_MODE2_FW_FINISH, byteArrayOf(0x60, 0x00, 0x02, 0x00), expectReply = false, timeoutMs = 1500)
         }
         return Result.success(pkg.version)
     }

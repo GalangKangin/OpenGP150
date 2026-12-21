@@ -139,7 +139,12 @@ fun OtaCard(vm: MainViewModel) {
         vm.otaChecking -> OtaCheckState.Checking(connectedFw)
         checkErr != null -> OtaCheckState.CheckError(connectedFw, checkErr)
         vm.isBootloaderConnected && latestRel != null -> OtaCheckState.UpdateAvailable(connectedFw, latestRel)
-        latestRel != null -> OtaUpdater.evaluateOtaCheckResult(connectedFw, Result.success(latestRel))
+        latestRel != null -> OtaUpdater.evaluateOtaCheckWithIdentity(
+            connectedFw,
+            vm.installedFwBuildId,
+            vm.installedFwGitHash,
+            Result.success(latestRel),
+        )
         else -> OtaCheckState.Idle(connectedFw)
     }
 
@@ -239,7 +244,8 @@ fun OtaCard(vm: MainViewModel) {
                 }
 
                 is OtaCheckState.UpToDate -> {
-                    Text("Firmware up to date (v${st.installedVersion})", fontWeight = FontWeight.Bold, color = StudioColors.Green)
+                    val bidSuffix = if (st.installedBuildId > 0L) " · Build #${st.installedBuildId}" else ""
+                    Text("Up to date (v${st.installedVersion}$bidSuffix)", fontWeight = FontWeight.Bold, color = StudioColors.Green)
                     TextButton(enabled = !busy, onClick = { vm.checkForUpdates(silent = false) }) { Text("Check Again") }
                 }
 
@@ -377,8 +383,10 @@ fun OtaCard(vm: MainViewModel) {
                     else -> StudioColors.Text
                 }
                 Text(vm.otaFlashMessage, color = col, style = MaterialTheme.typography.bodySmall)
-            } else if (vm.otaFlashError != null) {
-                Text(vm.otaFlashError!!, color = StudioColors.Red, style = MaterialTheme.typography.bodySmall)
+            } else {
+                vm.otaFlashError?.let { err ->
+                    Text(err, color = StudioColors.Red, style = MaterialTheme.typography.bodySmall)
+                }
             }
             if (downloadMessage.isNotEmpty()) {
                 Text(downloadMessage, color = StudioColors.Amber, style = MaterialTheme.typography.bodySmall)

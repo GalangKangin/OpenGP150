@@ -27,12 +27,16 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 ## Key Features
 
 - **12-Block Real-Time Stereo DSP Engine (`48 kHz`, `64`-sample block):**
-  - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **Gapless Gigging Scenes (`S1..S4`)**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
-  - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), and debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`).
-- **Unified Multi-Action MIDI Engine, Visual Stomp GUI, Footswitches & Help Guide:**
+  - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, **`Poly Drop`** polyphonic down-tuning pitch shifter (`-1..-12 st` & `Oct+Dry`), BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **4 Gapless Scenes (`S1..S4`) with SDRAM NAM pre-staging**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
+  - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`), and stock-matched `Main Out` (`Stereo | Mono Sum (L+R) | Left Only`) headroom.
+- **On-Pedal Ergonomics, Tuner Mute/Bypass, Stomp Deck & Hardware Emulator:**
+  - `Hold FS B >= 500 ms` cycles **`PRESET -> STOMP -> SCENE`**, `Hold FS A >= 500 ms` enters **`Tap Tempo`** (`2.5 s` timeout, BPM-flashing LED), `Tap A+B` opens Tuner (**`[A] MUTE/BYP  [B] EXIT`** with bold `MUTED`/`BYPASS` badge), and `Hold A+B >= 600 ms` opens the 3-Min Looper (Home) or cycles all 4 FS modes (Stomp Deck).
+  - Full-screen high-contrast **2×4 Stomp Deck LCD View** + on-pedal **`CAB -> IR Res (512 | 1024 | 2048)`** selector.
+  - Self-contained **Desktop Hardware Emulator** (`opengp150 --emulator` & `--headless-screenshot <png>`) rendering the exact firmware LCD with virtual `FS A`/`FS B`/`A+B`, `PARA`, `EXP`, `MIDI Test`, PNG screenshots, and frame-sequence recording.
+- **Unified Multi-Action MIDI Engine, `Factory CC Map` & Visual Stomp GUI:**
   - Simultaneous `USB-MIDI`, RFC 7612 **MMA `BLE MIDI`**, and **`TRS MIDI`** (`LPUART1` on `EXP/FS` jack mode `2`), plus a Desktop & Android **BT MIDI Controller Bridge** for wireless BLE MIDI pedals.
+  - Toggle **`MIDI CC Profile: Factory CC Map | Custom`** (default `Factory CC Map` matching the factory `CC#48..59`, `CC#61` Tuner, `CC#75` Tap Tempo, Looper & Drum table), with custom stomps and `MIDI Learn` layering cleanly on top.
   - Multi-action switch & MIDI CC assignments: **Multi-Block Toggle** (e.g. `DLY + RVB`), **Exclusive A/B Block Swap** (`AMP ↔ NAM` with click-free `5 ms` crossfade), **Tuner Toggle**, 4-tap running-average **Tap Tempo** (`2.5 s` timeout), **Scenes (`S1..S4`, `Scene+`, `Scene-`)**, **Looper (`Rec/Play`, `Stop`, `Undo/Clear`, `Level`)**, **`Toggle on Press | Follow CC | Momentary`** trigger modes, 1-click **`4-Switch MIDI (A-D)`** quick setup template, and **Visual | List** GUI mode with a 2x6 FX Icon Grid + one-tap **`MIDI Learn`**.
-  - Context-aware `FS A + FS B` hold (`Main` -> 3-Min Looper, `Stomp Deck` -> cycle `Patch/Stomp/Scenes/Hybrid`), Stomp Deck `EDIT` quick-help popup, and 5-page **`Global -> Help Guide`** manual on the GP-150 LCD.
 - **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
   - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
@@ -46,6 +50,80 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 - **Safe Single-Region `HTFW` Packaging, Mode 2 & Android USB-C OTG Flashing:**
   - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-<version>.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
   - Flash directly from Desktop CLI/Suite OR the **Android USB-C OTG Firmware Updater** (supports App Mode bulk transfer, Mode 2 USB Bootloader `0x0187`, GitHub Release downloads, local `.bin` picker, and full pre-flash safety verification).
+
+---
+
+## User Guide & Feature Instructions
+
+### 1. On-Pedal Footswitch & Quick-Hold Controls
+| Gesture | Action |
+| :--- | :--- |
+| **Hold `FS B` (`≥ 500 ms`)** | Cycles quick mode: **`PRESET` → `STOMP` → `SCENE` → `PRESET`** (displays a 1-second mode banner & flashes `FS B` LED) |
+| **Hold `FS A` (`≥ 500 ms`)** | Enters **`Tap Tempo`** mode (`FS A` LED blinks on beat); tap `FS A` repeatedly to set BPM. Auto-exits after `2.5 s` of inactivity |
+| **Tap `FS A + FS B`** | Opens / closes **Chromatic Tuner** |
+| **Inside Tuner: `FS A`** | Toggles output between **`MUTED`** (silent tuning) and **`BYPASS`** (clean dry passthrough) |
+| **Inside Tuner: `FS B`** | Exits Tuner back to your rig |
+| **Hold `FS A + FS B` (`≥ 600 ms`)** | On Home/Looper: opens/closes **3-Min Looper** · On Stomp Deck: cycles all 4 modes (`Patch / Stomp / Scenes / Hybrid`) |
+
+### 2. Full-Screen High-Contrast Stomp Deck
+Switch to **`STOMP`** mode (`Hold FS B` or `Global → FS Mode → Stomp`) for a stage-readable full-screen **2×4 pedalboard grid**:
+- Slim `18 px` top bar shows **Preset ID/Name**, active **Scene pill (`S1..S4`)**, **`BPM`**, **Battery `%`**, and pulsing **`TAP!`** badge during Tap Tempo.
+- Large tiles (`FS A`, `FS B`, `M3..M8`) show bright category-colored borders and glowing LED dots when **ON**, dimmed dark-slate styling when **OFF**, and trigger/CC badges at the bottom.
+- Press **`EDIT`** on the Stomp Deck to open the quick-reference guide popup.
+
+### 3. Gapless 4 Scenes (`S1–S4`) & Instant SDRAM NAM Switching
+- Every preset stores **4 scenes (`S1`, `S2`, `S3`, `S4`)** switched atomically at the next 64-sample audio block (`≤ 1.33 ms`) with a click-free `3 ms` crossfade and preserved Delay/Reverb tails.
+- Assign a different **NAM capture slot** to each scene (`S1` Clean NAM, `S2` Crunch NAM, `S3` High-Gain NAM, `S4` Lead NAM) in the Desktop Suite **SCENES** bar. All distinct scene NAM captures are pre-staged and pre-warmed in SEMC SDRAM on preset load for instant, zero-dropout switching.
+
+### 4. `Poly Drop` Polyphonic Drop-Tune Pitch Shifter
+Select **`PRE → Model → Poly Drop`** (`PDROP`) on the pedal, Desktop Suite, or Android Suite for low-latency chord-preserving down-tuning:
+- **`Drop`:** `-1 st` down to `-12 st` (1-semitone steps), plus **`Oct+Dry`** sub-octave blend.
+- **`Mix`:** `0–100%` (defaults to `100%` for full drop tuning).
+- **`Tracking`:** **`Fast`** (`22 ms`, tight riffing & palm mutes) or **`Smooth`** (`32 ms`, ringing chords).
+- **`Level`:** `0–100%` (`50%` = exact `0 dB` unity).
+
+### 5. On-Pedal Cab IR Resolution & Main Out Mode
+- **`CAB → IR Res`:** Toggle UPOLS FFT cabinet IR partition resolution directly on the GP-150 LCD (`512 | 1024 | 2048` taps) to trade tail length vs. CPU headroom without a laptop or phone.
+- **`Global → Main Out`:** Choose **`Stereo`**, **`Mono Sum (L+R)`** (headroom-safe `0.5 × (L + R)` with zero `+6 dB` clipping for single-cable `L/Mono` rigs), or **`Left Only`**.
+
+### 6. Stock MIDI CC Compatibility (`Factory CC Map | Custom`)
+Toggle **`Global → CC Profile`** between **`Factory CC Map`** (default, works out of the box across **`TRS`**, **`USB`**, and **`BT MIDI`**) and **`Custom`** (ignores unmapped factory CCs). Custom Stomp assignments and `MIDI Learn` entries always take priority over the factory map.
+
+| CC# | Action (`Factory CC Map`) | Value |
+| :--- | :--- | :--- |
+| `CC#7` | Master Output Volume | `0..127` → `0..100%` |
+| `CC#11` / `CC#12` | Expression Pedal 1 / 2 | `0..127` → `0..100%` |
+| `CC#24` / `CC#25` | Preset Previous / Next | `≥ 64` |
+| `CC#28` | Global Bypass | `< 64` Active, `≥ 64` Bypass |
+| `CC#48` | **`NR`** Bypass (slot 5) | `< 64` Off, `≥ 64` On |
+| `CC#49`..`CC#53` | **`PRE`**, **`WAH`**, **`DST`**, **`NAM`**, **`AMP`** Bypass | `< 64` Off, `≥ 64` On |
+| `CC#54`..`CC#59` | **`CAB`**, **`EQ`**, **`MOD`**, **`DLY`**, **`RVB`**, **`VOL`** Bypass | `< 64` Off, `≥ 64` On |
+| `CC#60` / `CC#62` | Looper Rec / Play / Overdub | `≥ 64` |
+| `CC#61` | **Tuner Toggle** | `≥ 64` |
+| `CC#63` / `CC#66` / `CC#67` | Looper Level | `0..127` → `0..100%` |
+| `CC#64` | Looper Play (`≥ 64`) / Stop (`< 64`) | `0..127` |
+| `CC#65` | Looper Clear | `≥ 64` |
+| `CC#68` | Looper Routing | `< 64` Post-FX, `≥ 64` Pre-FX |
+| `CC#69` | **Scene Select (`S1..S4`)** | `0=S1, 1=S2, 2=S3, 3=S4` |
+| `CC#73` / `CC#74` | Global BPM | `40..127` (clamped `40..300`) |
+| `CC#75` | **Tap Tempo** | `≥ 64` |
+| `CC#93` / `CC#95` / `CC#96` | Drum Play/Stop / Style / Volume | `0..127` |
+
+### 7. Desktop GP-150 Hardware Emulator
+Test presets, Stomp Deck, Tuner Mute/Bypass, `Poly Drop`, `Factory CC Map`, and capture crisp documentation screenshots with zero physical hardware attached:
+```bash
+# Interactive emulator window (1x / 2x / 3x crisp pixel scaling + MIDI Test + Frame Recorder)
+opengp150 --emulator
+
+# Headless crisp 640x480 Stomp Deck PNG capture (for docs/CI)
+opengp150 --emulator --headless-screenshot ./stomp_deck.png
+```
+- **Shortcuts:** `A` = `FS A`, `B` = `FS B` (hold `≥ 500 ms` works!), `Space` = `FS A+B` (Tuner), `←` / `→` = `PARA` encoder, `Enter` = `PARA` click, `Esc` = `HOME` / Back.
+- Click **`Save Screenshot (PNG)`** for a single frame or **`Record Frames`** to capture a 15 FPS PNG sequence for guides/GIFs.
+
+### 8. Firmware Flashing (Desktop & Android USB-C OTG / BLE OTA)
+- **Desktop CLI:** `opengp150 --verify-fw OpenGP150-FW-<ver>.bin` (confirm `SAFE FOR PHYSICAL GP-150 HARDWARE`), then `opengp150 --flash-fw OpenGP150-FW-<ver>.bin`.
+- **Android Companion:** Open **`Setup → Firmware Update`**, pick **`USB-C OTG (Fast)`** (supports App Mode and Mode 2 Bootloader) or **`BLE OTA`**, then download the latest GitHub Release or pick a local `.bin` file.
 
 ---
 

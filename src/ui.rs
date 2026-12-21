@@ -3154,6 +3154,44 @@ impl OpenGp150App {
                     {
                         self.arm_param_midi_learn(MidiCcParamMap::SLOT_SCENE_SELECT, 0);
                     }
+                    if let Some(nam_slot) = self.preset.modules.iter().position(|b| {
+                        !opengp150_core::is_effect_empty(b.effect_id)
+                            && opengp150_core::effect_category_from_id(b.effect_id, 0) == 3
+                    }) {
+                        let cur_nam = self.scenes.scenes[cur_scene as usize].nam_slot_idx(nam_slot);
+                        let lbl = match cur_nam {
+                            None => "NAM: Base".to_string(),
+                            Some(0) => "NAM: Built-In".to_string(),
+                            Some(n) => format!("NAM: #{n}"),
+                        };
+                        egui::ComboBox::from_id_salt(("scene_nam_slot", cur_scene))
+                            .width(96.0)
+                            .selected_text(lbl)
+                            .show_ui(ui, |ui| {
+                                let mut dirty = false;
+                                if ui.selectable_label(cur_nam.is_none(), "Base Preset").clicked() {
+                                    self.scenes.scenes[cur_scene as usize].set_nam_slot_idx(nam_slot, None);
+                                    dirty = true;
+                                }
+                                if ui.selectable_label(cur_nam == Some(0), "Built-In Clean").clicked() {
+                                    self.scenes.scenes[cur_scene as usize].set_nam_slot_idx(nam_slot, Some(0));
+                                    dirty = true;
+                                }
+                                for n in 1..=(opengp150_core::NAM_BANK as u8) {
+                                    if ui.selectable_label(cur_nam == Some(n), format!("User NAM {n}")).clicked() {
+                                        self.scenes.scenes[cur_scene as usize].set_nam_slot_idx(nam_slot, Some(n));
+                                        dirty = true;
+                                    }
+                                }
+                                if dirty
+                                    && let Some(link) = self.link.as_mut()
+                                    && let Ok(sc) = link.set_scenes(&self.scenes)
+                                {
+                                    self.scenes = sc;
+                                    self.status_msg = format!("Staged Scene S{} NAM slot.", cur_scene + 1);
+                                }
+                            });
+                    }
 
                     ui.separator();
                     ui.label(RichText::new("LOOPER").strong().small().color(pal.muted));
@@ -6847,6 +6885,11 @@ impl OpenGp150App {
             if ui.button("Launch Virtual OpenGP150-FW Now").clicked() {
                 self.connect_virtual_fw();
             }
+            if ui.button("Launch Hardware Emulator").clicked()
+                && let Ok(exe) = std::env::current_exe()
+            {
+                let _ = std::process::Command::new(exe).arg("--emulator").spawn();
+            }
             return;
         }
 
@@ -7538,7 +7581,17 @@ impl OpenGp150App {
         self.ota_state = match self.installed_fw_version() {
             Some(ver) => {
                 if let Some(rel) = self.ota_latest_release.clone() {
-                    let next = crate::ota::evaluate_ota_check_result(&ver, Ok(rel));
+                    let (bid, gh) = self
+                        .custom_info
+                        .as_ref()
+                        .map(|i| (i.build_id, i.git_hash_opt().map(|s| s.to_string())))
+                        .unwrap_or((0, None));
+                    let next = crate::ota::evaluate_ota_check_with_identity(
+                        &ver,
+                        bid,
+                        gh.as_deref(),
+                        Ok(rel),
+                    );
                     if let crate::ota::OtaCheckState::UpdateAvailable { release, .. } = &next {
                         self.ota_release = Some(release.clone());
                     }
@@ -7712,7 +7765,17 @@ impl OpenGp150App {
                         self.ota_progress = 0.0;
                         self.ota_msg.clear();
                     } else {
-                        let next_state = crate::ota::evaluate_ota_check_result(&installed, res);
+                        let (bid, gh) = self
+                            .custom_info
+                            .as_ref()
+                            .map(|i| (i.build_id, i.git_hash_opt().map(|s| s.to_string())))
+                            .unwrap_or((0, None));
+                        let next_state = crate::ota::evaluate_ota_check_with_identity(
+                            &installed,
+                            bid,
+                            gh.as_deref(),
+                            res,
+                        );
                         self.ota_release = match &next_state {
                             crate::ota::OtaCheckState::UpdateAvailable { release, .. } => {
                                 Some(release.clone())
@@ -7856,14 +7919,20 @@ impl OpenGp150App {
                     crate::ota::OtaCheckState::UpToDate {
                         installed_version,
                         latest_version,
+                        installed_build_id,
                     } => {
+                        let build_suffix = if installed_build_id > 0 {
+                            format!(" · Build #{installed_build_id}")
+                        } else {
+                            String::new()
+                        };
                         ui.colored_label(
                             pal.ok,
-                            RichText::new("Already on latest firmware").strong(),
+                            RichText::new(format!("Up to date (v{installed_version}{build_suffix})")).strong(),
                         );
                         ui.colored_label(
                             pal.muted,
-                            format!("Installed: v{installed_version} | Latest: v{latest_version}"),
+                            format!("Installed: v{installed_version}{build_suffix} | Latest: v{latest_version}"),
                         );
                         if let Some(rel) = self.suite_update_release().cloned() {
                             ui.colored_label(
@@ -8736,7 +8805,7 @@ impl OpenGp150App {
                     // Interactive visual routing schematic
                     let avail_w = ui.available_width().max(520.0);
                     let (diag_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(avail_w, 124.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(avail_w, 152.0), Sense::hover());
                     let p = ui.painter_at(diag_rect);
                     p.rect_filled(diag_rect, 6.0, pal.canvas);
                     p.rect_stroke(
@@ -8763,11 +8832,14 @@ impl OpenGp150App {
                         Pos2::new(x_out + out_w * 0.52, y0),
                         Vec2::new(out_w * 0.48, row_h),
                     );
-                    let hp_rect = Rect::from_min_size(Pos2::new(x_out, y0 + row_h + row_gap), Vec2::new(out_w, row_h));
-                    let usb_rect =
+                    let main_out_rect =
+                        Rect::from_min_size(Pos2::new(x_out, y0 + row_h + row_gap), Vec2::new(out_w, row_h));
+                    let hp_rect =
                         Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 2.0), Vec2::new(out_w, row_h));
-                    let bt_rect =
+                    let usb_rect =
                         Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 3.0), Vec2::new(out_w, row_h));
+                    let bt_rect =
+                        Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 4.0), Vec2::new(out_w, row_h));
 
                     let wire_st = Stroke::new(1.5_f32, pal.wire);
                     p.line_segment([Pos2::new(in_rect.right(), cy), Pos2::new(dsp_rect.left(), cy)], wire_st);
@@ -8775,7 +8847,13 @@ impl OpenGp150App {
                     let bus_top = out_l_rect.center().y;
                     let bus_bot = bt_rect.center().y;
                     p.line_segment([Pos2::new(x_split, bus_top), Pos2::new(x_split, bus_bot)], wire_st);
-                    for ry in [bus_top, hp_rect.center().y, usb_rect.center().y, bus_bot] {
+                    for ry in [
+                        bus_top,
+                        main_out_rect.center().y,
+                        hp_rect.center().y,
+                        usb_rect.center().y,
+                        bus_bot,
+                    ] {
                         p.line_segment([Pos2::new(x_split, ry), Pos2::new(x_out, ry)], wire_st);
                     }
 
@@ -8844,6 +8922,18 @@ impl OpenGp150App {
                     draw_pill(out_l_rect, l_lbl, if self.global.no_cab_left { pal.warn } else { pal.ok }, true);
                     draw_pill(out_r_rect, r_lbl, if self.global.no_cab_right { pal.warn } else { pal.ok }, true);
 
+                    let main_out_lbl = match self.global.main_out_mode {
+                        1 => "MAIN OUT: Mono Sum (L+R)",
+                        2 => "MAIN OUT: Left Only",
+                        _ => "MAIN OUT: Stereo",
+                    };
+                    draw_pill(
+                        main_out_rect,
+                        main_out_lbl,
+                        if self.global.main_out_mode == 0 { pal.ok } else { pal.accent },
+                        true,
+                    );
+
                     let hp_lbl = if self.global.hp_mode == 0 {
                         "PHONES: TRS (Stereo)"
                     } else {
@@ -8879,6 +8969,10 @@ impl OpenGp150App {
                     }
                     if ui.interact(out_r_rect, ui.id().with("io_r"), Sense::click()).clicked() {
                         self.global.no_cab_right = !self.global.no_cab_right;
+                        changed = true;
+                    }
+                    if ui.interact(main_out_rect, ui.id().with("io_main_mode"), Sense::click()).clicked() {
+                        self.global.main_out_mode = (self.global.main_out_mode + 1) % 3;
                         changed = true;
                     }
                     if ui.interact(hp_rect, ui.id().with("io_hp"), Sense::click()).clicked() {
@@ -8974,6 +9068,17 @@ impl OpenGp150App {
                                             .range(0..=16),
                                     ),
                                 );
+                            });
+                            ui.end_row();
+
+                            ui.label("MIDI CC Profile:");
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .selectable_value(&mut self.global.midi_cc_profile, 0, "Factory CC Map")
+                                    .changed();
+                                changed |= ui
+                                    .selectable_value(&mut self.global.midi_cc_profile, 1, "Custom")
+                                    .changed();
                             });
                             ui.end_row();
 

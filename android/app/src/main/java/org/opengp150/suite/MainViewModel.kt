@@ -54,6 +54,10 @@ class MainViewModel : ViewModel() {
         private set
     var installedFwVersion by mutableStateOf<String?>(null)
         private set
+    var installedFwBuildId by mutableStateOf(0L)
+        private set
+    var installedFwGitHash by mutableStateOf<String?>(null)
+        private set
     var batteryPct by mutableIntStateOf(255)
         private set
     var batteryCharging by mutableStateOf(false)
@@ -210,7 +214,11 @@ class MainViewModel : ViewModel() {
                 }
                 if (presetScanActive || draggingNow || isSaving || uploadProgress != null || otaFlashing || isBootloaderConnected) continue
                 if (connectionKind != TransportKind.DEMO && installedFwVersion == null) {
-                    transport.getCustomInfo()?.displayVersion?.let { installedFwVersion = it }
+                    transport.getCustomInfo()?.let { info ->
+                        installedFwVersion = info.displayVersion
+                        installedFwBuildId = info.buildId
+                        installedFwGitHash = info.gitHash
+                    }
                 }
                 if (connectionKind != TransportKind.DEMO || editGrSlot != null) {
                     transport.getTelemetry(editGrSlot)?.let { t ->
@@ -281,6 +289,8 @@ class MainViewModel : ViewModel() {
         connectionKind = TransportKind.DEMO
         connectionLabel = transport.label
         installedFwVersion = null
+        installedFwBuildId = 0L
+        installedFwGitHash = null
         batteryPct = 255
         batteryCharging = false
         connectionGeneration += 1
@@ -302,6 +312,8 @@ class MainViewModel : ViewModel() {
             transport = usb
             lastObservedBlocksMask = -1
             installedFwVersion = null
+            installedFwBuildId = 0L
+            installedFwGitHash = null
             batteryPct = 255
             batteryCharging = false
             connectionKind = TransportKind.USB_OTG
@@ -315,6 +327,8 @@ class MainViewModel : ViewModel() {
         transport = usb
         lastObservedBlocksMask = -1
         installedFwVersion = null
+        installedFwBuildId = 0L
+        installedFwGitHash = null
         batteryPct = 255
         batteryCharging = false
         connectionKind = TransportKind.USB_OTG
@@ -397,6 +411,8 @@ class MainViewModel : ViewModel() {
             lastBleDevice = device
             lastBleDisplayName = displayName
             installedFwVersion = null
+            installedFwBuildId = 0L
+            installedFwGitHash = null
             batteryPct = 255
             batteryCharging = false
             connectionKind = TransportKind.BLE_MIDI
@@ -413,9 +429,14 @@ class MainViewModel : ViewModel() {
     fun refreshAll() {
         viewModelScope.launch {
             if (connectionKind != TransportKind.DEMO) {
-                installedFwVersion = transport.getCustomInfo()?.displayVersion
+                val info = transport.getCustomInfo()
+                installedFwVersion = info?.displayVersion
+                installedFwBuildId = info?.buildId ?: 0L
+                installedFwGitHash = info?.gitHash
             } else {
                 installedFwVersion = null
+                installedFwBuildId = 0L
+                installedFwGitHash = null
             }
             refreshPresetAndMidi()
             transport.getGlobal()?.let { global = it }
@@ -1061,15 +1082,17 @@ class MainViewModel : ViewModel() {
 
         // Mandatory host-side HTFW safety preflight before transmitting byte 0
         val verifiedPkg = UsbFirmwareUpdater.verifyFirmwarePackage(binBytes).getOrElse { err ->
-            otaFlashError = err.message ?: "Unsafe firmware image rejected"
-            statusText = otaFlashError!!
+            val errMsg = err.message ?: "Unsafe firmware image rejected"
+            otaFlashError = errMsg
+            statusText = errMsg
             return
         }
 
         val useUsbOtg = (flashTransportMode == FlashTransportMode.USB_OTG) && (transport is UsbMidiTransport)
         if (!useUsbOtg && connectionKind == TransportKind.USB_OTG && transport.isBootloaderMode) {
-            otaFlashError = "GP-150 is in USB Bootloader — switch flash method to USB-C OTG."
-            statusText = otaFlashError!!
+            val errMsg = "GP-150 is in USB Bootloader — switch flash method to USB-C OTG."
+            otaFlashError = errMsg
+            statusText = errMsg
             return
         }
 
@@ -1155,13 +1178,21 @@ class MainViewModel : ViewModel() {
                     val info = transport.getCustomInfo()
                     if (info == null) {
                         otaCompleteVersion = null
-                        otaFlashError = "Device did not boot into new firmware — recover via USB-C --flash-fw"
-                        otaFlashMessage = otaFlashError!!
-                        statusText = otaFlashError!!
+                        val errMsg = "Device did not boot into new firmware — recover via USB-C --flash-fw"
+                        otaFlashError = errMsg
+                        otaFlashMessage = errMsg
+                        statusText = errMsg
                     } else {
                         val liveVer = info.displayVersion
-                        val verOk = expectedVersion == null || OtaUpdater.compareSemver(liveVer, expectedVersion) >= 0
+                        val pkgBid = verifiedPkg.buildIdentity?.buildId?.takeIf { it > 0L }
+                        val verOk = when {
+                            pkgBid != null && info.buildId > 0L -> info.buildId >= pkgBid
+                            expectedVersion != null -> OtaUpdater.compareSemver(liveVer, expectedVersion) >= 0
+                            else -> true
+                        }
                         installedFwVersion = liveVer
+                        installedFwBuildId = info.buildId
+                        installedFwGitHash = info.gitHash
                         refreshPresetAndMidi()
                         if (verOk) {
                             otaFlashError = null
@@ -1170,9 +1201,10 @@ class MainViewModel : ViewModel() {
                             statusText = otaFlashMessage
                         } else {
                             otaCompleteVersion = null
-                            otaFlashError = "Device did not boot into new firmware (running v$liveVer, expected v$expectedVersion) — recover via USB-C --flash-fw"
-                            otaFlashMessage = otaFlashError!!
-                            statusText = otaFlashError!!
+                            val errMsg = "Device did not boot into new firmware (running v$liveVer, expected v$expectedVersion) — recover via USB-C --flash-fw"
+                            otaFlashError = errMsg
+                            otaFlashMessage = errMsg
+                            statusText = errMsg
                         }
                     }
                 } else {
@@ -1180,9 +1212,10 @@ class MainViewModel : ViewModel() {
                     transport = DemoTransport()
                     connectionLabel = transport.label
                     otaCompleteVersion = null
-                    otaFlashError = "Device did not boot into new firmware — recover via USB-C --flash-fw"
-                    otaFlashMessage = otaFlashError!!
-                    statusText = otaFlashError!!
+                    val errMsg = "Device did not boot into new firmware — recover via USB-C --flash-fw"
+                    otaFlashError = errMsg
+                    otaFlashMessage = errMsg
+                    statusText = errMsg
                 }
             } finally {
                 otaFlashing = false

@@ -143,7 +143,7 @@ object BlockCatalog {
     }
 
     fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, CATEGORY_COUNT - 1)) {
-        0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up")
+        0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up", "Poly Drop")
         1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah")
         2 -> listOf(
             "Green Skreamer 9", "Alley Rodent Dist", "Yellow Super OD-1", "Giant Pie Fuzz",
@@ -201,6 +201,12 @@ object BlockCatalog {
                     ParamSpec(6, "Mix", 0f, 100f, 0.1f, "%"),
                     ParamSpec(7, "Mode", 0f, 2f, 1f, "", true),
                     ParamSpec(8, "AllBtn", 0f, 1f, 1f, "", true),
+                )
+                4 -> listOf(
+                    ParamSpec(0, "Drop", 0f, 12f, 1f, "st", true),
+                    ParamSpec(1, "Mix", 0f, 100f, 1f, "%"),
+                    ParamSpec(2, "Tracking", 0f, 1f, 1f, "", true),
+                    ParamSpec(3, "Level", 0f, 100f, 1f, "%"),
                 )
                 else -> listOf(
                     ParamSpec(0, "Drive", 0f, 100f, 0.1f, "%"),
@@ -276,6 +282,7 @@ object BlockCatalog {
             6 -> listOf(
                 ParamSpec(15, "Mode", 0f, 1f, 1f, "", true),
                 ParamSpec(3, "IR Slot", 0f, 10f, 1f, "", true),
+                ParamSpec(16, "IR Res", 0f, 2f, 1f, "", true),
                 ParamSpec(6, "Cab Model", 0f, 7f, 1f, "", true),
                 ParamSpec(7, "Mic A Type", 0f, 3f, 1f, "", true),
                 ParamSpec(4, "Mic A Vol", 0f, 100f, 0.1f, "%"),
@@ -423,6 +430,20 @@ object BlockCatalog {
     fun formatValue(spec: ParamSpec, value: Float, cat: Int = 0): String {
         val v = if (value.isFinite()) value.coerceIn(spec.min, spec.max) else spec.min
         if (spec.isDiscrete) {
+            if (cat == 6 && spec.idx == 16) {
+                return when (kotlin.math.round(v).toInt()) {
+                    0 -> "512"
+                    2 -> "2048"
+                    else -> "1024"
+                }
+            }
+            if (cat == 0 && spec.label == "Drop") {
+                val idx = kotlin.math.round(v).toInt()
+                return if (idx >= 12) "Oct+Dry" else "-${idx + 1} st"
+            }
+            if (cat == 0 && spec.label == "Tracking") {
+                return if (v >= 0.5f) "Smooth" else "Fast"
+            }
             val i = v.roundToInt()
             return when {
                 spec.max == 1f && (cat == 6 || cat == 8 || cat == 10) && spec.idx == 15 -> if (i >= 1) "Stereo" else "Mono"

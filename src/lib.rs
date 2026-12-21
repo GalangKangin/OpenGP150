@@ -2,6 +2,7 @@
 // OpenGP150 library root.
 
 pub mod ble;
+pub mod emulator;
 pub mod firmware;
 pub mod link;
 pub mod model;

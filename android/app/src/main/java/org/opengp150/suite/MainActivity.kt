@@ -185,10 +185,16 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Column(Modifier.fillMaxSize()) {
                             val latestRel = vm.latestOtaRelease
+                            val installedVer = vm.installedFwVersion
                             val fwUpdateAvail = latestRel != null &&
                                 vm.connectionKind != TransportKind.DEMO &&
-                                vm.installedFwVersion != null &&
-                                OtaUpdater.isNewerVersion(vm.installedFwVersion!!, latestRel.version)
+                                installedVer != null &&
+                                OtaUpdater.evaluateOtaCheckWithIdentity(
+                                    installedVer,
+                                    vm.installedFwBuildId,
+                                    vm.installedFwGitHash,
+                                    Result.success(latestRel),
+                                ) is org.opengp150.suite.protocol.OtaCheckState.UpdateAvailable
                             val suiteUpdateAvail = latestRel != null &&
                                 OtaUpdater.isNewerVersion(BuildConfig.VERSION_NAME, latestRel.version)
                             if (latestRel != null && (fwUpdateAvail || suiteUpdateAvail) && tab != 3) {

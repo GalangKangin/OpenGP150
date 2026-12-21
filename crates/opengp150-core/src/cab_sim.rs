@@ -773,7 +773,6 @@ impl WhiteboxCabEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     fn run_dual_mic_ch(
         &mut self,
@@ -889,7 +888,6 @@ impl WhiteboxCabEngine {
 
     /// True stereo early-reflection + 4-line Householder FDN studio room-mic layer.
     /// Operates strictly in `.sdram_bss` room ring buffers and respects L/R routing.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn process_room_mic(

@@ -194,6 +194,7 @@ pub struct FirmwarePackage {
     pub header_crc_ok: bool,
     pub decompressed_size: u32,
     pub regions: Vec<FirmwareRegion>,
+    pub build_identity: Option<opengp150_core::FwBuildIdentity>,
 }
 
 impl FirmwarePackage {
@@ -288,6 +289,11 @@ impl FirmwarePackage {
             });
         }
 
+        let build_identity = regions
+            .iter()
+            .find(|r| r.kind == 0x62)
+            .and_then(|r| opengp150_core::FwBuildIdentity::scan_in_bytes(&r.data));
+
         Ok(Self {
             device_name,
             version,
@@ -299,6 +305,7 @@ impl FirmwarePackage {
             header_crc_ok,
             decompressed_size,
             regions,
+            build_identity,
         })
     }
 

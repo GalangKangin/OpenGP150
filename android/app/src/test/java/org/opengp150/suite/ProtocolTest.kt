@@ -45,6 +45,18 @@ class ProtocolTest {
         assertFalse(GlobalSettings().autoSavePreset)
         assertFalse(GlobalSettings().fineParamStep)
 
+        // Verify midiCcProfile round-trip at wire byte 13 + Poly Drop + CAB IR Res catalog entries
+        val gCustomCc = g.copy(midiCcProfile = 1)
+        val wireCc = gCustomCc.encode()
+        assertEquals(1, wireCc[13].toInt() and 0xFF)
+        assertEquals(1, GlobalSettings.decode(wireCc)!!.midiCcProfile)
+        assertEquals("Poly Drop", BlockCatalog.categoryModels(0)[4])
+        val cabSpecs = BlockCatalog.paramSpecs(6, BlockCatalog.effectIdForModel(6, 0))
+        val irResSpec = cabSpecs.first { it.idx == 16 }
+        assertEquals("512", BlockCatalog.formatValue(irResSpec, 0f, 6))
+        assertEquals("1024", BlockCatalog.formatValue(irResSpec, 1f, 6))
+        assertEquals("2048", BlockCatalog.formatValue(irResSpec, 2f, 6))
+
         val namParams = BlockCatalog.paramSpecs(3, BlockCatalog.effectIdForModel(3, 0))
         assertEquals(12, namParams.size)
         val outSpec = namParams.first { it.idx == 1 }
@@ -742,5 +754,54 @@ class ProtocolTest {
                 true,
             ).isFailure,
         )
+        // Transport ACK with null packet accepted when requirePacket = false (0x00070 header)
+        assertTrue(
+            UsbFirmwareUpdater.validateMode2StepReply(
+                "header",
+                ProtocolConst.CMD_MODE2_FW_HEAD,
+                null,
+                false,
+            ).isSuccess,
+        )
+
+        // Mode 2 SYN / SYN-ACK / ACK wire framing round-trip via SysExParser
+        val parser = SysExParser()
+        val syn = SysExFramer.buildSynSysEx(0x02)
+        val synAck = SysExFramer.buildSynAckSysEx(0x02)
+        val ack = SysExFramer.buildAckSysEx(7)
+        assertEquals(RxEvent.Control(kind = 0x01, flags = 0x02), parser.receive(syn))
+        assertEquals(RxEvent.Control(kind = 0x02, flags = 0x02), parser.receive(synAck))
+        assertEquals(RxEvent.Ack(tag = 7, ok = true), parser.receive(ack))
+
+        // NACK frame (flags != 0) must decode as ok = false
+        val nackFrame = ByteArray(8)
+        nackFrame[0] = 0x7F; nackFrame[5] = 0x01; nackFrame[6] = 7
+        nackFrame[1] = (Crc.crc8(nackFrame, 2, nackFrame.size) and 0x7F).toByte()
+        assertEquals(RxEvent.Ack(tag = 7, ok = false), parser.receive(SysExFramer.toSysEx(nackFrame)))
+
+        // OGPB CRC32 build identity scanner
+        val ogpb = ByteArray(48)
+        "OGPB".toByteArray().copyInto(ogpb, 0)
+        ogpb[4] = 1
+        val bid = 2026121902L
+        ogpb[8] = (bid and 0xFF).toByte()
+        ogpb[9] = ((bid ushr 8) and 0xFF).toByte()
+        ogpb[10] = ((bid ushr 16) and 0xFF).toByte()
+        ogpb[11] = ((bid ushr 24) and 0xFF).toByte()
+        "1234abcd".toByteArray().copyInto(ogpb, 12)
+        "0.5.2-hotfix.1".toByteArray().copyInto(ogpb, 20)
+        val crc32 = java.util.zip.CRC32()
+        crc32.update(ogpb, 0, 44)
+        val cv = crc32.value
+        ogpb[44] = (cv and 0xFF).toByte()
+        ogpb[45] = ((cv ushr 8) and 0xFF).toByte()
+        ogpb[46] = ((cv ushr 16) and 0xFF).toByte()
+        ogpb[47] = ((cv ushr 24) and 0xFF).toByte()
+        val blob = ByteArray(16) + ogpb + ByteArray(16)
+        val found = HtfwValidator.scanBuildIdentity(blob)
+        assertNotNull(found)
+        assertEquals(bid, found!!.buildId)
+        assertEquals("1234abcd", found.gitHash)
+        assertEquals("0.5.2-hotfix.1", found.versionStr)
     }
 }

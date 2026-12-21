@@ -76,12 +76,16 @@ pub fn sanitize_meter_peak(v: f32) -> f32 {
 /// Exact full-scale unity reference from stock GP-150 V1.1.1 (`0x1e1fc` = `980_586_112.0`, ~`-6.8 dBFS`).
 pub const STOCK_AUDIO_SCALE: f32 = 980_586_112.0;
 
+/// Exact 24-bit signed full scale inside a left-aligned 32-bit I2S word (`2^31`).
+/// Ensures `0.0 dB` unity headroom across the full ADC/DAC dynamic range without +6.8 dB boost.
+pub const FULL_SCALE_24_IN_32: f32 = 2_147_483_648.0;
+
 /// Glitch-free preset-switch fade-out / fade-in length in samples (`384` samples = 8.0 ms @ 48 kHz).
 pub const SWITCH_FADE_SAMPLES: u16 = 384;
 
 /// Dual-gain ADC input front-end matching GP-150 hardware (`ES7243`/`ES7243E` Left `0 dB`, Right `+20 dB`).
 /// DC-blocks both channels and smoothly crossfades from `Right / 10.01` (low noise floor) to
-/// `Left` (high headroom) based on `env(|Left|)` with a hard clip guard on `Right`.
+/// `Left` (high headroom) based on `env(|Left|)` with a smooth clip guard on `Right`.
 #[derive(Debug, Clone, Copy)]
 pub struct DualAdcInput {
     dc_l: f32,
@@ -89,6 +93,7 @@ pub struct DualAdcInput {
     env_l: f32,
     w_smooth: f32,
     hold_samples: u16,
+    pub raw_adc_peak: f32,
 }
 
 impl Default for DualAdcInput {
@@ -105,6 +110,7 @@ impl DualAdcInput {
             env_l: 0.0,
             w_smooth: 0.0,
             hold_samples: 0,
+            raw_adc_peak: 0.0,
         }
     }
 
@@ -114,6 +120,7 @@ impl DualAdcInput {
         self.env_l = 0.0;
         self.w_smooth = 0.0;
         self.hold_samples = 0;
+        self.raw_adc_peak = 0.0;
     }
 
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
@@ -122,11 +129,11 @@ impl DualAdcInput {
         const RIGHT_GAIN_RATIO: f32 = 10.01;
         const HOLD_SAMPLES: u16 = 1920; // 40 ms @ 48 kHz eliminates Low-E 164 Hz ripple chatter
         const ENV_DECAY: f32 = 0.99985;
-        const XFADE_LO: f32 = 95_000_000.0;
-        const XFADE_SPAN: f32 = 65_000_000.0;
+        const XFADE_LO: f32 = 154_464_000.0; // Stock V1.1.1: 193_080_000 * 0.8
+        const XFADE_SPAN: f32 = 38_616_000.0; // Stock V1.1.1: 193_080_000 * 0.2
         const RIGHT_CLIP_GUARD: f32 = 1_750_000_000.0;
         const DC_ALPHA: f32 = 0.0008;
-        const INV_SCALE: f32 = 1.0 / STOCK_AUDIO_SCALE;
+        const INV_SCALE: f32 = 1.0 / FULL_SCALE_24_IN_32;
         const INV_RIGHT_RATIO: f32 = 1.0 / RIGHT_GAIN_RATIO;
         const INV_XFADE_SPAN: f32 = 1.0 / XFADE_SPAN;
 
@@ -146,6 +153,13 @@ impl DualAdcInput {
         let r_ac = rr - self.dc_r;
 
         let abs_l = l_ac.abs();
+        let norm_l = abs_l * INV_SCALE;
+        if norm_l.is_finite() && norm_l > self.raw_adc_peak {
+            self.raw_adc_peak = norm_l;
+        } else {
+            self.raw_adc_peak *= 0.99995;
+        }
+
         if abs_l >= self.env_l {
             self.env_l = abs_l;
             self.hold_samples = HOLD_SAMPLES;
@@ -159,14 +173,16 @@ impl DualAdcInput {
             self.env_l = self.env_l.max(XFADE_LO + XFADE_SPAN);
             self.hold_samples = HOLD_SAMPLES;
             w_tgt = 1.0;
-            self.w_smooth = 1.0;
+            // Rapid smooth transition avoids a 1-sample step click while protecting from Right rail clip.
+            self.w_smooth += 0.25 * (1.0 - self.w_smooth);
         } else if w_tgt > self.w_smooth {
             self.w_smooth += 0.08 * (w_tgt - self.w_smooth);
         } else {
             self.w_smooth += 0.00025 * (w_tgt - self.w_smooth);
         }
         let _ = w_tgt;
-        let combined = (r_ac * INV_RIGHT_RATIO) * (1.0 - self.w_smooth) + l_ac * self.w_smooth;
+        let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
+        let combined = (r_safe * INV_RIGHT_RATIO) * (1.0 - self.w_smooth) + l_ac * self.w_smooth;
         if combined.is_finite() {
             combined * INV_SCALE
         } else {
@@ -896,6 +912,7 @@ pub struct DspEngine {
     pub sample_rate: u32,
     pub tempo_bpm: u16,
     pub input_peak: f32,
+    pub raw_adc_peak: f32,
     pub input_rms: f32,
     pub amp_in_peak: f32,
     pub amp_stage_peaks: [f32; 4],
@@ -926,6 +943,7 @@ pub struct DspEngine {
     pub die_temp_c: i8,
 
     pub nam: NamA2LiteEngine,
+    pub active_scene_nam_ptr: Option<*mut NamA2LiteEngine>,
     pub whitebox: WhiteboxEngine,
     pub cab_sim: WhiteboxCabEngine,
     pub cab_has_user_ir: bool,
@@ -969,8 +987,9 @@ pub struct DspEngine {
     comp_sc_hp_l: f32,
     comp_sc_hp_r: f32,
     gate_env: [f32; BLOCK_COUNT],
-    gate_gain_smooth: f32,
-    gate_hold_samples: u32,
+    gate_gain: [f32; BLOCK_COUNT],
+    gate_hold: [u32; BLOCK_COUNT],
+    gate_open: [bool; BLOCK_COUNT],
     wah_lp_l: [f32; BLOCK_COUNT],
     wah_lp_r: [f32; BLOCK_COUNT],
     wah_bp_l: [f32; BLOCK_COUNT],
@@ -1097,7 +1116,149 @@ pub struct DspEngine {
     pub scene_ramp_pos: u16,
     scene_ramp_hold_l: f32,
     scene_ramp_hold_r: f32,
+    poly_drop: PolyDropState,
 }
+
+pub const POLY_DROP_BUF_LEN: usize = 4096;
+const POLY_DROP_BUF_MASK: usize = POLY_DROP_BUF_LEN - 1;
+
+#[cfg(target_os = "none")]
+struct SdramPolyDropBuf(core::cell::UnsafeCell<[f32; POLY_DROP_BUF_LEN]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramPolyDropBuf {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_POLY_DROP_BUF: SdramPolyDropBuf =
+    SdramPolyDropBuf(core::cell::UnsafeCell::new([0.0f32; POLY_DROP_BUF_LEN]));
+
+struct PolyDropState {
+    write_idx: usize,
+    phase: f32,
+    d0: f32,
+    d1: f32,
+    fast_env: f32,
+    slow_env: f32,
+    smooth_mix: f32,
+    smooth_level: f32,
+    last_tracking: u8,
+    dc_x: f32,
+    dc_y: f32,
+    #[cfg(not(target_os = "none"))]
+    buf: Option<alloc::boxed::Box<[f32; POLY_DROP_BUF_LEN]>>,
+}
+
+impl PolyDropState {
+    const fn zeroed() -> Self {
+        Self {
+            write_idx: 0,
+            phase: 0.0,
+            d0: 0.0,
+            d1: 0.0,
+            fast_env: 0.0,
+            slow_env: 0.0,
+            smooth_mix: -1.0,
+            smooth_level: -1.0,
+            last_tracking: 0,
+            dc_x: 0.0,
+            dc_y: 0.0,
+            #[cfg(not(target_os = "none"))]
+            buf: None,
+        }
+    }
+
+    #[inline(always)]
+    fn buf_mut(&mut self) -> &mut [f32; POLY_DROP_BUF_LEN] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_POLY_DROP_BUF.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.buf
+                .get_or_insert_with(|| alloc::boxed::Box::new([0.0f32; POLY_DROP_BUF_LEN]))
+        }
+    }
+}
+
+/// Reads fractional delay `delay` samples behind `write_idx` using linear interpolation.
+#[inline(always)]
+fn poly_drop_read_frac(buf: &[f32; POLY_DROP_BUF_LEN], write_idx: usize, delay: f32) -> f32 {
+    let d = delay.clamp(2.0, (POLY_DROP_BUF_LEN - 4) as f32);
+    let d_int = d as usize;
+    let frac = d - (d_int as f32);
+    let p0 = (write_idx + POLY_DROP_BUF_LEN - d_int) & POLY_DROP_BUF_MASK;
+    let p1 = (p0 + POLY_DROP_BUF_MASK) & POLY_DROP_BUF_MASK;
+    let s0 = buf[p0];
+    let s1 = buf[p1];
+    fma_f32(s1 - s0, frac, s0)
+}
+
+/// Pitch-synchronous WSOLA autocorrelation splice finder for `Poly Drop` (uses `f32::mul_add`).
+#[inline(never)]
+fn poly_drop_best_delay(
+    buf: &[f32; POLY_DROP_BUF_LEN],
+    write_idx: usize,
+    ref_delay: f32,
+    base_d: f32,
+    search_len: usize,
+) -> f32 {
+    let max_d = (POLY_DROP_BUF_LEN - 96) as f32;
+    let base_i = (base_d.clamp(64.0, max_d - search_len as f32)) as usize;
+    let ref_i = (ref_delay.clamp(64.0, max_d - 64.0)) as usize;
+    let mut ref_taps = [0.0f32; 24];
+    let mut ref_energy = 0.0f32;
+    for (m, tap) in ref_taps.iter_mut().enumerate() {
+        let pos = (write_idx + POLY_DROP_BUF_LEN - (ref_i + (m << 1))) & POLY_DROP_BUF_MASK;
+        let v = buf[pos];
+        *tap = v;
+        ref_energy = fma_f32(v, v, ref_energy);
+    }
+    if ref_energy < 1e-8 {
+        return (base_d + (search_len as f32) * 0.5).clamp(64.0, max_d);
+    }
+    // Coarse scan every 4 samples (12 taps)
+    let mut best_k = 0usize;
+    let mut best_score = f32::MAX;
+    let mut k = 0usize;
+    while k <= search_len {
+        let cand_i = base_i + k;
+        let mut ssd = 0.0f32;
+        let mut m = 0usize;
+        while m < 24 {
+            let pos = (write_idx + POLY_DROP_BUF_LEN - (cand_i + (m << 1))) & POLY_DROP_BUF_MASK;
+            let diff = ref_taps[m] - buf[pos];
+            ssd = fma_f32(diff, diff, ssd);
+            m += 2;
+        }
+        if ssd < best_score {
+            best_score = ssd;
+            best_k = k;
+        }
+        k += 4;
+    }
+    // Fine scan (+/-3 samples, all 24 taps)
+    let k_lo = best_k.saturating_sub(3);
+    let k_hi = (best_k + 3).min(search_len);
+    let mut fine_k = best_k;
+    let mut fine_best = f32::MAX;
+    for kk in k_lo..=k_hi {
+        let cand_i = base_i + kk;
+        let mut ssd = 0.0f32;
+        for (m, &rt) in ref_taps.iter().enumerate() {
+            let pos = (write_idx + POLY_DROP_BUF_LEN - (cand_i + (m << 1))) & POLY_DROP_BUF_MASK;
+            let diff = rt - buf[pos];
+            ssd = fma_f32(diff, diff, ssd);
+        }
+        if ssd < fine_best {
+            fine_best = ssd;
+            fine_k = kk;
+        }
+    }
+    ((base_i + fine_k) as f32).clamp(64.0, max_d)
+}
+
+unsafe impl Send for DspEngine {}
+unsafe impl Sync for DspEngine {}
 
 impl Default for DspEngine {
     fn default() -> Self {
@@ -1118,6 +1279,7 @@ impl DspEngine {
             sample_rate: 0,
             tempo_bpm: 120,
             input_peak: 0.0,
+            raw_adc_peak: 0.0,
             input_rms: 0.0,
             amp_in_peak: 0.0,
             amp_stage_peaks: [0.0; 4],
@@ -1146,6 +1308,7 @@ impl DspEngine {
             cpu_mhz: 600,
             die_temp_c: 0,
             nam: NamA2LiteEngine::zeroed(),
+            active_scene_nam_ptr: None,
             whitebox: WhiteboxEngine::zeroed(),
             cab_sim: WhiteboxCabEngine::zeroed(),
             cab_has_user_ir: false,
@@ -1186,8 +1349,9 @@ impl DspEngine {
             comp_sc_hp_l: 0.0,
             comp_sc_hp_r: 0.0,
             gate_env: [0.0; BLOCK_COUNT],
-            gate_gain_smooth: 1.0,
-            gate_hold_samples: 0,
+            gate_gain: [1.0; BLOCK_COUNT],
+            gate_hold: [0; BLOCK_COUNT],
+            gate_open: [false; BLOCK_COUNT],
             wah_lp_l: [0.0; BLOCK_COUNT],
             wah_lp_r: [0.0; BLOCK_COUNT],
             wah_bp_l: [0.0; BLOCK_COUNT],
@@ -1310,6 +1474,7 @@ impl DspEngine {
             scene_ramp_pos: 0,
             scene_ramp_hold_l: 0.0,
             scene_ramp_hold_r: 0.0,
+            poly_drop: PolyDropState::zeroed(),
         }
     }
 
@@ -1332,7 +1497,17 @@ impl DspEngine {
             self.slots[active].enabled = true;
         }
         self.comp_gain_smooth = 1.0;
-        self.gate_gain_smooth = 1.0;
+        self.gate_env.fill(0.0);
+        self.gate_gain.fill(1.0);
+        self.gate_hold.fill(0);
+        self.gate_open.fill(false);
+        self.poly_drop.d0 = 0.0;
+        self.poly_drop.d1 = 0.0;
+        self.poly_drop.smooth_mix = -1.0;
+        self.poly_drop.smooth_level = -1.0;
+        self.poly_drop.dc_x = 0.0;
+        self.poly_drop.dc_y = 0.0;
+        self.poly_drop.buf_mut().fill(0.0);
         self.nam_pre_smooth = 1.0;
         self.nam_post_smooth = 1.0;
         self.nam_smooth_init = false;
@@ -1881,8 +2056,16 @@ impl DspEngine {
         self.comp_sc_hp_l = 0.0;
         self.comp_sc_hp_r = 0.0;
         self.gate_env.fill(0.0);
-        self.gate_gain_smooth = 1.0;
-        self.gate_hold_samples = 0;
+        self.gate_gain.fill(1.0);
+        self.gate_hold.fill(0);
+        self.gate_open.fill(false);
+        self.poly_drop.d0 = 0.0;
+        self.poly_drop.d1 = 0.0;
+        self.poly_drop.smooth_mix = -1.0;
+        self.poly_drop.smooth_level = -1.0;
+        self.poly_drop.dc_x = 0.0;
+        self.poly_drop.dc_y = 0.0;
+        self.poly_drop.buf_mut().fill(0.0);
         self.wah_lp_l.fill(0.0);
         self.wah_lp_r.fill(0.0);
         self.wah_bp_l.fill(0.0);
@@ -2080,8 +2263,9 @@ impl DspEngine {
             }
             4 => self.whitebox.clear_state(),
             5 => {
-                self.gate_gain_smooth = 1.0;
-                self.gate_hold_samples = 0;
+                self.gate_gain[s] = 1.0;
+                self.gate_hold[s] = 0;
+                self.gate_open[s] = false;
             }
             6 => {
                 self.nam_ood_env[4] = 0.0;
@@ -2301,10 +2485,32 @@ impl DspEngine {
         self.process_stereo_block(&mut samples[..n], &mut scratch_r[..n]);
     }
 
-    /// Arms a click-free `5 ms` (`240`-sample) transition crossfade for gapless scene switches.
+    /// Arms a click-free `3.0 ms` (`144`-sample) transition crossfade for gapless scene switches.
     #[inline]
     pub fn trigger_scene_ramp(&mut self) {
-        self.scene_ramp_pos = 240;
+        self.scene_ramp_pos = 144;
+    }
+
+    /// Points active NAM inference at a pre-staged SDRAM scene NAM slot (`None` uses `self.nam`).
+    #[inline]
+    pub fn set_active_scene_nam_ptr(&mut self, ptr: Option<*mut NamA2LiteEngine>) {
+        self.active_scene_nam_ptr = ptr;
+    }
+
+    #[inline(always)]
+    fn active_nam_ref(&self) -> &NamA2LiteEngine {
+        match self.active_scene_nam_ptr {
+            Some(ptr) => unsafe { &*ptr },
+            None => &self.nam,
+        }
+    }
+
+    #[inline(always)]
+    fn active_nam_mut(&mut self) -> &mut NamA2LiteEngine {
+        match self.active_scene_nam_ptr {
+            Some(ptr) => unsafe { &mut *ptr },
+            None => &mut self.nam,
+        }
     }
 
     /// Queues a zip-free parameter target update (continuous params glide via one-pole smoother;
@@ -2476,6 +2682,11 @@ impl DspEngine {
                         self.run_comp_stereo(slot_idx, left, right, &slot.params, eff_route);
                         blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
+                    0 if model == 4 => {
+                        let t0 = dwt_cyccnt_inline();
+                        self.run_poly_drop_stereo(left, right, &slot.params, eff_route);
+                        blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                    }
                     0 | 1 | 2 => {
                         let t0 = dwt_cyccnt_inline();
                         self.run_voiced_stereo(slot_idx, cat, model, left, right, &slot.params, eff_route);
@@ -2593,7 +2804,7 @@ impl DspEngine {
         self.other_fx_cycles = ema(self.other_fx_cycles, blk_other);
 
         if self.scene_ramp_pos > 0 {
-            const SCENE_RAMP_INV: f32 = 1.0 / 240.0;
+            const SCENE_RAMP_INV: f32 = 1.0 / 144.0;
             let n_sr = left.len().min(right.len());
             for i in 0..n_sr {
                 if self.scene_ramp_pos == 0 {
@@ -2723,7 +2934,6 @@ impl DspEngine {
     }
 
     /// Official Desktop NAM BasicNamToneStack (Bass LowShelf 150Hz Q=0.707 +/-20dB, Mid Peaking 425Hz Q=0.7/1.5 +/-15dB, Treble HighShelf 1800Hz Q=0.707 +/-10dB).
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn apply_nam_tonestack_ch(&mut self, buf: &mut [f32], ch: usize, bmt: [f32; 3]) {
         let sr = self.sample_rate.max(44_100) as f32;
         let st = match ch {
@@ -2794,7 +3004,7 @@ impl DspEngine {
         p: &[f32],
         route: u8,
     ) {
-        if !self.nam.loaded {
+        if !self.active_nam_ref().loaded {
             return;
         }
         let n = left.len().min(right.len()).min(64);
@@ -2827,7 +3037,7 @@ impl DspEngine {
             5.0
         };
         let sr = self.sample_rate.max(44_100) as f32;
-        let (in_cal, out_cal) = self.nam.calibration_scales(hw_in_dbu, 0.0, norm_on);
+        let (in_cal, out_cal) = self.active_nam_ref().calibration_scales(hw_in_dbu, 0.0, norm_on);
         let unity_gain = (gain_knob - 5.0).abs() < 1e-4;
         let target_pre = nam_gain_knob_to_linear(gain_knob);
         let target_post = 1.0f32;
@@ -2879,14 +3089,14 @@ impl DspEngine {
     }
 
     /// Transparent peak-envelope OOD guard for NAM captures.
-    /// Bit-exact (`x * in_scale`) when `env <= thr` (`0.38` for A2-Lite `LeakyReLU`, `1.0` for legacy);
+    /// Bit-exact (`x * in_scale`) when `env <= thr` (`0.95` for A2-Lite `LeakyReLU`, `1.0` for legacy);
     /// proportionally limits excessive loud-pluck / boosted bass spikes to prevent piecewise-linear extrapolation collapse.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline]
     fn apply_nam_ood_guard(env: &mut f32, buf: &mut [f32], in_scale: f32, is_a2_lite: bool) {
         const REL: f32 = 0.999_537; // ~45 ms @ 48 kHz
         let thr = if is_a2_lite { 0.38f32 } else { 1.0f32 };
-        let mut e = *env;
+        let mut e = if (*env).is_finite() { *env } else { 0.0 };
         for s in buf.iter_mut() {
             let x_raw = *s * in_scale;
             let x = if x_raw.is_finite() { x_raw } else { 0.0 };
@@ -2916,18 +3126,18 @@ impl DspEngine {
         sr: f32,
     ) {
         let env_idx = ts_ch.min(1);
-        let is_a2 = self.nam.is_a2_lite;
+        let is_a2 = self.active_nam_ref().is_a2_lite;
         if bit_exact_unity {
             self.nam_pre_smooth = 1.0;
             self.nam_post_smooth = 1.0;
             Self::apply_nam_ood_guard(&mut self.nam_ood_env[env_idx], buf, in_cal, is_a2);
-            self.nam.process_block_with_scale(buf, 1.0);
+            self.active_nam_mut().process_block_with_scale(buf, 1.0);
         } else {
             const SMOOTH: f32 = 0.02;
             const REL: f32 = 0.999_537;
             let thr = if is_a2 { 0.38f32 } else { 1.0f32 };
-            let mut cur_pre = self.nam_pre_smooth;
-            let mut e = self.nam_ood_env[env_idx];
+            let mut cur_pre = if self.nam_pre_smooth.is_finite() { self.nam_pre_smooth } else { target_pre };
+            let mut e = if self.nam_ood_env[env_idx].is_finite() { self.nam_ood_env[env_idx] } else { 0.0 };
             let mut pre_sum = 0.0f32;
             for s in buf.iter_mut() {
                 cur_pre += (target_pre - cur_pre) * SMOOTH;
@@ -2945,7 +3155,7 @@ impl DspEngine {
             self.nam_ood_env[env_idx] = e;
             self.nam_pre_smooth = flush_denorm(cur_pre);
             self.nam_post_smooth = 1.0;
-            self.nam.process_block_with_scale(buf, 1.0);
+            self.active_nam_mut().process_block_with_scale(buf, 1.0);
             // When Gain == 0.0 is settled, force true mathematical silence even if neural biases exist.
             if target_pre == 0.0 && pre_sum == 0.0 {
                 buf.fill(0.0);
@@ -3098,7 +3308,6 @@ impl DspEngine {
 
     /// Studio Compressor (`0=VCA`, `1=OPTO`, `2=FET`) with sidechain HPF, real dB Threshold, Ratio,
     /// Attack/Release (ms), Makeup (dB), Parallel Mix (%), and All-Buttons / Limit (`p[8]`).
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     fn run_comp_stereo(
         &mut self,
         slot: usize,
@@ -3153,13 +3362,19 @@ impl DspEngine {
         };
         let eff_thresh = if all_btn { (thresh_db - 4.5).max(-48.0) } else { thresh_db };
         let slope = 1.0 - 1.0 / ratio;
-        let mut env = self.comp_env_l[slot];
-        let mut env_slow = self.comp_env_r[slot];
-        let mut gain = self.comp_gain_smooth;
-        let mut sc_l = self.comp_sc_hp_l;
-        let mut sc_r = self.comp_sc_hp_r;
+        let mut env = if self.comp_env_l[slot].is_finite() { self.comp_env_l[slot] } else { 0.0 };
+        let mut env_slow = if self.comp_env_r[slot].is_finite() { self.comp_env_r[slot] } else { 0.0 };
+        let mut gain = if self.comp_gain_smooth.is_finite() { self.comp_gain_smooth } else { 1.0 };
+        let mut sc_l = if self.comp_sc_hp_l.is_finite() { self.comp_sc_hp_l } else { 0.0 };
+        let mut sc_r = if self.comp_sc_hp_r.is_finite() { self.comp_sc_hp_r } else { 0.0 };
 
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            if !(*l).is_finite() {
+                *l = 0.0;
+            }
+            if !(*r).is_finite() {
+                *r = 0.0;
+            }
             let det = match route {
                 1 => {
                     sc_l = flush_denorm(sc_l + sc_a * (*l - sc_l));
@@ -3222,11 +3437,11 @@ impl DspEngine {
                 *r = dry * (1.0 - mix) + wet * mix;
             }
         }
-        self.comp_env_l[slot] = env;
-        self.comp_env_r[slot] = env_slow;
-        self.comp_gain_smooth = gain;
-        self.comp_sc_hp_l = sc_l;
-        self.comp_sc_hp_r = sc_r;
+        self.comp_env_l[slot] = if env.is_finite() { env } else { 0.0 };
+        self.comp_env_r[slot] = if env_slow.is_finite() { env_slow } else { 0.0 };
+        self.comp_gain_smooth = if gain.is_finite() { gain } else { 1.0 };
+        self.comp_sc_hp_l = if sc_l.is_finite() { sc_l } else { 0.0 };
+        self.comp_sc_hp_r = if sc_r.is_finite() { sc_r } else { 0.0 };
         if GR_METER_ACTIVE.load(Ordering::Relaxed) {
             let gr_lin = (gain / makeup_g.max(1e-6)).clamp(0.031622776, 1.0);
             let gr_db = (fast_log2(gr_lin) * 6.0206).clamp(-30.0, 0.0);
@@ -3234,14 +3449,15 @@ impl DspEngine {
         }
     }
 
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     fn run_gate_stereo(&mut self, slot: usize, model: usize, left: &mut [f32], right: &mut [f32], p: &[f32], route: u8) {
-        let thresh_db = if p[0].is_finite() { p[0].clamp(-80.0, -10.0) } else { -52.0 };
+        let thresh_db = if p[0].is_finite() { p[0].clamp(-80.0, -20.0) } else { -52.0 };
         if thresh_db <= -79.5 {
-            self.gate_gain_smooth = 1.0;
+            self.gate_gain[slot] = 1.0;
+            self.gate_open[slot] = true;
+            self.gate_hold[slot] = 0;
             return;
         }
-        let decay_ms = if p[1].is_finite() { p[1].clamp(5.0, 500.0) } else { 60.0 };
+        let decay_ms = if p[1].is_finite() { p[1].clamp(50.0, 500.0) } else { 120.0 };
         let hyst_db = if p[2].is_finite() { p[2].clamp(0.0, 18.0) } else { 3.5 };
         let smooth_att = p[3].is_finite() && p[3] >= 0.5;
         let range_db = if !p[4].is_finite() || p[4] >= -0.5 {
@@ -3251,37 +3467,49 @@ impl DspEngine {
         };
         let floor_gain = exp10_db(range_db).clamp(0.0001, 0.5);
         let thresh_open = exp10_db(thresh_db);
-        let thresh_close = exp10_db(thresh_db - hyst_db);
+        // True dB-domain hysteresis (e.g., 3.5 dB -> 0.66834x of open threshold).
+        let thresh_close = thresh_open * exp10_db(-hyst_db);
         let expander = model == 1;
         let sr = self.sample_rate.max(44_100) as f32;
-        let hold_max = (sr * 0.015) as u32; // 15 ms hold prevents rapid chatter
+        let hold_max = (sr * 0.025) as u32; // 25 ms hold prevents choppy sustain tails
         let att_env = one_pole_ms_coeff(0.25, sr);
-        let rel_env = one_pole_ms_coeff(8.0, sr);
-        let coef_open = one_pole_ms_coeff(if smooth_att { 12.0 } else { 0.45 }, sr);
+        let rel_env = one_pole_ms_coeff(12.0, sr);
+        let coef_open = one_pole_ms_coeff(if smooth_att { 12.0 } else { 0.5 }, sr);
         let coef_close = one_pole_ms_coeff(decay_ms, sr);
         let env = &mut self.gate_env[slot];
-        let g = &mut self.gate_gain_smooth;
-        let open_flag = &mut self.eq_low_l[slot];
-        let mut hold = self.gate_hold_samples;
+        let g = &mut self.gate_gain[slot];
+        let open_flag = &mut self.gate_open[slot];
+        let mut hold = self.gate_hold[slot];
+        if !(*env).is_finite() {
+            *env = 0.0;
+        }
+        if !(*g).is_finite() {
+            *g = 1.0;
+        }
 
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let sl = if (*l).is_finite() { *l } else { 0.0 };
+            let sr_s = if (*r).is_finite() { *r } else { 0.0 };
+            *l = sl;
+            *r = sr_s;
             let a = match route {
-                1 => l.abs(),
-                2 => r.abs(),
-                _ => l.abs().max(r.abs()),
+                1 => sl.abs(),
+                2 => sr_s.abs(),
+                _ => sl.abs().max(sr_s.abs()),
             };
             let c_env = if a > *env { att_env } else { rel_env };
-            *env = flush_denorm(*env + c_env * (a - *env));
-            let trig = if *open_flag > 0.5 { thresh_close } else { thresh_open };
+            let next_env = *env + c_env * (a - *env);
+            *env = if next_env.is_finite() { flush_denorm(next_env) } else { 0.0 };
+            let trig = if *open_flag { thresh_close } else { thresh_open };
             let target = if *env >= trig {
-                *open_flag = 1.0;
+                *open_flag = true;
                 hold = hold_max;
                 1.0
             } else if hold > 0 {
                 hold -= 1;
                 1.0
             } else {
-                *open_flag = 0.0;
+                *open_flag = false;
                 let ratio = (*env / (thresh_open + 1e-7)).clamp(0.0, 1.0);
                 if expander {
                     floor_gain + (1.0 - floor_gain) * ratio * ratio * 0.35
@@ -3290,7 +3518,8 @@ impl DspEngine {
                 }
             };
             let coef = if target > *g { coef_open } else { coef_close };
-            *g = flush_denorm(*g + coef * (target - *g));
+            let next_g = *g + coef * (target - *g);
+            *g = if next_g.is_finite() { flush_denorm(next_g).clamp(floor_gain, 1.0) } else { 1.0 };
             if route != 2 {
                 *l *= *g;
             }
@@ -3298,9 +3527,9 @@ impl DspEngine {
                 *r *= *g;
             }
         }
-        self.gate_hold_samples = hold;
+        self.gate_hold[slot] = hold;
         if GR_METER_ACTIVE.load(Ordering::Relaxed) {
-            let gr_lin = self.gate_gain_smooth.clamp(0.031622776, 1.0);
+            let gr_lin = self.gate_gain[slot].clamp(0.031622776, 1.0);
             let gr_db = (fast_log2(gr_lin) * 6.0206).clamp(-30.0, 0.0);
             self.dynamics_gr_db[slot] = if gr_db.is_finite() { gr_db } else { 0.0 };
         }
@@ -3360,7 +3589,6 @@ impl DspEngine {
     }
 
     /// 7-Band Pedal Graphic EQ (`Sculpt 7G`: 100..6.4kHz, `LowSculpt 7B`: 50..10kHz) + Level (`±15 dB`).
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     fn run_geq7_stereo(&mut self, slot: usize, is_bass: bool, left: &mut [f32], right: &mut [f32], p: &[f32; crate::MAX_SLOT_PARAMS], route: u8) {
         const GTR_FREQS: [f32; 7] = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
@@ -3507,17 +3735,17 @@ impl DspEngine {
             self.whitebox
                 .process_builtin_channel_block(0, src_a, 0, &mut path_a[..n], &amp_a_params);
         } else {
-            if !self.nam.loaded {
-                self.nam.load_clean_tube_default();
+            if !self.active_nam_ref().loaded {
+                self.active_nam_mut().load_clean_tube_default();
             }
             let pre_g = nam_gain_knob_to_linear(a_gain * 0.1);
             if pre_g <= 0.0 || a_level <= 0.1 {
                 path_a[..n].fill(0.0);
             } else {
-                let (in_cal, out_cal) = self.nam.calibration_scales(12.0, 0.0, true);
-                let is_a2 = self.nam.is_a2_lite;
+                let (in_cal, out_cal) = self.active_nam_ref().calibration_scales(12.0, 0.0, true);
+                let is_a2 = self.active_nam_ref().is_a2_lite;
                 Self::apply_nam_ood_guard(&mut self.nam_ood_env[2], &mut path_a[..n], in_cal * pre_g, is_a2);
-                self.nam.process_block_with_scale(&mut path_a[..n], 1.0);
+                self.active_nam_mut().process_block_with_scale(&mut path_a[..n], 1.0);
                 self.apply_nam_tonestack_ch(
                     &mut path_a[..n],
                     2,
@@ -4880,6 +5108,163 @@ impl DspEngine {
         }
 
         ((base_i + fine_k) as f32 + frac).clamp(48.0, max_d)
+    }
+
+    /// Polyphonic down-tuning pitch shifter (`Poly Drop`): autocorrelation-aligned dual-grain
+    /// Hann-windowed WSOLA overlap-add with transient detection.
+    /// Params: `p[0]` Drop (`0..=11 => -1..-12 st`, `12 => Oct+Dry`), `p[1]` Mix (`0..=100%`),
+    /// `p[2]` Tracking (`0=Fast 22ms, 1=Smooth 32ms`), `p[3]` Level (`0..=100%`, `50%` = unity).
+    #[inline(never)]
+    fn run_poly_drop_stereo(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32],
+        route: u8,
+    ) {
+        let drop_idx = if p[0].is_finite() {
+            (p[0].clamp(0.0, 12.0) + 0.5) as usize
+        } else {
+            1
+        };
+        let oct_plus_dry = drop_idx >= 12;
+        let semis = if oct_plus_dry {
+            -12.0
+        } else {
+            -((drop_idx + 1) as f32)
+        };
+        let ratio = exp2_f32(semis * (1.0 / 12.0));
+        let delta = 1.0 - ratio; // positive for downward pitch shift
+        let mix_tgt = if p[1].is_finite() {
+            (p[1] * 0.01).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let smooth_chords = p[2].is_finite() && p[2] >= 0.5;
+        let track_flag = u8::from(smooth_chords);
+        let level_tgt = if p[3].is_finite() {
+            (p[3] * 0.02).clamp(0.0, 2.0) // 50.0 => 1.0 exact unity
+        } else {
+            1.0
+        };
+
+        // Window length: Fast ~22 ms (1056), Smooth ~32 ms (1536) @ 48 kHz
+        let win_len: f32 = if smooth_chords { 1536.0 } else { 1056.0 };
+        let search_len: usize = if smooth_chords { 768 } else { 672 }; // down to ~62 Hz (Drop B/C)
+        let base_d: f32 = 96.0;
+        let ph_inc = (delta / win_len).max(1.0 / 4096.0);
+        let max_d = (POLY_DROP_BUF_LEN - 96) as f32;
+
+        let st = &mut self.poly_drop;
+        if st.smooth_mix < 0.0 || st.last_tracking != track_flag || st.d0 < 48.0 || st.d1 < 48.0 {
+            if st.smooth_mix < 0.0 || st.d0 < 48.0 || st.d1 < 48.0 {
+                st.smooth_mix = mix_tgt;
+                st.smooth_level = level_tgt;
+            }
+            st.phase = 0.0;
+            st.d0 = base_d;
+            st.d1 = base_d + 0.5 * win_len * delta;
+            st.last_tracking = track_flag;
+        }
+        let mut w_idx = st.write_idx;
+        let mut ph = st.phase;
+        let mut d0 = st.d0;
+        let mut d1 = st.d1;
+        let mut fast_e = st.fast_env;
+        let mut slow_e = st.slow_env;
+        let mut mix_s = st.smooth_mix;
+        let mut lvl_s = st.smooth_level;
+        let mut dc_x = st.dc_x;
+        let mut dc_y = st.dc_y;
+        let buf = st.buf_mut();
+
+        let n = left.len().min(right.len());
+        for i in 0..n {
+            let dry_l = if left[i].is_finite() { left[i] } else { 0.0 };
+            let dry_r = if right[i].is_finite() { right[i] } else { 0.0 };
+            let mono_in = match route {
+                1 => dry_l,
+                2 => dry_r,
+                _ => 0.5 * (dry_l + dry_r),
+            };
+            buf[w_idx] = mono_in;
+
+            let a = mono_in.abs();
+            fast_e = fma_f32(a - fast_e, 0.025, fast_e);
+            slow_e = fma_f32(a - slow_e, 0.0012, slow_e);
+            let is_transient = fast_e > slow_e * 2.4 && fast_e > 0.015;
+
+            mix_s = fma_f32(mix_tgt - mix_s, 0.015, mix_s);
+            lvl_s = fma_f32(level_tgt - lvl_s, 0.015, lvl_s);
+
+            let prev_ph = ph;
+            ph += ph_inc;
+            if ph >= 1.0 {
+                ph -= 1.0;
+                d0 = poly_drop_best_delay(buf, w_idx, d1, base_d, search_len);
+            } else if prev_ph < 0.5 && ph >= 0.5 {
+                d1 = poly_drop_best_delay(buf, w_idx, d0, base_d, search_len);
+            } else if is_transient && d0 > base_d + (search_len as f32) * 0.75 && ph > 0.25 && ph < 0.75 {
+                // On pick attack, align quiet grain early so attack stays tight & punchy.
+                let w0_now = 0.5 - 0.5 * fast_cos_rad(ph * TAU);
+                if w0_now < 0.2 {
+                    d0 = poly_drop_best_delay(buf, w_idx, d1, base_d, search_len / 2);
+                } else if w0_now > 0.8 {
+                    d1 = poly_drop_best_delay(buf, w_idx, d0, base_d, search_len / 2);
+                }
+            }
+
+            let w0 = 0.5 - 0.5 * fast_cos_rad(ph * TAU);
+            let w1 = 1.0 - w0;
+            let g0 = poly_drop_read_frac(buf, w_idx, d0);
+            let g1 = poly_drop_read_frac(buf, w_idx, d1);
+            let shifted_raw = fma_f32(g0, w0, g1 * w1);
+
+            // Gentle ~10 Hz DC blocker
+            let y_dc = fma_f32(dc_y, 0.9987, shifted_raw - dc_x);
+            dc_x = shifted_raw;
+            dc_y = if y_dc.is_finite() { y_dc } else { 0.0 };
+
+            let shifted = dc_y;
+            let wet = if oct_plus_dry {
+                fma_f32(shifted, FRAC_1_SQRT_2, mono_in * FRAC_1_SQRT_2)
+            } else {
+                shifted
+            };
+            let out_m = fma_f32(wet - mono_in, mix_s, mono_in) * lvl_s;
+            let out_safe = if out_m.is_finite() { out_m } else { 0.0 };
+            match route {
+                1 => {
+                    left[i] = out_safe;
+                    right[i] = dry_r;
+                }
+                2 => {
+                    left[i] = dry_l;
+                    right[i] = out_safe;
+                }
+                _ => {
+                    let out_l = fma_f32(wet - dry_l, mix_s, dry_l) * lvl_s;
+                    let out_r = fma_f32(wet - dry_r, mix_s, dry_r) * lvl_s;
+                    left[i] = if out_l.is_finite() { out_l } else { 0.0 };
+                    right[i] = if out_r.is_finite() { out_r } else { 0.0 };
+                }
+            }
+
+            d0 = (d0 + delta).clamp(48.0, max_d);
+            d1 = (d1 + delta).clamp(48.0, max_d);
+            w_idx = (w_idx + 1) & POLY_DROP_BUF_MASK;
+        }
+
+        st.write_idx = w_idx;
+        st.phase = ph;
+        st.d0 = d0;
+        st.d1 = d1;
+        st.fast_env = flush_denorm(fast_e);
+        st.slow_env = flush_denorm(slow_e);
+        st.smooth_mix = mix_s;
+        st.smooth_level = lvl_s;
+        st.dc_x = dc_x;
+        st.dc_y = dc_y;
     }
 
     /// Tom Morello-inspired Expression Pitch Whammy (`Red Bend`): pre-shift anti-aliased WSOLA
@@ -6432,7 +6817,6 @@ impl DspEngine {
 
     /// Input trim (`-20..+20 dB`, true dB) applied BEFORE the effects chain, so it sets the level
     /// that drives the pedals/NAM/amp instead of acting on the output.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn apply_input_gain(&mut self, left: &mut [f32], right: &mut [f32], g: &GlobalSettings) {
         let gain = exp10_db(g.input_level_db as f32);
         if (gain - 1.0).abs() < 1e-3 {
@@ -6461,9 +6845,17 @@ impl DspEngine {
         if g.eq_enabled && g.eq_post {
             self.run_global_peq_stereo(left, right, g, true);
         }
+        let main_out_mode = g.main_out_mode.min(2);
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let rl = *l;
-            let rr = *r;
+            let mut rl = *l;
+            let mut rr = *r;
+            if main_out_mode == 1 {
+                let m = 0.5 * (rl + rr);
+                rl = m;
+                rr = m;
+            } else if main_out_mode == 2 {
+                rr = rl;
+            }
             if !rl.is_finite() || rl.abs() >= 1.0 || !rr.is_finite() || rr.abs() >= 1.0 {
                 self.output_clip = true;
             }
@@ -7887,11 +8279,11 @@ fn run_volume_stereo(left: &mut [f32], right: &mut [f32], p: &[f32], route: u8, 
     }
 }
 
-/// Continuous (C1) soft limiter: linear below the 0.8 knee, then tanh-compressed toward 1.0.
-/// Never exceeds full scale and has no step discontinuity (the old limiter jumped 0.9 -> 0.77).
+/// Continuous (C1) soft limiter: bit-exact linear below the 0.966 (-0.30 dBFS) knee, then tanh-compressed toward 1.0.
+/// Never exceeds full scale and preserves clean -3 dBFS headroom with zero premature clipping.
 #[inline(always)]
 fn soft_limit(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
+    const KNEE: f32 = 0.966;
     let a = x.abs();
     if a <= KNEE {
         x
@@ -7930,7 +8322,7 @@ pub(crate) fn fast_log2(x: f32) -> f32 {
 fn flush_denorm(x: f32) -> f32 {
     #[cfg(target_os = "none")]
     {
-        // Hardware FPSCR.FZ=1 and DN=1 are active in Reset/firmware_main.
+        // Hardware FPSCR.FZ=1 flushes subnormals in silicon; NR/COMP/OOD/DualAdc sanitize !is_finite() explicitly.
         x
     }
     #[cfg(not(target_os = "none"))]

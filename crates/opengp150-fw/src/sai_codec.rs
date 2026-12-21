@@ -277,6 +277,10 @@ pub struct CodecProbeStatus {
     pub es7243e_found: bool,
     pub es7243_alt_found: bool,
     pub es8156_ok: bool,
+    pub es8156_reg12: u8,
+    pub es8156_reg13: u8,
+    pub adc_pga_reg: u8,
+    pub adc_ctl1_reg: u8,
 }
 
 /// Probes & initializes ES7243E/ES7243 ADC and ES8156 DAC (`FUN_00004728`).
@@ -298,13 +302,19 @@ pub unsafe fn init_codecs(
 
         if i2c.probe(ES7243E_I2C_8BIT) {
             status.es7243e_found = init_es7243e(&i2c, mclk_hz, sample_rate_hz, codec_is_master);
+            status.adc_pga_reg = 0x10;
+            status.adc_ctl1_reg = 0x30;
         } else if i2c.probe(ES7243_ALT_I2C_8BIT) {
             status.es7243_alt_found = init_es7243_alt(&i2c, codec_is_master);
+            status.adc_pga_reg = 0x11;
+            status.adc_ctl1_reg = 0xA0;
         }
 
         enable_sai_mclk_pad();
         delay_us(core_clock_hz, 1_000);
-        // Configure ES8156 DAC (`0x10` 8-bit / fallback `0x12`, register `0x13 = 0x10` per `FUN_000085c8`).
+        // Configure ES8156 DAC (`0x10` 8-bit / fallback `0x12`):
+        // - `reg 0x12 = 0x00`: explicitly disable hardware automute (POR default `0x04` gates quiet sustain!)
+        // - `reg 0x13 = 0x10`: unmute DAC output matching stock `FUN_000085c8`.
         let dac_addr = if i2c.probe(ES8156_I2C_8BIT) {
             ES8156_I2C_8BIT
         } else if i2c.probe(ES8156_ALT_I2C_8BIT) {
@@ -312,7 +322,11 @@ pub unsafe fn init_codecs(
         } else {
             ES8156_I2C_8BIT
         };
-        status.es8156_ok = i2c.write_reg(dac_addr, 0x13, 0x10);
+        let r12_ok = i2c.write_reg(dac_addr, 0x12, 0x00);
+        let r13_ok = i2c.write_reg(dac_addr, 0x13, 0x10);
+        status.es8156_ok = r12_ok && r13_ok;
+        status.es8156_reg12 = if r12_ok { 0x00 } else { 0xFF };
+        status.es8156_reg13 = if r13_ok { 0x10 } else { 0xFF };
         // Allow ES7243/ES7243E BCLK/LRCK & ES8156 unmute ramp to settle before starting SAI1 eDMA.
         delay_us(core_clock_hz, 2_000);
     }

@@ -1815,6 +1815,7 @@ fun StompDeckScreen(vm: MainViewModel) {
                             SysTile("Scene S1", 10, 0),
                             SysTile("Scene S2", 10, 1),
                             SysTile("Scene S3", 10, 2),
+                            SysTile("Scene S4", 10, 3),
                             SysTile("Scene Next", 11, 0),
                             SysTile("Preset -", 8, 0),
                             SysTile("Preset +", 7, 0),
@@ -2389,6 +2390,14 @@ fun SettingsTunerScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                Text("MIDI CC Profile:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Factory CC Map", "Custom"),
+                    selectedIndex = g.midiCcProfile.coerceIn(0, 1),
+                    onSelect = { p -> vm.updateGlobal(g.copy(midiCcProfile = p)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("MIDI TX Feedback")
                     StudioCompactSwitch(checked = g.midiTxFeedback, onCheckedChange = { vm.updateGlobal(g.copy(midiTxFeedback = it)) })
@@ -2405,6 +2414,13 @@ fun SettingsTunerScreen(
                     Text("Extra-Fine Knob Step (0.1)")
                     StudioCompactSwitch(checked = g.fineParamStep, onCheckedChange = { vm.updateGlobal(g.copy(fineParamStep = it)) })
                 }
+
+                Text("Main Out Mode:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Stereo", "Mono Sum", "Left Only"),
+                    selectedIndex = g.mainOutMode.coerceIn(0, 2),
+                    onSelect = { m -> vm.updateGlobal(g.copy(mainOutMode = m)) },
+                )
 
                 Text("Master Output: ${g.outputVol}%")
                 Slider(

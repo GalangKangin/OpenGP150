@@ -30,6 +30,7 @@ data class GlobalSettings(
     val btVol: Int = 80,
     val midiChannel: Int = 0,     // 0=Omni, 1..16
     val midiInSource: Int = 3,    // 0=TRS, 1=USB, 2=BLE, 3=All
+    val midiCcProfile: Int = 0,   // 0=Factory CC Map, 1=Custom
     val eqEnabled: Boolean = false,
     val eqPost: Boolean = true,
     val eqLowCutHz: Int = 0,      // 0=Off, else 20..500 Hz
@@ -37,6 +38,7 @@ data class GlobalSettings(
     val eqBandTypes: Int = 0,     // bit0: B1 (0=LowShelf,1=Peak); bit1: B4 (0=HighShelf,1=Peak)
     val eqBands: List<GlobalEqBand> = GlobalEqBand.defaults(),
     val hpMode: Int = 0,          // 0=TRS, 1=TRRS
+    val mainOutMode: Int = 0,     // 0=Stereo, 1=Mono Sum (L+R), 2=Left Only
     val usbCharge: Int = 0,       // 0=Charge, 1=NoPower, 2=Reverse
     val expCalMin: Int = 32,
     val expCalMax: Int = 4060,
@@ -75,8 +77,8 @@ data class GlobalSettings(
         out[9] = midiInSource.coerceIn(0, 3).toByte()
         out[10] = if (eqEnabled) 1 else 0
         out[11] = if (eqPost) 1 else 0
-        out[12] = 0
-        out[13] = 0
+        out[12] = mainOutMode.coerceIn(0, 2).toByte()
+        out[13] = midiCcProfile.coerceIn(0, 1).toByte()
         out[14] = 0
         out[15] = hpMode.coerceIn(0, 1).toByte()
         out[16] = (expCalMin and 0xFF).toByte()
@@ -189,6 +191,7 @@ data class GlobalSettings(
                 btVol = (bytes[7].toInt() and 0xFF).coerceIn(0, 100),
                 midiChannel = (bytes[8].toInt() and 0xFF).coerceIn(0, 16),
                 midiInSource = midiSrc,
+                midiCcProfile = if (bytes.size >= 61) (bytes[13].toInt() and 0xFF).coerceIn(0, 1) else 0,
                 eqEnabled = bytes[10].toInt() != 0,
                 eqPost = bytes[11].toInt() != 0,
                 eqLowCutHz = lcut,
@@ -196,6 +199,7 @@ data class GlobalSettings(
                 eqBandTypes = btypes,
                 eqBands = bands,
                 hpMode = if (bytes[15].toInt() != 0) 1 else 0,
+                mainOutMode = if (bytes.size >= 61) (bytes[12].toInt() and 0xFF).coerceIn(0, 2) else 0,
                 usbCharge = (bytes[20].toInt() and 0xFF).coerceIn(0, 2),
                 expCalMin = leU16(bytes, 16),
                 expCalMax = leU16(bytes, 18),
@@ -498,8 +502,8 @@ data class PresetMidiConfig(
             }
             val expected = leU16(bytes, WIRE_LEN - 2)
             if (Crc.crc16Modbus(bytes, 0, WIRE_LEN - 2) != expected) return null
-            val stomps = List(12) { i -> StompAssign.decode(bytes, 4 + i * StompAssign.WIRE_LEN)!! }
-            val maps = List(12) { i -> MidiCcParamMap.decode(bytes, 244 + i * MidiCcParamMap.WIRE_LEN)!! }
+            val stomps = List(12) { i -> StompAssign.decode(bytes, 4 + i * StompAssign.WIRE_LEN) ?: return null }
+            val maps = List(12) { i -> MidiCcParamMap.decode(bytes, 244 + i * MidiCcParamMap.WIRE_LEN) ?: return null }
             return PresetMidiConfig(stomps, maps)
         }
     }
@@ -635,13 +639,16 @@ data class CustomFwInfoSnapshot(
     val sampleRate: Int,
     val blockSamples: Int,
     val banner: String,
+    val buildId: Long = 0L,
+    val gitHash: String? = null,
 ) {
     val displayVersion: String
         get() = versionStr?.takeIf { it.isNotBlank() } ?: "$major.$minor.$patch"
 
     companion object {
         const val LEGACY_WIRE_LEN = 44
-        const val WIRE_LEN = 64
+        const val V2_WIRE_LEN = 64
+        const val WIRE_LEN = 76
 
         fun decode(bytes: ByteArray): CustomFwInfoSnapshot? {
             if (bytes.size < LEGACY_WIRE_LEN) return null
@@ -660,10 +667,18 @@ data class CustomFwInfoSnapshot(
             val rawBanner = bytes.copyOfRange(14, 30)
             val bannerNul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
             val banner = String(rawBanner, 0, bannerNul, Charsets.UTF_8).trim()
-            val versionStr = if (bytes.size >= WIRE_LEN) {
+            val versionStr = if (bytes.size >= V2_WIRE_LEN) {
                 val rawVer = bytes.copyOfRange(44, 64)
                 val verNul = rawVer.indexOf(0).let { if (it < 0) rawVer.size else it }
                 String(rawVer, 0, verNul, Charsets.UTF_8).trim().ifEmpty { null }
+            } else {
+                null
+            }
+            val buildId = if (bytes.size >= WIRE_LEN) leU32(bytes, 64) else 0L
+            val gitHash = if (bytes.size >= WIRE_LEN) {
+                val rawHash = bytes.copyOfRange(68, 76)
+                val hashNul = rawHash.indexOf(0).let { if (it < 0) rawHash.size else it }
+                String(rawHash, 0, hashNul, Charsets.UTF_8).trim().ifEmpty { null }
             } else {
                 null
             }
@@ -675,6 +690,8 @@ data class CustomFwInfoSnapshot(
                 sampleRate = sr,
                 blockSamples = bs,
                 banner = banner,
+                buildId = buildId,
+                gitHash = gitHash,
             )
         }
     }

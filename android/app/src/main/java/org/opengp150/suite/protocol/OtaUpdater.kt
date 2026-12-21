@@ -29,13 +29,19 @@ data class OtaRelease(
     val firmware: OtaAsset?,
     val sha256: OtaAsset?,
     val apk: OtaAsset?,
+    val buildId: Long? = null,
+    val gitHash: String? = null,
 )
 
 sealed interface OtaCheckState {
     data object Disconnected : OtaCheckState
     data class Idle(val installedVersion: String) : OtaCheckState
     data class Checking(val installedVersion: String) : OtaCheckState
-    data class UpToDate(val installedVersion: String, val latestVersion: String) : OtaCheckState
+    data class UpToDate(
+        val installedVersion: String,
+        val latestVersion: String,
+        val installedBuildId: Long = 0L,
+    ) : OtaCheckState
     data class UpdateAvailable(val installedVersion: String, val release: OtaRelease) : OtaCheckState
     data class CheckError(val installedVersion: String, val reason: String) : OtaCheckState
 }
@@ -49,14 +55,54 @@ object OtaUpdater {
     fun shouldShowOtaUpdateButton(state: OtaCheckState): Boolean =
         state is OtaCheckState.UpdateAvailable
 
-    fun evaluateOtaCheckResult(installedVersion: String, result: Result<OtaRelease>): OtaCheckState {
+    /** Parses `build_id: <u32>` and `commit: <hex>` markers from a GitHub Release body. */
+    fun parseReleaseIdentity(body: String): Pair<Long?, String?> {
+        var buildId: Long? = null
+        var gitHash: String? = null
+        for (line in body.lines()) {
+            val lower = line.trim().lowercase()
+            if (buildId == null) {
+                val idx = lower.indexOf("build_id:")
+                if (idx >= 0) {
+                    val digits = lower.substring(idx + 9).trim().takeWhile { it in '0'..'9' }
+                    val v = digits.toLongOrNull()
+                    if (v != null && v > 0L) buildId = v
+                }
+            }
+            if (gitHash == null) {
+                val idx = lower.indexOf("commit:")
+                if (idx >= 0) {
+                    val hex = lower.substring(idx + 7).trim().takeWhile { it in '0'..'9' || it in 'a'..'f' }
+                    if (hex.length >= 7) gitHash = hex
+                }
+            }
+        }
+        return buildId to gitHash
+    }
+
+    /** Evaluates update availability prioritizing monotonic `buildId`, then `gitHash`, then SemVer+hotfix. */
+    fun evaluateOtaCheckWithIdentity(
+        installedVersion: String,
+        installedBuildId: Long,
+        installedGitHash: String?,
+        result: Result<OtaRelease>,
+    ): OtaCheckState {
         val installed = installedVersion.trim().trimStart('v', 'V')
         return result.fold(
             onSuccess = { release ->
-                if (isNewerVersion(installed, release.version)) {
+                val relBid = release.buildId
+                val devHash = installedGitHash?.trim()?.lowercase()?.takeIf { it.length >= 7 }
+                val relHash = release.gitHash?.trim()?.lowercase()?.takeIf { it.length >= 7 }
+                val updateNeeded = when {
+                    installedBuildId > 0L && relBid != null -> relBid > installedBuildId
+                    devHash != null && relHash != null &&
+                        (devHash.startsWith(relHash.substring(0, 7)) || relHash.startsWith(devHash.substring(0, 7))) -> false
+                    else -> isNewerVersion(installed, release.version)
+                }
+                if (updateNeeded) {
                     OtaCheckState.UpdateAvailable(installed, release)
                 } else {
-                    OtaCheckState.UpToDate(installed, release.version)
+                    OtaCheckState.UpToDate(installed, release.version, installedBuildId)
                 }
             },
             onFailure = { err ->
@@ -64,6 +110,9 @@ object OtaUpdater {
             },
         )
     }
+
+    fun evaluateOtaCheckResult(installedVersion: String, result: Result<OtaRelease>): OtaCheckState =
+        evaluateOtaCheckWithIdentity(installedVersion, 0L, null, result)
 
     private data class SemVerParts(
         val major: Long,
@@ -228,6 +277,7 @@ object OtaUpdater {
             val sha = assets.firstOrNull { it.name.equals("SHA256SUMS.txt", ignoreCase = true) }
             val apk = assets.firstOrNull { it.name.endsWith(".apk") }
 
+            val (bid, gh) = parseReleaseIdentity(body)
             val candidate = OtaRelease(
                 tag = tag,
                 version = version,
@@ -237,6 +287,8 @@ object OtaUpdater {
                 firmware = fw,
                 sha256 = sha,
                 apk = apk,
+                buildId = bid,
+                gitHash = gh,
             )
             if (best == null || compareSemver(candidate.version, best.version) > 0) {
                 best = candidate

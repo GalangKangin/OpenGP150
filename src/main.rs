@@ -60,6 +60,9 @@ fn print_help() {
            opengp150 --sdp-flash-inspect [elf|bin] Load RAM flash-loader via SDP and read JEDEC ID + SR1/SR2/SR3\n  \
            opengp150 --sdp-flash-unlock [--sr3 HEX] [--reboot-bl] [elf|bin]\n  \
                                                   Clear flash protection bits & test sector 0x38000 (after approval)\n  \
+           opengp150 --emulator               Launch desktop GP-150 hardware emulator\n  \
+           opengp150 --emulator --headless-screenshot <png>\n  \
+                                              Render crisp Stomp Deck LCD frame headlessly to PNG\n  \
            opengp150 --help                   Show this help message",
         opengp150_core::FW_VERSION_STR
     );
@@ -344,6 +347,53 @@ fn print_ext_diag(e: &CustomExtDiag) {
     let fmt_adc = |v: u16| -> String {
         if v <= 4095 { format!("{v}") } else { "N/A".to_string() }
     };
+    let to_dbfs = |pk: f32| -> String {
+        if pk.is_finite() && pk > 1e-6 {
+            format!("{:.1} dBFS", 20.0 * pk.log10())
+        } else {
+            "-inf dBFS".to_string()
+        }
+    };
+    println!(
+        "HeadroomDiag: raw_adc_pk={:.5} ({}) post_dsp_pk={:.5} ({}) input_trim={}dB | codec_regs=[es8156_r12=0x{:02X}, es8156_r13=0x{:02X}, adc_pga=0x{:02X}, adc_ctl1=0x{:02X}]",
+        e.raw_adc_peak,
+        to_dbfs(e.raw_adc_peak),
+        e.post_dsp_peak,
+        to_dbfs(e.post_dsp_peak),
+        e.input_trim_db,
+        e.codec_regs[0],
+        e.codec_regs[1],
+        e.codec_regs[2],
+        e.codec_regs[3],
+    );
+    let main_out_lbl = match e.main_out_mode {
+        1 => "MonoSum",
+        2 => "LeftOnly",
+        _ => "Stereo",
+    };
+    if (e.mute_gpio_state & 0x80) != 0 {
+        let g = e.mute_gpio_state;
+        println!(
+            "MainOutDiag: mode={} | g2_27(rev5v)={} g2_13={} g2_10={} g2_4={} hp_det(g1_22)={} hp_sw(g1_27)={} hp_trs(g2_5)={} | dac=[es8156_r12=0x{:02X}, es8156_r13=0x{:02X}]",
+            main_out_lbl,
+            g & 1,
+            (g >> 1) & 1,
+            (g >> 2) & 1,
+            (g >> 3) & 1,
+            (g >> 6) & 1,
+            (g >> 4) & 1,
+            (g >> 5) & 1,
+            e.codec_regs[0],
+            e.codec_regs[1],
+        );
+    } else {
+        println!(
+            "MainOutDiag: mode={} | gpio=N/A | dac=[es8156_r12=0x{:02X}, es8156_r13=0x{:02X}]",
+            main_out_lbl,
+            e.codec_regs[0],
+            e.codec_regs[1],
+        );
+    }
     println!(
         "ExpDiag: exp1_raw={} exp2_raw={}",
         fmt_adc(e.exp1_raw),
@@ -577,8 +627,17 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
             let arch = String::from_utf8_lossy(&info.arch)
                 .trim_end_matches('\0')
                 .to_string();
+            let build_meta = if info.build_id > 0 {
+                format!(
+                    " | Build #{} ({})",
+                    info.build_id,
+                    info.git_hash_opt().unwrap_or("unknown")
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "Firmware: {banner} v{} ({arch}, {} Hz / {} samples)",
+                "Firmware: {banner} v{}{build_meta} ({arch}, {} Hz / {} samples)",
                 format_custom_fw_version(&info),
                 info.sample_rate,
                 info.block_samples
@@ -606,10 +665,11 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
             }
             if let Ok(g) = link.get_global() {
                 println!(
-                    "Global: output_vol={} input_db={} hp_mode={} no_cab=({},{}) eq_en={} eq_post={} | bt_vol={} usb_audio_vol={} usb_rec_vol={} usb_mode={} usb_charge={} lcd_brt={}% exp_src={} ext_jack={} midi_ch={} midi_src={} fs_mode={} midi_tx_fb={} midi_clk={}",
+                    "Global: output_vol={} input_db={} hp_mode={} main_out={} no_cab=({},{}) eq_en={} eq_post={} | bt_vol={} usb_audio_vol={} usb_rec_vol={} usb_mode={} usb_charge={} lcd_brt={}% exp_src={} ext_jack={} midi_ch={} midi_src={} fs_mode={} midi_tx_fb={} midi_clk={}",
                     g.output_vol,
                     g.input_level_db,
                     g.hp_mode,
+                    g.main_out_mode,
                     g.no_cab_left,
                     g.no_cab_right,
                     g.eq_enabled,
@@ -843,6 +903,14 @@ fn cmd_verify_fw(path: PathBuf) -> i32 {
         }
     };
     println!("{} {} ({} regions)", pkg.device_name, pkg.version, pkg.regions.len());
+    if let Some(id) = &pkg.build_identity {
+        println!(
+            "  Build Identity: v{} · Build #{} · commit {}",
+            id.version_str_opt().unwrap_or(&pkg.version),
+            id.build_id,
+            id.git_hash_opt().unwrap_or("unknown"),
+        );
+    }
     let report = pkg.preflight();
     print_preflight_summary(&report);
     if report.hardware_flash_allowed { 0 } else { 1 }
@@ -1242,6 +1310,42 @@ fn main() {
             "-h" | "--help" => {
                 print_help();
                 0
+            }
+            "--emulator" => {
+                if let Some(pos) = args.iter().position(|a| a == "--headless-screenshot") {
+                    let Some(out_path) = args.get(pos + 1) else {
+                        eprintln!("--headless-screenshot requires <output.png>");
+                        process::exit(2);
+                    };
+                    match opengp150::emulator::run_headless_screenshot(out_path) {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("Emulator screenshot error: {e}");
+                            1
+                        }
+                    }
+                } else {
+                    match opengp150::emulator::run_emulator_gui() {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("Emulator error: {e}");
+                            1
+                        }
+                    }
+                }
+            }
+            "--headless-screenshot" => {
+                let Some(out_path) = args.get(1) else {
+                    eprintln!("--headless-screenshot requires <output.png>");
+                    process::exit(2);
+                };
+                match opengp150::emulator::run_headless_screenshot(out_path) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("Emulator screenshot error: {e}");
+                        1
+                    }
+                }
             }
             "--ports" => cmd_ports(),
             "--scan-ble" => cmd_scan_ble(),

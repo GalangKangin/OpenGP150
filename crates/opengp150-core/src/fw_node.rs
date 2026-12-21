@@ -27,7 +27,7 @@ use crate::{
     CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
     DrumState, FwUpdateStatus, GlobalSettings, MAX_SLOT_PARAMS, MODEL_SELECT_PARAM_IDX,
     PRESET_BPM_OFFSET, PRESET_EXT_PARAMS_OFFSET, PRESET_LEN,
-    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V8, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
+    PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V9, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, PresetScenes, SCENE_COUNT, SLOT_LONG_NAME_LEN,
     SLOT_NAMES_WIRE_LEN, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
@@ -133,6 +133,38 @@ unsafe impl Sync for SdramBulkAssetBuf {}
 #[unsafe(link_section = ".sdram_bss")]
 static SDRAM_BULK_ASSET_BUF: SdramBulkAssetBuf =
     SdramBulkAssetBuf(core::cell::UnsafeCell::new([0u8; BULK_ASSET_MAX_LEN]));
+
+/// Pre-staged SDRAM NAM engine slot for gapless `S1..S4` scene switching (zero flash read / prewarm stall).
+pub struct SceneNamSlot {
+    pub valid: bool,
+    pub nam_bank_idx: u8,
+    pub weight_crc32: u32,
+    pub engine: crate::nam::NamA2LiteEngine,
+}
+
+impl SceneNamSlot {
+    pub const fn zeroed() -> Self {
+        Self {
+            valid: false,
+            nam_bank_idx: 0xFF,
+            weight_crc32: 0,
+            engine: crate::nam::NamA2LiteEngine::zeroed(),
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+struct SdramSceneNamCache(core::cell::UnsafeCell<[SceneNamSlot; SCENE_COUNT]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramSceneNamCache {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_SCENE_NAM_CACHE: SdramSceneNamCache = SdramSceneNamCache(core::cell::UnsafeCell::new([
+    SceneNamSlot::zeroed(),
+    SceneNamSlot::zeroed(),
+    SceneNamSlot::zeroed(),
+    SceneNamSlot::zeroed(),
+]));
 
 /// Outcome summary produced by `FwNode::process_midi_message`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -244,6 +276,8 @@ pub struct FwNode {
     pub fw_status: FwUpdateStatus,
     pub battery_pct: u8,
     pub battery_charging: bool,
+    pub codec_regs: [u8; 4],
+    pub mute_gpio_state: u8,
     pub defer_nam_prewarm: bool,
     /// Edit-screen GR meter slot requested by Host Suite (`0` = inactive, `1..=12` = block slot + 1).
     pub host_gr_slot_p1: u8,
@@ -267,6 +301,8 @@ pub struct FwNode {
     ota_stage_len: usize,
     #[cfg(not(target_os = "none"))]
     ota_stage_host: alloc::vec::Vec<u8>,
+    #[cfg(not(target_os = "none"))]
+    scene_nam_cache: Option<alloc::boxed::Box<[SceneNamSlot; SCENE_COUNT]>>,
 }
 
 impl Default for FwNode {
@@ -369,6 +405,8 @@ impl FwNode {
             fw_status: FwUpdateStatus::zeroed(),
             battery_pct: 255,
             battery_charging: false,
+            codec_regs: [0xFF; 4],
+            mute_gpio_state: 0,
             defer_nam_prewarm: false,
             host_gr_slot_p1: 0,
             lcd_gr_slot_p1: 0,
@@ -389,6 +427,8 @@ impl FwNode {
             ota_stage_len: 0,
             #[cfg(not(target_os = "none"))]
             ota_stage_host: alloc::vec::Vec::new(),
+            #[cfg(not(target_os = "none"))]
+            scene_nam_cache: None,
         }
     }
 
@@ -509,7 +549,7 @@ impl FwNode {
         self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
         self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let n = name.len().min(16);
@@ -652,9 +692,135 @@ impl FwNode {
         }
         let nam_idx = enabled_nam_idx.or(any_nam_idx).unwrap_or(0);
         let cab_idx = enabled_cab_idx.or(any_cab_idx).unwrap_or(0);
+        if let Some(cab_pos) = (0..BLOCK_COUNT).find(|&i| {
+            !crate::is_effect_empty(self.dsp.slots[i].effect_id)
+                && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 6
+        }) {
+            let res_v = self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX];
+            let target_taps = crate::ir_res_index_to_taps(res_v);
+            if self.dsp.ir_taps != target_taps {
+                self.dsp.set_ir_taps(target_taps);
+            }
+        }
         self.select_nam_model(nam_idx);
         self.select_cab_ir(cab_idx);
         self.sync_amp_mix_assets();
+        self.prestage_scene_nams();
+    }
+
+    #[inline]
+    fn scene_nam_cache_mut(&mut self) -> &mut [SceneNamSlot; SCENE_COUNT] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_SCENE_NAM_CACHE.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.scene_nam_cache.get_or_insert_with(|| {
+                alloc::boxed::Box::new([
+                    SceneNamSlot::zeroed(),
+                    SceneNamSlot::zeroed(),
+                    SceneNamSlot::zeroed(),
+                    SceneNamSlot::zeroed(),
+                ])
+            })
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_scene_nam_cache(&mut self) {
+        self.dsp.set_active_scene_nam_ptr(None);
+        for slot in self.scene_nam_cache_mut().iter_mut() {
+            slot.valid = false;
+            slot.nam_bank_idx = 0xFF;
+            slot.weight_crc32 = 0;
+        }
+    }
+
+    /// Pre-loads all distinct NAM captures referenced by Scenes `S1..S4` into the 4-slot SDRAM
+    /// cache and runs receptive-field prewarm once outside the audio ISR for gapless switching.
+    #[inline(never)]
+    pub fn prestage_scene_nams(&mut self) {
+        let Some(nam_chain_slot) = (0..BLOCK_COUNT).find(|&i| {
+            !crate::is_effect_empty(self.dsp.slots[i].effect_id)
+                && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 3
+        }) else {
+            return;
+        };
+        let off = preset_param_offset(nam_chain_slot, NAM_SLOT_PARAM_IDX);
+        let base_f = f32::from_le_bytes([
+            self.active_preset[off],
+            self.active_preset[off + 1],
+            self.active_preset[off + 2],
+            self.active_preset[off + 3],
+        ]);
+        let base_idx = if base_f.is_finite() {
+            (base_f.clamp(0.0, NAM_BANK as f32) + 0.5) as u8
+        } else {
+            0
+        };
+        let mut wanted = [0u8; SCENE_COUNT];
+        for i in 0..SCENE_COUNT {
+            wanted[i] = self.active_scenes.scenes[i]
+                .nam_slot_idx(nam_chain_slot)
+                .unwrap_or(base_idx);
+        }
+        let nam_bank_ok = self.nam_bank_ok;
+        for sc_i in 0..SCENE_COUNT {
+            let raw_idx = wanted[sc_i] as usize;
+            let has_user = (1..=NAM_BANK).contains(&raw_idx) && nam_bank_ok[raw_idx - 1];
+            let eff_idx = if has_user { raw_idx as u8 } else { 0u8 };
+            let expected_crc = if has_user {
+                #[cfg(target_os = "none")]
+                let img = unsafe { &(&*SDRAM_NAM_BANK.0.get())[raw_idx - 1] };
+                #[cfg(not(target_os = "none"))]
+                let img = &self.nam_bank[raw_idx - 1];
+                crate::crc32_ieee(img)
+            } else {
+                0
+            };
+            let already_ok = {
+                let c = &self.scene_nam_cache_mut()[sc_i];
+                c.valid && c.nam_bank_idx == eff_idx && c.weight_crc32 == expected_crc
+            };
+            if already_ok {
+                continue;
+            }
+            if has_user {
+                #[cfg(target_os = "none")]
+                let res = {
+                    let img = unsafe { &(&*SDRAM_NAM_BANK.0.get())[raw_idx - 1] };
+                    let cache = unsafe { &mut *SDRAM_SCENE_NAM_CACHE.0.get() };
+                    cache[sc_i].engine.decode_opnm(img)
+                };
+                #[cfg(not(target_os = "none"))]
+                let res = {
+                    let img = self.nam_bank[raw_idx - 1];
+                    let cache = self.scene_nam_cache_mut();
+                    cache[sc_i].engine.decode_opnm(&img)
+                };
+                let c = &mut self.scene_nam_cache_mut()[sc_i];
+                if res.is_ok() {
+                    if !c.engine.prewarmed {
+                        c.engine.prewarm_a2_lite_instant();
+                    }
+                    c.valid = true;
+                    c.nam_bank_idx = eff_idx;
+                    c.weight_crc32 = expected_crc;
+                } else {
+                    c.engine.load_clean_tube_default();
+                    c.valid = true;
+                    c.nam_bank_idx = 0;
+                    c.weight_crc32 = 0;
+                }
+            } else {
+                let c = &mut self.scene_nam_cache_mut()[sc_i];
+                c.engine.load_clean_tube_default();
+                c.valid = true;
+                c.nam_bank_idx = 0;
+                c.weight_crc32 = 0;
+            }
+        }
     }
 
     #[inline]
@@ -835,6 +1001,12 @@ impl FwNode {
             pmu_chg_ma: self.pmu_chg_ma,
             exp1_raw: self.exp1_raw,
             exp2_raw: self.exp2_raw,
+            raw_adc_peak: self.dsp.raw_adc_peak,
+            post_dsp_peak: self.dsp.output_peak,
+            input_trim_db: self.global.input_level_db,
+            codec_regs: self.codec_regs,
+            mute_gpio_state: self.mute_gpio_state,
+            main_out_mode: self.global.main_out_mode.min(2),
         }
     }
 
@@ -1183,15 +1355,17 @@ impl FwNode {
         }
     }
 
-    /// Switches instantaneously (`<= 1` block, `5 ms` crossfade ramp, preserving Delay/Reverb tails)
-    /// to scene `scene_idx` (`0=S1..3=S4`).
-    pub fn select_scene(&mut self, scene_idx: u8) -> bool {
+    /// Real-time safe atomic scene switch (`<= 1` block, `2.5 ms` linear ramp, preserves Delay/Reverb tails).
+    /// Returns `true` ONLY when a different NAM/IR/AMP_MIX asset slot must be loaded outside the audio ISR.
+    #[inline(never)]
+    pub fn select_scene_rt(&mut self, scene_idx: u8) -> bool {
         let idx = scene_idx.min((SCENE_COUNT - 1) as u8);
         self.active_scenes.active_scene = idx;
         let sc = self.active_scenes.scenes[idx as usize];
         self.dsp.trigger_scene_ramp();
 
         let mut need_asset_sync = false;
+        let ov_cnt = (sc.override_count as usize).min(crate::SCENE_MAX_OVERRIDES);
         for s in 0..BLOCK_COUNT {
             let base = 0x84 + s * 0x44;
             let base_eid = u32::from_le_bytes([
@@ -1221,13 +1395,9 @@ impl FwNode {
                 }
             }
 
+            // Never trigger NAM/IR reload or reset solely for a bypass toggle.
             let target_en = (sc.bypass_mask & (1u16 << s)) != 0;
-            if self.dsp.slots[s].enabled != target_en {
-                self.dsp.slots[s].enabled = target_en;
-                if matches!(cat, 3 | 6 | crate::CAT_AMP_MIX) {
-                    need_asset_sync = true;
-                }
-            }
+            self.dsp.slots[s].enabled = target_en;
 
             let descs = effect_param_descs(target_eid, s);
             for p in 0..MAX_SLOT_PARAMS {
@@ -1239,7 +1409,6 @@ impl FwNode {
                     self.active_preset[off + 3],
                 ]);
                 let mut val = base_v;
-                let ov_cnt = (sc.override_count as usize).min(crate::SCENE_MAX_OVERRIDES);
                 for ov in &sc.overrides[..ov_cnt] {
                     if ov.slot_idx as usize == s && ov.param_idx as usize == p {
                         val = (ov.value_tenths as f32) * 0.1;
@@ -1251,20 +1420,59 @@ impl FwNode {
                         .find(|d| d.param_idx as usize == p)
                         .is_some_and(|d| crate::midi::is_discrete_unit(d.unit));
                     self.dsp.queue_midi_smooth_param(s, p, val, is_disc);
-                    if (cat == 3 && p == NAM_SLOT_PARAM_IDX)
-                        || (cat == 6 && p == CAB_IR_SLOT_PARAM_IDX)
-                        || (cat == crate::CAT_AMP_MIX && (p == 0 || p == 6))
-                    {
+                    if cat == 3 && p == NAM_SLOT_PARAM_IDX {
+                        let raw_t = (val.max(0.0) + 0.5) as usize;
+                        let target_slot = if (1..=NAM_BANK).contains(&raw_t) && self.nam_bank_ok[raw_t - 1] {
+                            raw_t
+                        } else {
+                            0
+                        };
+                        if self.loaded_nam_slot != Some(target_slot) {
+                            let cached_ptr = {
+                                let cache = self.scene_nam_cache_mut();
+                                let mut found: Option<*mut crate::nam::NamA2LiteEngine> = None;
+                                if cache[idx as usize].valid && cache[idx as usize].nam_bank_idx as usize == target_slot {
+                                    found = Some(&mut cache[idx as usize].engine as *mut _);
+                                } else {
+                                    for cs in cache.iter_mut() {
+                                        if cs.valid && cs.nam_bank_idx as usize == target_slot {
+                                            found = Some(&mut cs.engine as *mut _);
+                                            break;
+                                        }
+                                    }
+                                }
+                                found
+                            };
+                            if let Some(ptr) = cached_ptr {
+                                self.dsp.set_active_scene_nam_ptr(Some(ptr));
+                                self.loaded_nam_slot = Some(target_slot);
+                            } else {
+                                need_asset_sync = true;
+                            }
+                        }
+                    } else if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
+                        let target_slot = (val.max(0.0) + 0.5) as usize;
+                        if self.loaded_cab_slot != Some(target_slot) {
+                            need_asset_sync = true;
+                        }
+                    } else if cat == crate::CAT_AMP_MIX && (p == 0 || p == 6) {
                         need_asset_sync = true;
                     }
                 }
             }
         }
+        let bank_idx = normalize_preset_slot(self.active_slot) as usize;
+        self.bank_scenes_mut()[bank_idx].active_scene = idx;
+        need_asset_sync
+    }
+
+    /// Switches instantaneously (`<= 1` block, `2.5 ms` crossfade ramp, preserving Delay/Reverb tails)
+    /// to scene `scene_idx` (`0=S1..3=S4`), syncing NAM/Cab assets only if the loaded slot actually changed.
+    pub fn select_scene(&mut self, scene_idx: u8) -> bool {
+        let need_asset_sync = self.select_scene_rt(scene_idx);
         if need_asset_sync {
             self.sync_active_nam_and_cab_assets();
         }
-        let bank_idx = normalize_preset_slot(self.active_slot) as usize;
-        self.bank_scenes_mut()[bank_idx].active_scene = idx;
         true
     }
 
@@ -1366,6 +1574,9 @@ impl FwNode {
         }
         if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
             self.select_cab_ir((safe_val.max(0.0) + 0.5) as usize);
+        } else if cat == 6 && p == crate::CAB_IR_RES_PARAM_IDX {
+            self.dsp.set_ir_taps(crate::ir_res_index_to_taps(safe_val));
+            self.dsp.ensure_ir_partitions_ready();
         } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
             self.select_nam_model((safe_val.max(0.0) + 0.5) as usize);
         } else if cat == crate::CAT_AMP_MIX && (p == 0 || p == 6) {
@@ -1622,6 +1833,7 @@ impl FwNode {
     /// Borrows directly from `.sdram_bss` / `self.nam_bank` with zero stack copy!
     #[inline(never)]
     pub fn select_nam_model(&mut self, idx: usize) {
+        self.dsp.set_active_scene_nam_ptr(None);
         let has_user = (1..=NAM_BANK).contains(&idx) && self.nam_bank_ok[idx - 1];
         let eff_idx = if has_user { idx } else { 0 };
         if self.loaded_nam_slot == Some(eff_idx)
@@ -1817,6 +2029,7 @@ impl FwNode {
         self.nam_bank_ok[bank_idx] = true;
         self.loaded_nam_slot = None;
         self.loaded_nam_b_slot = None;
+        self.invalidate_scene_nam_cache();
     }
 
     pub fn restore_nam_bank_slot_long(
@@ -1836,6 +2049,7 @@ impl FwNode {
         self.nam_bank_ok[bank_idx] = true;
         self.loaded_nam_slot = None;
         self.loaded_nam_b_slot = None;
+        self.invalidate_scene_nam_cache();
     }
 
     /// Returns the human-readable display name for NAM slot param `0` (Built-in) or `1..=NAM_BANK`.
@@ -2826,61 +3040,147 @@ impl FwNode {
                     out.dirty_global = true;
                     out.need_ui_redraw = true;
                 } else if !any_stomp_or_map_handled {
-                    match c {
-                        1 | 7 | 11 => {
-                            let pct = ((val as u16) * 100 / 127) as u8;
-                            self.apply_exp_pedal(0, pct);
-                            out.handled = true;
-                            out.need_ui_redraw = true;
-                        }
-                        48..=59 if val >= 64 => {
-                            let s = (c - 48) as usize;
-                            let next = !self.dsp.slots[s].enabled;
-                            self.set_slot_power(s, next);
-                            self.save_active_to_bank_if_auto();
-                            out.handled = true;
-                            out.dirty_preset = true;
-                            out.need_ui_redraw = true;
-                        }
-                        60 if val >= 64 => {
-                            self.looper_action(0);
-                            out.handled = true;
-                            out.need_ui_redraw = true;
-                        }
-                        61 if val >= 64 => {
-                            self.looper_action(1);
-                            out.handled = true;
-                            out.need_ui_redraw = true;
-                        }
-                        62 if val >= 64 => {
-                            self.looper_action(2);
-                            out.handled = true;
-                            out.need_ui_redraw = true;
-                        }
-                        63 => {
-                            self.looper.level_pct = ((val as u16) * 100 / 127).min(100) as u8;
-                            out.handled = true;
-                            out.need_ui_redraw = true;
-                        }
-                        69 => {
-                            let sc = val.min((SCENE_COUNT - 1) as u8);
-                            let _ = self.select_scene(sc);
-                            out.handled = true;
-                            out.need_ui_redraw = true;
-                        }
-                        80..=82 if val >= 64 => {
-                            let prev = self.active_slot;
-                            self.trigger_ctrl_footswitch((c - 80) as usize);
-                            let sw = self.active_slot != prev;
-                            if !sw {
-                                self.save_active_to_bank_if_auto();
+                    if self.global.midi_cc_profile == 0 {
+                        // Exact GP-150 V1.1.1 Factory CC Map (`itcm.bin @ 0x03387C..0x0339DC`).
+                        // Note: CC#48 maps to NR (slot 5), NOT slot 0.
+                        match c {
+                            7 => {
+                                self.global.output_vol = ((val as u16) * 100 / 127) as u8;
+                                out.handled = true;
+                                out.dirty_global = true;
+                                out.need_ui_redraw = true;
                             }
-                            out.handled = true;
-                            out.switched_preset = sw;
-                            out.dirty_preset = !sw;
-                            out.need_ui_redraw = true;
+                            11 => {
+                                let pct = ((val as u16) * 100 / 127) as u8;
+                                self.apply_exp_pedal(0, pct);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            12 => {
+                                let pct = ((val as u16) * 100 / 127) as u8;
+                                self.apply_exp_pedal(1, pct);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            24 if val >= 64 => {
+                                self.step_preset(-1);
+                                out.handled = true;
+                                out.switched_preset = true;
+                                out.need_ui_redraw = true;
+                            }
+                            25 if val >= 64 => {
+                                self.step_preset(1);
+                                out.handled = true;
+                                out.switched_preset = true;
+                                out.need_ui_redraw = true;
+                            }
+                            28 => {
+                                self.dsp.global_bypass = val >= 64;
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            48..=59 => {
+                                let s = match c {
+                                    48 => 5usize, // NR
+                                    49 => 0,      // PRE
+                                    50 => 1,      // WAH
+                                    51 => 2,      // DST
+                                    52 => 3,      // NAM
+                                    53 => 4,      // AMP
+                                    54 => 6,      // CAB
+                                    55 => 7,      // EQ
+                                    56 => 8,      // MOD
+                                    57 => 9,      // DLY
+                                    58 => 10,     // RVB
+                                    _ => 11,      // VOL
+                                };
+                                self.set_slot_power(s, val >= 64);
+                                self.save_active_to_bank_if_auto();
+                                out.handled = true;
+                                out.dirty_preset = true;
+                                out.need_ui_redraw = true;
+                            }
+                            60 | 62 if val >= 64 => {
+                                self.looper_action(0);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            61 if val >= 64 => {
+                                self.tuner.enabled = !self.tuner.enabled;
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            63 | 66 | 67 => {
+                                self.looper.level_pct = ((val as u16) * 100 / 127).min(100) as u8;
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            64 => {
+                                self.looper_action(if val >= 64 { 0 } else { 1 });
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            65 if val >= 64 => {
+                                self.looper_action(3);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            68 => {
+                                self.looper.post_fx = val < 64;
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            69 => {
+                                let sc = val.min((SCENE_COUNT - 1) as u8);
+                                let _ = self.select_scene(sc);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            73 | 74 => {
+                                self.dsp.tempo_bpm = (val as u16).clamp(40, 300);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            75 if val >= 64 => {
+                                self.apply_tap_tempo(9, now_ms);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            80..=82 if val >= 64 => {
+                                let prev = self.active_slot;
+                                self.trigger_ctrl_footswitch((c - 80) as usize);
+                                let sw = self.active_slot != prev;
+                                if !sw {
+                                    self.save_active_to_bank_if_auto();
+                                }
+                                out.handled = true;
+                                out.switched_preset = sw;
+                                out.dirty_preset = !sw;
+                                out.need_ui_redraw = true;
+                            }
+                            93 => {
+                                self.drum.enabled = val >= 64;
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            95 => {
+                                self.drum.style = val.min(99);
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            96 => {
+                                self.drum.volume = ((val as u16) * 100 / 127) as u8;
+                                out.handled = true;
+                                out.need_ui_redraw = true;
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    } else if c == 69 {
+                        // Custom profile: only Scenes CC#69 (plus Bank CC#0/32 above) run without explicit mapping.
+                        let sc = val.min((SCENE_COUNT - 1) as u8);
+                        let _ = self.select_scene(sc);
+                        out.handled = true;
+                        out.need_ui_redraw = true;
                     }
                 }
             }
@@ -2905,7 +3205,7 @@ impl FwNode {
         self.active_slot = slot;
         self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
         self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
+            .copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
         let preset_copy = self.active_preset;
@@ -3346,7 +3646,7 @@ impl FwNode {
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
                 self.active_preset[0x2c..0x3c].copy_from_slice(&body[8..24]);
                 self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-                    .copy_from_slice(&PRESET_SCHEMA_V8.to_le_bytes());
+                    .copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
                 self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
                     .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
                 let preset_copy = self.active_preset;
@@ -3922,6 +4222,7 @@ impl FwNode {
                             self.active_scenes = ps;
                             let bank_idx = normalize_preset_slot(self.active_slot) as usize;
                             self.bank_scenes_mut()[bank_idx] = ps;
+                            self.prestage_scene_nams();
                             let _ = self.select_scene(ps.active_scene);
                             self.save_active_to_bank_if_auto();
                         }
@@ -4316,7 +4617,7 @@ impl FwSysExReceiver {
         if offset > 0 && total_len > 2048 && offset + payload_len >= total_len {
             return true;
         }
-        if offset != 0 || nibs.len() < 26 {
+        if offset != 0 || nibs.len() < 18 {
             return false;
         }
         let mut hdr = [0u8; 22];
@@ -4373,13 +4674,13 @@ impl FwSysExReceiver {
                     }
                     match effect_category_from_id(eid, slot) {
                         3 => p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8,
-                        6 => p_idx == CAB_IR_SLOT_PARAM_IDX as u8,
+                        6 => p_idx == CAB_IR_SLOT_PARAM_IDX as u8 || p_idx == crate::CAB_IR_RES_PARAM_IDX as u8,
                         12 => p_idx == 0 || p_idx == 6,
                         _ => false,
                     }
                 } else {
                     (slot == 3 && (p_idx == NAM_SLOT_PARAM_IDX as u8 || p_idx == MODEL_PARAM_IDX as u8))
-                        || (slot == 6 && p_idx == CAB_IR_SLOT_PARAM_IDX as u8)
+                        || (slot == 6 && (p_idx == CAB_IR_SLOT_PARAM_IDX as u8 || p_idx == crate::CAB_IR_RES_PARAM_IDX as u8))
                         || (slot == 12 && (p_idx == 0 || p_idx == 6))
                 }
             }
@@ -4394,6 +4695,7 @@ impl FwSysExReceiver {
                     false
                 }
             }
+            CMD_CUSTOM_SCENES => take_n >= 9 && matches!(hdr[8], 2 | 3 | 4),
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
             CMD_CUSTOM_BULK_XFER => take_n >= 13 && matches!(hdr[12], BULK_OP_START | BULK_OP_COMMIT),
             _ => false,

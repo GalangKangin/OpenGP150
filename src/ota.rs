@@ -26,6 +26,8 @@ pub struct OtaReleaseInfo {
     pub html_url: String,
     pub published_at: String,
     pub body: String,
+    pub build_id: Option<u32>,
+    pub git_hash: Option<String>,
     pub firmware_asset: Option<OtaAsset>,
     pub sha256_asset: Option<OtaAsset>,
     pub windows_asset: Option<OtaAsset>,
@@ -156,6 +158,7 @@ pub enum OtaCheckState {
     UpToDate {
         installed_version: String,
         latest_version: String,
+        installed_build_id: u32,
     },
     UpdateAvailable {
         installed_version: String,
@@ -172,15 +175,60 @@ pub fn should_show_ota_update_button(state: &OtaCheckState) -> bool {
     matches!(state, OtaCheckState::UpdateAvailable { .. })
 }
 
-/// Maps a GitHub release query result into `UpToDate`, `UpdateAvailable`, or `CheckError`.
-pub fn evaluate_ota_check_result(
+/// Parses `build_id: <u32>` and `commit: <hex>` markers from a GitHub Release body.
+pub fn parse_release_identity(body: &str) -> (Option<u32>, Option<String>) {
+    let mut build_id = None;
+    let mut git_hash = None;
+    for line in body.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if build_id.is_none()
+            && let Some(pos) = lower.find("build_id:")
+        {
+            let rest = lower[pos + 9..].trim();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u32>()
+                && v > 0
+            {
+                build_id = Some(v);
+            }
+        }
+        if git_hash.is_none()
+            && let Some(pos) = lower.find("commit:")
+        {
+            let rest = lower[pos + 7..].trim();
+            let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if hex.len() >= 7 {
+                git_hash = Some(hex);
+            }
+        }
+    }
+    (build_id, git_hash)
+}
+
+/// Evaluates update availability prioritizing monotonic `build_id`, then `git_hash`, then SemVer+hotfix.
+pub fn evaluate_ota_check_with_identity(
     installed_version: &str,
+    installed_build_id: u32,
+    installed_git_hash: Option<&str>,
     res: Result<OtaReleaseInfo, String>,
 ) -> OtaCheckState {
     let installed = installed_version.trim().trim_start_matches(['v', 'V']).to_string();
     match res {
         Ok(release) => {
-            if is_newer_version(&installed, &release.version) {
+            let update_needed = if installed_build_id > 0
+                && let Some(rel_bid) = release.build_id
+            {
+                rel_bid > installed_build_id
+            } else if let (Some(dev_h), Some(rel_h)) = (
+                installed_git_hash.map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 7),
+                release.git_hash.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 7),
+            ) && (dev_h.starts_with(&rel_h[..7]) || rel_h.starts_with(&dev_h[..7]))
+            {
+                false
+            } else {
+                is_newer_version(&installed, &release.version)
+            };
+            if update_needed {
                 OtaCheckState::UpdateAvailable {
                     installed_version: installed,
                     release,
@@ -189,6 +237,7 @@ pub fn evaluate_ota_check_result(
                 OtaCheckState::UpToDate {
                     installed_version: installed,
                     latest_version: release.version,
+                    installed_build_id,
                 }
             }
         }
@@ -197,6 +246,14 @@ pub fn evaluate_ota_check_result(
             reason,
         },
     }
+}
+
+/// Maps a GitHub release query result into `UpToDate`, `UpdateAvailable`, or `CheckError`.
+pub fn evaluate_ota_check_result(
+    installed_version: &str,
+    res: Result<OtaReleaseInfo, String>,
+) -> OtaCheckState {
+    evaluate_ota_check_with_identity(installed_version, 0, None, res)
 }
 
 fn is_hotfix_prefix(s: &str) -> Option<&str> {
@@ -403,6 +460,8 @@ fn parse_single_release_obj(obj: &serde_json::Value) -> Option<OtaReleaseInfo> {
 
     firmware_asset.as_ref()?;
 
+    let (build_id, git_hash) = parse_release_identity(&body);
+
     Some(OtaReleaseInfo {
         tag_name,
         version,
@@ -410,6 +469,8 @@ fn parse_single_release_obj(obj: &serde_json::Value) -> Option<OtaReleaseInfo> {
         html_url,
         published_at,
         body,
+        build_id,
+        git_hash,
         firmware_asset,
         sha256_asset,
         windows_asset,

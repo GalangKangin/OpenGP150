@@ -127,6 +127,194 @@ class UsbMidiTransport private constructor(
         timeoutMs = timeoutMs,
     )
 
+    private fun bytesToHex(data: ByteArray, maxLen: Int = 24): String {
+        val n = minOf(data.size, maxLen)
+        val sb = StringBuilder(n * 3)
+        for (i in 0 until n) {
+            if (i > 0) sb.append(' ')
+            sb.append("%02X".format(data[i].toInt() and 0xFF))
+        }
+        if (data.size > n) sb.append("...")
+        return sb.toString()
+    }
+
+    private fun sendRawSysExLocked(sysex: ByteArray): Int {
+        val pkts = UsbMidiPackets.packSysEx(sysex)
+        return conn.bulkTransfer(epOut, pkts, pkts.size, 800)
+    }
+
+    /** Drains stale IN packets and performs desktop-parity Mode 2 `SYN` / `SYN-ACK` handshake. */
+    internal suspend fun mode2Handshake(timeoutMs: Int = 1200): String = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
+            // Drain stale USB IN packets before starting Mode 2 handshake.
+            while (conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 30) > 0) { /* discard */ }
+
+            val syn = SysExFramer.buildSynSysEx(0x02)
+            sendRawSysExLocked(syn)
+            val trace = mutableListOf("TX_SYN=[${bytesToHex(syn)}]")
+            val syx = mutableListOf<Byte>()
+            var inSyx = false
+            val startMs = System.currentTimeMillis()
+            val deadline = startMs + timeoutMs
+            var retried = false
+            while (System.currentTimeMillis() < deadline) {
+                if (!retried && System.currentTimeMillis() - startMs >= 300L) {
+                    sendRawSysExLocked(syn)
+                    trace.add("TX_SYN_RETRY")
+                    retried = true
+                }
+                val n = conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 50)
+                if (n <= 0) continue
+                val bytes = UsbMidiPackets.extractBytes(rxBuf, n)
+                for (b in bytes) {
+                    val u = b.toInt() and 0xFF
+                    if (u == 0xF0) {
+                        syx.clear(); syx.add(b); inSyx = true
+                    } else if (inSyx) {
+                        syx.add(b)
+                        if (u == 0xF7) {
+                            inSyx = false
+                            val raw = syx.toByteArray()
+                            trace.add("RX=[${bytesToHex(raw, 16)}]")
+                            val ev = runCatching { parser.receive(raw) }.getOrNull()
+                            if (ev is RxEvent.Control) {
+                                when (ev.kind) {
+                                    0x02 -> {
+                                        // SYN-ACK received
+                                        return@withLock trace.joinToString(" ")
+                                    }
+                                    0x01 -> {
+                                        val sa = SysExFramer.buildSynAckSysEx(0x02)
+                                        sendRawSysExLocked(sa)
+                                        trace.add("TX_SYNACK")
+                                        return@withLock trace.joinToString(" ")
+                                    }
+                                }
+                            } else if (ev is RxEvent.Packet) {
+                                sendRawSysExLocked(SysExFramer.buildAckSysEx(parser.lastPacketTag))
+                            }
+                        }
+                    }
+                }
+            }
+            trace.joinToString(" ")
+        }
+    }
+
+    /**
+     * Exact Mode 2 exchange mirroring `src/link.rs::Link::command_with_timeout_progress`:
+     * - Sends `buildAckSysEx(lastPacketTag)` back on every received `Packet`.
+     * - Handles `Control.Syn`, `Control.Window`, and `Control.ResendReq`.
+     * - When `expectReply = false`, accepts transport `RxEvent.Ack(tag)` as success (`Pair(null, diag)`).
+     * - Returns `(packetOrNull, diagHex)` plus `acked` flag.
+     */
+    internal data class Mode2StepResult(
+        val packet: RxEvent.Packet?,
+        val acked: Boolean,
+        val rejectedNack: Boolean,
+        val diagHex: String,
+    )
+
+    internal suspend fun exchangeMode2Step(
+        sub: Int,
+        cmd: Int,
+        payload: ByteArray,
+        expectReply: Boolean,
+        timeoutMs: Int,
+    ): Mode2StepResult = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val rxBuf = ByteArray(maxOf(epIn.maxPacketSize, 512))
+            while (conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 10) > 0) { /* drain stale */ }
+
+            val tag = nextTag
+            nextTag = (nextTag % 127) + 1
+            val frames = SysExFramer.buildCommandFrames(sub, cmd, payload, tag)
+            val txTrace = if (frames.isNotEmpty()) bytesToHex(frames[0], 20) else ""
+            val rxTrace = mutableListOf<String>()
+            for (f in frames) {
+                sendRawSysExLocked(f)
+            }
+
+            val syx = mutableListOf<Byte>()
+            var inSyx = false
+            val startMs = System.currentTimeMillis()
+            val deadline = startMs + timeoutMs
+            var nextRetryMs = startMs + 1200L
+            var retriesLeft = 2
+            var gotAck = false
+
+            while (System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                if (!gotAck && retriesLeft > 0 && now >= nextRetryMs) {
+                    retriesLeft--
+                    nextRetryMs = now + 1200L
+                    for (f in frames) sendRawSysExLocked(f)
+                    rxTrace.add("RETRY")
+                }
+                val n = conn.bulkTransfer(epIn, rxBuf, rxBuf.size, 80)
+                if (n <= 0) continue
+                val bytes = UsbMidiPackets.extractBytes(rxBuf, n)
+                for (b in bytes) {
+                    val u = b.toInt() and 0xFF
+                    if (u == 0xF0) {
+                        syx.clear(); syx.add(b); inSyx = true
+                    } else if (inSyx) {
+                        syx.add(b)
+                        if (u == 0xF7) {
+                            inSyx = false
+                            val raw = syx.toByteArray()
+                            if (rxTrace.size < 4) rxTrace.add(bytesToHex(raw, 20))
+                            val ev = runCatching { parser.receive(raw) }.getOrNull()
+                            when (ev) {
+                                is RxEvent.Packet -> {
+                                    // Always ACK received packets so bootloader advances state!
+                                    sendRawSysExLocked(SysExFramer.buildAckSysEx(parser.lastPacketTag))
+                                    if (ev.cmd == cmd) {
+                                        val diag = "TX=[$txTrace] RX=[${rxTrace.joinToString("; ")}]"
+                                        return@withLock Mode2StepResult(ev, true, false, diag)
+                                    }
+                                }
+                                is RxEvent.Ack -> {
+                                    if (ev.tag == tag || ev.tag == 0) {
+                                        if (!ev.ok) {
+                                            val diag = "TX=[$txTrace] RX=[${rxTrace.joinToString("; ")}]"
+                                            return@withLock Mode2StepResult(null, false, true, diag)
+                                        }
+                                        gotAck = true
+                                        if (!expectReply) {
+                                            val diag = "TX=[$txTrace] RX=[${rxTrace.joinToString("; ")}]"
+                                            return@withLock Mode2StepResult(null, true, false, diag)
+                                        }
+                                    }
+                                }
+                                is RxEvent.Control -> {
+                                    when (ev.kind) {
+                                        0x01 -> sendRawSysExLocked(SysExFramer.buildSynAckSysEx(0x02))
+                                        0x03 -> {
+                                            if (ev.msgId == 0 || ev.msgId == tag) {
+                                                val startIdx = ev.startSeq.coerceIn(0, frames.size)
+                                                for (i in startIdx until frames.size) sendRawSysExLocked(frames[i])
+                                            }
+                                        }
+                                        0x04 -> {
+                                            if (ev.msgId == 0 || ev.msgId == tag) {
+                                                for (f in frames) sendRawSysExLocked(f)
+                                            }
+                                        }
+                                    }
+                                }
+                                null -> {}
+                            }
+                        }
+                    }
+                }
+            }
+            val diag = "TX=[$txTrace] RX=[${rxTrace.ifEmpty { listOf("empty") }.joinToString("; ")}]"
+            Mode2StepResult(null, gotAck, false, diag)
+        }
+    }
+
     override suspend fun sendRawMidi(bytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
         if (bytes.isEmpty()) return@withContext false
         ioMutex.withLock {

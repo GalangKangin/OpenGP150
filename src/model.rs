@@ -171,6 +171,10 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
+                                ParamUnit::CabIrRes => ["512", "1024", "2048"]
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect(),
                                 ParamUnit::CabMic => (0..opengp150_core::CabMicModel::COUNT)
                                     .map(|i| opengp150_core::CabMicModel::from_u8(i as u8).label().to_string())
                                     .collect(),
@@ -207,6 +211,18 @@ fn build_effects_db() -> EffectsDb {
                                     .map(str::to_string)
                                     .collect(),
                                 ParamUnit::OctVoice => ["Vintage Oct", "Scoop"]
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect(),
+                                ParamUnit::PolyDropInterval => [
+                                    "-1 st", "-2 st", "-3 st", "-4 st", "-5 st", "-6 st",
+                                    "-7 st", "-8 st", "-9 st", "-10 st", "-11 st", "-12 st",
+                                    "Oct + Dry",
+                                ]
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect(),
+                                ParamUnit::PolyDropTrack => ["Fast (Tight)", "Smooth (Chords)"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),

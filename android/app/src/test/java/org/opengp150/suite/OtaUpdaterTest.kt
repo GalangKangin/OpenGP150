@@ -219,6 +219,52 @@ class OtaUpdaterTest {
         val dec44 = CustomFwInfoSnapshot.decode(wire44)
         assertNotNull(dec44)
         assertNull(dec44!!.versionStr)
+        assertEquals(0L, dec44.buildId)
         assertEquals("0.4.0", dec44.displayVersion)
+
+        val wire76 = ByteArray(76)
+        wire64.copyInto(wire76, 0)
+        // buildId = 2026121902 LE = 0x78C868AE? encode dynamically
+        val bid = 2026121902L
+        wire76[64] = (bid and 0xFF).toByte()
+        wire76[65] = ((bid ushr 8) and 0xFF).toByte()
+        wire76[66] = ((bid ushr 16) and 0xFF).toByte()
+        wire76[67] = ((bid ushr 24) and 0xFF).toByte()
+        "abcdef12".toByteArray().copyInto(wire76, 68)
+        val dec76 = CustomFwInfoSnapshot.decode(wire76)
+        assertNotNull(dec76)
+        assertEquals(bid, dec76!!.buildId)
+        assertEquals("abcdef12", dec76.gitHash)
+    }
+
+    @Test
+    fun buildIdAndGitHashTakePriorityOverTagName() {
+        val rel = OtaRelease(
+            tag = "v0.5.2-hotfix.1",
+            version = "0.5.2-hotfix.1",
+            name = "OpenGP150 v0.5.2-hotfix.1",
+            pageUrl = "",
+            body = "Changes\nbuild_id: 2026121902\ncommit: deadbeef1234",
+            firmware = OtaAsset("OpenGP150-FW-0.5.2-hotfix.1.bin", "https://example.invalid/fw.bin", 100),
+            sha256 = null,
+            apk = null,
+            buildId = OtaUpdater.parseReleaseIdentity("build_id: 2026121902\ncommit: deadbeef1234").first,
+            gitHash = OtaUpdater.parseReleaseIdentity("build_id: 2026121902\ncommit: deadbeef1234").second,
+        )
+        assertEquals(2026121902L, rel.buildId)
+        assertEquals("deadbeef1234", rel.gitHash)
+
+        // Same build_id reports UpToDate even when version tag has -hotfix.1
+        val sameBid = OtaUpdater.evaluateOtaCheckWithIdentity("0.5.2", 2026121902L, null, Result.success(rel))
+        assertTrue(sameBid is OtaCheckState.UpToDate)
+        assertFalse(OtaUpdater.shouldShowOtaUpdateButton(sameBid))
+
+        // Older build_id reports UpdateAvailable
+        val oldBid = OtaUpdater.evaluateOtaCheckWithIdentity("0.5.2-hotfix.1", 2026121901L, null, Result.success(rel))
+        assertTrue(oldBid is OtaCheckState.UpdateAvailable)
+
+        // Matching git_hash (no build_id) reports UpToDate
+        val sameHash = OtaUpdater.evaluateOtaCheckWithIdentity("0.5.2", 0L, "deadbeef", Result.success(rel.copy(buildId = null)))
+        assertTrue(sameHash is OtaCheckState.UpToDate)
     }
 }

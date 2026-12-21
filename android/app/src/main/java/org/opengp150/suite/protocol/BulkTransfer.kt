@@ -288,12 +288,19 @@ data class HtfwRegion(
     val data: ByteArray,
 )
 
+data class FwBuildIdentity(
+    val buildId: Long,
+    val gitHash: String?,
+    val versionStr: String?,
+)
+
 data class VerifiedHtfwPackage(
     val deviceName: String,
     val version: String,
     val regions: List<HtfwRegion>,
     val appRegion: ByteArray,
     val rawBin: ByteArray,
+    val buildIdentity: FwBuildIdentity? = null,
 )
 
 object HtfwValidator {
@@ -606,7 +613,36 @@ object HtfwValidator {
             regions = parsedRegions,
             appRegion = app,
             rawBin = data,
+            buildIdentity = scanBuildIdentity(app),
         )
+    }
+
+    fun scanBuildIdentity(data: ByteArray): FwBuildIdentity? {
+        if (data.size < 48) return null
+        val crc32 = java.util.zip.CRC32()
+        for (i in 0..data.size - 48) {
+            if (data[i] == 'O'.code.toByte() &&
+                data[i + 1] == 'G'.code.toByte() &&
+                data[i + 2] == 'P'.code.toByte() &&
+                data[i + 3] == 'B'.code.toByte() &&
+                leU16(data, i + 4) == 1
+            ) {
+                crc32.reset()
+                crc32.update(data, i, 44)
+                val expected = leU32(data, i + 44)
+                if (crc32.value == expected) {
+                    val bid = leU32(data, i + 8)
+                    val ghRaw = data.copyOfRange(i + 12, i + 20)
+                    val ghNul = ghRaw.indexOf(0).let { if (it < 0) ghRaw.size else it }
+                    val gh = String(ghRaw, 0, ghNul, Charsets.UTF_8).trim().ifEmpty { null }
+                    val vsRaw = data.copyOfRange(i + 20, i + 44)
+                    val vsNul = vsRaw.indexOf(0).let { if (it < 0) vsRaw.size else it }
+                    val vs = String(vsRaw, 0, vsNul, Charsets.UTF_8).trim().ifEmpty { null }
+                    return FwBuildIdentity(bid, gh, vs)
+                }
+            }
+        }
+        return null
     }
 
     fun validateAndExtractApp0x62(data: ByteArray): Result<ByteArray> =

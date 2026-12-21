@@ -88,7 +88,12 @@ object Crc {
 sealed class RxEvent {
     data class Packet(val sub: Int, val cmd: Int, val body: ByteArray) : RxEvent()
     data class Ack(val tag: Int, val ok: Boolean) : RxEvent()
-    data class Control(val kind: Int) : RxEvent()
+    data class Control(
+        val kind: Int,
+        val flags: Int = 0,
+        val msgId: Int = 0,
+        val startSeq: Int = 0,
+    ) : RxEvent()
 }
 
 object SysExFramer {
@@ -197,6 +202,15 @@ object SysExFramer {
         frame[1] = (Crc.crc8(frame, 2, frame.size) and 0x7F).toByte()
         return toSysEx(frame)
     }
+
+    fun buildSynAckSysEx(flags: Int = 0x02): ByteArray {
+        val frame = ByteArray(8)
+        frame[0] = 0x7F
+        frame[4] = 0x02
+        frame[5] = (flags and 0x7F).toByte()
+        frame[1] = (Crc.crc8(frame, 2, frame.size) and 0x7F).toByte()
+        return toSysEx(frame)
+    }
 }
 
 class SysExParser {
@@ -214,9 +228,13 @@ class SysExParser {
         val offset = (frame[4].toInt() and 0x7F) or ((frame[5].toInt() and 0x7F) shl 7)
         val tag = frame[6].toInt() and 0x7F
         if (totalLen == 0) {
-            return when (val kind = frame[4].toInt() and 0xFF) {
-                0x00 -> RxEvent.Ack(tag = tag, ok = true)
-                else -> RxEvent.Control(kind)
+            val kind = frame[4].toInt() and 0xFF
+            val flags = frame[5].toInt() and 0xFF
+            return when (kind) {
+                0x00 -> RxEvent.Ack(tag = tag, ok = flags == 0)
+                0x01, 0x02 -> RxEvent.Control(kind = kind, flags = flags)
+                0x03 -> RxEvent.Control(kind = kind, msgId = tag, startSeq = flags)
+                else -> RxEvent.Control(kind = kind, flags = flags, msgId = tag)
             }
         }
         val asm = assemblies.getOrPut(tag) { Assembly(ByteArray(totalLen), BooleanArray(totalLen)) }

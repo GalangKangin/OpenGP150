@@ -67,6 +67,11 @@ mod bare_metal {
         }
     }
 
+    #[used]
+    #[unsafe(link_section = ".rodata")]
+    static FW_BUILD_ID_BLOCK: [u8; opengp150_core::OGPB_BLOCK_LEN] =
+        opengp150_core::FwBuildIdentity::current_block();
+
     #[unsafe(link_section = ".ocram_bss")]
     static FW_NODE: StaticCell<FwNode> = StaticCell::new(FwNode::new());
     #[unsafe(link_section = ".sdram_bss")]
@@ -467,14 +472,14 @@ mod bare_metal {
             return 0.0;
         }
         let ax = x.abs();
-        if ax <= 0.80 {
+        if ax <= 0.966 {
             return x;
         }
-        let excess = ((ax - 0.80) * 5.0).clamp(0.0, 6.0);
-        // Fast Pade tanh on [0..6]: x*(27 + x^2) / (27 + 9*x^2), smoothly saturates to 1.0
+        let excess = ((ax - 0.966) * (1.0 / 0.034)).clamp(0.0, 6.0);
+        // Fast Pade tanh on [0..6]: smoothly saturates to 0.9999 without digital wrap-around.
         let e2 = excess * excess;
-        let t = (excess * (27.0 + e2) / (27.0 + 9.0 * e2)).min(0.975);
-        let mag = 0.80 + 0.195 * t;
+        let t = (excess * (27.0 + e2) / (27.0 + 9.0 * e2)).min(0.997);
+        let mag = 0.966 + 0.0339 * t;
         if x < 0.0 { -mag } else { mag }
     }
 
@@ -486,6 +491,9 @@ mod bare_metal {
     static AUDIO_HAD_OVERRUN: AtomicBool = AtomicBool::new(false);
     static AUDIO_RESYNC_REQ: AtomicBool = AtomicBool::new(false);
     static CPU_METER_RESEED: AtomicBool = AtomicBool::new(false);
+    static PENDING_SCENE_IDX: AtomicU8 = AtomicU8::new(0xFF);
+    static SCENE_NEED_ASSET_SYNC: AtomicBool = AtomicBool::new(false);
+    static SCENE_UI_DIRTY: AtomicBool = AtomicBool::new(false);
     /// Lock-free 3-state audio switch machine:
     /// `0 = Running`, `1 = FadingOut` (384 smp), `2 = MutedLoading` (ISR outputs 0s, never touches `FW_NODE`),
     /// `3 = FadingIn` (384 smp).
@@ -512,8 +520,8 @@ mod bare_metal {
     #[unsafe(no_mangle)]
     #[unsafe(link_section = ".text.itcm_irq")]
     pub unsafe extern "C" fn DMA10_DMA26_IRQHandler() {
-        const DAC_FULL_SCALE: f32 = opengp150_core::dsp::STOCK_AUDIO_SCALE;
-        const INV_BT_SCALE: f32 = 1.0 / opengp150_core::dsp::STOCK_AUDIO_SCALE;
+        const DAC_FULL_SCALE: f32 = 2_147_483_392.0; // 0x7FFF_FF00 exact 24-bit full scale in 32-bit I2S
+        const INV_BT_SCALE: f32 = 1.0 / opengp150_core::dsp::FULL_SCALE_24_IN_32;
         const HALF_TX_WORDS: usize = DMA_TX_WORDS / 2;
         const HALF_RX_WORDS: usize = DMA_RX_WORDS / 2;
         unsafe {
@@ -690,7 +698,16 @@ mod bare_metal {
                 r_blk.copy_from_slice(&dry_r);
             }
 
+            let pend_sc = PENDING_SCENE_IDX.swap(0xFF, Ordering::AcqRel);
+            if pend_sc < opengp150_core::SCENE_COUNT as u8 {
+                let need_sync = node.select_scene_rt(pend_sc);
+                if need_sync {
+                    SCENE_NEED_ASSET_SYNC.store(true, Ordering::Release);
+                }
+                SCENE_UI_DIRTY.store(true, Ordering::Release);
+            }
             node.service_stereo_audio_block(&mut l_blk, &mut r_blk);
+            node.dsp.raw_adc_peak = opengp150_core::dsp::sanitize_meter_peak(adc.raw_adc_peak);
 
             // Apply smooth 8 ms (384-sample) lock-free switch fade-out / fade-in right on the DSP wet bus.
             if sw_state == SW_FADING_OUT {
@@ -753,12 +770,20 @@ mod bare_metal {
             let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
             drum_eng.process_stereo_block(&mut drum_l, &mut drum_r, &drum_cfg);
 
+            let main_out_mode = node.global.main_out_mode.min(2);
             let mut pre_clip = false;
             for i in 0..AUDIO_BLOCK_SAMPLES {
-                let mix_l = wet_l[i]
+                let mut mix_l = wet_l[i]
                     + (drum_l[i] + usb_pb_l[i] * usb_pb_gain + bt_l[i] * bt_gain) * out_trim;
-                let mix_r = wet_r[i]
+                let mut mix_r = wet_r[i]
                     + (drum_r[i] + usb_pb_r[i] * usb_pb_gain + bt_r[i] * bt_gain) * out_trim;
+                if main_out_mode == 1 {
+                    let m = 0.5 * (mix_l + mix_r);
+                    mix_l = m;
+                    mix_r = m;
+                } else if main_out_mode == 2 {
+                    mix_r = mix_l;
+                }
                 l_blk[i] = mix_l;
                 r_blk[i] = mix_r;
                 if mix_l.abs() >= 0.96 || mix_r.abs() >= 0.96 {
@@ -1608,6 +1633,10 @@ mod bare_metal {
         cpu_guard_banner: bool,
         stomp_help_open: bool,
         help_page: u8,
+        mode_toast_until_ms: u32,
+        mode_toast_code: u8,
+        tap_tempo_active: bool,
+        tap_blink_on: bool,
         bt_active: bool,
         save_prev_page: lpspi::UiPage,
         save_orig_slot: u16,
@@ -1720,13 +1749,39 @@ mod bare_metal {
         }
     }
 
+    unsafe fn read_mute_gpio_state() -> u8 {
+        unsafe {
+            let g2_27 = iomuxc::gpio_read_pin(iomuxc::GPIO2_BASE, 27);
+            let g2_13 = iomuxc::gpio_read_pin(iomuxc::GPIO2_BASE, 13);
+            let g2_10 = iomuxc::gpio_read_pin(iomuxc::GPIO2_BASE, 10);
+            let g2_4 = iomuxc::gpio_read_pin(iomuxc::GPIO2_BASE, 4);
+            let g1_27 = iomuxc::gpio_read_pin(iomuxc::GPIO1_BASE, 27);
+            let g2_5 = iomuxc::gpio_read_pin(iomuxc::GPIO2_BASE, 5);
+            let g1_22 = iomuxc::gpio_read_pin(iomuxc::GPIO1_BASE, 22);
+            0x80u8
+                | u8::from(g2_27)
+                | (u8::from(g2_13) << 1)
+                | (u8::from(g2_10) << 2)
+                | (u8::from(g2_4) << 3)
+                | (u8::from(g1_27) << 4)
+                | (u8::from(g2_5) << 5)
+                | (u8::from(g1_22) << 6)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn apply_global_hw_pins(g: &GlobalSettings) {
         unsafe {
-            // Unmute headphone & line outputs (`GPIO2[27]=1`), keep fixed CTRL mux (`GPIO2[20]=0, GPIO2[23]=1`),
+            // Match stock V1.1.1 `0xceb8` (`0x2ff1c..0x300a2`): GPIO2[27] controls Reverse 5V OTG boost
+            // (0 = normal Charge/NoPower, 1 = Reverse 5V boost ONLY), NOT an audio unmute pin.
+            iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 27, g.usb_charge == 2);
+            // Hold analog output power/unmute rails at stock `0xce74` state (`GPIO2[13]=1, GPIO2[10]=0, GPIO2[4]=0`).
+            iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 13, true);
+            iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 10, false);
+            iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 4, false);
+            // Keep fixed CTRL mux (`GPIO2[20]=0, GPIO2[23]=1`),
             // switch `EXP/FS IN` mux (`GPIO2[22]=0` for Ext EXP2 `adc[2]`, `1` for Ext FS), set real TRS/TRRS switch (`GPIO2[5]`/`GPIO1[27]`),
             // and forward USB charge mode (`0=Charge`, `1=No Power`, `2=Reverse`) to LPUART5 PMU.
-            iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 27, true);
             iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 20, false);
             iomuxc::gpio_write_pin(iomuxc::GPIO2_BASE, 23, true);
             let ext_exp_hw = g.ext_jack_mode == 1 || (g.ext_jack_mode != 2 && g.exp_source != 0);
@@ -1764,6 +1819,7 @@ mod bare_metal {
             routes,
             sample_rate,
             tuner_enabled,
+            tuner_mode,
             tuner_midi_note,
             tuner_octave,
             tuner_cents,
@@ -1879,6 +1935,7 @@ mod bare_metal {
                     node.dsp.routes,
                     node.dsp.sample_rate,
                     node.tuner.enabled,
+                    node.tuner.mode,
                     node.tuner.note_idx,
                     node.tuner.octave,
                     node.tuner.cents,
@@ -1963,6 +2020,7 @@ mod bare_metal {
             dsp_warn,
             selected_model_label: &selected_model_label,
             tuner_enabled,
+            tuner_mode,
             tuner_midi_note,
             tuner_octave,
             tuner_cents,
@@ -2012,6 +2070,13 @@ mod bare_metal {
             cpu_guard_banner: panel.cpu_guard_banner,
             stomp_help_open: panel.stomp_help_open,
             help_page: panel.help_page,
+            mode_toast: if panel.mode_toast_until_ms != 0 {
+                Some(opengp150_core::fs_ctrl::FootswitchCtrl::mode_toast_label(panel.mode_toast_code))
+            } else {
+                None
+            },
+            tap_tempo_active: panel.tap_tempo_active,
+            tap_blink_on: panel.tap_blink_on,
         };
         unsafe { lpspi::lcd_render_status(&ui, full_clear) };
     }
@@ -2110,25 +2175,27 @@ mod bare_metal {
             8 => g.bt_vol = (g.bt_vol as i32 + d).clamp(0, 100) as u8,
             9 => g.midi_channel = (g.midi_channel as i32 + d).rem_euclid(17) as u8,
             10 => g.midi_in_source = (g.midi_in_source as i32 + d).rem_euclid(4) as u8,
-            11 => g.eq_enabled = !g.eq_enabled,
-            13 => {
+            11 => g.midi_cc_profile = u8::from(g.midi_cc_profile == 0),
+            12 => g.eq_enabled = !g.eq_enabled,
+            14 => {
                 g.hp_mode = u8::from(g.hp_mode == 0);
                 unsafe { apply_global_hw_pins(g) };
             }
-            14 => {
+            15 => {
                 g.usb_charge = (g.usb_charge as i32 + d).rem_euclid(3) as u8;
                 unsafe { apply_global_hw_pins(g) };
             }
-            15 => g.cpu_mode = (g.cpu_mode as i32 + d).rem_euclid(6) as u8,
-            16 => {
+            16 => g.cpu_mode = (g.cpu_mode as i32 + d).rem_euclid(6) as u8,
+            17 => {
                 g.lcd_brightness = (g.lcd_brightness as i32 + d * 5).clamp(10, 100) as u8;
                 unsafe { lpspi::set_backlight_brightness(g.lcd_brightness) };
             }
-            17 => g.footswitch_mode = (g.footswitch_mode as i32 + d).rem_euclid(4) as u8,
-            18 => g.midi_tx_feedback = !g.midi_tx_feedback,
-            19 => g.midi_clock_sync = !g.midi_clock_sync,
-            20 => g.auto_save_preset = !g.auto_save_preset,
-            21 => g.fine_param_step = !g.fine_param_step,
+            18 => g.footswitch_mode = (g.footswitch_mode as i32 + d).rem_euclid(4) as u8,
+            19 => g.midi_tx_feedback = !g.midi_tx_feedback,
+            20 => g.midi_clock_sync = !g.midi_clock_sync,
+            21 => g.auto_save_preset = !g.auto_save_preset,
+            22 => g.fine_param_step = !g.fine_param_step,
+            23 => g.main_out_mode = (g.main_out_mode as i32 + d).rem_euclid(3) as u8,
             _ => return false,
         }
         true
@@ -2320,6 +2387,7 @@ mod bare_metal {
             hal::init_audio_and_spi_peripherals();
             lpspi::init_lpspi1_slave();
             lpspi::init_st7789v_display();
+            lpspi::reset_ui_cache();
             LCD_READY.store(true, core::sync::atomic::Ordering::Release);
             lpspi::init_backlight_pwm(75);
             lpspi::lcd_draw_boot_splash_init(opengp150_core::FW_VERSION_STR.as_bytes());
@@ -2415,6 +2483,13 @@ mod bare_metal {
                 );
             }
             let (hp_flags, hp_mode_diag) = read_hp_diag_flags(node.global.hp_mode);
+            node.codec_regs = [
+                codec_status.es8156_reg12,
+                codec_status.es8156_reg13,
+                codec_status.adc_pga_reg,
+                codec_status.adc_ctl1_reg,
+            ];
+            node.mute_gpio_state = read_mute_gpio_state();
             node.audio_diag = sai_codec::audio_hw_diag_bytes(
                 codec_status,
                 sai_master_mode,
@@ -2516,6 +2591,10 @@ mod bare_metal {
                 cpu_guard_banner: false,
                 stomp_help_open: false,
                 help_page: 0,
+                mode_toast_until_ms: 0,
+                mode_toast_code: 0,
+                tap_tempo_active: false,
+                tap_blink_on: false,
                 bt_active: false,
                 save_prev_page: lpspi::UiPage::Home,
                 save_orig_slot: node.active_slot,
@@ -2565,17 +2644,12 @@ mod bare_metal {
             let mut exp2_smoothed = init_adc[2];
             let mut last_exp2_raw = exp2_smoothed;
             let mut enc_filters = [opengp150_core::EncoderFilter::default(); 4];
-            let mut fs_pending: u16 = 0;
-            let mut fs_pending_ms: u32 = 0;
-            let mut fs_combo_ms: Option<u32> = None;
-            let mut fs_combo_hold_done = false;
-            let mut stomp_fs_held: u8 = 0;
+            let mut fs_ctrl = opengp150_core::fs_ctrl::FootswitchCtrl::new();
+            let mut fs_b_flash_until_ms: u32 = 0;
             let mut global_save_due_ms: Option<u32> = None;
             let mut pending_bank_save: Option<(u16, u32)> = None;
             let mut save_banner_until: u32 = 0;
             let mut cpu_guard_until_ms: u32 = 0;
-            let mut looper_fs_hold_ms: Option<u32> = None;
-            let mut looper_fs_hold_done = false;
             let mut last_looper_ui_ms: u32 = 0;
             let mut meter_env: f32 = 0.0;
             let mut meter_clip_until_ms: u32 = 0;
@@ -3711,8 +3785,24 @@ mod bare_metal {
 
                     // Shift-register LEDs (`74HC595` active-low) & switch scan (`74HC165` + discrete GPIOs).
                     // Note: Bluetooth blue LED is `GPIO2[15]` (`set_panel_led`), not shift-register bit 6.
-                    let led_mask: u8 = if node.tuner.enabled {
-                        controls_uart::LED_FS_A_R | controls_uart::LED_FS_B_R
+                    let bpm_now = node.dsp.tempo_bpm.clamp(40, 300) as u32;
+                    let beat_period = (60_000 / bpm_now).max(150);
+                    let tap_blink = fs_ctrl.tap_tempo_active && (now_ms % beat_period) < (beat_period / 3);
+                    if panel.tap_tempo_active != fs_ctrl.tap_tempo_active || panel.tap_blink_on != tap_blink {
+                        panel.tap_tempo_active = fs_ctrl.tap_tempo_active;
+                        panel.tap_blink_on = tap_blink;
+                        ui_dirty = true;
+                    }
+                    if panel.mode_toast_until_ms != 0 && !fs_ctrl.mode_toast_active(now_ms) {
+                        panel.mode_toast_until_ms = 0;
+                        ui_dirty = true;
+                    }
+                    let mut led_mask: u8 = if node.tuner.enabled {
+                        if node.tuner.mode == 2 {
+                            controls_uart::LED_FS_A_R | controls_uart::LED_FS_B_R
+                        } else {
+                            controls_uart::LED_FS_A_G | controls_uart::LED_FS_B_R
+                        }
                     } else if panel.page == lpspi::UiPage::Looper {
                         use opengp150_core::looper::LooperState;
                         match node.looper.state {
@@ -3772,6 +3862,18 @@ mod bare_metal {
                         fs_a | fs_b
                     };
 
+                    if fs_ctrl.tap_tempo_active {
+                        led_mask &= !(controls_uart::LED_FS_A_R | controls_uart::LED_FS_A_G);
+                        if tap_blink {
+                            led_mask |= controls_uart::LED_FS_A_R | controls_uart::LED_FS_A_G;
+                        }
+                    }
+                    if fs_b_flash_until_ms != 0 && fs_b_flash_until_ms.wrapping_sub(now_ms) < 0x8000_0000 {
+                        led_mask |= controls_uart::LED_FS_B_B;
+                    } else {
+                        fs_b_flash_until_ms = 0;
+                    }
+
                     let mut sr_in = [0u8; 1];
                     controls_uart::shift_reg_exchange(&[!led_mask], &mut sr_in);
                     let disc = controls_uart::read_discrete_switches();
@@ -3781,60 +3883,6 @@ mod bare_metal {
                         let rising = raw_sw & !stable_sw;
                         let falling = !raw_sw & stable_sw;
                         stable_sw = raw_sw;
-                        let both_fs = controls_uart::SW_FS_A | controls_uart::SW_FS_B;
-
-                        for (idx, fs_bit) in [(0usize, controls_uart::SW_FS_A), (1usize, controls_uart::SW_FS_B)] {
-                            if (falling & fs_bit) != 0 && (stomp_fs_held & (1 << idx)) != 0 {
-                                stomp_fs_held &= !(1 << idx);
-                                if node.global.footswitch_mode != 0 && !fs_combo_hold_done {
-                                    let prev_fs_mode = node.global.footswitch_mode;
-                                    let heavy = with_irq_off(|| stomp_targets_heavy_or_switch(node, idx));
-                                    if heavy {
-                                        flush_pending_bank_save(node, &mut pending_bank_save);
-                                        begin_preset_switch(node);
-                                    }
-                                    let out = if heavy {
-                                        node.trigger_stomp_slot(idx, false, None, now_ms)
-                                    } else {
-                                        with_irq_off(|| node.trigger_stomp_slot(idx, false, None, now_ms))
-                                    };
-                                    if heavy || out.switched_preset {
-                                        finish_switch_fade_in(node);
-                                    }
-                                    apply_midi_outcome_side_effects(
-                                        node,
-                                        bt,
-                                        &mut panel,
-                                        &mut pending_bank_save,
-                                        &mut global_save_due_ms,
-                                        &mut ui_dirty,
-                                        &mut full_clear_next,
-                                        now_ms,
-                                        prev_fs_mode,
-                                        &out,
-                                    );
-                                }
-                            }
-                        }
-
-                        if fs_combo_ms.is_some() && (stable_sw & both_fs) != both_fs {
-                            fs_combo_ms = None;
-                            if !fs_combo_hold_done {
-                                with_irq_off(|| {
-                                    node.tuner.enabled = !node.tuner.enabled;
-                                });
-                                if node.tuner.enabled && panel.page != lpspi::UiPage::Home {
-                                    panel.page = lpspi::UiPage::Home;
-                                    panel.param_editing = false;
-                                    panel.exp_cal_step = 0;
-                                    full_clear_next = true;
-                                }
-                                ui_dirty = true;
-                            }
-                        }
-                        if (stable_sw & both_fs) == 0 {
-                            fs_combo_hold_done = false;
-                        }
 
                         if (falling & controls_uart::SW_EDIT) != 0 {
                             if edit_press_ms.take().is_some()
@@ -3877,63 +3925,15 @@ mod bare_metal {
                             drum_hold_triggered = false;
                         }
                         if rising != 0 {
-                            if (raw_sw & both_fs) == both_fs && (rising & both_fs) != 0 {
-                                fs_pending = 0;
-                                fs_combo_ms = Some(now_ms);
-                                fs_combo_hold_done = false;
-                            } else if (rising & both_fs) != 0 {
-                                if panel.page == lpspi::UiPage::SavePrompt {
-                                    with_irq_off(|| {
-                                        node.active_slot = panel.save_orig_slot;
-                                    });
-                                    panel.page = panel.save_prev_page;
-                                    panel.param_editing = false;
-                                    full_clear_next = true;
-                                }
-                                if fs_pending != 0 {
-                                    if node.global.footswitch_mode != 0 {
-                                        let prev_fs_mode = node.global.footswitch_mode;
-                                        let idx = if fs_pending == controls_uart::SW_FS_A { 0 } else { 1 };
-                                        let heavy = with_irq_off(|| stomp_targets_heavy_or_switch(node, idx));
-                                        if heavy {
-                                            flush_pending_bank_save(node, &mut pending_bank_save);
-                                            begin_preset_switch(node);
-                                        }
-                                        let out = if heavy {
-                                            node.trigger_stomp_slot(idx, true, None, now_ms)
-                                        } else {
-                                            with_irq_off(|| node.trigger_stomp_slot(idx, true, None, now_ms))
-                                        };
-                                        if heavy || out.switched_preset {
-                                            finish_switch_fade_in(node);
-                                        }
-                                        apply_midi_outcome_side_effects(
-                                            node,
-                                            bt,
-                                            &mut panel,
-                                            &mut pending_bank_save,
-                                            &mut global_save_due_ms,
-                                            &mut ui_dirty,
-                                            &mut full_clear_next,
-                                            now_ms,
-                                            prev_fs_mode,
-                                            &out,
-                                        );
-                                    } else {
-                                        // Two rapid independent taps -> flush pending save to dirty slot first!
-                                        flush_pending_bank_save(node, &mut pending_bank_save);
-                                        let delta = if fs_pending == controls_uart::SW_FS_A { -1 } else { 1 };
-                                        step_preset_glitch_free(node, delta);
-                                        emit_pc_feedback_if_enabled(node, bt);
-                                        let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
-                                        let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
-                                        sync_panel_param_menu_eid(&mut panel, eid, false);
-                                        global_save_due_ms = Some(now_ms.wrapping_add(500));
-                                        ui_dirty = true;
-                                    }
-                                }
-                                fs_pending = rising & both_fs;
-                                fs_pending_ms = now_ms;
+                            if (rising & (controls_uart::SW_FS_A | controls_uart::SW_FS_B)) != 0
+                                && panel.page == lpspi::UiPage::SavePrompt
+                            {
+                                with_irq_off(|| {
+                                    node.active_slot = panel.save_orig_slot;
+                                });
+                                panel.page = panel.save_prev_page;
+                                panel.param_editing = false;
+                                full_clear_next = true;
                             }
 
                             if node.global.ext_jack_mode == 0
@@ -4258,18 +4258,18 @@ mod bare_metal {
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
-                                                22 => {
+                                                23 => {
                                                     panel.page = lpspi::UiPage::Looper;
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
-                                                23 => {
+                                                24 => {
                                                     panel.page = lpspi::UiPage::HelpGuide;
                                                     panel.help_page = 0;
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
-                                                24 => {
+                                                25 => {
                                                     usb1::request_bootloader_reboot();
                                                 }
                                                 _ => {
@@ -4412,27 +4412,27 @@ mod bare_metal {
                                         }
                                         lpspi::UiPage::GlobalMenu => {
                                             let cur = panel.global_cursor as usize;
-                                            if cur == 11 {
+                                            if cur == 12 {
                                                 panel.page = lpspi::UiPage::GlobalEqMenu;
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
-                                            } else if cur == 12 {
+                                            } else if cur == 13 {
                                                 panel.page = lpspi::UiPage::ExpMenu;
                                                 panel.exp_draft.begin(&with_irq_off(|| node.global));
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
-                                            } else if cur == 22 {
+                                            } else if cur == 24 {
                                                 panel.page = lpspi::UiPage::Looper;
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
-                                            } else if cur == 23 {
+                                            } else if cur == 25 {
                                                 panel.page = lpspi::UiPage::HelpGuide;
                                                 panel.help_page = 0;
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
-                                            } else if cur == 24 {
+                                            } else if cur == 26 {
                                                 usb1::request_bootloader_reboot();
-                                            } else if matches!(cur, 2 | 3 | 7 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 21) {
+                                            } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23) {
                                                 let (_, should_persist) = apply_global_panel_step(
                                                     node, &mut panel, bt, cur, 1,
                                                 );
@@ -4543,129 +4543,148 @@ mod bare_metal {
                         ui_dirty = true;
                     }
 
-                    // Long-press FS B (>= 800 ms) clears loop when on UiPage::Looper
-                    if panel.page == lpspi::UiPage::Looper {
-                        if (stable_sw & controls_uart::SW_FS_B) != 0 && (stable_sw & controls_uart::SW_FS_A) == 0 {
-                            if looper_fs_hold_ms.is_none() {
-                                looper_fs_hold_ms = Some(now_ms);
-                                looper_fs_hold_done = false;
-                            } else if !looper_fs_hold_done
-                                && looper_fs_hold_ms.is_some_and(|t0| now_ms.wrapping_sub(t0) >= 800)
-                            {
-                                looper_fs_hold_done = true;
-                                with_irq_off(|| node.looper_action(3));
-                                ui_dirty = true;
-                            }
-                        } else {
-                            looper_fs_hold_ms = None;
-                            looper_fs_hold_done = false;
-                        }
-                    } else {
-                        looper_fs_hold_ms = None;
-                        looper_fs_hold_done = false;
-                    }
-
-                    // Long-press FS A + FS B (>= 600 ms):
-                    // - On Stomp Deck (`UiPage::StompGig`): cycles FS Mode (Patch -> Stomp -> Scenes -> Hybrid)
-                    // - On Main View (`UiPage::Home`): opens 3-Minute SDRAM Looper
-                    // - On Looper View (`UiPage::Looper`): returns to Main View
-                    if !fs_combo_hold_done
-                        && (stable_sw & (controls_uart::SW_FS_A | controls_uart::SW_FS_B))
-                            == (controls_uart::SW_FS_A | controls_uart::SW_FS_B)
-                        && fs_combo_ms.is_some_and(|t0| now_ms.wrapping_sub(t0) >= 600)
-                    {
-                        fs_combo_hold_done = true;
-                        fs_combo_ms = None;
-                        match panel.page {
-                            lpspi::UiPage::StompGig => {
-                                with_irq_off(|| {
-                                    node.global.footswitch_mode = (node.global.footswitch_mode + 1) % 4;
-                                });
-                                panel.stomp_help_open = false;
-                                panel.param_editing = false;
-                                full_clear_next = true;
-                                global_save_due_ms = Some(now_ms.wrapping_add(500));
-                                ui_dirty = true;
-                            }
-                            lpspi::UiPage::Home => {
-                                panel.page = lpspi::UiPage::Looper;
-                                panel.param_editing = false;
-                                full_clear_next = true;
-                                ui_dirty = true;
-                            }
-                            lpspi::UiPage::Looper => {
+                    // Shared deterministic FootswitchCtrl (Tuner [A]Mute/Byp [B]Exit, Hold FSB=Mode, Hold FSA=Tap Tempo)
+                    let fs_mask = (u8::from((stable_sw & controls_uart::SW_FS_A) != 0) * opengp150_core::fs_ctrl::FS_BIT_A)
+                        | (u8::from((stable_sw & controls_uart::SW_FS_B) != 0) * opengp150_core::fs_ctrl::FS_BIT_B);
+                    let fs_ctx = match panel.page {
+                        lpspi::UiPage::StompGig => opengp150_core::fs_ctrl::FsContext::StompDeck,
+                        lpspi::UiPage::Looper => opengp150_core::fs_ctrl::FsContext::Looper,
+                        lpspi::UiPage::DrumMenu => opengp150_core::fs_ctrl::FsContext::Drum,
+                        _ => opengp150_core::fs_ctrl::FsContext::Normal,
+                    };
+                    let mom_mask = with_irq_off(|| {
+                        let m0 = u8::from(node.midi_cfg.stomps[0].enabled && node.midi_cfg.stomps[0].behavior == 1)
+                            * opengp150_core::fs_ctrl::FS_BIT_A;
+                        let m1 = u8::from(node.midi_cfg.stomps[1].enabled && node.midi_cfg.stomps[1].behavior == 1)
+                            * opengp150_core::fs_ctrl::FS_BIT_B;
+                        m0 | m1
+                    });
+                    let fs_act = fs_ctrl.update(
+                        fs_mask,
+                        now_ms,
+                        fs_ctx,
+                        node.tuner.enabled,
+                        node.global.footswitch_mode,
+                        mom_mask,
+                    );
+                    match fs_act {
+                        opengp150_core::fs_ctrl::FsAction::None => {}
+                        opengp150_core::fs_ctrl::FsAction::TunerToggle => {
+                            with_irq_off(|| {
+                                node.tuner.enabled = !node.tuner.enabled;
+                            });
+                            if node.tuner.enabled && panel.page != lpspi::UiPage::Home {
                                 panel.page = lpspi::UiPage::Home;
                                 panel.param_editing = false;
+                                panel.exp_cal_step = 0;
                                 full_clear_next = true;
-                                ui_dirty = true;
                             }
-                            _ => {}
+                            ui_dirty = true;
                         }
-                    }
-
-                    // Flush deferred single-footswitch action after A+B combo window
-                    let fs_win = if node.global.footswitch_mode == 1 { 70 } else { 90 };
-                    if fs_pending != 0
-                        && ((raw_sw & fs_pending) == 0
-                            || now_ms.wrapping_sub(fs_pending_ms) >= fs_win)
-                    {
-                        let pend = fs_pending;
-                        fs_pending = 0;
-                        if panel.page == lpspi::UiPage::Looper {
-                            if pend == controls_uart::SW_FS_A {
-                                with_irq_off(|| node.looper_action(0));
-                                ui_dirty = true;
-                            } else if !looper_fs_hold_done {
-                                with_irq_off(|| node.looper_action(1));
-                                ui_dirty = true;
-                            }
-                        } else if panel.page == lpspi::UiPage::DrumMenu {
+                        opengp150_core::fs_ctrl::FsAction::TunerMuteBypassToggle => {
+                            with_irq_off(|| {
+                                node.tuner.mode = if node.tuner.mode == 2 { 0 } else { 2 };
+                            });
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::TunerExit => {
+                            with_irq_off(|| {
+                                node.tuner.enabled = false;
+                            });
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::CycleQuickMode(next_mode) => {
+                            with_irq_off(|| {
+                                node.global.footswitch_mode = next_mode;
+                            });
+                            panel.page = if next_mode == 1 {
+                                lpspi::UiPage::StompGig
+                            } else {
+                                lpspi::UiPage::Home
+                            };
+                            panel.mode_toast_code = next_mode;
+                            panel.mode_toast_until_ms = now_ms.wrapping_add(opengp150_core::fs_ctrl::MODE_TOAST_MS);
+                            panel.stomp_help_open = false;
+                            panel.param_editing = false;
+                            full_clear_next = true;
+                            fs_b_flash_until_ms = now_ms.wrapping_add(300);
+                            global_save_due_ms = Some(now_ms.wrapping_add(500));
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::CycleAllMode => {
+                            let next_mode = with_irq_off(|| {
+                                node.global.footswitch_mode = (node.global.footswitch_mode + 1) % 4;
+                                node.global.footswitch_mode
+                            });
+                            panel.mode_toast_code = next_mode;
+                            panel.mode_toast_until_ms = now_ms.wrapping_add(opengp150_core::fs_ctrl::MODE_TOAST_MS);
+                            panel.stomp_help_open = false;
+                            panel.param_editing = false;
+                            full_clear_next = true;
+                            global_save_due_ms = Some(now_ms.wrapping_add(500));
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::TapTempoHit => {
+                            with_irq_off(|| {
+                                node.apply_tap_tempo(9, now_ms);
+                            });
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::TapTempoTimeout => {
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::ToggleLooperPage => {
+                            panel.page = if panel.page == lpspi::UiPage::Looper {
+                                lpspi::UiPage::Home
+                            } else {
+                                lpspi::UiPage::Looper
+                            };
+                            panel.param_editing = false;
+                            full_clear_next = true;
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::LooperAction(code) => {
+                            with_irq_off(|| node.looper_action(code));
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::DrumToggle => {
                             let packed = with_irq_off(|| {
-                                if pend == controls_uart::SW_FS_A {
-                                    node.drum.enabled = !node.drum.enabled;
-                                    if node.drum.enabled && node.drum.sync {
-                                        node.dsp.tempo_bpm = node.drum.bpm.clamp(40, 250);
-                                    }
-                                } else {
-                                    node.apply_drum_tap_tempo(now_ms);
+                                node.drum.enabled = !node.drum.enabled;
+                                if node.drum.enabled && node.drum.sync {
+                                    node.dsp.tempo_bpm = node.drum.bpm.clamp(40, 250);
                                 }
                                 node.drum.pack_u32()
                             });
                             DRUM_STATE_PACKED.store(packed, Ordering::Release);
                             ui_dirty = true;
-                        } else if node.global.footswitch_mode == 2 {
-                            // Scenes Mode: FS A = Prev Scene (S1..S3), FS B = Next Scene (S1..S3)
-                            let delta = if pend == controls_uart::SW_FS_A { 2u8 } else { 1u8 };
-                            with_irq_off(|| {
-                                let next = (node.active_scenes.active_scene + delta) % 3;
-                                let _ = node.select_scene(next);
-                                node.save_active_to_bank_if_auto();
+                        }
+                        opengp150_core::fs_ctrl::FsAction::DrumTap => {
+                            let packed = with_irq_off(|| {
+                                node.apply_drum_tap_tempo(now_ms);
+                                node.drum.pack_u32()
                             });
+                            DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::StepPreset(delta) => {
+                            flush_pending_bank_save(node, &mut pending_bank_save);
+                            step_preset_glitch_free(node, delta);
+                            emit_pc_feedback_if_enabled(node, bt);
+                            let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                            let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                            sync_panel_param_menu_eid(&mut panel, eid, false);
+                            global_save_due_ms = Some(now_ms.wrapping_add(500));
+                            ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::StepScene(delta) => {
+                            let next = (node.active_scenes.active_scene + delta)
+                                % (opengp150_core::SCENE_COUNT as u8);
+                            PENDING_SCENE_IDX.store(next, Ordering::Release);
                             pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
                             ui_dirty = true;
-                        } else if node.global.footswitch_mode == 3 {
-                            // Hybrid Mode: FS A = Next Preset, FS B = Next Scene (S1..S3)
-                            if pend == controls_uart::SW_FS_A {
-                                flush_pending_bank_save(node, &mut pending_bank_save);
-                                step_preset_glitch_free(node, 1);
-                                emit_pc_feedback_if_enabled(node, bt);
-                                let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
-                                let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
-                                sync_panel_param_menu_eid(&mut panel, eid, false);
-                                global_save_due_ms = Some(now_ms.wrapping_add(500));
-                            } else {
-                                with_irq_off(|| {
-                                    let next = (node.active_scenes.active_scene + 1) % 3;
-                                    let _ = node.select_scene(next);
-                                    node.save_active_to_bank_if_auto();
-                                });
-                                pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
-                            }
-                            ui_dirty = true;
-                        } else if node.global.footswitch_mode == 1 {
+                        }
+                        opengp150_core::fs_ctrl::FsAction::StompPress(idx) => {
                             let prev_fs_mode = node.global.footswitch_mode;
-                            let idx = if pend == controls_uart::SW_FS_A { 0 } else { 1 };
-                            let still_down = (raw_sw & pend) != 0;
                             let heavy = with_irq_off(|| stomp_targets_heavy_or_switch(node, idx));
                             if heavy {
                                 flush_pending_bank_save(node, &mut pending_bank_save);
@@ -4691,39 +4710,39 @@ mod bare_metal {
                                 prev_fs_mode,
                                 &out_press,
                             );
-                            if still_down {
-                                stomp_fs_held |= 1 << idx;
-                            } else {
-                                let prev_fs_mode2 = node.global.footswitch_mode;
-                                let out_rel = if heavy {
-                                    node.trigger_stomp_slot(idx, false, None, now_ms)
-                                } else {
-                                    with_irq_off(|| node.trigger_stomp_slot(idx, false, None, now_ms))
-                                };
-                                apply_midi_outcome_side_effects(
-                                    node,
-                                    bt,
-                                    &mut panel,
-                                    &mut pending_bank_save,
-                                    &mut global_save_due_ms,
-                                    &mut ui_dirty,
-                                    &mut full_clear_next,
-                                    now_ms,
-                                    prev_fs_mode2,
-                                    &out_rel,
-                                );
-                            }
-                        } else {
-                            flush_pending_bank_save(node, &mut pending_bank_save);
-                            let delta = if pend == controls_uart::SW_FS_A { -1 } else { 1 };
-                            step_preset_glitch_free(node, delta);
-                            emit_pc_feedback_if_enabled(node, bt);
-                            let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
-                            let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
-                            sync_panel_param_menu_eid(&mut panel, eid, false);
-                            global_save_due_ms = Some(now_ms.wrapping_add(500));
-                            ui_dirty = true;
                         }
+                        opengp150_core::fs_ctrl::FsAction::StompRelease(idx) => {
+                            let prev_fs_mode = node.global.footswitch_mode;
+                            let heavy = with_irq_off(|| stomp_targets_heavy_or_switch(node, idx));
+                            let out_rel = if heavy {
+                                node.trigger_stomp_slot(idx, false, None, now_ms)
+                            } else {
+                                with_irq_off(|| node.trigger_stomp_slot(idx, false, None, now_ms))
+                            };
+                            apply_midi_outcome_side_effects(
+                                node,
+                                bt,
+                                &mut panel,
+                                &mut pending_bank_save,
+                                &mut global_save_due_ms,
+                                &mut ui_dirty,
+                                &mut full_clear_next,
+                                now_ms,
+                                prev_fs_mode,
+                                &out_rel,
+                            );
+                        }
+                    }
+
+                    // Deferred non-RT work after an atomic ISR scene swap.
+                    if SCENE_UI_DIRTY.swap(false, Ordering::AcqRel) {
+                        if SCENE_NEED_ASSET_SYNC.swap(false, Ordering::AcqRel) {
+                            begin_preset_switch(node);
+                            node.sync_active_nam_and_cab_assets();
+                            finish_switch_fade_in(node);
+                        }
+                        pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                        ui_dirty = true;
                     }
 
                     // Poll 3.5mm MIC/PHONES jack detect (GPIO1[22], 100 ms debounce) & keep TRS/TRRS pins synced.
@@ -4734,6 +4753,7 @@ mod bare_metal {
                             hp_plugged_stable = hp_raw;
                             hp_debounce_cnt = 0;
                             apply_headphone_jack_pins(hp_plugged_stable, node.global.hp_mode);
+                            node.mute_gpio_state = read_mute_gpio_state();
                             bt.set_trrs_mic_active(hp_plugged_stable && node.global.hp_mode == 1);
                         }
                     } else {
@@ -4741,6 +4761,7 @@ mod bare_metal {
                         if node.global.hp_mode != last_hp_mode {
                             last_hp_mode = node.global.hp_mode;
                             apply_headphone_jack_pins(hp_plugged_stable, last_hp_mode);
+                            node.mute_gpio_state = read_mute_gpio_state();
                             bt.set_trrs_mic_active(hp_plugged_stable && last_hp_mode == 1);
                         }
                     }
@@ -4767,6 +4788,12 @@ mod bare_metal {
                                         HW_SAMPLE_RATE,
                                         !sai_master_mode,
                                     );
+                                    node.codec_regs = [
+                                        codec_status.es8156_reg12,
+                                        codec_status.es8156_reg13,
+                                        codec_status.adc_pga_reg,
+                                        codec_status.adc_ctl1_reg,
+                                    ];
                                     sai_codec::init_sai1_i2s(
                                         HW_MCLK_HZ,
                                         HW_SAMPLE_RATE,
@@ -4856,6 +4883,7 @@ mod bare_metal {
                                 mode_and_pmu,
                                 extra_hi_nibble,
                             );
+                            node.mute_gpio_state = read_mute_gpio_state();
                             node.bt_diag = bt_diag_now;
                             node.bt_corr = [
                                 bt_corr_bytes[0] as i8,

@@ -38,6 +38,9 @@ jobs:
   build-firmware:
     name: Build & Verify GP-150 Firmware
     runs-on: ubuntu-latest
+    outputs:
+      build_id: ${{ steps.ver.outputs.build_id }}
+      git_hash: ${{ steps.ver.outputs.git_hash }}
 
     steps:
       - name: Checkout repository
@@ -68,7 +71,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve version
+      - name: Resolve version & build identity
         id: ver
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -76,7 +79,11 @@ jobs:
           else
             VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           fi
+          BUILD_ID="$(tr -d '[:space:]' < BUILD_ID)"
+          GIT_HASH="$(git rev-parse --short=8 HEAD)"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_id=${BUILD_ID}" >> "${GITHUB_OUTPUT}"
+          echo "git_hash=${GIT_HASH}" >> "${GITHUB_OUTPUT}"
 
       - name: Run clippy
         run: cargo clippy -p opengp150-core -p opengp150 --all-targets
@@ -88,6 +95,10 @@ jobs:
         run: cargo build --release --bin opengp150
 
       - name: Build ARM Cortex-M7F firmware
+        env:
+          OPENGP150_BUILD_ID: ${{ steps.ver.outputs.build_id }}
+          OPENGP150_GIT_HASH: ${{ steps.ver.outputs.git_hash }}
+          OPENGP150_RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           cargo build --release --manifest-path crates/opengp150-fw/Cargo.toml --target thumbv7em-none-eabihf
           cargo build --release -p opengp150-recover --target thumbv7em-none-eabihf
@@ -107,15 +118,27 @@ jobs:
               if m:
                   sizes[m.group(1)] = int(m.group(2))
 
+          itcm = sizes.get(".vector_table", 0) + sizes.get(".itcm", 0)
           dtcm = sizes.get(".data", 0) + sizes.get(".bss", 0)
           ocram_dma = sizes.get(".ocram_dma", 0)
+          ocram_bss = sizes.get(".ocram_bss", 0)
+          sdram_bss = sizes.get(".sdram_bss", 0)
+          print(f"ITCM (.vector_table + .itcm): {itcm} / 229376 B")
           print(f"DTCM (.data + .bss): {dtcm} / 16384 B")
           print(f"OCRAM DMA (.ocram_dma): {ocram_dma} / 16384 B")
+          print(f"OCRAM BSS (.ocram_bss): {ocram_bss} / 507904 B")
+          print(f"SDRAM BSS (.sdram_bss): {sdram_bss} / 29360128 B")
 
+          if itcm > 229376:
+              sys.exit(f"ITCM budget exceeded: {itcm} > 229376 B")
           if dtcm > 16384:
               sys.exit(f"DTCM budget exceeded: {dtcm} > 16384 B")
           if ocram_dma > 16384:
               sys.exit(f"OCRAM DMA budget exceeded: {ocram_dma} > 16384 B")
+          if ocram_bss > 507904:
+              sys.exit(f"OCRAM BSS budget exceeded: {ocram_bss} > 507904 B")
+          if sdram_bss > 29360128:
+              sys.exit(f"SDRAM BSS budget exceeded: {sdram_bss} > 29360128 B")
           PYEOF
 
       - name: Pack, verify & virtual-flash HTFW firmware image
@@ -149,7 +172,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve version
+      - name: Resolve version & build identity
         id: ver
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -157,9 +180,17 @@ jobs:
           else
             VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           fi
+          BUILD_ID="$(tr -d '[:space:]' < BUILD_ID)"
+          GIT_HASH="$(git rev-parse --short=8 HEAD)"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_id=${BUILD_ID}" >> "${GITHUB_OUTPUT}"
+          echo "git_hash=${GIT_HASH}" >> "${GITHUB_OUTPUT}"
 
       - name: Build macOS Suite & CLI binaries
+        env:
+          OPENGP150_BUILD_ID: ${{ steps.ver.outputs.build_id }}
+          OPENGP150_GIT_HASH: ${{ steps.ver.outputs.git_hash }}
+          OPENGP150_RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: cargo build --release -p opengp150
 
       - name: Package & ad-hoc sign GP-150 Custom Suite.app
@@ -245,12 +276,20 @@ jobs:
           } else {
             $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           }
+          $bid = (Get-Content -Raw BUILD_ID).Trim()
+          $gh = (git rev-parse --short=8 HEAD).Trim()
           "version=$ver" >> $env:GITHUB_OUTPUT
+          "build_id=$bid" >> $env:GITHUB_OUTPUT
+          "git_hash=$gh" >> $env:GITHUB_OUTPUT
 
       - name: Run Windows tests
         run: cargo test -p opengp150-core -p opengp150 --release
 
       - name: Build Windows GUI & CLI binaries
+        env:
+          OPENGP150_BUILD_ID: ${{ steps.ver.outputs.build_id }}
+          OPENGP150_GIT_HASH: ${{ steps.ver.outputs.git_hash }}
+          OPENGP150_RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: cargo build --release -p opengp150
 
       - name: Package Windows Suite archive
@@ -290,7 +329,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Resolve version
+      - name: Resolve version & build identity
         id: ver
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -298,7 +337,11 @@ jobs:
           else
             VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           fi
+          BUILD_ID="$(tr -d '[:space:]' < BUILD_ID)"
+          GIT_HASH="$(git rev-parse --short=8 HEAD)"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_id=${BUILD_ID}" >> "${GITHUB_OUTPUT}"
+          echo "git_hash=${GIT_HASH}" >> "${GITHUB_OUTPUT}"
 
       - name: Run Android unit tests
         working-directory: android
@@ -366,13 +409,15 @@ jobs:
             TAG="${{ needs.release-please.outputs.tag_name }}"
           fi
           if [[ "${TAG}" == *-alpha* || "${TAG}" == *-beta* || "${TAG}" == *-rc* ]]; then
+            IS_PRE=true
             echo "is_prerelease=true" >> "${GITHUB_OUTPUT}"
             echo "make_latest=false" >> "${GITHUB_OUTPUT}"
           else
+            IS_PRE=false
             echo "is_prerelease=false" >> "${GITHUB_OUTPUT}"
             echo "make_latest=true" >> "${GITHUB_OUTPUT}"
           fi
-          echo "Release tag=${TAG} prerelease=$([[ "${TAG}" == *-* ]] && echo true || echo false)"
+          echo "Release tag=${TAG} prerelease=${IS_PRE}"
 
       - name: Upload assets to Release Please release
         if: needs.release-please.outputs.release_created == 'true'
@@ -402,6 +447,9 @@ jobs:
           prerelease: ${{ steps.channel.outputs.is_prerelease == 'true' }}
           make_latest: ${{ steps.channel.outputs.make_latest }}
           generate_release_notes: true
+          body: |
+            build_id: ${{ needs.build-firmware.outputs.build_id || '0' }}
+            commit: ${{ github.sha }}
           files: |
             release-dist/OpenGP150-FW-*.bin
             release-dist/OpenGP150-Suite-*.zip
