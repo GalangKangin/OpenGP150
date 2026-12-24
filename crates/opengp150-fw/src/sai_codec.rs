@@ -143,6 +143,32 @@ impl BitBangI2c {
         }
     }
 
+    /// Reads 8 bits MSB-first and sends ACK (`send_ack=true`) or NACK (`false`).
+    unsafe fn read_byte(&self, send_ack: bool) -> u8 {
+        let mut out = 0u8;
+        unsafe {
+            gpio_set_output(GPIO3_BASE, GPIO_I2C_SDA_PIN, false);
+            dsb();
+            for _ in 0..8 {
+                self.delay_quarter();
+                gpio_write_pin(GPIO3_BASE, GPIO_I2C_SCL_PIN, true);
+                self.delay_half();
+                out = (out << 1) | u8::from(gpio_read_pin(GPIO3_BASE, GPIO_I2C_SDA_PIN));
+                gpio_write_pin(GPIO3_BASE, GPIO_I2C_SCL_PIN, false);
+                self.delay_quarter();
+            }
+            gpio_set_output(GPIO3_BASE, GPIO_I2C_SDA_PIN, true);
+            gpio_write_pin(GPIO3_BASE, GPIO_I2C_SDA_PIN, !send_ack);
+            self.delay_quarter();
+            gpio_write_pin(GPIO3_BASE, GPIO_I2C_SCL_PIN, true);
+            self.delay_half();
+            gpio_write_pin(GPIO3_BASE, GPIO_I2C_SCL_PIN, false);
+            self.delay_quarter();
+            gpio_write_pin(GPIO3_BASE, GPIO_I2C_SDA_PIN, true);
+        }
+        out
+    }
+
     pub unsafe fn write_reg(&self, addr_8bit: u8, reg: u8, val: u8) -> bool {
         for _ in 0..3 {
             unsafe {
@@ -158,6 +184,30 @@ impl BitBangI2c {
             }
         }
         false
+    }
+
+    pub unsafe fn read_reg(&self, addr_8bit: u8, reg: u8) -> Option<u8> {
+        for _ in 0..3 {
+            unsafe {
+                self.start();
+                let w_ok = self.write_byte(addr_8bit & 0xFE) && self.write_byte(reg);
+                if !w_ok {
+                    self.stop();
+                    self.delay_half();
+                    continue;
+                }
+                self.start();
+                if !self.write_byte((addr_8bit & 0xFE) | 1) {
+                    self.stop();
+                    self.delay_half();
+                    continue;
+                }
+                let val = self.read_byte(false);
+                self.stop();
+                return Some(val);
+            }
+        }
+        None
     }
 }
 
@@ -311,7 +361,7 @@ pub unsafe fn init_codecs(
         }
 
         enable_sai_mclk_pad();
-        delay_us(core_clock_hz, 1_000);
+        delay_us(core_clock_hz, 10_000);
         // Configure ES8156 DAC (`0x10` 8-bit / fallback `0x12`):
         // - `reg 0x12 = 0x00`: explicitly disable hardware automute (POR default `0x04` gates quiet sustain!)
         // - `reg 0x13 = 0x10`: unmute DAC output matching stock `FUN_000085c8`.
@@ -331,6 +381,51 @@ pub unsafe fn init_codecs(
         delay_us(core_clock_hz, 2_000);
     }
     status
+}
+
+/// Updates the ES7243/ES7243E hardware ADC PGA gain safely (never enables ALC or hardware noise gate).
+/// Maps `trim_db` (`-20..=+12 dB`) onto discrete PGA register steps around stock baseline (`0 dB = 0x11` / `0x10`).
+pub unsafe fn set_adc_pga_trim(core_clock_hz: u32, trim_db: i8, es7243_alt: bool) -> u8 {
+    let clamped = trim_db.clamp(-20, 12);
+    // Hardware step is 3 dB per PGA code on ES7243 (`reg 0x08` = `(step << 1) | 1` with PGA_EN=1).
+    let step = (8 + (clamped + 1) / 3).clamp(0, 14) as u8;
+    let reg_val = if es7243_alt { (step << 1) | 1 } else { step << 1 };
+    let addr = if es7243_alt {
+        ES7243_ALT_I2C_8BIT
+    } else {
+        ES7243E_I2C_8BIT
+    };
+    let i2c = unsafe { BitBangI2c::new(core_clock_hz, 200_000) };
+    let _ = unsafe { i2c.write_reg(addr, 0x08, reg_val) };
+    reg_val
+}
+
+/// Re-asserts and reads back ES8156 `reg 0x12` (automute OFF = `0x00`) and `reg 0x13` (unmute = `0x10`)
+/// AFTER SAI1 BCLK/LRCK clocks are running so POR automute can never stay latched on quiet sustain.
+pub unsafe fn verify_disable_dac_automute(core_clock_hz: u32) -> (u8, u8) {
+    unsafe {
+        let i2c = BitBangI2c::new(core_clock_hz, 200_000);
+        let dac_addr = if i2c.probe(ES8156_I2C_8BIT) {
+            ES8156_I2C_8BIT
+        } else if i2c.probe(ES8156_ALT_I2C_8BIT) {
+            ES8156_ALT_I2C_8BIT
+        } else {
+            return (0xFF, 0xFF);
+        };
+        let mut r12 = 0xFFu8;
+        let mut r13 = 0xFFu8;
+        for _ in 0..3 {
+            let _ = i2c.write_reg(dac_addr, 0x12, 0x00);
+            let _ = i2c.write_reg(dac_addr, 0x13, 0x10);
+            delay_us(core_clock_hz, 500);
+            r12 = i2c.read_reg(dac_addr, 0x12).unwrap_or(0xFF);
+            r13 = i2c.read_reg(dac_addr, 0x13).unwrap_or(0xFF);
+            if r12 == 0x00 && r13 == 0x10 {
+                break;
+            }
+        }
+        (r12, r13)
+    }
 }
 
 /// Initializes SAI1 (`0x4038_4000`) for 32-bit stereo I2S full-duplex audio (`FUN_00014daa` + `FUN_00021468` + `FUN_00021614`).

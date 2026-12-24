@@ -62,6 +62,22 @@ data class GlobalSettings(
     val globalCcVol: Int = 0xFF,
     val globalCcGain: Int = 0xFF,
     val globalCcStompMode: Int = 0xFF,
+    val exp1ToeThresh: Int = 60,   // 0=Off, 1..100 heavy toe-press sensitivity
+    val exp1ToeCalRaw: Int = 0,
+    val irTapsPref: Int = 0,       // 0=512, 1=1024, 2=2048
+    val sceneLedColors: List<Int> = listOf(2, 3, 5, 6), // Green, Amber, Magenta, Cyan
+    val reampDryMonitor: Boolean = false,
+    val presetSpillover: Boolean = false,
+    val exp1AutoEngageMode: Int = 0,    // 0=Off, 1=Heel-Off, 2=Toe-Off
+    val exp2AutoEngageMode: Int = 0,    // 0=Off, 1=Heel-Off, 2=Toe-Off
+    val expDisengageDelay10Ms: Int = 35,// 25..60 (250..600 ms)
+    val expAutoDeadzone: Int = 6,       // 2..20 (%)
+    val activeSetlistIdx: Int = 0,      // 0..7
+    val activeSongIdx: Int = 0,         // 0..31
+    val setlistInCycle: Boolean = false,
+    val drumPhonesOnly: Boolean = false,
+    val looperBarSync: Boolean = false,
+    val drumTone: Int = 50,             // 0..100
 ) {
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
@@ -101,7 +117,7 @@ data class GlobalSettings(
         out[31] = expCurve.coerceIn(0, 3).toByte()
         out[32] = if (expInvert) 1 else 0
         out[33] = expAutoEngage.coerceIn(0, 100).toByte()
-        out[34] = footswitchMode.coerceIn(0, 3).toByte()
+        out[34] = footswitchMode.coerceIn(0, 4).toByte()
         out[35] = if (midiTxFeedback) 1 else 0
         out[36] = if (midiClockSync) 1 else 0
         out[37] = (if (globalCcVol == 0xFF) 0xFF else globalCcVol and 0x7F).toByte()
@@ -129,11 +145,44 @@ data class GlobalSettings(
         out[61] = if (autoSavePreset) 1 else 0
         out[62] = if (fineParamStep) 1 else 0
         out[63] = if (exp2AutoEngage <= 0) 0xFF.toByte() else exp2AutoEngage.coerceIn(1, 100).toByte()
+        out[64] = if (exp1ToeThresh <= 0) 0xFF.toByte() else exp1ToeThresh.coerceIn(1, 100).toByte()
+        val calRaw = exp1ToeCalRaw.coerceIn(0, 4095)
+        out[65] = (calRaw and 0xFF).toByte()
+        out[66] = ((calRaw ushr 8) and 0xFF).toByte()
+        out[67] = irTapsPref.coerceIn(0, 2).toByte()
+        val sc0 = sceneLedColors.getOrElse(0) { 2 }.coerceIn(0, 6)
+        val sc1 = sceneLedColors.getOrElse(1) { 3 }.coerceIn(0, 6)
+        val sc2 = sceneLedColors.getOrElse(2) { 5 }.coerceIn(0, 6)
+        val sc3 = sceneLedColors.getOrElse(3) { 6 }.coerceIn(0, 6)
+        out[68] = (sc0 or (sc1 shl 4)).toByte()
+        out[69] = (sc2 or (sc3 shl 4)).toByte()
+        out[70] = ((if (reampDryMonitor) 1 else 0) or
+            ((if (presetSpillover) 1 else 0) shl 1) or
+            (exp1AutoEngageMode.coerceIn(0, 2) shl 2) or
+            (exp2AutoEngageMode.coerceIn(0, 2) shl 4) or
+            ((if (drumPhonesOnly) 1 else 0) shl 6) or
+            ((if (looperBarSync) 1 else 0) shl 7)).toByte()
+        out[71] = expDisengageDelay10Ms.coerceIn(25, 60).toByte()
+        out[72] = expAutoDeadzone.coerceIn(2, 20).toByte()
+        out[73] = activeSetlistIdx.coerceIn(0, 7).toByte()
+        out[74] = activeSongIdx.coerceIn(0, 31).toByte()
+        out[75] = if (setlistInCycle) 1 else 0
+        out[76] = drumTone.coerceIn(0, 100).toByte()
         return out
     }
 
     companion object {
-        const val WIRE_LEN = 64
+        const val WIRE_LEN = 80
+
+        /** Recommends hardware input trim (`-20..+12 dB`) targeting `-6.0 dBFS` peak headroom. */
+        fun recommendInputTrimDb(peakLinear: Float, currentTrimDb: Int): Int {
+            if (!peakLinear.isFinite() || peakLinear < 0.001f) {
+                return currentTrimDb.coerceIn(-20, 12)
+            }
+            val db = 20.0 * kotlin.math.log10(peakLinear.coerceIn(0.001f, 4.0f).toDouble())
+            val delta = kotlin.math.round(-6.0 - db).toInt()
+            return (currentTrimDb + delta).coerceIn(-20, 12)
+        }
 
         fun decode(bytes: ByteArray): GlobalSettings? {
             if (bytes.size < 21) return null
@@ -223,7 +272,7 @@ data class GlobalSettings(
                         else -> v.coerceIn(0, 100)
                     }
                 },
-                footswitchMode = if (bytes.size > 34) (bytes[34].toInt() and 0xFF).coerceIn(0, 3) else 0,
+                footswitchMode = if (bytes.size > 34) (bytes[34].toInt() and 0xFF).coerceIn(0, 4) else 0,
                 midiTxFeedback = bytes.size <= 35 || bytes[35].toInt() != 0,
                 midiClockSync = bytes.size <= 36 || bytes[36].toInt() != 0,
                 autoSavePreset = bytes.size > 61 && bytes[61].toInt() != 0,
@@ -231,6 +280,45 @@ data class GlobalSettings(
                 globalCcVol = optCc(37),
                 globalCcGain = optCc(38),
                 globalCcStompMode = optCc(39),
+                exp1ToeThresh = if (bytes.size <= 64) {
+                    60
+                } else {
+                    when (val v = bytes[64].toInt() and 0xFF) {
+                        0 -> 60
+                        0xFF -> 0
+                        else -> v.coerceIn(1, 100)
+                    }
+                },
+                exp1ToeCalRaw = if (bytes.size >= 67) leU16(bytes, 65).coerceIn(0, 4095) else 0,
+                irTapsPref = if (bytes.size >= 68) (bytes[67].toInt() and 0xFF).coerceIn(0, 2) else 0,
+                sceneLedColors = if (bytes.size >= 70) {
+                    listOf(
+                        (bytes[68].toInt() and 0x0F).coerceIn(0, 6),
+                        ((bytes[68].toInt() ushr 4) and 0x0F).coerceIn(0, 6),
+                        (bytes[69].toInt() and 0x0F).coerceIn(0, 6),
+                        ((bytes[69].toInt() ushr 4) and 0x0F).coerceIn(0, 6),
+                    )
+                } else {
+                    listOf(2, 3, 5, 6)
+                },
+                reampDryMonitor = bytes.size > 70 && ((bytes[70].toInt() and 0x01) != 0),
+                presetSpillover = bytes.size > 70 && ((bytes[70].toInt() and 0x02) != 0),
+                exp1AutoEngageMode = if (bytes.size > 70) ((bytes[70].toInt() ushr 2) and 0x03).coerceIn(0, 2) else 0,
+                exp2AutoEngageMode = if (bytes.size > 70) ((bytes[70].toInt() ushr 4) and 0x03).coerceIn(0, 2) else 0,
+                drumPhonesOnly = bytes.size > 70 && ((bytes[70].toInt() and 0x40) != 0),
+                looperBarSync = bytes.size > 70 && ((bytes[70].toInt() and 0x80) != 0),
+                expDisengageDelay10Ms = if (bytes.size > 71) {
+                    val v = bytes[71].toInt() and 0xFF
+                    if (v == 0) 35 else v.coerceIn(25, 60)
+                } else 35,
+                expAutoDeadzone = if (bytes.size > 72) {
+                    val v = bytes[72].toInt() and 0xFF
+                    if (v == 0) 6 else v.coerceIn(2, 20)
+                } else 6,
+                activeSetlistIdx = if (bytes.size > 73) (bytes[73].toInt() and 0xFF).coerceIn(0, 7) else 0,
+                activeSongIdx = if (bytes.size > 74) (bytes[74].toInt() and 0xFF).coerceIn(0, 31) else 0,
+                setlistInCycle = bytes.size > 75 && bytes[75].toInt() != 0,
+                drumTone = if (bytes.size >= 77) (bytes[76].toInt() and 0xFF).coerceIn(0, 100) else 50,
             )
         }
     }
@@ -606,6 +694,30 @@ data class PresetSnapshot(
     val routes: IntArray,
     val modules: List<ModuleSnapshot>,
 ) {
+    fun encode(): ByteArray {
+        val out = ByteArray(ProtocolConst.PRESET_LEN)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putShort(0, 0x3011.toShort())
+        bb.putShort(4, slot.coerceIn(1, 99).toShort())
+        bb.putShort(8, 0x3010.toShort())
+        val nameBytes = name.toByteArray(Charsets.UTF_8)
+        for (i in 0 until 16) out[0x2C + i] = if (i < nameBytes.size) nameBytes[i] else 0
+        for (i in 0 until 12) out[0x6C + i] = routes.getOrElse(i) { 0 }.coerceIn(0, 2).toByte()
+        for (i in 0 until 12) out[0x78 + i] = order.getOrElse(i) { i }.coerceIn(0, 11).toByte()
+        for (s in 0 until 12) {
+            val m = modules.getOrNull(s) ?: continue
+            val base = 0x84 + s * 0x44
+            out[base] = if (m.enabled) 1 else 0
+            bb.putInt(base + 4, m.effectId.toInt())
+            for (k in 0 until m.params.size.coerceAtMost(BlockCatalog.MAX_SLOT_PARAMS)) {
+                val v = if (m.params[k].isFinite()) m.params[k] else 0f
+                if (k < 15) bb.putFloat(base + 8 + k * 4, v)
+                else bb.putFloat(0x3B4 + s * 12 + (k - 15) * 4, v)
+            }
+        }
+        return out
+    }
+
     companion object {
         fun decode(body: ByteArray): PresetSnapshot? {
             if (body.size != ProtocolConst.PRESET_LEN) return null
@@ -708,6 +820,7 @@ data class TelemetrySnapshot(
     val outputClip: Boolean = false,
     val batteryPct: Int = 255,
     val batteryCharging: Boolean = false,
+    val exp1BActive: Boolean = false,
 ) {
     companion object {
         private fun cleanPeak(v: Float): Float = if (v.isFinite()) v.coerceIn(0f, 4f) else 0f
@@ -729,6 +842,7 @@ data class TelemetrySnapshot(
                 outputClip = (flags and 0x20) != 0,
                 batteryPct = batteryPct,
                 batteryCharging = batteryCharging,
+                exp1BActive = (flags and 0x40) != 0,
             )
         }
 
@@ -890,4 +1004,254 @@ object PresetScenesWire {
         }
         return (bytes[5].toInt() and 0xFF).coerceIn(0, 3)
     }
+}
+
+data class ExpAssign(
+    val slot: Int = 11,
+    val param: Int = 0,
+    val minVal: Int = 0,
+    val maxVal: Int = 100,
+)
+
+data class CtrlAssign(
+    val mode: Int = 1,
+    val targetSlot: Int = 2,
+)
+
+data class ExpMorphTarget(
+    val slot: Int = 0,
+    val param: Int = 0,
+    val minTenths: Int = 0,
+    val maxTenths: Int = 1000,
+    val curve: Int = 0, // 0=Linear, 1=Log, 2=Exp
+    val enabled: Boolean = false,
+) {
+    fun encodeTo(out: ByteArray, off: Int) {
+        val lo = minTenths.coerceIn(0, 1000)
+        val hi = maxTenths.coerceIn(0, 1000)
+        out[off] = slot.coerceIn(0, 11).toByte()
+        out[off + 1] = param.coerceIn(0, 17).toByte()
+        out[off + 2] = (lo and 0xFF).toByte()
+        out[off + 3] = ((lo ushr 8) and 0xFF).toByte()
+        out[off + 4] = (hi and 0xFF).toByte()
+        out[off + 5] = ((hi ushr 8) and 0xFF).toByte()
+        out[off + 6] = (curve.coerceIn(0, 2) or (if (enabled) 0x80 else 0)).toByte()
+    }
+
+    companion object {
+        const val WIRE_LEN = 7
+        fun fromAssign(a: ExpAssign): ExpMorphTarget = ExpMorphTarget(
+            slot = a.slot,
+            param = a.param,
+            minTenths = a.minVal * 10,
+            maxTenths = a.maxVal * 10,
+            curve = 0,
+            enabled = true,
+        )
+
+        fun decodeFrom(bytes: ByteArray, off: Int): ExpMorphTarget {
+            val lo = ((bytes[off + 2].toInt() and 0xFF) or ((bytes[off + 3].toInt() and 0xFF) shl 8)).coerceIn(0, 1000)
+            val hi = ((bytes[off + 4].toInt() and 0xFF) or ((bytes[off + 5].toInt() and 0xFF) shl 8)).coerceIn(0, 1000)
+            val flags = bytes[off + 6].toInt() and 0xFF
+            return ExpMorphTarget(
+                slot = (bytes[off].toInt() and 0xFF).coerceIn(0, 11),
+                param = (bytes[off + 1].toInt() and 0xFF).coerceIn(0, 17),
+                minTenths = lo,
+                maxTenths = hi,
+                curve = (flags and 0x03).coerceIn(0, 2),
+                enabled = (flags and 0x80) != 0,
+            )
+        }
+    }
+}
+
+data class SongEntry(
+    val name: String = "",
+    val presetIdx: Int = 1,
+    val defaultScene: Int = 0,
+    val bpmTenths: Int = 0,
+) {
+    fun encodeTo(out: ByteArray, off: Int) {
+        val raw = name.toByteArray(Charsets.UTF_8)
+        for (i in 0 until 16) out[off + i] = if (i < raw.size) raw[i] else 0
+        out[off + 16] = presetIdx.coerceIn(1, 99).toByte()
+        out[off + 17] = defaultScene.coerceIn(0, 3).toByte()
+        val bpm = if (bpmTenths == 0) 0 else bpmTenths.coerceIn(400, 3000)
+        out[off + 18] = (bpm and 0xFF).toByte()
+        out[off + 19] = ((bpm ushr 8) and 0xFF).toByte()
+    }
+
+    companion object {
+        const val WIRE_LEN = 20
+        fun decodeFrom(bytes: ByteArray, off: Int): SongEntry {
+            val end = (0 until 16).firstOrNull { bytes[off + it].toInt() == 0 } ?: 16
+            val nm = String(bytes, off, end, Charsets.UTF_8)
+            val bpm = ((bytes[off + 18].toInt() and 0xFF) or ((bytes[off + 19].toInt() and 0xFF) shl 8))
+            return SongEntry(
+                name = nm,
+                presetIdx = (bytes[off + 16].toInt() and 0xFF).coerceIn(1, 99),
+                defaultScene = (bytes[off + 17].toInt() and 0xFF).coerceIn(0, 3),
+                bpmTenths = if (bpm == 0) 0 else bpm.coerceIn(400, 3000),
+            )
+        }
+    }
+}
+
+data class PresetControlMap(
+    val exp: List<ExpAssign> = listOf(
+        ExpAssign(slot = 11, param = 0, minVal = 0, maxVal = 100),
+        ExpAssign(slot = 1, param = 0, minVal = 0, maxVal = 100),
+        ExpAssign(slot = 9, param = 0, minVal = 0, maxVal = 100),
+    ),
+    val ctrl: List<CtrlAssign> = listOf(
+        CtrlAssign(mode = 1, targetSlot = 2),
+        CtrlAssign(mode = 1, targetSlot = 8),
+        CtrlAssign(mode = 2, targetSlot = 9),
+    ),
+    val quickKnobs: List<Int> = listOf(3, 9, 10),
+    val exp1BAutoAction: Int = 0,  // 0=Toggle EXP 1-B slot, 1=Custom Mask, 2=None
+    val exp1BToggleMask: Int = 0,  // 12-bit slot mask
+    val exp1AMorph: List<ExpMorphTarget> = listOf(
+        ExpMorphTarget.fromAssign(ExpAssign(slot = 11, param = 0, minVal = 0, maxVal = 100)),
+        ExpMorphTarget(), ExpMorphTarget(), ExpMorphTarget(),
+    ),
+    val exp1BMorph: List<ExpMorphTarget> = listOf(
+        ExpMorphTarget.fromAssign(ExpAssign(slot = 1, param = 0, minVal = 0, maxVal = 100)),
+        ExpMorphTarget(), ExpMorphTarget(), ExpMorphTarget(),
+    ),
+) {
+    fun encode(): ByteArray {
+        val out = ByteArray(WIRE_LEN)
+        for (i in 0 until 3) {
+            val e = exp.getOrElse(i) { ExpAssign() }
+            val off = i * 4
+            out[off] = e.slot.coerceIn(0, 11).toByte()
+            out[off + 1] = e.param.coerceIn(0, 17).toByte()
+            out[off + 2] = e.minVal.coerceIn(0, 100).toByte()
+            out[off + 3] = e.maxVal.coerceIn(0, 100).toByte()
+        }
+        for (i in 0 until 3) {
+            val c = ctrl.getOrElse(i) { CtrlAssign() }
+            val off = 12 + i * 2
+            out[off] = c.mode.coerceIn(0, 8).toByte()
+            out[off + 1] = c.targetSlot.coerceIn(0, 11).toByte()
+        }
+        for (i in 0 until 3) {
+            out[18 + i] = quickKnobs.getOrElse(i) { 0 }.coerceIn(0, 11).toByte()
+        }
+        out[24] = exp1BAutoAction.coerceIn(0, 2).toByte()
+        val mask = exp1BToggleMask and 0x0FFF
+        out[25] = (mask and 0xFF).toByte()
+        out[26] = ((mask ushr 8) and 0xFF).toByte()
+        for (i in 0 until 4) {
+            exp1AMorph.getOrElse(i) { ExpMorphTarget() }.encodeTo(out, 28 + i * 7)
+        }
+        for (i in 0 until 4) {
+            exp1BMorph.getOrElse(i) { ExpMorphTarget() }.encodeTo(out, 56 + i * 7)
+        }
+        return out
+    }
+
+    companion object {
+        const val LEGACY_WIRE_LEN = 28
+        const val WIRE_LEN = 84
+
+        fun decode(bytes: ByteArray): PresetControlMap? {
+            if (bytes.size < 24) return null
+            val expList = List(3) { i ->
+                val off = i * 4
+                ExpAssign(
+                    slot = (bytes[off].toInt() and 0xFF).coerceIn(0, 11),
+                    param = (bytes[off + 1].toInt() and 0xFF).coerceIn(0, 17),
+                    minVal = (bytes[off + 2].toInt() and 0xFF).coerceIn(0, 100),
+                    maxVal = (bytes[off + 3].toInt() and 0xFF).coerceIn(0, 100),
+                )
+            }
+            val ctrlList = List(3) { i ->
+                val off = 12 + i * 2
+                CtrlAssign(
+                    mode = (bytes[off].toInt() and 0xFF).coerceIn(0, 8),
+                    targetSlot = (bytes[off + 1].toInt() and 0xFF).coerceIn(0, 11),
+                )
+            }
+            val qk = List(3) { i -> (bytes[18 + i].toInt() and 0xFF).coerceIn(0, 11) }
+            val action = if (bytes.size >= 27) (bytes[24].toInt() and 0xFF).coerceIn(0, 2) else 0
+            val mask = if (bytes.size >= 27) leU16(bytes, 25) and 0x0FFF else 0
+            val m1a = if (bytes.size >= WIRE_LEN) {
+                List(4) { i -> ExpMorphTarget.decodeFrom(bytes, 28 + i * 7) }
+            } else {
+                listOf(ExpMorphTarget.fromAssign(expList[0]), ExpMorphTarget(), ExpMorphTarget(), ExpMorphTarget())
+            }
+            val m1b = if (bytes.size >= WIRE_LEN) {
+                List(4) { i -> ExpMorphTarget.decodeFrom(bytes, 56 + i * 7) }
+            } else {
+                listOf(ExpMorphTarget.fromAssign(expList[1]), ExpMorphTarget(), ExpMorphTarget(), ExpMorphTarget())
+            }
+            return PresetControlMap(
+                exp = expList,
+                ctrl = ctrlList,
+                quickKnobs = qk,
+                exp1BAutoAction = action,
+                exp1BToggleMask = mask,
+                exp1AMorph = m1a,
+                exp1BMorph = m1b,
+            )
+        }
+    }
+}
+
+data class DrumState(
+    val enabled: Boolean = false,
+    val bpm: Int = 120,
+    val style: Int = 0,
+    val volume: Int = 65,
+    val sync: Boolean = false,
+    val subdivision: Int = 0,
+) {
+    fun encode(): ByteArray {
+        val out = ByteArray(WIRE_LEN)
+        out[0] = if (enabled) 1 else 0
+        val b = bpm.coerceIn(40, 250)
+        out[1] = (b and 0xFF).toByte()
+        out[2] = ((b ushr 8) and 0xFF).toByte()
+        out[3] = style.coerceIn(0, 99).toByte()
+        out[4] = volume.coerceIn(0, 100).toByte()
+        out[5] = if (sync) 1 else 0
+        out[6] = subdivision.coerceIn(0, 4).toByte()
+        return out
+    }
+
+    companion object {
+        const val WIRE_LEN = 8
+        val STYLE_NAMES = listOf(
+            "Rock (4/4)", "Funk (4/4)", "DnB (4/4)", "Metal (4/4)",
+            "Pop (4/4)", "Click (4/4)", "Punk (4/4)", "Ballad (4/4)",
+            "Indie (4/4)", "Swing (4/4)", "Bossa (4/4)", "Waltz (3/4)",
+            "Blues (6/8)", "Rock (6/8)", "Odd (5/4)", "Prog (7/8)",
+        )
+        val SUBDIV_NAMES = listOf("1/4", "1/8", "1/2", "1/8T", "1/16")
+
+        fun decode(bytes: ByteArray): DrumState? {
+            if (bytes.size < WIRE_LEN) return null
+            val bpm = (bytes[1].toInt() and 0xFF) or ((bytes[2].toInt() and 0xFF) shl 8)
+            return DrumState(
+                enabled = bytes[0].toInt() != 0,
+                bpm = bpm.coerceIn(40, 250),
+                style = (bytes[3].toInt() and 0xFF).coerceIn(0, 99),
+                volume = (bytes[4].toInt() and 0xFF).coerceIn(0, 100),
+                sync = bytes[5].toInt() != 0,
+                subdivision = (bytes[6].toInt() and 0xFF).coerceIn(0, 4),
+            )
+        }
+    }
+}
+
+/** Recommends a hardware input trim (`-20..+12 dB`) targeting `-6.0 dBFS` peak headroom. */
+fun recommendInputTrimDb(peakLinear: Float, currentTrimDb: Int): Int {
+    if (!peakLinear.isFinite() || peakLinear < 0.001f) return currentTrimDb.coerceIn(-20, 12)
+    val pk = peakLinear.coerceIn(0.001f, 4f)
+    val db = 20.0 * kotlin.math.log10(pk.toDouble())
+    val delta = -6.0 - db
+    val rounded = if (delta >= 0.0) (delta + 0.5).toInt() else (delta - 0.5).toInt()
+    return (currentTrimDb + rounded).coerceIn(-20, 12)
 }

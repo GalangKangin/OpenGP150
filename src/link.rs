@@ -1475,6 +1475,77 @@ impl TargetLink {
         self.custom_exchange(CMD_CUSTOM_CTRL_MAP, &req, PresetControlMap::decode)
     }
 
+    pub fn get_setlist(
+        &mut self,
+        list_idx: u8,
+    ) -> Result<opengp150_core::setlist::Setlist, String> {
+        let li = list_idx.min((opengp150_core::SETLIST_COUNT - 1) as u8);
+        let mut sl = opengp150_core::setlist::Setlist::empty();
+        for chunk in 0..4u8 {
+            let start = chunk * 8;
+            let pkt = self
+                .command(3, opengp150_core::CMD_CUSTOM_SETLIST, &[0x00, li, start, 8], true)?
+                .ok_or_else(|| "missing reply for setlist read".to_string())?;
+            let b = &pkt.body;
+            if b.len() < 22 {
+                return Err(format!("short setlist reply ({} bytes)", b.len()));
+            }
+            if chunk == 0 {
+                sl.song_count = b[3].min(opengp150_core::SETLIST_MAX_SONGS as u8);
+                sl.name.copy_from_slice(&b[6..22]);
+            }
+            let actual = (b[5] as usize).min(8).min(opengp150_core::SETLIST_MAX_SONGS - start as usize);
+            for i in 0..actual {
+                let off = 22 + i * opengp150_core::SongEntry::WIRE_LEN;
+                if off + opengp150_core::SongEntry::WIRE_LEN <= b.len() {
+                    sl.songs[start as usize + i] = opengp150_core::SongEntry::decode_from(
+                        &b[off..off + opengp150_core::SongEntry::WIRE_LEN],
+                    );
+                }
+            }
+        }
+        Ok(sl)
+    }
+
+    pub fn write_setlist(
+        &mut self,
+        list_idx: u8,
+        sl: &opengp150_core::setlist::Setlist,
+    ) -> Result<(), String> {
+        let li = list_idx.min((opengp150_core::SETLIST_COUNT - 1) as u8);
+        let mut meta = [0u8; 20];
+        meta[0] = 0x01;
+        meta[1] = li;
+        meta[2] = 0xFF;
+        meta[3] = sl.song_count.min(opengp150_core::SETLIST_MAX_SONGS as u8);
+        meta[4..20].copy_from_slice(&sl.name);
+        let _ = self.command(3, opengp150_core::CMD_CUSTOM_SETLIST, &meta, true)?;
+        let count = meta[3] as usize;
+        for si in 0..count {
+            let s = &sl.songs[si];
+            let mut row = [0u8; 23];
+            row[0] = 0x01;
+            row[1] = li;
+            row[2] = si as u8;
+            row[3] = s.preset_idx;
+            row[4] = s.default_scene;
+            row[5..7].copy_from_slice(&s.bpm_tenths.to_le_bytes());
+            row[7..23].copy_from_slice(&s.name);
+            let _ = self.command(3, opengp150_core::CMD_CUSTOM_SETLIST, &row, true)?;
+        }
+        self.save_setlist(li)
+    }
+
+    pub fn select_setlist_song(&mut self, list_idx: u8, song_idx: u8) -> Result<(), String> {
+        let _ = self.command(3, opengp150_core::CMD_CUSTOM_SETLIST, &[0x02, list_idx, song_idx], true)?;
+        Ok(())
+    }
+
+    pub fn save_setlist(&mut self, list_idx: u8) -> Result<(), String> {
+        let _ = self.command(3, opengp150_core::CMD_CUSTOM_SETLIST, &[0x03, list_idx], true)?;
+        Ok(())
+    }
+
     pub fn factory_reset(&mut self, scope: u8) -> Result<(), String> {
         self.command(0, CMD_CUSTOM_FACTORY_RESET, &[scope.min(2)], false)?;
         Ok(())

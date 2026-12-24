@@ -35,6 +35,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.opengp150.suite.protocol.AssetPrep
 import org.opengp150.suite.protocol.BleMidiCodec
 import org.opengp150.suite.protocol.BleMidiStreamParser
+import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.BulkLinkAdapter
 import org.opengp150.suite.protocol.BulkStatus
 import org.opengp150.suite.protocol.BulkTarget
@@ -621,15 +622,31 @@ class BleMidiTransport private constructor(
     override suspend fun setGlobal(g: GlobalSettings) =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_GLOBAL, byteArrayOf(1) + g.encode())?.let { GlobalSettings.decode(it.body) }
 
+    override suspend fun getCtrlMap() =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_CTRL_MAP, byteArrayOf(0))?.let {
+            org.opengp150.suite.protocol.PresetControlMap.decode(it.body)
+        }
+
+    override suspend fun setCtrlMap(m: org.opengp150.suite.protocol.PresetControlMap) =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_CTRL_MAP, byteArrayOf(1) + m.encode())?.let {
+            org.opengp150.suite.protocol.PresetControlMap.decode(it.body)
+        }
+
     override suspend fun getTuner() =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(0))?.let { TunerState.decode(it.body) }
 
     override suspend fun setTuner(t: TunerState) =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(1) + t.encode())?.let { TunerState.decode(it.body) }
 
+    override suspend fun getDrum() =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_DRUM, byteArrayOf(0))?.let { org.opengp150.suite.protocol.DrumState.decode(it.body) }
+
+    override suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState) =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_DRUM, byteArrayOf(1) + d.encode())?.let { org.opengp150.suite.protocol.DrumState.decode(it.body) }
+
     private fun decodeStomps(body: ByteArray): Pair<Int, List<StompAssign>>? =
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) null
-        else (body[0].toInt() and 0xFF).coerceIn(0, 3) to List(12) {
+        else (body[0].toInt() and 0xFF).coerceIn(0, 4) to List(12) {
             StompAssign.decode(body, 1 + it * StompAssign.WIRE_LEN) ?: StompAssign()
         }
 
@@ -717,15 +734,41 @@ class BleMidiTransport private constructor(
 
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
         val cmd = if (isNam) ProtocolConst.CMD_SLOTS_NAM else ProtocolConst.CMD_SLOTS_CAB
+        val count = if (isNam) BlockCatalog.NAM_BANK else 10
         val pkt = exchangePacket(3, cmd, byteArrayOf((cmd and 0xFF).toByte(), 0x10, 0x02, 0x00), timeoutMs = 6000L)
-            ?: return List(10) { it to "(Empty)" }
-        return List(10) { i ->
+            ?: return List(count) { it to "(Empty)" }
+        return List(count) { i ->
             val off = i * 20 + 2
             val raw = if (off + 16 <= pkt.body.size) {
                 String(pkt.body, off, 16, Charsets.UTF_8).trimEnd('\u0000', ' ')
             } else ""
             i to raw.ifEmpty { "(Empty)" }
         }
+    }
+
+    override suspend fun setAudioCfg(sampleRate: Int, irTaps: Int): Pair<Int, Int>? {
+        val sr = if (sampleRate < 46_000) 44_100 else 48_000
+        val taps = when (irTaps) {
+            in 0..768 -> 512
+            in 769..1536 -> 1024
+            else -> 2048
+        }
+        val req = ByteArray(9)
+        req[0] = 1
+        req[1] = (sr and 0xFF).toByte()
+        req[2] = ((sr ushr 8) and 0xFF).toByte()
+        req[3] = ((sr ushr 16) and 0xFF).toByte()
+        req[4] = ((sr ushr 24) and 0xFF).toByte()
+        req[5] = (taps and 0xFF).toByte()
+        req[6] = ((taps ushr 8) and 0xFF).toByte()
+        val pkt = exchangePacket(3, ProtocolConst.CMD_CUSTOM_AUDIO_CFG, req) ?: return null
+        if (pkt.body.size < 6) return null
+        val rSr = (pkt.body[0].toInt() and 0xFF) or
+            ((pkt.body[1].toInt() and 0xFF) shl 8) or
+            ((pkt.body[2].toInt() and 0xFF) shl 16) or
+            ((pkt.body[3].toInt() and 0xFF) shl 24)
+        val rTaps = (pkt.body[4].toInt() and 0xFF) or ((pkt.body[5].toInt() and 0xFF) shl 8)
+        return rSr to rTaps
     }
 
     override fun lastErrorMessage(): String? = lastError

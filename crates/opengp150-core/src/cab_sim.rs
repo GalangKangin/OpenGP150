@@ -493,19 +493,18 @@ impl MicBranchFilter {
             .set_high_shelf(ms.hi_hz, fs, 0.68, ms.hi_db + air_atten_db - 1.2 * ax);
     }
 
-    #[inline(always)]
-    fn process(&mut self, x: f32, xfmr_warmth: f32) -> f32 {
-        let c1 = self.cone_p1.process(x);
-        let c2 = self.cone_p2.process(c1);
-        let lp = self.cone_lp.process(c2);
-        let mic_in = if xfmr_warmth > 0.001 {
-            lp + xfmr_warmth * 0.025 * lp * lp.clamp(-1.5, 1.5)
-        } else {
-            lp
-        };
-        let m0 = self.mic_low.process(mic_in);
-        let m1 = self.mic_mid.process(m0);
-        self.mic_hi.process(m1)
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    fn process_block(&mut self, buf: &mut [f32], xfmr_warmth: f32) {
+        WbBiquad::process_block_3(&mut self.cone_p1, &mut self.cone_p2, &mut self.cone_lp, buf);
+        if xfmr_warmth > 0.001 {
+            let k = xfmr_warmth * 0.025;
+            for s in buf.iter_mut() {
+                let lp = *s;
+                *s = lp + k * lp * lp.clamp(-1.5, 1.5);
+            }
+        }
+        WbBiquad::process_block_3(&mut self.mic_low, &mut self.mic_mid, &mut self.mic_hi, buf);
     }
 
     fn eval_complex(&self, c1: f32, s1: f32, c2: f32, s2: f32) -> (f32, f32) {
@@ -682,6 +681,10 @@ impl WhiteboxCabEngine {
         }
     }
 
+    pub fn cached_key(&self) -> u64 {
+        self.cached_key
+    }
+
     pub fn clear_state(&mut self) {
         self.ch[0].clear_state();
         self.ch[1].clear_state();
@@ -728,50 +731,7 @@ impl WhiteboxCabEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn process_sample_ch(
-        &mut self,
-        ch_idx: usize,
-        x_in: f32,
-        vol_a: f32,
-        vol_b: f32,
-        phase_b_sign: f32,
-        norm: f32,
-        use_a: bool,
-        use_b: bool,
-    ) -> f32 {
-        let drive = self.cone_drive;
-        let xf_a = self.xfmr_a;
-        let xf_b = self.xfmr_b;
-        let ap_k = self.allpass_k;
-        let f = &mut self.ch[ch_idx];
-
-        let x = x_in.clamp(-6.0, 6.0);
-        let y0 = f.hp_box.process(x);
-        let y1 = f.box_res.process(y0);
-        let y2 = f.box_notch.process(y1);
-        let cone_nl = if drive > 0.001 {
-            let d = y2 * (1.0 + drive);
-            let sq = d * d;
-            y2 * (1.0 - 0.06 * drive * sq.min(3.0)) + 0.018 * drive * d * y2.abs()
-        } else {
-            y2
-        };
-        let ap = ap_k * (cone_nl - f.ap_y) + f.ap_x;
-        f.ap_x = cone_nl;
-        f.ap_y = flush_subnormal(ap);
-
-        let mut sum = 0.0f32;
-        if use_a {
-            sum += f.mic_a.process(ap, xf_a) * vol_a;
-        }
-        if use_b {
-            sum += f.mic_b.process(ap, xf_b) * vol_b * phase_b_sign;
-        }
-        sum * norm
-    }
-
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn run_dual_mic_ch(
@@ -789,8 +749,69 @@ impl WhiteboxCabEngine {
             buf.fill(0.0);
             return;
         }
-        for s in buf {
-            *s = self.process_sample_ch(ch_idx, *s, va, vb, phase_b, norm, use_a, use_b);
+        let n = buf.len().min(64);
+        let buf = &mut buf[..n];
+        let drive = self.cone_drive;
+        let xf_a = self.xfmr_a;
+        let xf_b = self.xfmr_b;
+        let ap_k = self.allpass_k;
+        let f = &mut self.ch[ch_idx & 1];
+
+        for s in buf.iter_mut() {
+            *s = (*s).clamp(-6.0, 6.0);
+        }
+        WbBiquad::process_block_3(&mut f.hp_box, &mut f.box_res, &mut f.box_notch, buf);
+
+        let mut ap_x = f.ap_x;
+        let mut ap_y = f.ap_y;
+        if drive > 0.001 {
+            let dp1 = 1.0 + drive;
+            let k_sq = 0.06 * drive;
+            let k_as = 0.018 * drive;
+            for s in buf.iter_mut() {
+                let y2 = *s;
+                let d = y2 * dp1;
+                let sq = (d * d).min(3.0);
+                let cone_nl = y2 * (1.0 - k_sq * sq) + k_as * d * y2.abs();
+                let ap = ap_k * (cone_nl - ap_y) + ap_x;
+                ap_x = cone_nl;
+                ap_y = flush_subnormal(ap);
+                *s = ap;
+            }
+        } else {
+            for s in buf.iter_mut() {
+                let cone_nl = *s;
+                let ap = ap_k * (cone_nl - ap_y) + ap_x;
+                ap_x = cone_nl;
+                ap_y = flush_subnormal(ap);
+                *s = ap;
+            }
+        }
+        f.ap_x = ap_x;
+        f.ap_y = ap_y;
+
+        if use_a && use_b {
+            let mut tmp_b = [0.0f32; 64];
+            tmp_b[..n].copy_from_slice(buf);
+            f.mic_a.process_block(buf, xf_a);
+            f.mic_b.process_block(&mut tmp_b[..n], xf_b);
+            let va_n = va * norm;
+            let vb_n = vb * phase_b * norm;
+            for (a, b) in buf.iter_mut().zip(tmp_b[..n].iter()) {
+                *a = *a * va_n + *b * vb_n;
+            }
+        } else if use_a {
+            f.mic_a.process_block(buf, xf_a);
+            let g = va * norm;
+            for s in buf.iter_mut() {
+                *s *= g;
+            }
+        } else {
+            f.mic_b.process_block(buf, xf_b);
+            let g = vb * phase_b * norm;
+            for s in buf.iter_mut() {
+                *s *= g;
+            }
         }
     }
 
@@ -888,6 +909,7 @@ impl WhiteboxCabEngine {
 
     /// True stereo early-reflection + 4-line Householder FDN studio room-mic layer.
     /// Operates strictly in `.sdram_bss` room ring buffers and respects L/R routing.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn process_room_mic(
@@ -904,7 +926,9 @@ impl WhiteboxCabEngine {
         do_l: bool,
         do_r: bool,
     ) {
-        let n = left.len().min(right.len());
+        let n = left.len().min(right.len()).min(64);
+        let left = &mut left[..n];
+        let right = &mut right[..n];
         if n == 0 || (!do_l && !do_r) {
             return;
         }
@@ -951,9 +975,28 @@ impl WhiteboxCabEngine {
         let mut idx_r = self.room_er_idx_r;
         let mut f_idx = self.room_fdn_idx;
         let mut mix_s = self.room_mix_smooth;
+        let smooth_active = (target_mix - mix_s).abs() >= 1.0e-5;
+        if !smooth_active {
+            mix_s = target_mix;
+        }
+        let mut lp0 = self.room_fdn_lp[0];
+        let mut lp1 = self.room_fdn_lp[1];
+        let mut lp2 = self.room_fdn_lp[2];
+        let mut lp3 = self.room_fdn_lp[3];
+        let mut hp_xl = self.room_hp_x_l;
+        let mut hp_yl = self.room_hp_y_l;
+        let mut hp_xr = self.room_hp_x_r;
+        let mut hp_yr = self.room_hp_y_r;
+        let fix_dry_wt = 1.0 - 0.14 * mix_s;
+        let fix_wet_wt = mix_s * 0.72;
 
         for i in 0..n {
-            mix_s += (target_mix - mix_s) * 0.04;
+            let (dry_wt, wet_wt) = if smooth_active {
+                mix_s += (target_mix - mix_s) * 0.04;
+                (1.0 - 0.14 * mix_s, mix_s * 0.72)
+            } else {
+                (fix_dry_wt, fix_wet_wt)
+            };
             let dry_l = if do_l { left[i] } else { 0.0 };
             let dry_r = if do_r { right[i] } else { 0.0 };
 
@@ -986,16 +1029,10 @@ impl WhiteboxCabEngine {
             let d2 = fdn[2][f_idx[2].wrapping_sub(fdn_delays[2]) & CAB_ROOM_BUF_MASK];
             let d3 = fdn[3][f_idx[3].wrapping_sub(fdn_delays[3]) & CAB_ROOM_BUF_MASK];
 
-            let lp0 = self.room_fdn_lp[0] + damp_alpha * (d0 - self.room_fdn_lp[0]);
-            let lp1 = self.room_fdn_lp[1] + damp_alpha * (d1 - self.room_fdn_lp[1]);
-            let lp2 = self.room_fdn_lp[2] + damp_alpha * (d2 - self.room_fdn_lp[2]);
-            let lp3 = self.room_fdn_lp[3] + damp_alpha * (d3 - self.room_fdn_lp[3]);
-            self.room_fdn_lp = [
-                flush_subnormal(lp0),
-                flush_subnormal(lp1),
-                flush_subnormal(lp2),
-                flush_subnormal(lp3),
-            ];
+            lp0 = flush_subnormal(lp0 + damp_alpha * (d0 - lp0));
+            lp1 = flush_subnormal(lp1 + damp_alpha * (d1 - lp1));
+            lp2 = flush_subnormal(lp2 + damp_alpha * (d2 - lp2));
+            lp3 = flush_subnormal(lp3 + damp_alpha * (d3 - lp3));
 
             let sum_h = 0.5 * (lp0 + lp1 + lp2 + lp3);
             let in_l = if do_l && !do_r {
@@ -1022,24 +1059,27 @@ impl WhiteboxCabEngine {
             f_idx[2] = (f_idx[2] + 1) & CAB_ROOM_BUF_MASK;
             f_idx[3] = (f_idx[3] + 1) & CAB_ROOM_BUF_MASK;
 
-            let dry_wt = 1.0 - 0.14 * mix_s;
-            let wet_wt = mix_s * 0.72;
             if do_l {
                 let raw_l = early_l * 0.58 + (lp0 - lp2) * tail_gain;
-                let hp_l = HP_R * (self.room_hp_y_l + raw_l - self.room_hp_x_l);
-                self.room_hp_x_l = raw_l;
-                self.room_hp_y_l = flush_subnormal(hp_l);
+                let hp_l = HP_R * (hp_yl + raw_l - hp_xl);
+                hp_xl = raw_l;
+                hp_yl = flush_subnormal(hp_l);
                 left[i] = dry_l * dry_wt + hp_l * wet_wt;
             }
             if do_r {
                 let raw_r = early_r * 0.58 + (lp1 - lp3) * tail_gain;
-                let hp_r = HP_R * (self.room_hp_y_r + raw_r - self.room_hp_x_r);
-                self.room_hp_x_r = raw_r;
-                self.room_hp_y_r = flush_subnormal(hp_r);
+                let hp_r = HP_R * (hp_yr + raw_r - hp_xr);
+                hp_xr = raw_r;
+                hp_yr = flush_subnormal(hp_r);
                 right[i] = dry_r * dry_wt + hp_r * wet_wt;
             }
         }
 
+        self.room_fdn_lp = [lp0, lp1, lp2, lp3];
+        self.room_hp_x_l = hp_xl;
+        self.room_hp_y_l = hp_yl;
+        self.room_hp_x_r = hp_xr;
+        self.room_hp_y_r = hp_yr;
         self.room_er_idx_l = idx_l;
         self.room_er_idx_r = idx_r;
         self.room_fdn_idx = f_idx;

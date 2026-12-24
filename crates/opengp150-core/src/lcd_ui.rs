@@ -190,11 +190,13 @@ pub enum UiPage {
     DrumMenu,
     HelpGuide,
     SavePrompt,
+    SetlistDeck,
+    AutoTrimWizard,
 }
 
 pub const GLOBAL_MENU_ITEMS: usize = 27;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
-pub const EXP_MENU_ITEMS: usize = 14;
+pub const EXP_MENU_ITEMS: usize = 15;
 pub const DRUM_MENU_ITEMS: usize = 6;
 pub const HELP_GUIDE_PAGES: u8 = 5;
 
@@ -270,6 +272,7 @@ pub struct LcdUiState<'a> {
     pub mode_toast: Option<&'a [u8]>,
     pub tap_tempo_active: bool,
     pub tap_blink_on: bool,
+    pub exp1_b_active: bool,
 }
 
 /// Dims an RGB565 color to ~37% brightness for bypassed block styling.
@@ -482,6 +485,7 @@ struct CachedUiState {
     mode_toast_hash: u8,
     tap_tempo_active: bool,
     tap_blink_on: bool,
+    exp1_b_active: bool,
 }
 
 fn stomp_cfg_digest(cfg: &crate::midi::PresetMidiConfig) -> u16 {
@@ -1119,6 +1123,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         mode_toast_hash: state.mode_toast.map(|t| t.first().copied().unwrap_or(0) ^ (t.len() as u8)).unwrap_or(0),
         tap_tempo_active: state.tap_tempo_active,
         tap_blink_on: state.tap_blink_on,
+        exp1_b_active: state.exp1_b_active,
     };
 
     unsafe {
@@ -1216,6 +1221,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     UiPage::DrumMenu => b"DRUM / BPM  ",
                     UiPage::HelpGuide => b"HELP GUIDE  ",
                     UiPage::SavePrompt => b"SAVE PRESET ",
+                    UiPage::SetlistDeck => b"SETLIST     ",
+                    UiPage::AutoTrimWizard => b"AUTO TRIM   ",
                 };
                 lcd_draw_bytes(sink, 6, 6, title, CYAN, TOP_BG, 2);
             }
@@ -1536,12 +1543,22 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         st[6..9].copy_from_slice(route_badge_3(sel_route));
                         lcd_draw_bytes(sink, 248, 146, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
                     }
-                    let scene_colors = [CYAN, AMBER, AMP_MIX_COL, GREEN];
+                    let def_scene_colors = [CYAN, AMBER, AMP_MIX_COL, GREEN];
                     let act = state.active_scene.min(3) as usize;
                     for si in 0..4usize {
                         let is_act = si == act;
                         let sx = 176 + (si as u16) * 17;
-                        let s_bg = if is_act { scene_colors[si] } else { TOP_BG };
+                        let sc_code = state.global.scene_led_colors[si];
+                        let sc_col = match sc_code {
+                            1 => RED,
+                            2 => GREEN,
+                            3 => AMBER,
+                            4 => rgb565(72, 148, 255),
+                            5 => AMP_MIX_COL,
+                            6 => CYAN,
+                            _ => def_scene_colors[si],
+                        };
+                        let s_bg = if is_act { sc_col } else { TOP_BG };
                         let s_fg = if is_act { BG } else { MUTED };
                         let tag = [b'S', b'1' + (si as u8)];
                         lcd_draw_rect(sink, sx, 143, 16, 13, s_bg);
@@ -1662,17 +1679,23 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     if panel_fresh
                         || state.exp_pct != prev.exp_pct
                         || state.exp2_pct != prev.exp2_pct
+                        || state.exp1_b_active != prev.exp1_b_active
                         || state.global.exp_source != prev.global.exp_source
                         || state.global.ext_jack_mode != prev.global.ext_jack_mode
                     {
-                        let home_pct = if state.global.exp_source == 1 && state.global.ext_jack_mode != 0 {
-                            state.exp2_pct
-                        } else {
-                            state.exp_pct
-                        };
-                        let mut exp_buf = *b"EXP:000%";
+                        let (exp_tag, home_pct): (&[u8; 4], u8) =
+                            if state.global.exp_source == 1 && state.global.ext_jack_mode != 0 {
+                                (b"EXP2", state.exp2_pct)
+                            } else if state.exp1_b_active {
+                                (b"E1B:", state.exp_pct)
+                            } else {
+                                (b"E1A:", state.exp_pct)
+                            };
+                        let mut exp_buf = *b"E1A:000%";
+                        exp_buf[..4].copy_from_slice(exp_tag);
                         format_u16_pad(home_pct.min(100) as u16, &mut exp_buf[4..7], 3);
-                        lcd_draw_bytes(sink, 198, 177, &exp_buf, CYAN, TOP_BG, 1);
+                        let exp_col = if state.exp1_b_active { AMBER } else { CYAN };
+                        lcd_draw_bytes(sink, 198, 177, &exp_buf, exp_col, TOP_BG, 1);
                     }
 
                     let vol = state.global.output_vol.min(100);
@@ -2817,7 +2840,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             3 => *b"Out Vol ",
                             4 => *b"AmpGain ",
                             5 => *b"Dly Mix ",
-                            7 => *b"Whammy  ",
+                            7 => *b"PitchBnd",
                             _ => *b"Off     ",
                         }
                     };
@@ -2876,7 +2899,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             ),
                             11 => (b"EXP Inv   ", fmt_bool_8(g.exp_invert)),
                             12 => (b"E1 AutoEng", fmt_auto_eng_8(g.exp_auto_engage)),
-                            _ => (b"E2 AutoEng", fmt_auto_eng_8(g.exp2_auto_engage)),
+                            13 => (b"E2 AutoEng", fmt_auto_eng_8(g.exp2_auto_engage)),
+                            _ => (b"E1 Toe Thr", fmt_auto_eng_8(g.exp1_toe_thresh)),
                         };
 
                         if row_bg_changed {
@@ -3044,19 +3068,37 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     // Large 2x high-contrast center pedal label
                     let mut short3 = *b"---";
                     let mut sub_lbl = [b' '; 10];
+                    let dup_label = |slot_i: usize, out_lbl: &mut [u8; 3], out_sub: &mut [u8; 10]| {
+                        let cat = state.block_categories[slot_i.min(11)];
+                        let bname = BLOCK_NAMES[(cat as usize).min(12)];
+                        out_lbl.copy_from_slice(bname);
+                        let mut total = 0usize;
+                        let mut ord = 1usize;
+                        for k in 0..12usize {
+                            if (state.empty_mask & (1u16 << k)) == 0 && state.block_categories[k] == cat {
+                                total += 1;
+                                if k < slot_i {
+                                    ord += 1;
+                                }
+                            }
+                        }
+                        if total > 1 {
+                            copy_label(out_sub, b"BLK #0    ");
+                            out_sub[5] = b'0' + (ord.min(9) as u8);
+                        } else {
+                            copy_label(out_sub, if active_visual { b"ACTIVE" } else { b"BYPASS" });
+                        }
+                    };
                     if !en {
                         copy_label(&mut sub_lbl, b"Disabled");
                     } else {
                         match t0.kind {
                             1 => {
-                                let bname = BLOCK_NAMES[(state.block_categories[t0.slot.min(11) as usize] as usize).min(12)];
-                                short3.copy_from_slice(bname);
                                 let extra = stomp.targets[1..].iter().filter(|t| t.kind != 0).count();
+                                dup_label(t0.slot.min(11) as usize, &mut short3, &mut sub_lbl);
                                 if extra > 0 {
                                     copy_label(&mut sub_lbl, b"+X FX BLK");
                                     sub_lbl[1] = b'0' + (extra as u8);
-                                } else {
-                                    copy_label(&mut sub_lbl, if active_visual { b"ACTIVE" } else { b"BYPASS" });
                                 }
                             }
                             2 => { short3 = *b"A/B"; copy_label(&mut sub_lbl, b"AMP SWAP"); }
@@ -3076,6 +3118,23 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             12 => { short3 = *b"S- "; copy_label(&mut sub_lbl, b"SCENE -"); }
                             13 => { short3 = *b"REC"; copy_label(&mut sub_lbl, b"LOOPER"); }
                             14 => { short3 = *b"STP"; copy_label(&mut sub_lbl, b"LOOPER"); }
+                            15 => {
+                                let mask = if stomp.block_mask != 0 {
+                                    stomp.block_mask
+                                } else {
+                                    1u16 << (t0.slot.min(11) as usize)
+                                };
+                                let cnt = mask.count_ones() as u8;
+                                if cnt <= 1 {
+                                    let si = (0..12).find(|&k| ((mask >> k) & 1) != 0).unwrap_or(t0.slot.min(11) as usize);
+                                    dup_label(si, &mut short3, &mut sub_lbl);
+                                } else {
+                                    short3 = [b'0' + cnt.min(9), b'x', b'F'];
+                                    copy_label(&mut sub_lbl, b"MULTI FX");
+                                }
+                            }
+                            16 => { short3 = *b"A/B"; copy_label(&mut sub_lbl, b"SLOT SWAP"); }
+                            17 => { short3 = *b"CLR"; copy_label(&mut sub_lbl, b"LOOPER"); }
                             _ => { short3 = *b"---"; copy_label(&mut sub_lbl, b"Unmapped"); }
                         }
                     }
@@ -3270,13 +3329,22 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         1 => (
                             b"Style     ",
                             match state.drum_style % crate::drums::DRUM_STYLE_COUNT {
-                                0 => *b"Rock      ",
-                                1 => *b"Funk      ",
-                                2 => *b"Drum&Bass ",
-                                3 => *b"Metal     ",
-                                4 => *b"Pop       ",
-                                5 => *b"Metronome ",
-                                _ => *b"Punk      ",
+                                0 => *b"Rock  4/4 ",
+                                1 => *b"Funk  4/4 ",
+                                2 => *b"DnB   4/4 ",
+                                3 => *b"Metal 4/4 ",
+                                4 => *b"Pop   4/4 ",
+                                5 => *b"Click 4/4 ",
+                                6 => *b"Punk  4/4 ",
+                                7 => *b"Ballad 4/4",
+                                8 => *b"Indie 4/4 ",
+                                9 => *b"Swing 4/4 ",
+                                10 => *b"Bossa 4/4 ",
+                                11 => *b"Waltz 3/4 ",
+                                12 => *b"Blues 6/8 ",
+                                13 => *b"Rock  6/8 ",
+                                14 => *b"Odd   5/4 ",
+                                _ => *b"Prog  7/8 ",
                             },
                             CYAN,
                         ),
@@ -3518,6 +3586,33 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     }
                 }
             }
+            UiPage::SetlistDeck => {
+                if redraw_all {
+                    render_setlist_deck(
+                        sink,
+                        state.preset_name,
+                        state.slot,
+                        state.active_scene,
+                        state.clock_bpm.max(state.drum_bpm as u16),
+                        state.battery_pct,
+                        b"Live Set 1",
+                        0,
+                        1,
+                        b"Next Song",
+                    );
+                }
+            }
+            UiPage::AutoTrimWizard => {
+                if redraw_all {
+                    render_auto_trim_wizard(
+                        sink,
+                        5000,
+                        0.25,
+                        state.global.input_level_db,
+                        crate::recommend_input_trim_db(0.25, state.global.input_level_db),
+                    );
+                }
+            }
             UiPage::SavePrompt => {
                 if redraw_all {
                     lcd_draw_rect(sink, 8, 36, 304, 196, CARD_BG);
@@ -3660,4 +3755,170 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Renders the high-contrast 320x240 Setlist & Song Mode LCD view with zero clipping.
+#[allow(clippy::too_many_arguments)]
+pub fn render_setlist_deck<S: LcdSink>(
+    sink: &mut S,
+    song_name: &[u8],
+    preset_slot: u16,
+    active_scene: u8,
+    bpm: u16,
+    battery_pct: u8,
+    setlist_name: &[u8],
+    song_idx: u8,
+    song_count: u8,
+    next_song_name: &[u8],
+) {
+    const BG: u16 = rgb565(8, 8, 10);
+    const TOP_BG: u16 = rgb565(20, 21, 24);
+    const CARD_BG: u16 = rgb565(28, 30, 34);
+    const ROW_SEL_BG: u16 = rgb565(38, 42, 50);
+    const BORDER: u16 = rgb565(42, 45, 52);
+    const TEXT: u16 = rgb565(242, 244, 248);
+    const MUTED: u16 = rgb565(138, 144, 156);
+    const CYAN: u16 = rgb565(41, 182, 246);
+    const GREEN: u16 = rgb565(67, 209, 88);
+    const AMBER: u16 = rgb565(232, 197, 71);
+    lcd_draw_rect(sink, 0, 0, 320, 240, BG);
+    lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
+    lcd_draw_rect(sink, 0, 26, 320, 1, CYAN);
+
+    // Top bar: Setlist name | Song idx/count | BPM | Battery
+    let sl_len = setlist_name.iter().position(|&b| b == 0).unwrap_or(setlist_name.len()).min(14);
+    lcd_draw_bytes(sink, 6, 6, &setlist_name[..sl_len], CYAN, TOP_BG, 2);
+
+    let mut pos_buf = *b"01/04";
+    format_u16_pad((song_idx as u16) + 1, &mut pos_buf[0..2], 2);
+    format_u16_pad(song_count.max(1) as u16, &mut pos_buf[3..5], 2);
+    lcd_draw_bytes(sink, 184, 9, &pos_buf, AMBER, TOP_BG, 1);
+
+    let mut bpm_buf = *b"120BPM";
+    format_u16_pad(bpm.clamp(40, 300), &mut bpm_buf[0..3], 3);
+    lcd_draw_bytes(sink, 226, 9, &bpm_buf, TEXT, TOP_BG, 1);
+
+    let mut bat_buf = *b"100%";
+    format_u16_pad(battery_pct.min(100) as u16, &mut bat_buf[0..3], 3);
+    lcd_draw_bytes(sink, 280, 9, &bat_buf, GREEN, TOP_BG, 1);
+
+    // Main song card
+    lcd_draw_rect(sink, 10, 40, 300, 134, CARD_BG);
+    draw_box_outline(sink, 10, 40, 300, 134, 1, BORDER);
+    lcd_draw_bytes(sink, 20, 52, b"NOW PLAYING", MUTED, CARD_BG, 1);
+
+    let s_end = song_name.iter().position(|&b| b == 0).unwrap_or(song_name.len()).min(16);
+    let s_slice = if s_end == 0 { b"Untitled" as &[u8] } else { &song_name[..s_end] };
+    lcd_draw_bytes(sink, 20, 74, s_slice, TEXT, CARD_BG, 2);
+
+    // Preset & Scene pills
+    lcd_draw_rect(sink, 20, 122, 110, 32, ROW_SEL_BG);
+    draw_box_outline(sink, 20, 122, 110, 32, 1, CYAN);
+    let mut p_buf = *b"P001";
+    format_u16_pad(crate::normalize_preset_slot(preset_slot), &mut p_buf[1..4], 3);
+    lcd_draw_bytes(sink, 34, 130, &p_buf, CYAN, ROW_SEL_BG, 2);
+
+    lcd_draw_rect(sink, 144, 122, 110, 32, ROW_SEL_BG);
+    draw_box_outline(sink, 144, 122, 110, 32, 1, AMBER);
+    let mut sc_buf = *b"SCENE 1";
+    sc_buf[6] = b'1' + (active_scene.min(3));
+    lcd_draw_bytes(sink, 158, 130, &sc_buf, AMBER, ROW_SEL_BG, 2);
+
+    // Next-song preview bar
+    lcd_draw_rect(sink, 10, 184, 300, 26, ROW_SEL_BG);
+    lcd_draw_bytes(sink, 18, 193, b"NEXT:", CYAN, ROW_SEL_BG, 1);
+    let n_end = next_song_name.iter().position(|&b| b == 0).unwrap_or(next_song_name.len()).min(24);
+    lcd_draw_bytes(sink, 58, 193, &next_song_name[..n_end], TEXT, ROW_SEL_BG, 1);
+
+    // Footer hints
+    lcd_draw_bytes(sink, 12, 220, b"[A] PREV SONG", MUTED, BG, 1);
+    lcd_draw_bytes(sink, 124, 220, b"[HOLD B] MODE", AMBER, BG, 1);
+    lcd_draw_bytes(sink, 228, 220, b"[B] NEXT SONG", GREEN, BG, 1);
+}
+
+/// Renders the 5-second "Strum Hard" Auto Input Trim Wizard screen (320x240, zero clipping).
+pub fn render_auto_trim_wizard<S: LcdSink>(
+    sink: &mut S,
+    remaining_ms: u16,
+    peak_linear: f32,
+    current_trim_db: i8,
+    recommended_trim_db: i8,
+) {
+    const BG: u16 = rgb565(8, 8, 10);
+    const TOP_BG: u16 = rgb565(20, 21, 24);
+    const CARD_BG: u16 = rgb565(28, 30, 34);
+    const ROW_SEL_BG: u16 = rgb565(38, 42, 50);
+    const BORDER: u16 = rgb565(42, 45, 52);
+    const TEXT: u16 = rgb565(242, 244, 248);
+    const MUTED: u16 = rgb565(138, 144, 156);
+    const CYAN: u16 = rgb565(41, 182, 246);
+    const GREEN: u16 = rgb565(67, 209, 88);
+    const AMBER: u16 = rgb565(232, 197, 71);
+    const RED: u16 = rgb565(229, 57, 53);
+    lcd_draw_rect(sink, 0, 0, 320, 240, BG);
+    lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
+    lcd_draw_rect(sink, 0, 26, 320, 1, CYAN);
+    lcd_draw_bytes(sink, 10, 6, b"AUTO INPUT TRIM", CYAN, TOP_BG, 2);
+
+    lcd_draw_rect(sink, 10, 38, 300, 162, CARD_BG);
+    draw_box_outline(sink, 10, 38, 300, 162, 1, BORDER);
+
+    let done = remaining_ms == 0;
+    let headline: &[u8] = if done { b"CALIBRATION READY" } else { b"STRUM HARD NOW!" };
+    lcd_draw_bytes(sink, 24, 52, headline, if done { GREEN } else { AMBER }, CARD_BG, 2);
+
+    // Countdown progress bar (5000 ms total)
+    let elapsed_frac = (1.0 - (remaining_ms.min(5000) as f32) / 5000.0).clamp(0.0, 1.0);
+    lcd_draw_rect(sink, 24, 82, 272, 12, ROW_SEL_BG);
+    let fill_w = (272.0 * elapsed_frac) as u16;
+    if fill_w > 0 {
+        lcd_draw_rect(sink, 24, 82, fill_w, 12, if done { GREEN } else { CYAN });
+    }
+    let mut t_buf = *b"0.0s left";
+    let secs = remaining_ms / 1000;
+    let tenths = (remaining_ms % 1000) / 100;
+    t_buf[0] = b'0' + (secs.min(9) as u8);
+    t_buf[2] = b'0' + (tenths.min(9) as u8);
+    lcd_draw_bytes(sink, 232, 99, &t_buf, MUTED, CARD_BG, 1);
+
+    // Live raw ADC peak bar (target = -6 dBFS = ~0.50 linear)
+    lcd_draw_bytes(sink, 24, 112, b"PEAK INPUT (TARGET -6 dBFS)", MUTED, CARD_BG, 1);
+    lcd_draw_rect(sink, 24, 126, 272, 20, ROW_SEL_BG);
+    let pk_frac = peak_linear.clamp(0.0, 1.0);
+    let pk_w = (272.0 * pk_frac) as u16;
+    let pk_col = if pk_frac >= 0.85 {
+        RED
+    } else if pk_frac >= 0.45 {
+        GREEN
+    } else {
+        AMBER
+    };
+    if pk_w > 0 {
+        lcd_draw_rect(sink, 24, 126, pk_w, 20, pk_col);
+    }
+    // -6 dBFS marker tick (50% of full scale)
+    lcd_draw_rect(sink, 24 + 136, 123, 2, 26, TEXT);
+
+    // Current vs recommended trim readout
+    lcd_draw_bytes(sink, 24, 160, b"CURRENT:", MUTED, CARD_BG, 1);
+    let mut cur_buf = *b"+00dB";
+    format_signed_db(current_trim_db, &mut cur_buf);
+    lcd_draw_bytes(sink, 80, 157, &cur_buf, TEXT, CARD_BG, 2);
+
+    lcd_draw_bytes(sink, 166, 160, b"APPLY:", MUTED, CARD_BG, 1);
+    let mut rec_buf = *b"+00dB";
+    format_signed_db(recommended_trim_db, &mut rec_buf);
+    lcd_draw_bytes(sink, 212, 157, &rec_buf, GREEN, CARD_BG, 2);
+
+    lcd_draw_bytes(sink, 16, 214, b"[PARA PUSH] APPLY TRIM   [BACK] CANCEL", CYAN, BG, 1);
+}
+
+fn format_signed_db(db: i8, out: &mut [u8; 5]) {
+    let clamped = db.clamp(-99, 99);
+    out[0] = if clamped < 0 { b'-' } else { b'+' };
+    let mag = clamped.unsigned_abs();
+    out[1] = b'0' + (mag / 10);
+    out[2] = b'0' + (mag % 10);
+    out[3] = b'd';
+    out[4] = b'B';
 }

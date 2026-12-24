@@ -73,8 +73,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +84,8 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import org.opengp150.suite.MainViewModel
 import org.opengp150.suite.protocol.BlockCatalog
+import org.opengp150.suite.protocol.DrumState
+import org.opengp150.suite.protocol.ExpMorphTarget
 import org.opengp150.suite.protocol.GlobalEqBand
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.LooperState
@@ -300,10 +304,17 @@ fun RigScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text("SCENES", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = StudioColors.Muted)
-                    val sceneColors = listOf(StudioColors.Accent, StudioColors.Amber, StudioColors.Red, StudioColors.Green)
+                    val defaultSceneColors = listOf(StudioColors.Accent, StudioColors.Amber, StudioColors.Red, StudioColors.Green)
+                    val ledNames = listOf("Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan")
+                    val ledPalette = listOf(
+                        StudioColors.Accent, StudioColors.Red, StudioColors.Green, StudioColors.Amber,
+                        StudioColors.Accent, StudioColors.Magenta, StudioColors.Teal,
+                    )
+                    val scColors = vm.global.sceneLedColors
                     for (sIdx in 0..3) {
                         val active = vm.activeScene == sIdx
-                        val col = sceneColors[sIdx]
+                        val cCode = scColors.getOrElse(sIdx) { 0 }.coerceIn(0, 6)
+                        val col = if (cCode == 0) defaultSceneColors[sIdx] else ledPalette[cCode]
                         Button(
                             onClick = { vm.selectScene(sIdx) },
                             colors = ButtonDefaults.buttonColors(
@@ -316,6 +327,19 @@ fun RigScreen(vm: MainViewModel) {
                             Text("S${sIdx + 1}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                         }
                     }
+                    val curSceneCode = scColors.getOrElse(vm.activeScene) { 0 }.coerceIn(0, 6)
+                    val curLedCol = if (curSceneCode == 0) defaultSceneColors[vm.activeScene.coerceIn(0, 3)] else ledPalette[curSceneCode]
+                    OutlinedButton(
+                        onClick = {
+                            val nextColors = MutableList(4) { i -> scColors.getOrElse(i) { 0 }.coerceIn(0, 6) }
+                            val si = vm.activeScene.coerceIn(0, 3)
+                            nextColors[si] = (nextColors[si] + 1) % 7
+                            vm.updateGlobal(vm.global.copy(sceneLedColors = nextColors))
+                        },
+                        border = BorderStroke(1.dp, curLedCol),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("LED:${ledNames[curSceneCode]}", color = curLedCol, style = MaterialTheme.typography.labelSmall) }
                     Spacer(Modifier.weight(1f))
                     OutlinedButton(
                         onClick = { vm.copySceneToNext() },
@@ -391,6 +415,11 @@ fun RigScreen(vm: MainViewModel) {
                         onClick = { vm.updateLooperConfig(lp.levelPct, lp.feedbackPct, true) },
                         label = { Text("Post-FX", style = MaterialTheme.typography.labelSmall) },
                     )
+                    FilterChip(
+                        selected = vm.global.looperBarSync,
+                        onClick = { vm.updateGlobal(vm.global.copy(looperBarSync = !vm.global.looperBarSync)) },
+                        label = { Text("Bar-Sync", style = MaterialTheme.typography.labelSmall) },
+                    )
                 }
                 LinearProgressIndicator(
                     progress = { frac },
@@ -398,6 +427,26 @@ fun RigScreen(vm: MainViewModel) {
                     trackColor = StudioColors.Canvas,
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(4.dp),
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Lvl ${lp.levelPct}%", style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+                    Slider(
+                        value = lp.levelPct.toFloat(),
+                        onValueChange = { vm.updateLooperConfig(it.roundToInt().coerceIn(0, 100), lp.feedbackPct, lp.postFx) },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.weight(1f).height(24.dp),
+                    )
+                    Text("FB ${lp.feedbackPct}%", style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+                    Slider(
+                        value = lp.feedbackPct.toFloat(),
+                        onValueChange = { vm.updateLooperConfig(lp.levelPct, it.roundToInt().coerceIn(0, 100), lp.postFx) },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.weight(1f).height(24.dp),
+                    )
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -559,11 +608,13 @@ fun RigScreen(vm: MainViewModel) {
                                         }
                                     }
                                     cat == BlockCatalog.CAT_AMP_MIX -> {
-                                        val sa = (mod.params.getOrElse(0) { 0f }.coerceIn(0f, 17f) + 0.5f).toInt()
-                                        val sb = (mod.params.getOrElse(6) { 2f }.coerceIn(0f, 17f) + 0.5f).toInt()
+                                        val maxSrc = (7 + BlockCatalog.NAM_BANK).toFloat()
+                                        val sa = (mod.params.getOrElse(0) { 0f }.coerceIn(0f, maxSrc) + 0.5f).toInt()
+                                        val sb = (mod.params.getOrElse(6) { 2f }.coerceIn(0f, maxSrc) + 0.5f).toInt()
                                         val lblA = if (sa >= 8) vm.namSlotDisplayName(sa - 7) else BlockCatalog.categoryModels(4).getOrElse(sa) { "Amp A" }
                                         val lblB = if (sb >= 8) vm.namSlotDisplayName(sb - 7) else BlockCatalog.categoryModels(4).getOrElse(sb) { "Amp B" }
-                                        "$lblA + $lblB"
+                                        val isSeries = mod.params.getOrElse(15) { 0f } >= 0.5f
+                                        if (isSeries) "$lblA -> $lblB" else "$lblA + $lblB"
                                     }
                                     else -> BlockCatalog.effectTitle(mod.slot, mod.effectId)
                                 }
@@ -596,7 +647,7 @@ fun RigScreen(vm: MainViewModel) {
                                 }
                                 if (isEmpty || cat != BlockCatalog.CAT_AMP_MIX) {
                                     DropdownMenuItem(
-                                        text = { Text("Load AMP MIX (Dual A/B)", color = Color(0xFFEC407A), fontWeight = FontWeight.Bold) },
+                                        text = { Text("Load AMP MIX (Dual A/B)", color = StudioColors.Magenta, fontWeight = FontWeight.Bold) },
                                         onClick = {
                                             modelMenuExpanded = false
                                             vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(BlockCatalog.CAT_AMP_MIX, 0))
@@ -813,8 +864,8 @@ fun RigScreen(vm: MainViewModel) {
                         } else if (cat == BlockCatalog.CAT_AMP_MIX) {
                             var ampMixTab by remember(mod.slot) { mutableIntStateOf(0) }
                             val tabCol = when (ampMixTab) {
-                                0 -> Color(0xFF29B6F6)
-                                1 -> Color(0xFFEC407A)
+                                0 -> StudioColors.Accent
+                                1 -> StudioColors.Magenta
                                 else -> BlockCatalog.slotColor(mod.slot, mod.effectId)
                             }
                             StudioSegmentedControl(
@@ -846,7 +897,7 @@ fun RigScreen(vm: MainViewModel) {
                                                 val nf = (flags and 1.inv()) or sel
                                                 vm.updateBlockParam(mod.slot, 14, nf.toFloat(), commit = true, step = 1f)
                                             },
-                                            accentColor = Color(0xFFEC407A),
+                                            accentColor = StudioColors.Magenta,
                                             modifier = Modifier.width(120.dp),
                                         )
                                     }
@@ -863,6 +914,24 @@ fun RigScreen(vm: MainViewModel) {
                                             onSelect = { sel ->
                                                 val nf = (flags and 2.inv()) or (sel shl 1)
                                                 vm.updateBlockParam(mod.slot, 14, nf.toFloat(), commit = true, step = 1f)
+                                            },
+                                            accentColor = tabCol,
+                                            modifier = Modifier.width(180.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    val isSeriesMode = mod.params.getOrElse(15) { 0f } >= 0.5f
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Signal Mode", style = MaterialTheme.typography.bodySmall)
+                                        StudioSegmentedControl(
+                                            options = listOf("Parallel", "Series A->B"),
+                                            selectedIndex = if (isSeriesMode) 1 else 0,
+                                            onSelect = { sel ->
+                                                vm.updateBlockParam(mod.slot, 15, sel.toFloat(), commit = true, step = 1f)
                                             },
                                             accentColor = tabCol,
                                             modifier = Modifier.width(180.dp),
@@ -940,7 +1009,7 @@ fun RigScreen(vm: MainViewModel) {
                             if (!irActive) {
                                 Spacer(Modifier.height(8.dp))
                                 for ((mIdx, vIdx, oIdx, lbl, col) in listOf(
-                                    listOf(0, 4, 5, "A · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(maIdx) { "Dyn 57" }}", Color(0xFF29B6F6)),
+                                    listOf(0, 4, 5, "A · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(maIdx) { "Dyn 57" }}", StudioColors.Accent),
                                     listOf(1, 5, 4, "B · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(mbIdx) { "Rib 121" }}", StudioColors.Amber),
                                 )) {
                                     val mi = mIdx as Int
@@ -988,7 +1057,7 @@ fun RigScreen(vm: MainViewModel) {
                                     options = listOf("Mic A (${BlockCatalog.CAB_MIC_TAGS.getOrElse(maIdx) { "57" }})", "Mic B (${BlockCatalog.CAB_MIC_TAGS.getOrElse(mbIdx) { "121" }})"),
                                     selectedIndex = micTab,
                                     onSelect = { micTab = it },
-                                    accentColor = if (micTab == 0) Color(0xFF29B6F6) else StudioColors.Amber,
+                                    accentColor = if (micTab == 0) StudioColors.Accent else StudioColors.Amber,
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 val micIdxs = if (micTab == 0) listOf(7, 8, 9, 14) else listOf(10, 11, 12, 14)
@@ -1013,7 +1082,7 @@ fun RigScreen(vm: MainViewModel) {
                                             val nf = if (sel == 1) (flags or bitAxis) else (flags and bitAxis.inv())
                                             vm.updateBlockParam(mod.slot, 13, nf.toFloat(), commit = true, step = 1f)
                                         },
-                                        accentColor = if (micTab == 0) Color(0xFF29B6F6) else StudioColors.Amber,
+                                        accentColor = if (micTab == 0) StudioColors.Accent else StudioColors.Amber,
                                         modifier = Modifier.width(190.dp),
                                     )
                                 }
@@ -1378,17 +1447,35 @@ fun StompDeckScreen(vm: MainViewModel) {
 
     fun slotTileLabel(slotIdx: Int): String {
         val mod = vm.preset.modules.getOrNull(slotIdx)
-        if (mod != null && BlockCatalog.categoryFromId(slotIdx, mod.effectId) == BlockCatalog.CAT_AMP_MIX) {
-            return "AMIX"
+        val cat = if (mod != null && !BlockCatalog.isEmptyEffect(mod.effectId)) {
+            BlockCatalog.categoryFromId(slotIdx, mod.effectId)
+        } else {
+            slotIdx
         }
-        return BlockCatalog.SLOT_NAMES.getOrElse(slotIdx) { "BLK" }
+        val base = if (cat == BlockCatalog.CAT_AMP_MIX) {
+            "AMIX"
+        } else {
+            BlockCatalog.categoryShortName(cat)
+        }
+        var total = 0
+        var ord = 0
+        for (i in 0 until 12) {
+            val m = vm.preset.modules.getOrNull(i) ?: continue
+            if (BlockCatalog.isEmptyEffect(m.effectId)) continue
+            val c = BlockCatalog.categoryFromId(i, m.effectId)
+            if (c == cat) {
+                total += 1
+                if (i == slotIdx) ord = total
+            }
+        }
+        return if (total > 1 && ord > 0) "$base $ord" else base
     }
 
     fun summaryPill(st: org.opengp150.suite.protocol.StompAssign): String {
         if (!st.enabled) return "OFF"
         val t = st.targets.firstOrNull() ?: return "NONE"
         return when (t.kind) {
-            1 -> BlockCatalog.SLOT_NAMES.getOrElse(t.slot) { "BLK" }
+            1 -> slotTileLabel(t.slot.coerceIn(0, 11))
             2 -> "AMIX A/B"
             4 -> "TAP"
             5 -> "TUNER"
@@ -1400,10 +1487,10 @@ fun StompDeckScreen(vm: MainViewModel) {
             14 -> "LOOP STP"
             15 -> {
                 val mask = effectiveBlockMask(st)
-                val names = (0 until 12).filter { ((mask ushr it) and 1) != 0 }.map { BlockCatalog.SLOT_NAMES[it] }
+                val names = (0 until 12).filter { ((mask ushr it) and 1) != 0 }.map { slotTileLabel(it) }
                 if (names.isEmpty()) "MULTI" else names.take(3).joinToString("·")
             }
-            16 -> "${BlockCatalog.SLOT_NAMES.getOrElse(t.slot) { "A" }}↔${BlockCatalog.SLOT_NAMES.getOrElse(t.param) { "B" }}"
+            16 -> "${slotTileLabel(t.slot.coerceIn(0, 11))}↔${slotTileLabel(t.param.coerceIn(0, 11))}"
             17 -> "LOOP CLR"
             else -> BlockCatalog.STOMP_TARGET_LABELS.getOrElse(t.kind) { "NONE" }
         }
@@ -1861,11 +1948,11 @@ fun StompDeckScreen(vm: MainViewModel) {
                     else -> {
                         val mIdx = sIdx.coerceIn(0, 11)
                         val m = vm.ccMaps.getOrElse(mIdx) { MidiCcParamMap() }
-                        Text("CC Map #${mIdx + 1}: CC#${m.ccNum} -> ${BlockCatalog.SLOT_NAMES.getOrElse(m.blockSlot) { "BLK" }} P${m.paramIdx + 1}", fontWeight = FontWeight.SemiBold)
+                        Text("CC Map #${mIdx + 1}: CC#${m.ccNum} -> ${slotTileLabel(m.blockSlot.coerceIn(0, 11))} P${m.paramIdx + 1}", fontWeight = FontWeight.SemiBold)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(onClick = { vm.armLearnParam(m.blockSlot, m.paramIdx) }) { Text("Learn Param CC") }
                             OutlinedButton(onClick = { vm.saveCcMap(mIdx, m.copy(blockSlot = (m.blockSlot + 1) % 12, enabled = true)) }) {
-                                Text("Slot: ${BlockCatalog.SLOT_NAMES.getOrElse(m.blockSlot) { "BLK" }}")
+                                Text("Slot: ${slotTileLabel(m.blockSlot.coerceIn(0, 11))}")
                             }
                             OutlinedButton(onClick = { vm.saveCcMap(mIdx, m.copy(paramIdx = (m.paramIdx + 1) % 15, enabled = true)) }) {
                                 Text("Param P${m.paramIdx + 1}")
@@ -1918,8 +2005,8 @@ fun StompDeckScreen(vm: MainViewModel) {
         }
 
         StudioSegmentedControl(
-            options = listOf("Patch", "Stomp", "Scenes", "Hybrid"),
-            selectedIndex = vm.global.footswitchMode.coerceIn(0, 3),
+            options = listOf("Patch", "Stomp", "Scenes", "Hybrid", "Setlist"),
+            selectedIndex = vm.global.footswitchMode.coerceIn(0, 4),
             onSelect = { vm.setFootswitchMode(it) },
             modifier = Modifier.fillMaxWidth(),
         )
@@ -2022,7 +2109,20 @@ fun MidiMapperScreen(vm: MainViewModel) {
                 MidiCcParamMap.SLOT_SCENE_SELECT -> "Scene S1-S4"
                 MidiCcParamMap.SLOT_GLOBAL_VOL -> "Global Vol"
                 MidiCcParamMap.SLOT_GLOBAL_INPUT -> "Input Gain"
-                else -> BlockCatalog.SLOT_NAMES.getOrElse(m.blockSlot) { "BLK" }
+                else -> {
+                    val slotIdx = m.blockSlot.coerceIn(0, 11)
+                    val mod = vm.preset.modules.getOrNull(slotIdx)
+                    val cat = if (mod != null && !BlockCatalog.isEmptyEffect(mod.effectId)) BlockCatalog.categoryFromId(slotIdx, mod.effectId) else slotIdx
+                    val base = if (cat == BlockCatalog.CAT_AMP_MIX) "AMIX" else BlockCatalog.categoryShortName(cat)
+                    var tot = 0; var ord = 0
+                    for (i in 0 until 12) {
+                        val mm = vm.preset.modules.getOrNull(i) ?: continue
+                        if (!BlockCatalog.isEmptyEffect(mm.effectId) && BlockCatalog.categoryFromId(i, mm.effectId) == cat) {
+                            tot++; if (i == slotIdx) ord = tot
+                        }
+                    }
+                    if (tot > 1 && ord > 0) "$base $ord" else base
+                }
             }
             val paramLbl = when (m.blockSlot) {
                 MidiCcParamMap.SLOT_SCENE_SELECT -> "S1-S4"
@@ -2176,29 +2276,47 @@ fun VaultScreen(vm: MainViewModel) {
         }
         vm.pendingSequentialRig?.let { (seqName, seqRig) ->
             item {
+                val saveAmpLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+                    if (uri != null && seqRig.stage0Json.isNotEmpty()) {
+                        runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(seqRig.stage0Json.toByteArray(Charsets.UTF_8)) } }
+                    }
+                }
+                val saveCabLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+                    if (uri != null && seqRig.stage1Json.isNotEmpty()) {
+                        runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(seqRig.stage1Json.toByteArray(Charsets.UTF_8)) } }
+                    }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
                     border = BorderStroke(1.dp, StudioColors.Accent),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             "$seqName · Sequential · ${seqRig.layerCount} Layers",
                             color = StudioColors.Accent,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            "Stage 0 -> NAM, Stage 1 -> CAB",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = StudioColors.Muted,
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Stage 0 -> NAM, Stage 1 -> CAB",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StudioColors.Muted,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = { saveAmpLauncher.launch("${seqName}_stage0_amp.nam") },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) { Text("Extract Amp", style = MaterialTheme.typography.labelSmall) }
+                            OutlinedButton(
+                                onClick = { saveCabLauncher.launch("${seqName}_stage1_cab.nam") },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) { Text("Extract Cab", style = MaterialTheme.typography.labelSmall) }
+                        }
                     }
                 }
             }
@@ -2228,6 +2346,7 @@ fun VaultScreen(vm: MainViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsTunerScreen(
     vm: MainViewModel,
@@ -2414,6 +2533,49 @@ fun SettingsTunerScreen(
                     Text("Extra-Fine Knob Step (0.1)")
                     StudioCompactSwitch(checked = g.fineParamStep, onCheckedChange = { vm.updateGlobal(g.copy(fineParamStep = it)) })
                 }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Re-Amp Dry Monitor")
+                    StudioCompactSwitch(checked = g.reampDryMonitor, onCheckedChange = { vm.updateGlobal(g.copy(reampDryMonitor = it)) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Preset Spillover (Trails)")
+                    StudioCompactSwitch(checked = g.presetSpillover, onCheckedChange = { vm.updateGlobal(g.copy(presetSpillover = it)) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Include Setlist in Hold FS B")
+                    StudioCompactSwitch(checked = g.setlistInCycle, onCheckedChange = { vm.updateGlobal(g.copy(setlistInCycle = it)) })
+                }
+
+                Text("Input Trim: ${g.inputLevelDb} dB", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { vm.startAutoInputTrimWizard() },
+                        enabled = !vm.autoTrimActive,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(if (vm.autoTrimActive) "Strum (${vm.autoTrimSecondsLeft}s)..." else "5s Auto Trim", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (vm.autoTrimActive || vm.autoTrimMessage.isNotBlank()) {
+                        Text(
+                            vm.autoTrimMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (vm.autoTrimActive) StudioColors.Amber else StudioColors.Green,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (vm.autoTrimActive) {
+                    LinearProgressIndicator(
+                        progress = { vm.autoTrimPeakLinear.coerceIn(0f, 1f) },
+                        color = if (vm.autoTrimPeakLinear > 0.7f) StudioColors.Red else StudioColors.Green,
+                        trackColor = StudioColors.Canvas,
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                    )
+                }
 
                 Text("Main Out Mode:", style = MaterialTheme.typography.labelMedium)
                 StudioSegmentedControl(
@@ -2473,12 +2635,143 @@ fun SettingsTunerScreen(
                     valueRange = 0f..95f,
                 )
 
+                Text("EXP1 Toe-Switch Sensitivity (1-A ↔ 1-B): ${if (g.exp1ToeThresh <= 0) "Off" else "${g.exp1ToeThresh}%"}")
+                Slider(
+                    value = g.exp1ToeThresh.toFloat(),
+                    onValueChange = { vm.updateGlobal(g.copy(exp1ToeThresh = it.roundToInt().coerceIn(0, 100))) },
+                    valueRange = 0f..100f,
+                )
+
+                val cm = vm.ctrlMap
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (vm.exp1BActive) "EXP 1-A / 1-B (Active: 1-B)" else "EXP 1-A / 1-B (Active: 1-A)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (vm.exp1BActive) StudioColors.Amber else StudioColors.Accent,
+                    )
+                    OutlinedButton(
+                        onClick = { vm.applyQuickVolWahExp() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(26.dp),
+                    ) { Text("Quick: VOL <-> WAH", style = MaterialTheme.typography.labelSmall) }
+                }
+                for ((ei, elbl) in listOf(0 to "EXP 1-A Slot", 1 to "EXP 1-B Slot")) {
+                    val ea = cm.exp.getOrElse(ei) { org.opengp150.suite.protocol.ExpAssign() }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("$elbl: #${ea.slot + 1} ${BlockCatalog.SLOT_NAMES.getOrElse(ea.slot) { "BLK" }}", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val nextExp = cm.exp.toMutableList()
+                                    nextExp[ei] = ea.copy(slot = (ea.slot + 11) % 12)
+                                    vm.updateCtrlMap(cm.copy(exp = nextExp))
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) { Text("-", style = MaterialTheme.typography.labelSmall) }
+                            OutlinedButton(
+                                onClick = {
+                                    val nextExp = cm.exp.toMutableList()
+                                    nextExp[ei] = ea.copy(slot = (ea.slot + 1) % 12)
+                                    vm.updateCtrlMap(cm.copy(exp = nextExp))
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) { Text("+", style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
+                Text("EXP 1-B Auto-Action:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Toggle 1-B Slot", "Custom Mask", "None"),
+                    selectedIndex = cm.exp1BAutoAction.coerceIn(0, 2),
+                    onSelect = { idx -> vm.updateCtrlMap(cm.copy(exp1BAutoAction = idx)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
                 Text("EXP2 Auto-Engage: ${if (g.exp2AutoEngage <= 0) "Off" else "${g.exp2AutoEngage}%"}")
                 Slider(
                     value = g.exp2AutoEngage.toFloat(),
                     onValueChange = { vm.updateGlobal(g.copy(exp2AutoEngage = it.roundToInt().coerceIn(0, 95))) },
                     valueRange = 0f..95f,
                 )
+
+                Text("EXP1 Position Auto-Engage:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Off", "Heel-Off", "Toe-Off"),
+                    selectedIndex = g.exp1AutoEngageMode.coerceIn(0, 2),
+                    onSelect = { m -> vm.updateGlobal(g.copy(exp1AutoEngageMode = m)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("EXP2 Position Auto-Engage:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Off", "Heel-Off", "Toe-Off"),
+                    selectedIndex = g.exp2AutoEngageMode.coerceIn(0, 2),
+                    onSelect = { m -> vm.updateGlobal(g.copy(exp2AutoEngageMode = m)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Auto-Engage Deadzone: ${g.expAutoDeadzone}%  |  Disengage: ${g.expDisengageDelay10Ms * 10} ms", style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Slider(
+                        value = g.expAutoDeadzone.toFloat(),
+                        onValueChange = { vm.updateGlobal(g.copy(expAutoDeadzone = it.roundToInt().coerceIn(2, 20))) },
+                        valueRange = 2f..20f,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Slider(
+                        value = g.expDisengageDelay10Ms.toFloat(),
+                        onValueChange = { vm.updateGlobal(g.copy(expDisengageDelay10Ms = it.roundToInt().coerceIn(25, 60))) },
+                        valueRange = 25f..60f,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Text("EXP 1-A / 1-B 4-Target Morph:", style = MaterialTheme.typography.labelMedium, color = StudioColors.Accent)
+                for ((isB, label) in listOf(false to "1-A", true to "1-B")) {
+                    val list = if (isB) cm.exp1BMorph else cm.exp1AMorph
+                    for (ti in 0 until 4) {
+                        val t = list.getOrElse(ti) { ExpMorphTarget() }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StudioCompactSwitch(
+                                checked = t.enabled,
+                                onCheckedChange = { en ->
+                                    val nl = list.toMutableList()
+                                    nl[ti] = t.copy(enabled = en)
+                                    vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
+                                },
+                            )
+                            Text(
+                                "$label T${ti + 1}: #${t.slot + 1} P${t.param} ${t.minTenths / 10}-${t.maxTenths / 10}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val cLbl = when (t.curve) { 1 -> "Log"; 2 -> "Exp"; else -> "Lin" }
+                            OutlinedButton(
+                                onClick = {
+                                    val nl = list.toMutableList()
+                                    nl[ti] = t.copy(curve = (t.curve + 1) % 3)
+                                    vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp),
+                                modifier = Modifier.height(24.dp),
+                            ) { Text(cLbl, style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
 
                 Text("CPU Power Mode:", style = MaterialTheme.typography.labelMedium)
                 Row(
@@ -2491,6 +2784,185 @@ fun SettingsTunerScreen(
                             onClick = { vm.updateGlobal(g.copy(cpuMode = idx)) },
                             label = { Text(lbl) },
                         )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            val dr = vm.drum
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("RHYTHM / DRUM MACHINE (16 GROOVES)", fontWeight = FontWeight.Bold, color = StudioColors.Green)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Drum Play")
+                    StudioCompactSwitch(checked = dr.enabled, onCheckedChange = { vm.updateDrum(dr.copy(enabled = it)) }, accentColor = StudioColors.Green)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Tempo Sync")
+                    StudioCompactSwitch(checked = dr.sync, onCheckedChange = { vm.updateDrum(dr.copy(sync = it)) })
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    DrumState.STYLE_NAMES.forEachIndexed { idx, nm ->
+                        FilterChip(
+                            selected = dr.style == idx,
+                            onClick = { vm.updateDrum(dr.copy(style = idx)) },
+                            label = { Text(nm, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                Text("BPM: ${dr.bpm}  |  Volume: ${dr.volume}%  |  Tone: ${g.drumTone}%", style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+                Slider(value = dr.bpm.toFloat(), onValueChange = { vm.updateDrum(dr.copy(bpm = it.roundToInt().coerceIn(40, 250))) }, valueRange = 40f..250f)
+                Slider(value = dr.volume.toFloat(), onValueChange = { vm.updateDrum(dr.copy(volume = it.roundToInt().coerceIn(0, 100))) }, valueRange = 0f..100f)
+                Slider(value = g.drumTone.toFloat(), onValueChange = { vm.updateGlobal(g.copy(drumTone = it.roundToInt().coerceIn(0, 100))) }, valueRange = 0f..100f)
+                Text("Drum Output Route:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Main + Phones", "Phones Only"),
+                    selectedIndex = if (g.drumPhonesOnly) 1 else 0,
+                    onSelect = { idx -> vm.updateGlobal(g.copy(drumPhonesOnly = idx == 1)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Looper Sync:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("Free", "Bar-Quantized"),
+                    selectedIndex = if (g.looperBarSync) 1 else 0,
+                    onSelect = { idx -> vm.updateGlobal(g.copy(looperBarSync = idx == 1)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            val clipboard = LocalClipboardManager.current
+            var shareText by remember { mutableStateOf("") }
+            var shareStatus by remember { mutableStateOf("") }
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("PRESET SHARE (OGP1:)", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val code = vm.exportOgpShareCode()
+                        clipboard.setText(AnnotatedString(code))
+                        shareText = code
+                        shareStatus = "Copied OGP1 code (${code.length} chars) to clipboard."
+                    }) { Text("Copy OGP1") }
+                    Button(onClick = {
+                        val (_, msg) = vm.importOgpShareCode(shareText)
+                        shareStatus = msg
+                    }) { Text("Import OGP1") }
+                }
+                OutlinedTextField(
+                    value = shareText,
+                    onValueChange = { shareText = it },
+                    label = { Text("Paste OGP1: share code") },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (shareStatus.isNotBlank()) {
+                    Text(
+                        shareStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (shareStatus.contains("Missing") || shareStatus.contains("Invalid")) StudioColors.Amber else StudioColors.Green,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("SUITE THEME", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+                StudioSegmentedControl(
+                    options = listOf("Graphite", "Amber", "OLED", "Slate"),
+                    selectedIndex = SuiteTheme.entries.indexOf(vm.selectedTheme).coerceAtLeast(0),
+                    onSelect = { idx -> vm.setSuiteTheme(SuiteTheme.entries[idx]) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("ENGINE TELEMETRY & IR SETTINGS", fontWeight = FontWeight.Bold, color = StudioColors.Teal)
+                Text("IR Length (persists across presets):", style = MaterialTheme.typography.labelMedium)
+                val irIdx = when (vm.irTaps) {
+                    512 -> 0
+                    2048 -> 2
+                    else -> 1
+                }
+                StudioSegmentedControl(
+                    options = listOf("512", "1024", "2048"),
+                    selectedIndex = irIdx,
+                    onSelect = { idx ->
+                        val taps = when (idx) {
+                            0 -> 512
+                            2 -> 2048
+                            else -> 1024
+                        }
+                        vm.setIrLengthTaps(taps)
+                    },
+                    accentColor = StudioColors.Teal,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val is44k = vm.irSampleRate < 46_000
+                Text("IR Precision:", style = MaterialTheme.typography.labelMedium)
+                StudioSegmentedControl(
+                    options = listOf("48.0 kHz", "44.1 kHz"),
+                    selectedIndex = if (is44k) 1 else 0,
+                    onSelect = { idx -> vm.setCabIrPrecision44k(idx == 1) },
+                    accentColor = StudioColors.Teal,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("BT MIDI CONTROLLER BRIDGE", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+                Text(
+                    vm.btBridgeConnectedName?.let { "Bridged: $it (${vm.btBridgeRxCount} fwd)" }
+                        ?: "Pair wireless BLE MIDI foot controller -> GP-150",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (vm.btBridgeConnectedName != null) StudioColors.Green else StudioColors.Muted,
+                )
+                if (vm.btBridgeConnectedName != null) {
+                    OutlinedButton(onClick = { vm.disconnectBtMidiController() }) { Text("Disconnect") }
+                } else {
+                    OutlinedButton(
+                        onClick = { vm.scanBtMidiControllers(context) },
+                        enabled = !vm.btBridgeScanning,
+                    ) { Text(if (vm.btBridgeScanning) "Scanning..." else "Scan BT Pedal") }
+                }
+                if (vm.btBridgeDevices.isNotEmpty() && vm.btBridgeConnectedName == null) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (dev in vm.btBridgeDevices.take(4)) {
+                            OutlinedButton(onClick = { vm.connectBtMidiController(context, dev) }) {
+                                Text("${dev.name} (${dev.rssi}dBm)", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     }
                 }
             }
@@ -2590,7 +3062,7 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                     gainDb10 = (db * 10f).roundToInt().coerceIn(-120, 120),
                 )
                 eqTab = bi
-                vm.updateGlobal(g.copy(eqEnabled = true, eqBands = next))
+                vm.updateGlobal(g.copy(eqBands = next))
             },
         )
         StudioSegmentedControl(

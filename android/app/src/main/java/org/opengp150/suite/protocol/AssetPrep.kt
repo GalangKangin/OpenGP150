@@ -372,6 +372,17 @@ object AssetPrep {
                 "config.head_scale must be finite and non-zero."
             }
         }
+        require(cfg["condition_dsp"] == null) {
+            "Conditioned WaveNet (condition_dsp) is unsupported on A2-Lite fast-path."
+        }
+        val topHead = cfg["head"] as? Map<*, *>
+        if (topHead != null) {
+            val isPostHeadModule = listOf("in_channels", "out_channels", "kernel_size", "activation", "bias")
+                .any { topHead.containsKey(it) }
+            require(!isPostHeadModule) {
+                "Post-head WaveNet module (config.head) is unsupported on A2-Lite fast-path."
+            }
+        }
         val layersArr = cfg["layers"] as? List<*>
         if (layersArr != null) {
             require(layersArr.size == 1) {
@@ -382,6 +393,12 @@ object AssetPrep {
             val condSize = (arr0["condition_size"] as? Number)?.toInt() ?: 1
             require(condSize == 1) {
                 "Conditioned WaveNet (condition_size=$condSize) is unsupported on A2-Lite fast-path."
+            }
+            for (fk in listOf("conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film", "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film")) {
+                val fv = arr0[fk]
+                require(fv == null || fv == false || (fv is Map<*, *> && fv["active"] == false)) {
+                    "FiLM conditioning ('$fk') is unsupported on A2-Lite fast-path."
+                }
             }
             val gatedFlag = arr0["gated"] as? Boolean ?: false
             require(!gatedFlag) { "Gated WaveNet is unsupported on A2-Lite fast-path." }
@@ -398,17 +415,21 @@ object AssetPrep {
                     }
                 }
             }
-            val act = arr0["activation"]
-            val actType = when (act) {
-                is String -> act
-                is Map<*, *> -> act["type"] as? String ?: ""
-                else -> ""
+            fun checkAct(a: Any?) {
+                val actType = when (a) {
+                    is String -> a
+                    is Map<*, *> -> a["type"] as? String ?: ""
+                    else -> ""
+                }
+                if (actType.isNotEmpty() && !actType.equals("LeakyReLU", ignoreCase = true)) {
+                    error("Activation '$actType' is unsupported on A2-Lite fast-path (requires LeakyReLU).")
+                }
             }
-            if (actType.contains("gated", ignoreCase = true) ||
-                actType.contains("glu", ignoreCase = true) ||
-                actType.contains("blended", ignoreCase = true)
-            ) {
-                error("Gated activation '$actType' is unsupported on A2-Lite fast-path.")
+            val act = arr0["activation"]
+            if (act is List<*>) {
+                act.forEach(::checkAct)
+            } else {
+                checkAct(act)
             }
             val chans = (arr0["channels"] as? Number)?.toInt()
             if (chans != null) {
@@ -460,8 +481,11 @@ object AssetPrep {
 
         val arr0 = (cfg["layers"] as? List<*>)?.firstOrNull() as? Map<*, *>
         val head = (arr0?.get("head") as? Map<*, *>) ?: (cfg["head"] as? Map<*, *>)
-        val headDilation = (((head?.get("dilation") ?: head?.get("head_dilation")) as? Number)?.toInt() ?: 1)
-            .coerceIn(1, 8)
+        val rawHeadDilation = ((head?.get("dilation") ?: head?.get("head_dilation")) as? Number)?.toInt() ?: 1
+        require(rawHeadDilation in 1..8) {
+            "head_dilation=$rawHeadDilation is out of supported range 1..8."
+        }
+        val headDilation = rawHeadDilation
 
         packA2LiteOpnm(weights, sr, headDilation, inDbu, outDbu, loudness)
     }
@@ -817,7 +841,7 @@ object AssetPrep {
                     val isLiteFlag = (maxVal != null && maxVal <= 0.5) || (sizeVal != null && sizeVal < 0.5)
                     val m = (em["model"] as? Map<String, Any?>) ?: em
                     val w = m["weights"] as? List<*>
-                    if (w != null && (w.size == A2_LITE_WEIGHT_COUNT || (isLiteFlag && w.isNotEmpty()))) {
+                    if (w != null && (w.size == A2_LITE_WEIGHT_COUNT || (isLiteFlag && w.size == A2_LITE_WEIGHT_COUNT))) {
                         picked = m
                         break
                     }

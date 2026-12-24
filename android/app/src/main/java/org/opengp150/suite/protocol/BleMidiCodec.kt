@@ -144,8 +144,8 @@ class BleMidiStreamParser {
                     }
                 } else {
                     pendingTs = true
-                    shortExpected = 0
-                    shortPos = 0
+                    // Preserve active running status across MMA timestamp bytes so subsequent data bytes decode cleanly.
+                    shortPos = if (shortExpected > 0) 1 else 0
                 }
             } else {
                 pendingTs = false

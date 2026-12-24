@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.AssetPrep
+import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.BulkLinkAdapter
 import org.opengp150.suite.protocol.BulkStatus
 import org.opengp150.suite.protocol.BulkTarget
@@ -232,8 +233,23 @@ class UsbMidiTransport private constructor(
             val frames = SysExFramer.buildCommandFrames(sub, cmd, payload, tag)
             val txTrace = if (frames.isNotEmpty()) bytesToHex(frames[0], 20) else ""
             val rxTrace = mutableListOf<String>()
-            for (f in frames) {
-                sendRawSysExLocked(f)
+            for ((fi, f) in frames.withIndex()) {
+                val txLen = sendRawSysExLocked(f)
+                if (txLen < 0) {
+                    return@withContext Mode2StepResult(
+                        packet = null,
+                        acked = false,
+                        rejectedNack = false,
+                        diagHex = "TX_ERR=$txLen frame=$fi/${frames.size} TX=[$txTrace]",
+                    )
+                }
+                if (frames.size > 1 && fi + 1 < frames.size) {
+                    // Match desktop 800 us inter-frame pacing so 35-frame 4 KiB blocks don't overrun USB OUT FIFO.
+                    Thread.sleep(0L, 800_000)
+                }
+            }
+            if (frames.size > 1) {
+                Thread.sleep(2L)
             }
 
             val syx = mutableListOf<Byte>()
@@ -434,6 +450,17 @@ class UsbMidiTransport private constructor(
         return GlobalSettings.decode(pkt.body)
     }
 
+    override suspend fun getCtrlMap(): org.opengp150.suite.protocol.PresetControlMap? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_CTRL_MAP, byteArrayOf(0)) ?: return null
+        return org.opengp150.suite.protocol.PresetControlMap.decode(pkt.body)
+    }
+
+    override suspend fun setCtrlMap(m: org.opengp150.suite.protocol.PresetControlMap): org.opengp150.suite.protocol.PresetControlMap? {
+        val req = byteArrayOf(1) + m.encode()
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_CTRL_MAP, req) ?: return null
+        return org.opengp150.suite.protocol.PresetControlMap.decode(pkt.body)
+    }
+
     override suspend fun getTuner(): TunerState? {
         val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_TUNER, byteArrayOf(0)) ?: return null
         return TunerState.decode(pkt.body)
@@ -445,9 +472,19 @@ class UsbMidiTransport private constructor(
         return TunerState.decode(pkt.body)
     }
 
+    override suspend fun getDrum(): org.opengp150.suite.protocol.DrumState? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_DRUM, byteArrayOf(0)) ?: return null
+        return org.opengp150.suite.protocol.DrumState.decode(pkt.body)
+    }
+
+    override suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState): org.opengp150.suite.protocol.DrumState? {
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_DRUM, byteArrayOf(1) + d.encode()) ?: return null
+        return org.opengp150.suite.protocol.DrumState.decode(pkt.body)
+    }
+
     private fun decodeStompReply(body: ByteArray): Pair<Int, List<StompAssign>>? {
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) return null
-        val fm = (body[0].toInt() and 0xFF).coerceIn(0, 3)
+        val fm = (body[0].toInt() and 0xFF).coerceIn(0, 4)
         val list = List(12) { i -> StompAssign.decode(body, 1 + i * StompAssign.WIRE_LEN) ?: StompAssign() }
         return fm to list
     }
@@ -537,15 +574,41 @@ class UsbMidiTransport private constructor(
 
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
         val cmd = if (isNam) ProtocolConst.CMD_SLOTS_NAM else ProtocolConst.CMD_SLOTS_CAB
+        val count = if (isNam) BlockCatalog.NAM_BANK else 10
         val payload = byteArrayOf((cmd and 0xFF).toByte(), 0x10, 0x02, 0x00)
-        val pkt = exchange(3, cmd, payload) ?: return List(10) { it to "(Empty)" }
-        return List(10) { i ->
+        val pkt = exchange(3, cmd, payload) ?: return List(count) { it to "(Empty)" }
+        return List(count) { i ->
             val off = i * 20 + 2
             val raw = if (off + 16 <= pkt.body.size) {
                 String(pkt.body, off, 16, Charsets.UTF_8).trimEnd('\u0000', ' ')
             } else ""
             i to raw.ifEmpty { "(Empty)" }
         }
+    }
+
+    override suspend fun setAudioCfg(sampleRate: Int, irTaps: Int): Pair<Int, Int>? {
+        val sr = if (sampleRate < 46_000) 44_100 else 48_000
+        val taps = when (irTaps) {
+            in 0..768 -> 512
+            in 769..1536 -> 1024
+            else -> 2048
+        }
+        val req = ByteArray(9)
+        req[0] = 1
+        req[1] = (sr and 0xFF).toByte()
+        req[2] = ((sr ushr 8) and 0xFF).toByte()
+        req[3] = ((sr ushr 16) and 0xFF).toByte()
+        req[4] = ((sr ushr 24) and 0xFF).toByte()
+        req[5] = (taps and 0xFF).toByte()
+        req[6] = ((taps ushr 8) and 0xFF).toByte()
+        val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_AUDIO_CFG, req) ?: return null
+        if (pkt.body.size < 6) return null
+        val rSr = (pkt.body[0].toInt() and 0xFF) or
+            ((pkt.body[1].toInt() and 0xFF) shl 8) or
+            ((pkt.body[2].toInt() and 0xFF) shl 16) or
+            ((pkt.body[3].toInt() and 0xFF) shl 24)
+        val rTaps = (pkt.body[4].toInt() and 0xFF) or ((pkt.body[5].toInt() and 0xFF) shl 8)
+        return rSr to rTaps
     }
 
     override suspend fun uploadLibraryAsset(

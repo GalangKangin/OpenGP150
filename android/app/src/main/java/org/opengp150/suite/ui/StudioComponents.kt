@@ -357,6 +357,7 @@ fun StudioTopBar(
     onBleClick: () -> Unit,
     batteryPct: Int = 255,
     batteryCharging: Boolean = false,
+    exp1BActive: Boolean = false,
 ) {
     Surface(
         color = StudioColors.SurfaceDark,
@@ -417,6 +418,16 @@ fun StudioTopBar(
                             },
                             maxLines = 1,
                         )
+                        if (connectionKind != TransportKind.DEMO) {
+                            Text(
+                                if (exp1BActive) "EXP 1-B" else "EXP 1-A",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (exp1BActive) StudioColors.Amber else StudioColors.Accent,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                         if (connectionKind != TransportKind.DEMO && (batteryPct in 0..100 || batteryPct == 255)) {
                             val batLabel = when {
                                 batteryPct == 255 -> "BAT --%"
@@ -1086,7 +1097,7 @@ fun StudioDualMicCabVisualizer(
             val bx = c.x - (posB * 0.01f) * (r - 6f)
             val by = c.y + ((distB - 50f) * 0.01f) * (r * 0.9f)
 
-            val colA = if (!enabled || volA <= 0.1f) StudioColors.Muted.copy(alpha = 0.4f) else Color(0xFF29B6F6)
+            val colA = if (!enabled || volA <= 0.1f) StudioColors.Muted.copy(alpha = 0.4f) else StudioColors.Accent
             val colB = if (!enabled || volB <= 0.1f) StudioColors.Muted.copy(alpha = 0.4f) else StudioColors.Amber
             for ((pt, col, sel) in listOf(
                 Triple(Offset(ax, ay), colA, selectedMic == 0),
@@ -1104,7 +1115,7 @@ fun StudioDualMicCabVisualizer(
             Text(
                 "A·$micATag (${volA.roundToInt()}%)",
                 style = MaterialTheme.typography.labelSmall,
-                color = if (enabled && volA > 0.1f) Color(0xFF29B6F6) else StudioColors.Muted,
+                color = if (enabled && volA > 0.1f) StudioColors.Accent else StudioColors.Muted,
                 fontWeight = FontWeight.Bold,
             )
             Text(

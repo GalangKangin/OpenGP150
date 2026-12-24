@@ -193,15 +193,28 @@ pub fn adaa1_asym_precomp(
     }
     let (inv_cap, cap2) = if uc >= 0.0 { (inv_pos, pos2) } else { (inv_neg, neg2) };
     let r = uc * inv_cap;
-    let f1 = (unsafe { sqrt_pos_f32(fma_f32(r, r, 1.0)) } - 1.0) * cap2;
+    let r2 = r * r;
     let du = uc - *prev_u;
-    let y = if du.abs() > 1.0e-4 {
-        (f1 - *prev_f1) / du
+    let (f1, y) = if r2 < 0.01 {
+        let f1_t = 0.5 * r2 * fma_f32(-0.25, r2, 1.0) * cap2;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            let m = 0.5 * (uc + *prev_u);
+            let m_inv_cap = if m >= 0.0 { inv_pos } else { inv_neg };
+            let rm = m * m_inv_cap;
+            m * fma_f32(-0.5, rm * rm, 1.0)
+        };
+        (f1_t, y_t)
     } else {
-        let m = 0.5 * (uc + *prev_u);
-        let m_inv_cap = if m >= 0.0 { inv_pos } else { inv_neg };
-        let rm = m * m_inv_cap;
-        m / unsafe { sqrt_pos_f32(fma_f32(rm, rm, 1.0)) }
+        let sq = unsafe { sqrt_pos_f32(r2 + 1.0) };
+        let f1_t = (sq - 1.0) * cap2;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            (0.5 * (uc + *prev_u)) / sq
+        };
+        (f1_t, y_t)
     };
     *prev_u = uc;
     *prev_f1 = f1;
@@ -222,19 +235,32 @@ pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1:
     let inv_cap = 1.0 / cap;
     let cap2 = cap * cap;
     let r = uc * inv_cap;
-    let f1 = (unsafe { sqrt_pos_f32(fma_f32(r, r, 1.0)) } - 1.0) * cap2;
+    let r2 = r * r;
     let du = uc - *prev_u;
-    let y = if du.abs() > 1.0e-4 {
-        (f1 - *prev_f1) / du
-    } else {
-        let m = 0.5 * (uc + *prev_u);
-        let m_inv_cap = if (m >= 0.0) == (uc >= 0.0) {
-            inv_cap
+    let (f1, y) = if r2 < 0.01 {
+        let f1_t = 0.5 * r2 * fma_f32(-0.25, r2, 1.0) * cap2;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
         } else {
-            1.0 / if m >= 0.0 { pos_cap } else { neg_cap }
+            let m = 0.5 * (uc + *prev_u);
+            let m_inv_cap = if (m >= 0.0) == (uc >= 0.0) {
+                inv_cap
+            } else {
+                1.0 / if m >= 0.0 { pos_cap } else { neg_cap }
+            };
+            let rm = m * m_inv_cap;
+            m * fma_f32(-0.5, rm * rm, 1.0)
         };
-        let rm = m * m_inv_cap;
-        m / unsafe { sqrt_pos_f32(fma_f32(rm, rm, 1.0)) }
+        (f1_t, y_t)
+    } else {
+        let sq = unsafe { sqrt_pos_f32(r2 + 1.0) };
+        let f1_t = (sq - 1.0) * cap2;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            (0.5 * (uc + *prev_u)) / sq
+        };
+        (f1_t, y_t)
     };
     *prev_u = uc;
     *prev_f1 = f1;
@@ -251,13 +277,26 @@ pub fn adaa1_softclip(u: f32, prev_u: &mut f32, prev_f1: &mut f32) -> f32 {
         *prev_f1 = 0.0;
         return m;
     }
-    let f1 = unsafe { sqrt_pos_f32(fma_f32(uc, uc, 1.0)) } - 1.0;
+    let u2 = uc * uc;
     let du = uc - *prev_u;
-    let y = if du.abs() > 1.0e-4 {
-        (f1 - *prev_f1) / du
+    let (f1, y) = if u2 < 0.01 {
+        let f1_t = 0.5 * u2 * fma_f32(-0.25, u2, 1.0);
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            let m = 0.5 * (uc + *prev_u);
+            m * fma_f32(-0.5, m * m, 1.0)
+        };
+        (f1_t, y_t)
     } else {
-        let m = 0.5 * (uc + *prev_u);
-        m / unsafe { sqrt_pos_f32(fma_f32(m, m, 1.0)) }
+        let sq = unsafe { sqrt_pos_f32(u2 + 1.0) };
+        let f1_t = sq - 1.0;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            (0.5 * (uc + *prev_u)) / sq
+        };
+        (f1_t, y_t)
     };
     *prev_u = uc;
     *prev_f1 = f1;
@@ -475,10 +514,77 @@ impl WbBiquad {
 
     #[inline(always)]
     pub fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = flush_subnormal(self.b1 * x - self.a1 * y + self.z2);
-        self.z2 = flush_subnormal(self.b2 * x - self.a2 * y);
+        let y = fma_f32(self.b0, x, self.z1);
+        self.z1 = flush_subnormal(fma_f32(self.b1, x, fma_f32(-self.a1, y, self.z2)));
+        self.z2 = flush_subnormal(fma_f32(self.b2, x, -self.a2 * y));
         y
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn process_block(&mut self, buf: &mut [f32]) {
+        let b0 = self.b0;
+        let b1 = self.b1;
+        let b2 = self.b2;
+        let a1 = self.a1;
+        let a2 = self.a2;
+        if b0 == 1.0 && b1 == 0.0 && b2 == 0.0 && a1 == 0.0 && a2 == 0.0 {
+            return;
+        }
+        let mut z1 = self.z1;
+        let mut z2 = self.z2;
+        let neg_a1 = -a1;
+        let neg_a2 = -a2;
+        for s in buf.iter_mut() {
+            let x = *s;
+            let y = fma_f32(b0, x, z1);
+            z1 = flush_subnormal(fma_f32(b1, x, fma_f32(neg_a1, y, z2)));
+            z2 = flush_subnormal(fma_f32(b2, x, neg_a2 * y));
+            *s = y;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn process_block_3(
+        bq0: &mut WbBiquad,
+        bq1: &mut WbBiquad,
+        bq2: &mut WbBiquad,
+        buf: &mut [f32],
+    ) {
+        let (b00, b01, b02, na01, na02) = (bq0.b0, bq0.b1, bq0.b2, -bq0.a1, -bq0.a2);
+        let (b10, b11, b12, na11, na12) = (bq1.b0, bq1.b1, bq1.b2, -bq1.a1, -bq1.a2);
+        let (b20, b21, b22, na21, na22) = (bq2.b0, bq2.b1, bq2.b2, -bq2.a1, -bq2.a2);
+        let id0 = b00 == 1.0 && b01 == 0.0 && b02 == 0.0 && na01 == 0.0 && na02 == 0.0;
+        let id1 = b10 == 1.0 && b11 == 0.0 && b12 == 0.0 && na11 == 0.0 && na12 == 0.0;
+        let id2 = b20 == 1.0 && b21 == 0.0 && b22 == 0.0 && na21 == 0.0 && na22 == 0.0;
+        if id0 && id1 && id2 {
+            return;
+        }
+        let (mut z01, mut z02) = (bq0.z1, bq0.z2);
+        let (mut z11, mut z12) = (bq1.z1, bq1.z2);
+        let (mut z21, mut z22) = (bq2.z1, bq2.z2);
+        for s in buf.iter_mut() {
+            let x0 = *s;
+            let y0 = fma_f32(b00, x0, z01);
+            z01 = flush_subnormal(fma_f32(b01, x0, fma_f32(na01, y0, z02)));
+            z02 = flush_subnormal(fma_f32(b02, x0, na02 * y0));
+            let y1 = fma_f32(b10, y0, z11);
+            z11 = flush_subnormal(fma_f32(b11, y0, fma_f32(na11, y1, z12)));
+            z12 = flush_subnormal(fma_f32(b12, y0, na12 * y1));
+            let y2 = fma_f32(b20, y1, z21);
+            z21 = flush_subnormal(fma_f32(b21, y1, fma_f32(na21, y2, z22)));
+            z22 = flush_subnormal(fma_f32(b22, y1, na22 * y2));
+            *s = y2;
+        }
+        bq0.z1 = z01;
+        bq0.z2 = z02;
+        bq1.z1 = z11;
+        bq1.z2 = z12;
+        bq2.z1 = z21;
+        bq2.z2 = z22;
     }
 }
 
@@ -549,6 +655,12 @@ impl ReactiveLoadState {
         let y0 = self.lf_res.process(x);
         let y1 = self.mid_dip.process(y0);
         self.hf_ind.process(y1)
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn process_block(&mut self, buf: &mut [f32]) {
+        WbBiquad::process_block_3(&mut self.lf_res, &mut self.mid_dip, &mut self.hf_ind, buf);
     }
 }
 
@@ -1471,6 +1583,80 @@ pub struct TriodeChState {
     pub adaa_prev_f1: f32,
 }
 
+/// Precomputed asymmetric ADAA1 reciprocals/squares hoisted outside 64-sample triode loops.
+#[derive(Debug, Clone, Copy)]
+pub struct TriodeAsym {
+    pub inv_pos: f32,
+    pub pos2: f32,
+    pub inv_neg: f32,
+    pub neg2: f32,
+}
+
+impl TriodeAsym {
+    #[inline(always)]
+    pub fn from_bias(asym_bias: f32) -> Self {
+        let pos_cap = (0.86 - 0.48 * asym_bias).clamp(0.40, 0.92);
+        let neg_cap = 1.08 + 0.18 * asym_bias;
+        Self {
+            inv_pos: 1.0 / pos_cap,
+            pos2: pos_cap * pos_cap,
+            inv_neg: 1.0 / neg_cap,
+            neg2: neg_cap * neg_cap,
+        }
+    }
+}
+
+/// Hoisted block-rate configuration for `PowerAmpChState::process_power_stage_block`.
+#[derive(Debug, Clone, Copy)]
+pub struct PowerStageBlockCfg {
+    pub pwr_drive: f32,
+    pub pc: PowerStagePrecomp,
+    pub bias_asym: f32,
+    pub sag_amt: f32,
+    pub sag_atk: f32,
+    pub sag_dec: f32,
+    pub variac_scale: f32,
+    pub a_nfb: f32,
+    pub pres_g: f32,
+    pub a_depth: f32,
+    pub depth_boost: f32,
+    pub a_cut: f32,
+    pub ot_sat: f32,
+    pub a_ot_hpf: f32,
+    pub a_ot_lpf: f32,
+}
+
+/// Precomputed power-stage ADAA1 & output-transformer scale reciprocals hoisted outside 64-sample loops.
+#[derive(Debug, Clone, Copy)]
+pub struct PowerStagePrecomp {
+    pub push_hard: f32,
+    pub inv_pos: f32,
+    pub pos2: f32,
+    pub inv_neg: f32,
+    pub neg2: f32,
+    pub ot_in_scale: f32,
+    pub inv_ot_scale: f32,
+}
+
+impl PowerStagePrecomp {
+    #[inline(always)]
+    pub fn new(push_hard: f32, ot_sat: f32) -> Self {
+        let ph = push_hard.max(0.35);
+        let inv_h = 1.0 / ph;
+        let neg_cap = inv_h * 1.07;
+        let ot_in_scale = 0.85 + 0.75 * ot_sat;
+        Self {
+            push_hard,
+            inv_pos: ph,
+            pos2: inv_h * inv_h,
+            inv_neg: ph * (1.0 / 1.07),
+            neg2: neg_cap * neg_cap,
+            ot_in_scale,
+            inv_ot_scale: 1.0 / ot_in_scale,
+        }
+    }
+}
+
 impl TriodeChState {
     pub const fn zeroed() -> Self {
         Self {
@@ -1497,6 +1683,33 @@ impl TriodeChState {
         miller_alpha: f32,
         asym_bias: f32,
     ) -> f32 {
+        self.process_fast_precomp(
+            x,
+            in_gain,
+            inv_rail,
+            rail,
+            fk_alpha,
+            fk_boost,
+            coup_alpha,
+            miller_alpha,
+            TriodeAsym::from_bias(asym_bias),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn process_fast_precomp(
+        &mut self,
+        x: f32,
+        in_gain: f32,
+        inv_rail: f32,
+        rail: f32,
+        fk_alpha: f32,
+        fk_boost: f32,
+        coup_alpha: f32,
+        miller_alpha: f32,
+        asym: TriodeAsym,
+    ) -> f32 {
         // Authentic cathode-bypass shelf: preserves 1.0x fundamental low-end weight below f_k = 1/(2*pi*Rk*Ck)
         // while boosting upper frequencies above f_k (zero artificial low-end stripping!).
         let xin = if fk_boost > 0.0 {
@@ -1516,14 +1729,12 @@ impl TriodeChState {
         self.grid_bias = flush_subnormal(self.grid_bias.min(1.6));
         let v = v_raw - 0.14 * self.grid_bias;
         // C2-continuous 1st-order ADAA asymmetric 12AX7 transfer (zero hard clamp corners, anti-aliased harmonics).
-        let pos_cap = (0.86 - 0.48 * asym_bias).clamp(0.40, 0.92);
-        let neg_cap = 1.08 + 0.18 * asym_bias;
         let nl = adaa1_asym_precomp(
             v,
-            1.0 / pos_cap,
-            pos_cap * pos_cap,
-            1.0 / neg_cap,
-            neg_cap * neg_cap,
+            asym.inv_pos,
+            asym.pos2,
+            asym.inv_neg,
+            asym.neg2,
             &mut self.adaa_prev_u,
             &mut self.adaa_prev_f1,
         );
@@ -1622,12 +1833,12 @@ impl PowerAmpChState {
     /// Output Transformer (45 Hz HPF + LF-integrated core hysteresis + 12 kHz leakage LPF) ->
     /// Reactive Speaker Impedance Load (`ReactiveLoadState`).
     #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    pub fn process_power_stage(
+    #[inline(never)]
+    pub fn process_power_stage_no_reactive(
         &mut self,
         x_in: f32,
         pwr_drive: f32,
-        push_hard: f32,
+        pc: PowerStagePrecomp,
         bias_asym: f32,
         sag_amt: f32,
         sag_atk: f32,
@@ -1641,7 +1852,6 @@ impl PowerAmpChState {
         ot_sat: f32,
         a_ot_hpf: f32,
         a_ot_lpf: f32,
-        master_g: f32,
     ) -> (f32, f32) {
         // Dual-time-constant B+ power-supply sag (fast rectifier drop + slow filter-cap droop).
         let cur_draw = (x_in * pwr_drive).abs().min(4.0);
@@ -1654,19 +1864,21 @@ impl PowerAmpChState {
         let total_sag = 0.55 * self.sag_env + 0.45 * self.sag_cap;
         let rail = ((1.0 - sag_amt * 0.34 * total_sag) * variac_scale).clamp(0.42, 1.0);
 
-        let driven = (x_in * pwr_drive) / rail + bias_asym;
-        let ph = push_hard.max(0.35);
-        let inv_h = 1.0 / ph;
-        let neg_cap = inv_h * 1.07;
+        let inv_rail = if total_sag < 1.0e-4 && (variac_scale - 1.0).abs() < 1.0e-5 {
+            1.0
+        } else {
+            1.0 / rail
+        };
+        let driven = (x_in * pwr_drive) * inv_rail + bias_asym;
         let push = adaa1_asym_precomp(
             driven,
-            ph,
-            inv_h * inv_h,
-            ph * (1.0 / 1.07),
-            neg_cap * neg_cap,
+            pc.inv_pos,
+            pc.pos2,
+            pc.inv_neg,
+            pc.neg2,
             &mut self.pwr_u,
             &mut self.pwr_f1,
-        ) * push_hard
+        ) * pc.push_hard
             - 0.45 * bias_asym;
         let pwr = push * rail;
 
@@ -1693,12 +1905,169 @@ impl PowerAmpChState {
         self.ot_lp = flush_subnormal(self.ot_lp * 0.9935 + 0.0065 * v_pri);
         let flux_nl = self.ot_lp * (1.0 + 3.2 * ot_sat);
         let v_mag = v_pri + (0.48 * ot_sat) * flux_nl * flux_nl.abs().min(2.5);
-        let ot_sat_out = adaa1_softclip(v_mag * (0.85 + 0.75 * ot_sat), &mut self.ot_u, &mut self.ot_f1)
-            / (0.85 + 0.75 * ot_sat);
+        let ot_sat_out = adaa1_softclip(v_mag * pc.ot_in_scale, &mut self.ot_u, &mut self.ot_f1)
+            * pc.inv_ot_scale;
         self.ot_lpf += a_ot_lpf * (ot_sat_out - self.ot_lpf);
+        (self.ot_lpf, pwr)
+    }
 
+    /// Block-rate register-cached push-pull power stage + B+ sag + NFB Presence/Depth + OT hysteresis.
+    /// Returns the peak raw power-tube output (`pk_pwr`) for stage metering.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn process_power_stage_block(
+        &mut self,
+        buf: &mut [f32],
+        cfg: &PowerStageBlockCfg,
+    ) -> f32 {
+        let mut sag_env = self.sag_env;
+        let mut sag_cap = self.sag_cap;
+        let mut nfb_lp = self.nfb_lp;
+        let mut tone_cut_lp = self.tone_cut_lp;
+        let mut depth_lp = self.depth_lp;
+        let mut ot_hpf = self.ot_hpf;
+        let mut ot_lp = self.ot_lp;
+        let mut ot_lpf = self.ot_lpf;
+        let mut pwr_u = self.pwr_u;
+        let mut pwr_f1 = self.pwr_f1;
+        let mut ot_u = self.ot_u;
+        let mut ot_f1 = self.ot_f1;
+
+        let pwr_drive = cfg.pwr_drive;
+        let pc = cfg.pc;
+        let bias_asym = cfg.bias_asym;
+        let bias_comp = 0.45 * bias_asym;
+        let sag_k = cfg.sag_amt * 0.34;
+        let sag_atk = cfg.sag_atk;
+        let sag_dec = cfg.sag_dec;
+        let variac_scale = cfg.variac_scale;
+        let variac_unit = (variac_scale - 1.0).abs() < 1.0e-5;
+        let a_nfb = cfg.a_nfb;
+        let pres_g = cfg.pres_g;
+        let use_pres = pres_g.abs() > 1e-4;
+        let a_depth = cfg.a_depth;
+        let depth_boost = cfg.depth_boost;
+        let use_depth = depth_boost > 1e-4;
+        let a_cut = cfg.a_cut;
+        let ot_sat = cfg.ot_sat;
+        let flux_k = 1.0 + 3.2 * ot_sat;
+        let mag_k = 0.48 * ot_sat;
+        let a_ot_hpf = cfg.a_ot_hpf;
+        let a_ot_lpf = cfg.a_ot_lpf;
+
+        let mut pk_pwr = 0.0f32;
+        for sample in buf.iter_mut() {
+            let x_in = *sample;
+            let pre_drive = x_in * pwr_drive;
+            let cur_draw = pre_drive.abs().min(4.0);
+            if cur_draw > sag_env {
+                sag_env += sag_atk * (cur_draw - sag_env);
+            } else {
+                sag_env *= sag_dec;
+            }
+            sag_cap += 0.0018 * (sag_env - sag_cap);
+            let total_sag = 0.55 * sag_env + 0.45 * sag_cap;
+            let rail = ((1.0 - sag_k * total_sag) * variac_scale).clamp(0.42, 1.0);
+            let inv_rail = if total_sag < 1.0e-4 && variac_unit {
+                1.0
+            } else {
+                1.0 / rail
+            };
+            let driven = pre_drive * inv_rail + bias_asym;
+            let push = adaa1_asym_precomp(
+                driven,
+                pc.inv_pos,
+                pc.pos2,
+                pc.inv_neg,
+                pc.neg2,
+                &mut pwr_u,
+                &mut pwr_f1,
+            ) * pc.push_hard
+                - bias_comp;
+            let pwr = push * rail;
+            pk_pwr = pk_pwr.max(pwr.abs());
+
+            let with_pres = if use_pres {
+                nfb_lp += a_nfb * (pwr - nfb_lp);
+                pwr + (pwr - nfb_lp) * pres_g
+            } else {
+                pwr
+            };
+            let with_depth = if use_depth {
+                depth_lp += a_depth * (with_pres - depth_lp);
+                with_pres + depth_lp * depth_boost
+            } else {
+                with_pres
+            };
+            tone_cut_lp += a_cut * (with_depth - tone_cut_lp);
+            let cut = tone_cut_lp;
+            ot_hpf += a_ot_hpf * (cut - ot_hpf);
+            let v_pri = cut - ot_hpf;
+            ot_lp = flush_subnormal(ot_lp * 0.9935 + 0.0065 * v_pri);
+            let flux_nl = ot_lp * flux_k;
+            let v_mag = v_pri + mag_k * flux_nl * flux_nl.abs().min(2.5);
+            let ot_sat_out = adaa1_softclip(v_mag * pc.ot_in_scale, &mut ot_u, &mut ot_f1)
+                * pc.inv_ot_scale;
+            ot_lpf += a_ot_lpf * (ot_sat_out - ot_lpf);
+            *sample = ot_lpf;
+        }
+        self.sag_env = sag_env;
+        self.sag_cap = sag_cap;
+        self.nfb_lp = nfb_lp;
+        self.tone_cut_lp = tone_cut_lp;
+        self.depth_lp = depth_lp;
+        self.ot_hpf = ot_hpf;
+        self.ot_lp = ot_lp;
+        self.ot_lpf = ot_lpf;
+        self.pwr_u = pwr_u;
+        self.pwr_f1 = pwr_f1;
+        self.ot_u = ot_u;
+        self.ot_f1 = ot_f1;
+        pk_pwr
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn process_power_stage(
+        &mut self,
+        x_in: f32,
+        pwr_drive: f32,
+        pc: PowerStagePrecomp,
+        bias_asym: f32,
+        sag_amt: f32,
+        sag_atk: f32,
+        sag_dec: f32,
+        variac_scale: f32,
+        a_nfb: f32,
+        pres_g: f32,
+        a_depth: f32,
+        depth_boost: f32,
+        a_cut: f32,
+        ot_sat: f32,
+        a_ot_hpf: f32,
+        a_ot_lpf: f32,
+        master_g: f32,
+    ) -> (f32, f32) {
+        let (ot_lpf, pwr) = self.process_power_stage_no_reactive(
+            x_in,
+            pwr_drive,
+            pc,
+            bias_asym,
+            sag_amt,
+            sag_atk,
+            sag_dec,
+            variac_scale,
+            a_nfb,
+            pres_g,
+            a_depth,
+            depth_boost,
+            a_cut,
+            ot_sat,
+            a_ot_hpf,
+            a_ot_lpf,
+        );
         // Coupled reactive speaker impedance load (pentode/beam-tetrode current source driving Z_spk(f)).
-        let loaded = self.reactive.process(self.ot_lpf);
+        let loaded = self.reactive.process(ot_lpf);
         // Unity -18 dBFS reference calibration after ADAA1 + OT flux + reactive load.
         (flush_subnormal(loaded * master_g * 1.58), pwr)
     }
@@ -1880,10 +2249,11 @@ impl PowerAmpTransformer {
         // Small-signal 1 kHz unity calibration (cancels pwr_drive and 1.58 whitebox trim).
         let master_g = 1.0 / (pwr_drive * 1.58);
 
+        let pwr_pc = PowerStagePrecomp::new(push_hard, ot_sat);
         let (out, _raw_pwr) = self.stage.process_power_stage(
             pi_sig,
             pwr_drive,
-            push_hard,
+            pwr_pc,
             bias_asym,
             sag_amt,
             sag_atk,
@@ -2451,9 +2821,11 @@ impl WhiteboxEngine {
         buf: &mut [f32],
         p: &[f32],
     ) {
-        if buf.is_empty() {
+        let n = buf.len().min(64);
+        if n == 0 {
             return;
         }
+        let buf = &mut buf[..n];
         if self.sample_rate == 0 {
             self.sample_rate = SAMPLE_RATE;
         }
@@ -2501,7 +2873,7 @@ impl WhiteboxEngine {
         let mut pk_st = [0.0f32; 4];
         let mut pk_out = 0.0f32;
 
-        match amp {
+        let (master_g_tail, pwr_cfg) = match amp {
             BuiltinAmpId::CaliDoubleClean => {
                 // Cali Double Clean: 68k/1M -> V1A (Rp=100k, Rk=1.5k/Ck=25uF, B+ 290V)
                 // -> Pre-distortion Mid-Scoop TMB (100k, 250pF/100nF/47nF) -> 1MA Vol + 120pF Bright -> V1B
@@ -2537,6 +2909,11 @@ impl WhiteboxEngine {
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.45);
                 let master_g = (0.28 + 0.72 * master) * 0.22;
 
+                let pwr_pc = PowerStagePrecomp::new(0.85, 0.14);
+                let asym_v1a = TriodeAsym::from_bias(0.08);
+                let asym_v1b = TriodeAsym::from_bias(0.06);
+                let asym_vib = TriodeAsym::from_bias(0.07);
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
@@ -2551,30 +2928,40 @@ impl WhiteboxEngine {
                         } else {
                             hp_in
                         };
-                        let v1a = st.pre[0].process_fast(sig_in, g_v1a, 1.0, 1.0, a_fk, 0.28, a_cc, a_mil, 0.08);
+                        let v1a = st.pre[0].process_fast_precomp(sig_in, g_v1a, 1.0, 1.0, a_fk, 0.28, a_cc, a_mil, asym_v1a);
                         pk_st[0] = pk_st[0].max(v1a.abs());
                         let ts = st.tmb.process_fast(v1a, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                        let mut out_pre = st.pre[1].process_fast(ts, g_v1b, 1.0, 1.0, a_fk, 0.22, a_cc, a_mil, 0.06);
+                        let mut out_pre = st.pre[1].process_fast_precomp(ts, g_v1b, 1.0, 1.0, a_fk, 0.22, a_cc, a_mil, asym_v1b);
                         pk_st[1] = pk_st[1].max(out_pre.abs());
                         if vibrato_ch {
-                            out_pre = st.pre[2].process_fast(out_pre, g_vib, 1.0, 1.0, a_fk, 0.24, a_cc, a_mil, 0.07);
+                            out_pre = st.pre[2].process_fast_precomp(out_pre, g_vib, 1.0, 1.0, a_fk, 0.24, a_cc, a_mil, asym_vib);
                             pk_st[2] = pk_st[2].max(out_pre.abs());
                         }
                         os_out[k] = out_pre;
                     }
                     let x_p = st.os2.downsample(os_out[0], os_out[1]);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        x_p, pwr_drive, 0.85, 0.0, 0.14, 0.020, 0.9996, 1.0,
-                        a_nfb, pres_g, 0.01, 0.0, a_cut, 0.14, a_ot_hpf, a_ot_lpf_hi, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    *sample = x_p;
                 }
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: 0.0,
+                        sag_amt: 0.14,
+                        sag_atk: 0.020,
+                        sag_dec: 0.9996,
+                        variac_scale: 1.0,
+                        a_nfb,
+                        pres_g,
+                        a_depth: 0.01,
+                        depth_boost: 0.0,
+                        a_cut,
+                        ot_sat: 0.14,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
             }
             BuiltinAmpId::BritChime30 => {
                 // Brit Chime 30: V1 (68k -> Rp=220k, Rk=1.5k/Ck=25uF) -> 500pF Chime cap -> 500kA Vol
@@ -2633,6 +3020,10 @@ impl WhiteboxEngine {
                 let a_cut = one_pole_alpha_fast(tone_cut_fc, fs);
                 let master_g = (0.28 + 0.72 * master) * if normal_ch { 0.22 } else { 0.185 };
 
+                let pwr_pc = PowerStagePrecomp::new(push_hard, 0.44);
+                let asym_v1a = TriodeAsym::from_bias(0.14);
+                let asym_v2a = TriodeAsym::from_bias(0.16);
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
@@ -2647,12 +3038,12 @@ impl WhiteboxEngine {
                         } else {
                             hp
                         };
-                        let v1a = st.pre[0].process_fast(sig_in, g1, 1.0 / 0.92, 0.92, a_fk1, 0.35, a_cc_tb, a_mil, 0.14);
+                        let v1a = st.pre[0].process_fast_precomp(sig_in, g1, 1.0 / 0.92, 0.92, a_fk1, 0.35, a_cc_tb, a_mil, asym_v1a);
                         pk_st[0] = pk_st[0].max(v1a.abs());
                         os_out[k] = if normal_ch {
                             v1a * 1.15
                         } else {
-                            let v2a = st.pre[1].process_fast(v1a, g2, 1.0 / 0.92, 0.92, 0.1, 0.0, a_cc2, a_mil, 0.16);
+                            let v2a = st.pre[1].process_fast_precomp(v1a, g2, 1.0 / 0.92, 0.92, 0.1, 0.0, a_cc2, a_mil, asym_v2a);
                             pk_st[1] = pk_st[1].max(v2a.abs());
                             let cf = st.process_cf(v2a);
                             pk_st[2] = pk_st[2].max(cf.abs());
@@ -2660,19 +3051,28 @@ impl WhiteboxEngine {
                         };
                     }
                     let pre_ds = st.os2.downsample(os_out[0], os_out[1]);
-                    let ts = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        ts, pwr_drive, push_hard, bias_el84, sag_amt, 0.025, 0.9993, variac,
-                        0.05, 0.0, 0.01, 0.0, a_cut, 0.44, a_ot_hpf, a_ot_lpf_mid, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    *sample = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
                 }
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: bias_el84,
+                        sag_amt,
+                        sag_atk: 0.025,
+                        sag_dec: 0.9993,
+                        variac_scale: variac,
+                        a_nfb: 0.05,
+                        pres_g: 0.0,
+                        a_depth: 0.01,
+                        depth_boost: 0.0,
+                        a_cut,
+                        ot_sat: 0.44,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_mid,
+                    },
+                )
             }
             BuiltinAmpId::BritStack800 => {
                 // Brit Stack 800: High/Low Input -> V1B (2.7k||0.68uF = 86.7Hz) -> 22nF -> 1MA Preamp + 1nF Bright
@@ -2722,6 +3122,11 @@ impl WhiteboxEngine {
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.30);
                 let master_g = (0.28 + 0.72 * master) * 0.145;
 
+                let pwr_pc = PowerStagePrecomp::new(1.35, 0.38);
+                let asym_v1b = TriodeAsym::from_bias(0.12);
+                let asym_v1a = TriodeAsym::from_bias(if low_in { 0.16 } else { 0.42 });
+                let asym_v2a = TriodeAsym::from_bias(0.16);
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
@@ -2744,7 +3149,7 @@ impl WhiteboxEngine {
                                 br
                             }
                         } else {
-                            let v1b = st.pre[0].process_fast(br, g1, 1.0 / 0.96, 0.96, a_fk1, 0.78, a_cc, a_mil, 0.12);
+                            let v1b = st.pre[0].process_fast_precomp(br, g1, 1.0 / 0.96, 0.96, a_fk1, 0.78, a_cc, a_mil, asym_v1b);
                             pk_st[0] = pk_st[0].max(v1b.abs());
                             st.peaker_lp += a_peak * (v1b - st.peaker_lp);
                             let pk = v1b * pk_base + (v1b - st.peaker_lp) * pk_hi;
@@ -2755,35 +3160,43 @@ impl WhiteboxEngine {
                                 pk
                             }
                         };
-                        let asym_v1a = if low_in { 0.16 } else { 0.42 };
                         // Nested 4x OS around 10k unbypassed cold clipper eliminates upper-harmonic aliasing fizz!
                         let v1a = if low_in {
-                            st.pre[1].process_fast(v1a_in, g_v1a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v1a)
+                            st.pre[1].process_fast_precomp(v1a_in, g_v1a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v1a)
                         } else {
                             let (c0, c1) = st.os4.upsample(v1a_in);
-                            let y0 = st.pre[1].process_fast(c0, g_v1a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc4, a_mil_cc4, asym_v1a);
-                            let y1 = st.pre[1].process_fast(c1, g_v1a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc4, a_mil_cc4, asym_v1a);
+                            let y0 = st.pre[1].process_fast_precomp(c0, g_v1a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc4, a_mil_cc4, asym_v1a);
+                            let y1 = st.pre[1].process_fast_precomp(c1, g_v1a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc4, a_mil_cc4, asym_v1a);
                             st.os4.downsample(y0, y1)
                         };
                         pk_st[1] = pk_st[1].max(v1a.abs());
-                        let v2a = st.pre[2].process_fast(v1a, g_v2a, 1.0 / 0.98, 0.98, a_fk2, 0.45, a_cc, a_mil, 0.16);
+                        let v2a = st.pre[2].process_fast_precomp(v1a, g_v2a, 1.0 / 0.98, 0.98, a_fk2, 0.45, a_cc, a_mil, asym_v2a);
                         pk_st[2] = pk_st[2].max(v2a.abs());
                         os_out[k] = st.process_cf(v2a);
                     }
                     let pre_ds = st.os2.downsample(os_out[0], os_out[1]);
-                    let ts = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        ts, pwr_drive, 1.35, 0.0, 0.36, 0.020, 0.9994, 1.0,
-                        a_nfb, pres_g, a_depth, 0.08, a_cut, 0.38, a_ot_hpf, a_ot_lpf_mid, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    *sample = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
                 }
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: 0.0,
+                        sag_amt: 0.36,
+                        sag_atk: 0.020,
+                        sag_dec: 0.9994,
+                        variac_scale: 1.0,
+                        a_nfb,
+                        pres_g,
+                        a_depth,
+                        depth_boost: 0.08,
+                        a_cut,
+                        ot_sat: 0.38,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_mid,
+                    },
+                )
             }
             BuiltinAmpId::CitrusRoar120 => {
                 // Citrus Roar 120: V1A (100k, 1.5k/22uF) -> Passive Baxandall -> V1B (100k, 1.5k)
@@ -2824,40 +3237,80 @@ impl WhiteboxEngine {
                 let pres_g = pres_norm * 0.68;
                 let master_g = (0.28 + 0.72 * master) * 0.160;
 
+                let pwr_pc = PowerStagePrecomp::new(1.28, 0.48);
+                let asym_v1a = TriodeAsym::from_bias(0.20);
+                let asym_v1b = TriodeAsym::from_bias(0.24);
+                let asym_v2a = TriodeAsym::from_bias(0.18);
+                let asym_od = TriodeAsym::from_bias(0.14);
+
+                let mut os2 = st.os2;
+                let mut pre0 = st.pre[0];
+                let mut pre1 = st.pre[1];
+                let mut pre2 = st.pre[2];
+                let mut pre3 = st.pre[3];
+                let mut tmb = st.tmb;
+                let mut in_hpf = st.in_hpf;
+                const INV_094: f32 = 1.0 / 0.94;
+                const INV_096: f32 = 1.0 / 0.96;
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
-                    let (u_even, u_odd) = st.os2.upsample(dry);
-                    let mut os_out = [0.0f32; 2];
-                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
-                        let v1a = st.pre[0].process_fast(u0, g1, 1.0 / 0.94, 0.94, a_fk, 0.45, a_cc, a_mil, 0.20);
-                        pk_st[0] = pk_st[0].max(v1a.abs());
-                        let ts = st.tmb.process_fast(v1a, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                        let v1b = st.pre[1].process_fast(ts, g_v1b, 1.0 / 0.94, 0.94, a_fk, 0.30, a_cc, a_mil, 0.24);
-                        pk_st[1] = pk_st[1].max(v1b.abs());
-                        // Exact 6-position FAC coupling cap between V1B and V2A into 1M grid leak!
-                        st.in_hpf += a_fac * (v1b - st.in_hpf);
-                        let fac = v1b - st.in_hpf;
-                        let mut v2a = st.pre[2].process_fast(fac, g_v2a, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc, a_mil, 0.18);
-                        if boost_on {
-                            v2a = st.pre[3].process_fast(v2a, g_od, 1.0 / 0.96, 0.96, 0.1, 0.0, a_cc, a_mil, 0.14);
-                        }
-                        pk_st[2] = pk_st[2].max(v2a.abs());
-                        os_out[k] = v2a;
+                    let (u_even, u_odd) = os2.upsample(dry);
+
+                    let v1a0 = pre0.process_fast_precomp(u_even, g1, INV_094, 0.94, a_fk, 0.45, a_cc, a_mil, asym_v1a);
+                    pk_st[0] = pk_st[0].max(v1a0.abs());
+                    let ts0 = tmb.process_fast(v1a0, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
+                    let v1b0 = pre1.process_fast_precomp(ts0, g_v1b, INV_094, 0.94, a_fk, 0.30, a_cc, a_mil, asym_v1b);
+                    pk_st[1] = pk_st[1].max(v1b0.abs());
+                    in_hpf += a_fac * (v1b0 - in_hpf);
+                    let mut o0 = pre2.process_fast_precomp(v1b0 - in_hpf, g_v2a, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v2a);
+                    if boost_on {
+                        o0 = pre3.process_fast_precomp(o0, g_od, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_od);
                     }
-                    let x_p = st.os2.downsample(os_out[0], os_out[1]);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        x_p, pwr_drive, 1.28, 0.0, 0.54, 0.022, 0.9993, 1.0,
-                        a_nfb, pres_g, a_depth, 0.14, a_cut, 0.48, a_ot_hpf, a_ot_lpf_mid, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    pk_st[2] = pk_st[2].max(o0.abs());
+
+                    let v1a1 = pre0.process_fast_precomp(u_odd, g1, INV_094, 0.94, a_fk, 0.45, a_cc, a_mil, asym_v1a);
+                    pk_st[0] = pk_st[0].max(v1a1.abs());
+                    let ts1 = tmb.process_fast(v1a1, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
+                    let v1b1 = pre1.process_fast_precomp(ts1, g_v1b, INV_094, 0.94, a_fk, 0.30, a_cc, a_mil, asym_v1b);
+                    pk_st[1] = pk_st[1].max(v1b1.abs());
+                    in_hpf += a_fac * (v1b1 - in_hpf);
+                    let mut o1 = pre2.process_fast_precomp(v1b1 - in_hpf, g_v2a, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v2a);
+                    if boost_on {
+                        o1 = pre3.process_fast_precomp(o1, g_od, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_od);
+                    }
+                    pk_st[2] = pk_st[2].max(o1.abs());
+
+                    *sample = os2.downsample(o0, o1);
                 }
+                st.os2 = os2;
+                st.pre[0] = pre0;
+                st.pre[1] = pre1;
+                st.pre[2] = pre2;
+                st.pre[3] = pre3;
+                st.tmb = tmb;
+                st.in_hpf = in_hpf;
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: 0.0,
+                        sag_amt: 0.54,
+                        sag_atk: 0.022,
+                        sag_dec: 0.9993,
+                        variac_scale: 1.0,
+                        a_nfb,
+                        pres_g,
+                        a_depth,
+                        depth_boost: 0.14,
+                        a_cut,
+                        ot_sat: 0.48,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_mid,
+                    },
+                )
             }
             BuiltinAmpId::SoloLead100 => {
                 // Solo Lead 100: Mode (0=Overdrive, 1=Crunch, 2=Normal/Clean), Bright (Off/On),
@@ -2923,6 +3376,16 @@ impl WhiteboxEngine {
                     _ => 0.145,
                 };
 
+                let pwr_pc = PowerStagePrecomp::new(push_hard, 0.28);
+                let asym_c2_a = TriodeAsym::from_bias(0.06);
+                let asym_c2_b = TriodeAsym::from_bias(0.05);
+                let asym_c1_a = TriodeAsym::from_bias(0.10);
+                let asym_c1_b = TriodeAsym::from_bias(0.14);
+                let asym_c0_a = TriodeAsym::from_bias(0.12);
+                let asym_c0_b = TriodeAsym::from_bias(0.14);
+                let asym_c0_od = TriodeAsym::from_bias(0.48);
+                let asym_c0_v2b = TriodeAsym::from_bias(0.16);
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
@@ -2939,49 +3402,58 @@ impl WhiteboxEngine {
                         };
                         os_out[k] = match chan {
                             2 => {
-                                let v1a = st.pre[0].process_fast(sig_in, g_in, 1.0 / 1.35, 1.35, a_fk, 0.25, a_cc, a_mil, 0.06);
+                                let v1a = st.pre[0].process_fast_precomp(sig_in, g_in, 1.0 / 1.35, 1.35, a_fk, 0.25, a_cc, a_mil, asym_c2_a);
                                 pk_st[0] = pk_st[0].max(v1a.abs());
-                                let v1b = st.pre[1].process_fast(v1a, 1.85 + gain_taper * 1.4, 1.0 / 1.35, 1.35, a_fk, 0.20, a_cc, a_mil, 0.05);
+                                let v1b = st.pre[1].process_fast_precomp(v1a, 1.85 + gain_taper * 1.4, 1.0 / 1.35, 1.35, a_fk, 0.20, a_cc, a_mil, asym_c2_b);
                                 pk_st[1] = pk_st[1].max(v1b.abs());
                                 v1b
                             }
                             1 => {
-                                let v1a = st.pre[0].process_fast(sig_in, g_in, 1.0, 1.0, a_fk, 0.70, a_cc, a_mil, 0.10);
+                                let v1a = st.pre[0].process_fast_precomp(sig_in, g_in, 1.0, 1.0, a_fk, 0.70, a_cc, a_mil, asym_c1_a);
                                 pk_st[0] = pk_st[0].max(v1a.abs());
-                                let v1b = st.pre[1].process_fast(v1a, 3.6 + gain_taper * 4.5, 1.0, 1.0, a_fk, 0.55, a_cc, a_mil, 0.14);
+                                let v1b = st.pre[1].process_fast_precomp(v1a, 3.6 + gain_taper * 4.5, 1.0, 1.0, a_fk, 0.55, a_cc, a_mil, asym_c1_b);
                                 pk_st[1] = pk_st[1].max(v1b.abs());
                                 st.process_cf(v1b)
                             }
                             _ => {
-                                let v1a = st.pre[0].process_fast(sig_in, g_in, 1.0, 1.0, a_fk, 0.75, a_cc, a_mil, 0.12);
+                                let v1a = st.pre[0].process_fast_precomp(sig_in, g_in, 1.0, 1.0, a_fk, 0.75, a_cc, a_mil, asym_c0_a);
                                 pk_st[0] = pk_st[0].max(v1a.abs());
-                                let v1b = st.pre[1].process_fast(v1a, g_v1b, 1.0, 1.0, a_fk, 0.65, a_cc, a_mil, 0.14);
+                                let v1b = st.pre[1].process_fast_precomp(v1a, g_v1b, 1.0, 1.0, a_fk, 0.65, a_cc, a_mil, asym_c0_b);
                                 pk_st[1] = pk_st[1].max(v1b.abs());
                                 // Nested 4x OS around 39k cold clipper (`V2B`) for glass-smooth high-gain harmonics!
                                 let (c0, c1) = st.os4.upsample(v1b);
-                                let y0 = st.pre[2].process_fast(c0, g_od, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, 0.48);
-                                let y1 = st.pre[2].process_fast(c1, g_od, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, 0.48);
+                                let y0 = st.pre[2].process_fast_precomp(c0, g_od, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, asym_c0_od);
+                                let y1 = st.pre[2].process_fast_precomp(c1, g_od, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, asym_c0_od);
                                 let v2a = st.os4.downsample(y0, y1);
                                 pk_st[2] = pk_st[2].max(v2a.abs());
-                                let v2b = st.pre[3].process_fast(v2a, g_v2b, 1.0, 1.0, a_fk, 0.45, a_cc, a_mil, 0.16);
+                                let v2b = st.pre[3].process_fast_precomp(v2a, g_v2b, 1.0, 1.0, a_fk, 0.45, a_cc, a_mil, asym_c0_v2b);
                                 st.process_cf(v2b)
                             }
                         };
                     }
                     let pre_ds = st.os2.downsample(os_out[0], os_out[1]);
-                    let ts = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        ts, pwr_drive, push_hard, 0.0, 0.24, 0.020, 0.9995, 1.0,
-                        a_nfb, pres_g, a_depth, depth_boost, a_cut, 0.28, a_ot_hpf, a_ot_lpf_hi, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    *sample = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
                 }
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: 0.0,
+                        sag_amt: 0.24,
+                        sag_atk: 0.020,
+                        sag_dec: 0.9995,
+                        variac_scale: 1.0,
+                        a_nfb,
+                        pres_g,
+                        a_depth,
+                        depth_boost,
+                        a_cut,
+                        ot_sat: 0.28,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
             }
             BuiltinAmpId::DualTreadCh1 => {
                 // Dual Tread Ch1 (`Clean | Pushed`) + `Silicon | 5U4 Tube` + `Bold | Spongy` Variac
@@ -3020,6 +3492,11 @@ impl WhiteboxEngine {
                 let pres_g = pres_norm * 0.52;
                 let master_g = (0.28 + 0.72 * master) * if pushed { 0.180 } else { 0.21 };
 
+                let pwr_pc = PowerStagePrecomp::new(push_hard, ot_sat);
+                let asym_v1a = TriodeAsym::from_bias(0.08);
+                let asym_v1b = TriodeAsym::from_bias(0.07);
+                let asym_v2 = TriodeAsym::from_bias(0.12);
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
@@ -3028,30 +3505,40 @@ impl WhiteboxEngine {
                     for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
                         st.in_hpf += a_in * (u0 - st.in_hpf);
                         let hp_in = u0 - st.in_hpf;
-                        let v1a = st.pre[0].process_fast(hp_in, g_v1a, 1.0, 1.0, a_fk, 0.30, a_cc, a_mil, 0.08);
+                        let v1a = st.pre[0].process_fast_precomp(hp_in, g_v1a, 1.0, 1.0, a_fk, 0.30, a_cc, a_mil, asym_v1a);
                         pk_st[0] = pk_st[0].max(v1a.abs());
                         let ts = st.tmb.process_fast(v1a, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                        let mut out_pre = st.pre[1].process_fast(ts, g_v1b, 1.0, 1.0, a_fk, 0.25, a_cc, a_mil, 0.07);
+                        let mut out_pre = st.pre[1].process_fast_precomp(ts, g_v1b, 1.0, 1.0, a_fk, 0.25, a_cc, a_mil, asym_v1b);
                         pk_st[1] = pk_st[1].max(out_pre.abs());
                         if pushed {
-                            out_pre = st.pre[2].process_fast(out_pre, 1.95 + gain_taper * 2.2, 1.0, 1.0, a_fk, 0.35, a_cc, a_mil, 0.12);
+                            out_pre = st.pre[2].process_fast_precomp(out_pre, 1.95 + gain_taper * 2.2, 1.0, 1.0, a_fk, 0.35, a_cc, a_mil, asym_v2);
                             pk_st[2] = pk_st[2].max(out_pre.abs());
                         }
                         os_out[k] = out_pre;
                     }
                     let x_p = st.os2.downsample(os_out[0], os_out[1]);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        x_p, pwr_drive, push_hard, 0.0, sag_amt, sag_atk, sag_dec, variac,
-                        a_nfb, pres_g, 0.01, 0.0, a_cut, ot_sat, a_ot_hpf, a_ot_lpf_hi, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    *sample = x_p;
                 }
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: 0.0,
+                        sag_amt,
+                        sag_atk,
+                        sag_dec,
+                        variac_scale: variac,
+                        a_nfb,
+                        pres_g,
+                        a_depth: 0.01,
+                        depth_boost: 0.0,
+                        a_cut,
+                        ot_sat,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
             }
             BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => {
                 // Dual Tread High-Gain Head — Ch2 (Amber) & Ch3 (Red):
@@ -3143,6 +3630,12 @@ impl WhiteboxEngine {
                     (true, _) => 0.150,
                 };
 
+                let pwr_pc = PowerStagePrecomp::new(push_hard, ot_sat);
+                let asym_v1a = TriodeAsym::from_bias(0.12);
+                let asym_v1b = TriodeAsym::from_bias(0.14);
+                let asym_v2a = TriodeAsym::from_bias(0.16);
+                let asym_v3a = TriodeAsym::from_bias(0.34);
+
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
                     pk_in = pk_in.max(dry.abs());
@@ -3154,38 +3647,63 @@ impl WhiteboxEngine {
                         st.bright_lp += a_br * (hp - st.bright_lp);
                         let sig_in = hp + (hp - st.bright_lp) * bright_wt;
 
-                        let v1a = st.pre[0].process_fast(sig_in, g_v1a, 1.0, 1.0, a_fk_in, 0.35, a_cc, a_mil, 0.12);
+                        let v1a = st.pre[0].process_fast_precomp(sig_in, g_v1a, 1.0, 1.0, a_fk_in, 0.35, a_cc, a_mil, asym_v1a);
                         pk_st[0] = pk_st[0].max(v1a.abs());
-                        let v1b = st.pre[1].process_fast(v1a, g_v1b, 1.0, 1.0, a_fk_b, 0.72, a_cc_inter, a_mil, 0.14);
+                        let v1b = st.pre[1].process_fast_precomp(v1a, g_v1b, 1.0, 1.0, a_fk_b, 0.72, a_cc_inter, a_mil, asym_v1b);
                         pk_st[1] = pk_st[1].max(v1b.abs());
 
                         st.peaker_lp += a_peak * (v1b - st.peaker_lp);
                         let pk = v1b * 0.75 + (v1b - st.peaker_lp) * 0.68;
-                        let v2a = st.pre[2].process_fast(pk, g_v2a, 1.0, 1.0, a_fk_b, 0.48, a_cc, a_mil, 0.16);
+                        let v2a = st.pre[2].process_fast_precomp(pk, g_v2a, 1.0, 1.0, a_fk_b, 0.48, a_cc, a_mil, asym_v2a);
                         // Nested 4x OS around iconic 39k cold clipper (`V3A`) for surgical palm-mute definition!
                         let (c0, c1) = st.os4.upsample(v2a);
-                        let y0 = st.pre[3].process_fast(c0, g_v3a, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, 0.34);
-                        let y1 = st.pre[3].process_fast(c1, g_v3a, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, 0.34);
+                        let y0 = st.pre[3].process_fast_precomp(c0, g_v3a, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, asym_v3a);
+                        let y1 = st.pre[3].process_fast_precomp(c1, g_v3a, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, asym_v3a);
                         let v3a = st.os4.downsample(y0, y1);
                         pk_st[2] = pk_st[2].max(v3a.abs());
                         os_out[k] = st.process_cf(v3a);
                     }
                     let pre_ds = st.os2.downsample(os_out[0], os_out[1]);
-                    let ts = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                    let (wet, pwr) = st.power.process_power_stage(
-                        ts, pwr_drive, push_hard, 0.0, sag_amt, sag_atk, sag_dec, variac,
-                        a_nfb, nfb_pres_shelf, a_thump, modern_thump, a_cut, ot_sat, a_ot_hpf, a_ot_lpf_hi, master_g,
-                    );
-                    pk_st[3] = pk_st[3].max(pwr.abs());
-                    let dc = wet - st.dc_x + 0.9985 * st.dc_y;
-                    st.dc_x = wet;
-                    st.dc_y = flush_subnormal(dc);
-                    let y = soft_limit_wb(st.dc_y);
-                    pk_out = pk_out.max(y.abs());
-                    *sample = y;
+                    *sample = st.tmb.process_fast(pre_ds, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
                 }
+                (
+                    master_g,
+                    PowerStageBlockCfg {
+                        pwr_drive,
+                        pc: pwr_pc,
+                        bias_asym: 0.0,
+                        sag_amt,
+                        sag_atk,
+                        sag_dec,
+                        variac_scale: variac,
+                        a_nfb,
+                        pres_g: nfb_pres_shelf,
+                        a_depth: a_thump,
+                        depth_boost: modern_thump,
+                        a_cut,
+                        ot_sat,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
             }
+        };
+        pk_st[3] = st.power.process_power_stage_block(buf, &pwr_cfg);
+        st.power.reactive.process_block(buf);
+        let mg = master_g_tail * 1.58;
+        let mut dc_x = st.dc_x;
+        let mut dc_y = st.dc_y;
+        for sample in buf.iter_mut() {
+            let wet = *sample * mg;
+            let dc = wet - dc_x + 0.9985 * dc_y;
+            dc_x = wet;
+            dc_y = flush_subnormal(dc);
+            let y = soft_limit_wb(dc_y);
+            pk_out = pk_out.max(y.abs());
+            *sample = y;
         }
+        st.dc_x = dc_x;
+        st.dc_y = dc_y;
         if (ch & 1) == 0 {
             self.last_in_peak = pk_in.max(self.last_in_peak * 0.95);
             for i in 0..4 {

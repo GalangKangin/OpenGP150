@@ -150,7 +150,10 @@ fun OtaCard(vm: MainViewModel) {
 
     val busy = vm.otaChecking || downloadProgress != null || vm.otaFlashing
     val suiteVersion = BuildConfig.VERSION_NAME
-    val suiteUpdateRel = latestRel?.takeIf { OtaUpdater.isNewerVersion(suiteVersion, it.version) }
+    val suiteBuildId = BuildConfig.SUITE_BUILD_ID
+    val suiteUpdateRel = latestRel?.takeIf {
+        OtaUpdater.isSuiteUpdateAvailable(suiteVersion, suiteBuildId, BuildConfig.SUITE_GIT_HASH, it)
+    }
     val usbConnected = vm.connectionKind == TransportKind.USB_OTG
 
     Card(
@@ -160,7 +163,8 @@ fun OtaCard(vm: MainViewModel) {
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("FIRMWARE UPDATE (USB-C OTG & BLE OTA)", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-            Text("Suite App: v$suiteVersion", color = StudioColors.Muted, style = MaterialTheme.typography.bodySmall)
+            val suiteBidSuffix = if (suiteBuildId > 0L) " · Build #$suiteBuildId" else ""
+            Text("Suite App: v$suiteVersion$suiteBidSuffix", color = StudioColors.Muted, style = MaterialTheme.typography.bodySmall)
 
             // Transport Selector
             StudioSegmentedControl(
@@ -332,7 +336,15 @@ fun OtaCard(vm: MainViewModel) {
             ) {
                 OutlinedButton(
                     enabled = !busy && vm.connectionKind != TransportKind.DEMO,
-                    onClick = { localBinPicker.launch(arrayOf("*/*")) },
+                    onClick = {
+                        val isUsb = vm.flashTransportMode == FlashTransportMode.USB_OTG && usbConnected
+                        if (!isUsb && !vm.batteryCharging && vm.batteryPct in 0..24) {
+                            downloadMessage =
+                                "Battery too low (${vm.batteryPct}%). Connect USB power or charge GP-150 to >=25%."
+                            return@OutlinedButton
+                        }
+                        localBinPicker.launch(arrayOf("*/*"))
+                    },
                 ) {
                     Text("Flash Local .bin File...")
                 }

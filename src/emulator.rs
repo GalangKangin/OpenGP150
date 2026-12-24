@@ -267,6 +267,7 @@ fn render_node_to_fb(
         mode_toast,
         tap_tempo_active,
         tap_blink_on,
+        exp1_b_active: node.exp1_b_active,
     };
     render_ui_frame(fb, cache, &ui, full_clear);
 }
@@ -321,6 +322,61 @@ pub fn run_headless_screenshot(path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
     write_png_rgba(p, w, h, &rgba)?;
     println!("Saved GP-150 emulator screenshot: {} ({w}x{h})", p.display());
+    Ok(())
+}
+
+/// Renders a specific emulator LCD screen (`stomp`, `setlist`, `rhythm`, `autotrim`) headlessly to PNG.
+pub fn run_headless_page_screenshot(screen: &str, path: &str) -> Result<(), String> {
+    let mut node = build_demo_node();
+    let mut fb = FramebufferSink::new();
+    let mut cache = UiRenderCache::new();
+    match screen.trim().to_ascii_lowercase().as_str() {
+        "setlist" => {
+            node.setlist_bank = opengp150_core::SetlistBank::defaults();
+            let sl = &node.setlist_bank.lists[0];
+            opengp150_core::lcd_ui::render_setlist_deck(
+                &mut fb,
+                &sl.songs[0].name,
+                sl.songs[0].preset_idx as u16,
+                sl.songs[0].default_scene,
+                (sl.songs[0].bpm_tenths / 10).max(40),
+                88,
+                &sl.name,
+                0,
+                sl.song_count,
+                &sl.songs[1].name,
+            );
+        }
+        "rhythm" | "drum" => {
+            node.drum.enabled = true;
+            node.drum.style = 14; // Odd 5/4 showcase
+            node.drum.bpm = 132;
+            node.drum.volume = 75;
+            render_node_to_fb(
+                &node, &mut fb, &mut cache, UiPage::DrumMenu, 4, 0, 0, false,
+                0, 50, None, false, false, false, 0, true,
+            );
+        }
+        "autotrim" | "trim" => {
+            opengp150_core::lcd_ui::render_auto_trim_wizard(
+                &mut fb,
+                2800,
+                0.71,
+                node.global.input_level_db,
+                opengp150_core::recommend_input_trim_db(0.71, node.global.input_level_db),
+            );
+        }
+        _ => {
+            render_node_to_fb(
+                &node, &mut fb, &mut cache, UiPage::StompGig, 4, 0, 0, false,
+                0, 50, None, false, false, false, 0, true,
+            );
+        }
+    }
+    let (w, h, rgba) = fb.to_rgba_scaled(2);
+    let p = std::path::Path::new(path);
+    write_png_rgba(p, w, h, &rgba)?;
+    println!("Saved GP-150 emulator screenshot ({screen}): {} ({w}x{h})", p.display());
     Ok(())
 }
 
@@ -676,26 +732,90 @@ impl eframe::App for EmulatorApp {
                     ui.separator();
                     let resp_l = ui.button("◀ PARA");
                     if resp_l.clicked() {
-                        self.selected_block = ((self.selected_block as i16 - 1).rem_euclid(12)) as u8;
+                        match self.page {
+                            UiPage::BlockParams if self.param_editing => {
+                                let s = self.selected_block.min(11) as usize;
+                                let p = self.param_cursor as usize;
+                                let eid = self.node.dsp.slots[s].effect_id;
+                                if let Some(d) = opengp150_core::effect_param_descs(eid, s).get(p) {
+                                    let next = (self.node.dsp.slots[s].params[p] - d.step).clamp(d.min, d.max);
+                                    self.node.set_slot_param(s, p, next);
+                                }
+                            }
+                            UiPage::BlockParams => {
+                                self.param_cursor = self.param_cursor.saturating_sub(1);
+                            }
+                            UiPage::GlobalMenu => {
+                                self.global_cursor = self.global_cursor.saturating_sub(1);
+                            }
+                            _ => {
+                                self.selected_block = ((self.selected_block as i16 - 1).rem_euclid(12)) as u8;
+                            }
+                        }
+                        self.dirty_full = true;
                     }
                     if ui.button("PARA ●").clicked() {
                         self.param_editing = !self.param_editing;
+                        self.dirty_full = true;
                     }
                     if ui.button("PARA ▶").clicked() {
-                        self.selected_block = ((self.selected_block as i16 + 1).rem_euclid(12)) as u8;
+                        match self.page {
+                            UiPage::BlockParams if self.param_editing => {
+                                let s = self.selected_block.min(11) as usize;
+                                let p = self.param_cursor as usize;
+                                let eid = self.node.dsp.slots[s].effect_id;
+                                if let Some(d) = opengp150_core::effect_param_descs(eid, s).get(p) {
+                                    let next = (self.node.dsp.slots[s].params[p] + d.step).clamp(d.min, d.max);
+                                    self.node.set_slot_param(s, p, next);
+                                }
+                            }
+                            UiPage::BlockParams => {
+                                self.param_cursor = self.param_cursor.saturating_add(1).min(17);
+                            }
+                            UiPage::GlobalMenu => {
+                                self.global_cursor = self.global_cursor.saturating_add(1).min((opengp150_core::lcd_ui::GLOBAL_MENU_ITEMS - 1) as u8);
+                            }
+                            _ => {
+                                self.selected_block = ((self.selected_block as i16 + 1).rem_euclid(12)) as u8;
+                            }
+                        }
+                        self.dirty_full = true;
+                    }
+                    if ui.button("SAVE").clicked() {
+                        self.node.save_active_to_bank();
+                        self.dirty_full = true;
                     }
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    let sc_idx = self.node.active_scenes.active_scene.min(3) as usize;
+                    let sc_code = self.node.global.scene_led_colors[sc_idx];
+                    let led_rgb = |code: u8| -> egui::Color32 {
+                        match code {
+                            1 => egui::Color32::from_rgb(229, 57, 53),
+                            2 => egui::Color32::from_rgb(67, 209, 88),
+                            3 => egui::Color32::from_rgb(242, 169, 59),
+                            4 => egui::Color32::from_rgb(41, 182, 246),
+                            5 => egui::Color32::from_rgb(236, 64, 122),
+                            6 => egui::Color32::from_rgb(38, 198, 218),
+                            _ => egui::Color32::from_rgb(42, 48, 58),
+                        }
+                    };
                     let a_col = if blink_on {
                         egui::Color32::from_rgb(232, 197, 71)
                     } else if sw_a {
-                        egui::Color32::from_rgb(67, 209, 88)
+                        let c = self.node.midi_cfg.stomps[0].led_color;
+                        if c > 0 { led_rgb(c) } else { egui::Color32::from_rgb(67, 209, 88) }
+                    } else if sc_code > 0 {
+                        led_rgb(sc_code)
                     } else {
                         egui::Color32::from_rgb(42, 48, 58)
                     };
                     let b_col = if sw_b {
-                        egui::Color32::from_rgb(41, 182, 246)
+                        let c = self.node.midi_cfg.stomps[1].led_color;
+                        if c > 0 { led_rgb(c) } else { egui::Color32::from_rgb(41, 182, 246) }
+                    } else if sc_code > 0 {
+                        led_rgb(sc_code)
                     } else {
                         egui::Color32::from_rgb(42, 48, 58)
                     };
@@ -709,6 +829,11 @@ impl eframe::App for EmulatorApp {
                     ui.label("EXP");
                     if ui.add(egui::Slider::new(&mut self.exp_pct, 0..=100)).changed() {
                         self.node.apply_exp_pedal(0, self.exp_pct);
+                    }
+                    let toe_lbl = if self.node.exp1_b_active { "Toe: 1-B" } else { "Toe: 1-A" };
+                    if ui.button(toe_lbl).clicked() {
+                        let _ = self.node.toggle_exp1_ab();
+                        self.dirty_full = true;
                     }
                 });
                 ui.add_space(6.0);

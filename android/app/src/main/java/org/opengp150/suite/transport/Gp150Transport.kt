@@ -44,8 +44,12 @@ interface Gp150Transport {
     suspend fun setChainOrder(order: IntArray)
     suspend fun getGlobal(): GlobalSettings?
     suspend fun setGlobal(g: GlobalSettings): GlobalSettings?
+    suspend fun getCtrlMap(): org.opengp150.suite.protocol.PresetControlMap? = null
+    suspend fun setCtrlMap(m: org.opengp150.suite.protocol.PresetControlMap): org.opengp150.suite.protocol.PresetControlMap? = null
     suspend fun getTuner(): TunerState?
     suspend fun setTuner(t: TunerState): TunerState?
+    suspend fun getDrum(): org.opengp150.suite.protocol.DrumState? = null
+    suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState): org.opengp150.suite.protocol.DrumState? = null
     suspend fun getStompConfig(): Pair<Int, List<StompAssign>>?
     suspend fun setStompSlot(idx: Int, assign: StompAssign): Pair<Int, List<StompAssign>>?
     suspend fun setFootswitchMode(mode: Int): Pair<Int, List<StompAssign>>?
@@ -67,6 +71,7 @@ interface Gp150Transport {
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
+    suspend fun setAudioCfg(sampleRate: Int, irTaps: Int): Pair<Int, Int>? = null
     /** [onProgress] receives 0..1 and a short stage message while frames stream to the pedal. */
     suspend fun uploadLibraryAsset(
         isNam: Boolean,
@@ -94,6 +99,7 @@ class DemoTransport : Gp150Transport {
 
     private var global = GlobalSettings()
     private var tuner = TunerState(enabled = false, noteIdx = 4, octave = 2, cents = -3, freqHz = 82.41f)
+    private var drum = org.opengp150.suite.protocol.DrumState()
     private var midiCfg = PresetMidiConfig()
     private var learn: MidiLearnState = MidiLearnState.Idle
     private var stompMask = 0b0000_0000_0101
@@ -123,7 +129,7 @@ class DemoTransport : Gp150Transport {
         )
     }.toMutableList()
 
-    private val namBank = MutableList(10) { i -> if (i == 0) "DblCal Edge A2" else "(Empty)" }
+    private val namBank = MutableList(BlockCatalog.NAM_BANK) { i -> if (i == 0) "DblCal Edge A2" else "(Empty)" }
     private val cabBank = MutableList(10) { i -> if (i == 0) "Brit V-Cone 4x12" else "(Empty)" }
 
     override suspend fun openSession(): Boolean = true
@@ -170,15 +176,28 @@ class DemoTransport : Gp150Transport {
     }
 
     override suspend fun getGlobal(): GlobalSettings = global
+    private var demoCtrlMap = org.opengp150.suite.protocol.PresetControlMap()
     override suspend fun setGlobal(g: GlobalSettings): GlobalSettings {
         global = g
         return global
+    }
+
+    override suspend fun getCtrlMap(): org.opengp150.suite.protocol.PresetControlMap = demoCtrlMap
+    override suspend fun setCtrlMap(m: org.opengp150.suite.protocol.PresetControlMap): org.opengp150.suite.protocol.PresetControlMap {
+        demoCtrlMap = m
+        return demoCtrlMap
     }
 
     override suspend fun getTuner(): TunerState = tuner
     override suspend fun setTuner(t: TunerState): TunerState {
         tuner = t
         return tuner
+    }
+
+    override suspend fun getDrum(): org.opengp150.suite.protocol.DrumState = drum
+    override suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState): org.opengp150.suite.protocol.DrumState {
+        drum = d
+        return drum
     }
 
     override suspend fun getStompConfig() = global.footswitchMode to midiCfg.stomps
@@ -191,7 +210,7 @@ class DemoTransport : Gp150Transport {
     }
 
     override suspend fun setFootswitchMode(mode: Int): Pair<Int, List<StompAssign>> {
-        global = global.copy(footswitchMode = mode.coerceIn(0, 3))
+        global = global.copy(footswitchMode = mode.coerceIn(0, 4))
         return global.footswitchMode to midiCfg.stomps
     }
 
@@ -278,9 +297,19 @@ class DemoTransport : Gp150Transport {
     ): Boolean {
         onProgress(1f, "Staged in demo mode")
         val bank = if (isNam) namBank else cabBank
-        val idx = slot.coerceIn(0, 9)
+        val idx = slot.coerceIn(0, if (isNam) BlockCatalog.NAM_BANK - 1 else 9)
         bank[idx] = name.ifBlank { BlockCatalog.SLOT_NAMES[if (isNam) 3 else 6] + " #$idx" }
         return true
+    }
+
+    override suspend fun setAudioCfg(sampleRate: Int, irTaps: Int): Pair<Int, Int> {
+        val sr = if (sampleRate < 46_000) 44_100 else 48_000
+        val taps = when (irTaps) {
+            in 0..768 -> 512
+            in 769..1536 -> 1024
+            else -> 2048
+        }
+        return sr to taps
     }
 
     override suspend fun bulkTransfer(

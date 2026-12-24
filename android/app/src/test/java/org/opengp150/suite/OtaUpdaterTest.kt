@@ -266,5 +266,10 @@ class OtaUpdaterTest {
         // Matching git_hash (no build_id) reports UpToDate
         val sameHash = OtaUpdater.evaluateOtaCheckWithIdentity("0.5.2", 0L, "deadbeef", Result.success(rel.copy(buildId = null)))
         assertTrue(sameHash is OtaCheckState.UpToDate)
+
+        // Suite app identity comparison prevents false hotfix prompt when build_id or git_hash already matches
+        assertFalse(OtaUpdater.isSuiteUpdateAvailable("0.5.2", 2026121902L, "deadbeef", rel))
+        assertFalse(OtaUpdater.isSuiteUpdateAvailable("0.5.2", 0L, "deadbeef", rel.copy(buildId = null)))
+        assertTrue(OtaUpdater.isSuiteUpdateAvailable("0.5.2", 2026121901L, "aaaa1111", rel))
     }
 }

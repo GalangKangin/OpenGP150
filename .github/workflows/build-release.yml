@@ -358,11 +358,11 @@ jobs:
           if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > /tmp/release.keystore
             export ANDROID_KEYSTORE_PATH="/tmp/release.keystore"
-            ./gradlew assembleRelease
+            ./gradlew assembleRelease -Popengp150VersionName="${{ steps.ver.outputs.version }}"
             APK_SRC="app/build/outputs/apk/release/app-release.apk"
           else
             echo "Android signing secrets not configured; building debug APK."
-            ./gradlew assembleDebug
+            ./gradlew assembleDebug -Popengp150VersionName="${{ steps.ver.outputs.version }}"
             APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
           fi
           mkdir -p ../dist
@@ -426,6 +426,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ needs.release-please.outputs.tag_name }}"
+          BUILD_ID="${{ needs.build-firmware.outputs.build_id || '0' }}"
+          CUR_NOTES="$(gh release view "${TAG}" --repo "${{ github.repository }}" --json body -q .body 2>/dev/null || true)"
+          if ! grep -q "^build_id:" <<< "${CUR_NOTES}"; then
+            NEW_NOTES="$(printf '%s\n\nbuild_id: %s\ncommit: %s\n' "${CUR_NOTES}" "${BUILD_ID}" "${{ github.sha }}")"
+            gh release edit "${TAG}" --repo "${{ github.repository }}" --notes "${NEW_NOTES}"
+          fi
           gh release upload "${TAG}" \
             release-dist/OpenGP150-FW-*.bin \
             release-dist/OpenGP150-Suite-*.zip \

@@ -96,6 +96,22 @@ fn main() {
         prev_hook(info);
     }));
 
+    if std::env::args().any(|a| a == "--emulator") {
+        let res = if let Some(out) = std::env::args()
+            .skip_while(|a| a != "--headless-screenshot")
+            .nth(1)
+        {
+            opengp150::emulator::run_headless_screenshot(&out)
+        } else {
+            opengp150::emulator::run_emulator_gui()
+        };
+        if let Err(e) = res {
+            report_fatal(&e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(e) = opengp150::ui::launch_suite_gui() {
         #[cfg(target_os = "windows")]
         if e.starts_with("WGPU_INIT_FAILED:")

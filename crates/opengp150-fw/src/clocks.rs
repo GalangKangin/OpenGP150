@@ -236,8 +236,10 @@ pub unsafe fn configure_clocks() {
         spin_wait_mask32(CCM_ANALOG_PLL_ARM, 0x8000_0000, true, 200_000);
         mmio_modify32(CCM_ANALOG_PLL_ARM, |v| v & !0x1_0000);
 
-        // SYS PLL2 PFD2 = 28 (`0x1C`) and USB1 PLL3 (`0x400D_8010`, `FUN_0000775c`).
-        set_pfd(CCM_ANALOG_PFD_528, 2, 0x1C);
+        // SYS PLL2 PFD2 = 29 (`0x1D` => 528 * 18 / 29 = 327.72 MHz, /2 = 163.86 MHz <= 166 MHz SEMC spec).
+        // Note: on i.MX RT1062, IPG_PODF max is /4 (2-bit field); at 720/792/864 MHz CPU clocks with AHB=/1,
+        // IPG_CLK_ROOT runs at 180/198/216 MHz (hardware max divider limit above 600 MHz).
+        set_pfd(CCM_ANALOG_PFD_528, 2, 0x1D);
         mmio_modify32(CCM_ANALOG_PLL_USB1, |v| (v & 0xFFFF_3FFF) | 0x1_0000);
         mmio_modify32(CCM_ANALOG_PLL_USB1, |v| (v & 0xFFFF_FFFD) | 0x3040);
         spin_wait_mask32(CCM_ANALOG_PLL_USB1, 0x8000_0000, true, 200_000);

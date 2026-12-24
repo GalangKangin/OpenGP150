@@ -659,13 +659,14 @@ pub unsafe fn ota_program_sector_4k_verified(flash_offset: u32, sector_data: &[u
     false
 }
 
-/// Non-colliding OpenGP150 settings & preset persistence region at 15 MiB (`0x00F0_0000..0x00FA_0000`).
+/// Non-colliding OpenGP150 settings & preset persistence region at 15 MiB (`0x00F0_0000..0x00FA_3000`).
 /// Leaves stock GP-150 partitions (`0x74_0000..0xB4_C000`) and bootloader (`0x00_0000..0x03_8000`) untouched.
 /// - `0x00F0_0000..0x00F0_1000`: Globals (`OGG1`)
 /// - `0x00F0_1000..0x00F6_5000`: Presets P001..P099 (`OGP1`)
 /// - `0x00F6_8000..0x00F7_0000`: Cab IR 1..8 (`OGC1`)
 /// - `0x00F7_0000..0x00F8_E000`: NAM 1..10 (`OGN1`)
 /// - `0x00F9_0000..0x00F9_2000`: Cab IR 9..10 (`OGC1`)
+/// - `0x00F9_4000..0x00FA_3000`: NAM 11..15 (`OGN1`, +5 slots × 12 KiB)
 pub const FLASH_SAVE_BASE: u32 = 0x00F0_0000;
 const SAVE_MAGIC_GLOBAL: [u8; 4] = *b"OGG1";
 const SAVE_MAGIC_PRESET: [u8; 4] = *b"OGP1";
@@ -892,19 +893,20 @@ pub unsafe fn load_preset_with_midi_and_scenes_from_flash(
     }
     let plen = u16::from_le_bytes([page_hdr[4], page_hdr[5]]) as usize;
     let clen = u16::from_le_bytes([page_hdr[6], page_hdr[7]]) as usize;
-    if plen != preset.len() || clen != ctrl_map.len() || plen > 2048 || clen > 512 {
+    if plen != preset.len() || !(24..=ctrl_map.len()).contains(&clen) || plen > 2048 || clen > 512 {
         return false;
     }
     if !unsafe { ip_read(sec_addr + 256, preset) } {
         return false;
     }
-    if !unsafe { ip_read(sec_addr + 256 + 2048, ctrl_map) } {
+    ctrl_map.fill(0);
+    if !unsafe { ip_read(sec_addr + 256 + 2048, &mut ctrl_map[..clen]) } {
         return false;
     }
     let expected = u16::from_le_bytes([page_hdr[8], page_hdr[9]]);
     let mut crc = opengp150_core::crc16_modbus(&page_hdr[0..8]);
     crc ^= opengp150_core::crc16_modbus(preset);
-    crc = crc.rotate_left(5) ^ opengp150_core::crc16_modbus(ctrl_map);
+    crc = crc.rotate_left(5) ^ opengp150_core::crc16_modbus(&ctrl_map[..clen]);
     if crc != expected {
         return false;
     }
@@ -1267,4 +1269,34 @@ pub unsafe fn erase_nam_slot_if_present(bank_idx: usize) -> bool {
     } else {
         true
     }
+}
+
+/// Persists a single `Setlist` record (`OGS1` magic + CRC32) at `0x00FA_4000 + idx * 0x1000`.
+pub unsafe fn save_setlist_to_flash(idx: usize, sl: &opengp150_core::Setlist) -> bool {
+    let Some(sec_addr) = opengp150_core::setlist_flash_addr(idx) else {
+        return false;
+    };
+    let mut rec = [0u8; opengp150_core::Setlist::FLASH_RECORD_LEN];
+    sl.encode_flash_record(&mut rec);
+    for _attempt in 0..2 {
+        let ok = unsafe {
+            erase_sector_4k(sec_addr)
+                && program_span(sec_addr, &rec)
+                && verify_span_ip(sec_addr, &rec)
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Loads a single `Setlist` record from `0x00FA_4000 + idx * 0x1000` (verifying `OGS1` magic + CRC32).
+pub unsafe fn load_setlist_from_flash(idx: usize) -> Option<opengp150_core::Setlist> {
+    let sec_addr = opengp150_core::setlist_flash_addr(idx)?;
+    let mut rec = [0u8; opengp150_core::Setlist::FLASH_RECORD_LEN];
+    if !unsafe { ip_read(sec_addr, &mut rec) } {
+        return None;
+    }
+    opengp150_core::Setlist::decode_flash_record(&rec)
 }

@@ -90,8 +90,8 @@ fn build_effects_db() -> EffectsDb {
                                 ParamUnit::SlotIndex if cat == 6 => std::iter::once("Built-in".to_string())
                                     .chain((1..=CAB_IR_BANK).map(|i| format!("User IR {i}")))
                                     .collect(),
-                                ParamUnit::SlotIndex => std::iter::once("Built-in".to_string())
-                                    .chain((1..=NAM_BANK).map(|i| format!("User NAM {i}")))
+                                ParamUnit::SlotIndex => (1..=NAM_BANK)
+                                    .map(|i| format!("User NAM {i}"))
                                     .collect(),
                                 ParamUnit::SyncDiv => ["Off", "1/4", "1/8D", "1/8", "1/4T", "1/16"]
                                     .into_iter()
@@ -185,6 +185,10 @@ fn build_effects_db() -> EffectsDb {
                                     .iter()
                                     .map(|(_, name)| (*name).to_string())
                                     .chain((1..=NAM_BANK).map(|i| format!("User NAM {i}")))
+                                    .collect(),
+                                ParamUnit::AmpMixRouting => ["Parallel", "Series A->B"]
+                                    .into_iter()
+                                    .map(str::to_string)
                                     .collect(),
                                 ParamUnit::PhaseInv => ["Normal", "Invert Ø"]
                                     .into_iter()
@@ -3398,6 +3402,11 @@ pub fn prepare_nam_a2_lite(bytes: &[u8]) -> Result<(Vec<u8>, NamA2Summary), Stri
         if !hs.is_finite() || hs == 0.0 {
             return Err("config.head_scale must be finite and non-zero".to_string());
         }
+    }
+    if weights.len() == A2_LITE_WEIGHT_COUNT
+        && (!weights[A2_LITE_WEIGHT_COUNT - 1].is_finite() || weights[A2_LITE_WEIGHT_COUNT - 1] == 0.0)
+    {
+        return Err("head_scale weight must be finite and non-zero".to_string());
     }
     let src_layers = cfg
         .and_then(|c| c.get("layers"))

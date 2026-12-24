@@ -157,7 +157,16 @@ object UsbFirmwareUpdater {
             onProgress(pct.coerceIn(0.04f, 0.98f), msg)
         }
         bulkRes.getOrElse { err ->
-            return Result.failure(err)
+            // Attempt reboot into USB Bootloader Mode 2 (0x0187) for stock or unresponsive App Mode units.
+            runCatching {
+                val headPayload = buildMode2FwHead(pkg.rawBin).getOrNull()
+                if (headPayload != null) {
+                    transport.exchangeRawPacket(0, ProtocolConst.CMD_MODE2_FW_HEAD, headPayload, expectReply = false, timeoutMs = 400)
+                }
+            }
+            return Result.failure(
+                IllegalStateException("App-mode OTA failed (${err.message}). Reboot command sent — if GP-150 enters USB Bootloader Mode, tap USB-C OTG and flash again."),
+            )
         }
         onProgress(0.99f, "Verifying CRC & rebooting GP-150...")
         val rebootReq = byteArrayOf(
@@ -228,6 +237,7 @@ object UsbFirmwareUpdater {
                 val regBlocks = (r.data.size + MODE2_FW_BLOCK_SIZE - 1) / MODE2_FW_BLOCK_SIZE
                 var offset = 0
                 var bi = 0
+                val blockWriteStartMs = System.currentTimeMillis()
                 while (offset < r.data.size) {
                     val end = minOf(offset + MODE2_FW_BLOCK_SIZE, r.data.size)
                     val chunk = r.data.copyOfRange(offset, end)
@@ -269,6 +279,10 @@ object UsbFirmwareUpdater {
                     )
                 }
 
+                val totalRegWriteMs = System.currentTimeMillis() - blockWriteStartMs
+                if (regBlocks >= 4 && totalRegWriteMs < 18L) {
+                    error("SPI NOR write-protect suspected: $regBlocks x 4 KiB blocks acknowledged in ${totalRegWriteMs}ms (<18ms minimum erase/program time).")
+                }
                 onProgress(0.96f, "Verifying CRC on region ${ri + 1}/${regions.size}...")
                 val verifyRes = transport.exchangeMode2Step(
                     1,

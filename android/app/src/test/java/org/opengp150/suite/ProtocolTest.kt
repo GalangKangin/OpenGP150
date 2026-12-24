@@ -37,13 +37,15 @@ class ProtocolTest {
             globalCcStompMode = 85,
         )
         val wire = g.encode()
-        assertEquals(64, wire.size)
+        assertEquals(80, wire.size)
         assertEquals(1, wire[61].toInt() and 0xFF)
         assertEquals(1, wire[62].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
         assertEquals(0, GlobalSettings().cpuMode)
         assertFalse(GlobalSettings().autoSavePreset)
         assertFalse(GlobalSettings().fineParamStep)
+        assertEquals(15, BlockCatalog.NAM_BANK)
+        assertFalse(BlockCatalog.formatValue(BlockCatalog.paramSpecs(3, BlockCatalog.effectIdForModel(3, 0)).first { it.idx == 6 }, 0f, 3).contains("Built-in A2 Drive"))
 
         // Verify midiCcProfile round-trip at wire byte 13 + Poly Drop + CAB IR Res catalog entries
         val gCustomCc = g.copy(midiCcProfile = 1)
@@ -803,5 +805,106 @@ class ProtocolTest {
         assertEquals(bid, found!!.buildId)
         assertEquals("1234abcd", found.gitHash)
         assertEquals("0.5.2-hotfix.1", found.versionStr)
+    }
+
+    @Test
+    fun globalSettings72ByteExtensionsAndTelemetryExp1B() {
+        val g = GlobalSettings(
+            exp1ToeThresh = 75,
+            exp1ToeCalRaw = 4088,
+            irTapsPref = 2,
+            sceneLedColors = listOf(1, 4, 5, 6),
+        )
+        val wire = g.encode()
+        assertEquals(80, wire.size)
+        val dec = GlobalSettings.decode(wire)
+        assertNotNull(dec)
+        assertEquals(75, dec!!.exp1ToeThresh)
+        assertEquals(4088, dec.exp1ToeCalRaw)
+        assertEquals(2, dec.irTapsPref)
+        assertEquals(listOf(1, 4, 5, 6), dec.sceneLedColors)
+
+        // Legacy 64-byte decode defaults cleanly
+        val legacy64 = wire.copyOfRange(0, 64)
+        val dec64 = GlobalSettings.decode(legacy64)!!
+        assertEquals(60, dec64.exp1ToeThresh)
+        assertEquals(0, dec64.irTapsPref)
+        assertEquals(listOf(2, 3, 5, 6), dec64.sceneLedColors)
+
+        // TelemetrySnapshot exp1BActive flag (bit 6 = 0x40)
+        val tel = ByteArray(38)
+        tel[20] = 1
+        tel[24] = 0x40
+        tel[36] = 85
+        val snap = TelemetrySnapshot.decode(tel)
+        assertNotNull(snap)
+        assertTrue(snap!!.exp1BActive)
+    }
+
+    @Test
+    fun bleMidiCodecPreservesRunningStatusAcrossTimestamps() {
+        val events = mutableListOf<ByteArray>()
+        val parser = BleMidiStreamParser()
+        // MMA BLE MIDI packet: [hdr=0x80, ts=0x81, CC=0xB0, cc=20, val=127, ts=0x82, cc=20, val=0]
+        parser.feed(
+            packet = byteArrayOf(
+                0x80.toByte(), 0x81.toByte(), 0xB0.toByte(), 20, 127,
+                0x82.toByte(), 20, 0,
+            ),
+            onShortMidi = { events.add(it) },
+            onSysEx = {},
+        )
+        assertEquals(2, events.size)
+        assertArrayEquals(byteArrayOf(0xB0.toByte(), 20, 127), events[0])
+        assertArrayEquals(byteArrayOf(0xB0.toByte(), 20, 0), events[1])
+    }
+
+    @Test
+    fun presetControlMap28ByteRoundtripAndLegacy24ByteDecode() {
+        val cm = PresetControlMap(
+            exp = listOf(
+                ExpAssign(slot = 11, param = 0, minVal = 0, maxVal = 100),
+                ExpAssign(slot = 1, param = 0, minVal = 10, maxVal = 95),
+                ExpAssign(slot = 9, param = 2, minVal = 5, maxVal = 80),
+            ),
+            ctrl = listOf(
+                CtrlAssign(mode = 1, targetSlot = 2),
+                CtrlAssign(mode = 1, targetSlot = 8),
+                CtrlAssign(mode = 2, targetSlot = 9),
+            ),
+            quickKnobs = listOf(3, 9, 10),
+            exp1BAutoAction = 1,
+            exp1BToggleMask = (1 shl 1) or (1 shl 9),
+        )
+        val wire = cm.encode()
+        assertEquals(84, wire.size)
+        assertEquals(cm, PresetControlMap.decode(wire))
+
+        val legacy24 = wire.copyOfRange(0, 24)
+        val dec24 = PresetControlMap.decode(legacy24)
+        assertNotNull(dec24)
+        assertEquals(0, dec24!!.exp1BAutoAction)
+        assertEquals(0, dec24.exp1BToggleMask)
+    }
+
+    @Test
+    fun ampMixRoutingFormatShowsParallelAndSeriesNotOnOff() {
+        val mixSpecs = BlockCatalog.paramSpecs(4, BlockCatalog.effectIdForModel(BlockCatalog.CAT_AMP_MIX, 0))
+        val routeSpec = mixSpecs.first { it.idx == 15 }
+        assertEquals("Parallel", BlockCatalog.formatValue(routeSpec, 0f, BlockCatalog.CAT_AMP_MIX))
+        assertEquals("Series A->B", BlockCatalog.formatValue(routeSpec, 1f, BlockCatalog.CAT_AMP_MIX))
+    }
+
+    @Test
+    fun assetPrepStrictValidationRejectsBadHeadDilationAndConditionDsp() {
+        val badDil = """
+            {"architecture":"WaveNet","config":{"layers":[{"channels":3,"condition_size":1,"activation":"LeakyReLU","head":{"dilation":9}}]},"weights":${List(AssetPrep.A2_LITE_WEIGHT_COUNT) { 0.1f }}}
+        """.trimIndent().toByteArray()
+        assertTrue(AssetPrep.prepareNamA2Lite(badDil).isFailure)
+
+        val badCond = """
+            {"architecture":"WaveNet","config":{"condition_dsp":{"type":"x"},"layers":[{"channels":3,"condition_size":1,"activation":"LeakyReLU"}]},"weights":${List(AssetPrep.A2_LITE_WEIGHT_COUNT) { 0.1f }}}
+        """.trimIndent().toByteArray()
+        assertTrue(AssetPrep.prepareNamA2Lite(badCond).isFailure)
     }
 }

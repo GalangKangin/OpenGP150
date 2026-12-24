@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vm.initPrefs(this)
         vm.tryConnectUsb(this)
         setContent {
             val baseDensity = LocalDensity.current
@@ -122,7 +123,7 @@ class MainActivity : ComponentActivity() {
                 fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.25f),
             )
             CompositionLocalProvider(LocalDensity provides boundedDensity) {
-            OpenGp150Theme {
+            OpenGp150Theme(theme = vm.selectedTheme) {
                 LaunchedEffect(Unit) { vm.checkForUpdates(silent = true) }
                 LaunchedEffect(vm.otaFlashing) {
                     if (vm.otaFlashing) {
@@ -162,6 +163,7 @@ class MainActivity : ComponentActivity() {
                             connectionKind = vm.connectionKind,
                             batteryPct = vm.batteryPct,
                             batteryCharging = vm.batteryCharging,
+                            exp1BActive = vm.exp1BActive,
                             onBleClick = requestBleConnect,
                         )
                     },
@@ -196,7 +198,12 @@ class MainActivity : ComponentActivity() {
                                     Result.success(latestRel),
                                 ) is org.opengp150.suite.protocol.OtaCheckState.UpdateAvailable
                             val suiteUpdateAvail = latestRel != null &&
-                                OtaUpdater.isNewerVersion(BuildConfig.VERSION_NAME, latestRel.version)
+                                OtaUpdater.isSuiteUpdateAvailable(
+                                    BuildConfig.VERSION_NAME,
+                                    BuildConfig.SUITE_BUILD_ID,
+                                    BuildConfig.SUITE_GIT_HASH,
+                                    latestRel,
+                                )
                             if (latestRel != null && (fwUpdateAvail || suiteUpdateAvail) && tab != 3) {
                                 Surface(
                                     color = StudioColors.Amber.copy(alpha = 0.16f),

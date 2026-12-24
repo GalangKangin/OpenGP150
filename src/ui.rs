@@ -87,58 +87,102 @@ pub enum ThemeKind {
     DarkStudio,
     WarmAmber,
     OledMono,
+    StudioSlate,
 }
 
 impl ThemeKind {
+    fn id(self) -> &'static str {
+        match self {
+            Self::DarkStudio => "obsidian",
+            Self::WarmAmber => "amber",
+            Self::OledMono => "oled",
+            Self::StudioSlate => "slate",
+        }
+    }
+
+    fn from_id(s: &str) -> Self {
+        match s.trim() {
+            "amber" => Self::WarmAmber,
+            "oled" => Self::OledMono,
+            "slate" => Self::StudioSlate,
+            _ => Self::DarkStudio,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::DarkStudio => "Studio Graphite",
+            Self::WarmAmber => "Warm Amber",
+            Self::OledMono => "OLED Pure",
+            Self::StudioSlate => "Studio Slate",
+        }
+    }
+
     fn palette(self) -> Palette {
         match self {
             Self::DarkStudio => Palette {
-                canvas: Color32::from_rgb(8, 8, 10),
-                bg: Color32::from_rgb(20, 21, 24),
-                card: Color32::from_rgb(28, 30, 34),
-                card_alt: Color32::from_rgb(36, 39, 46),
-                border: Color32::from_rgb(42, 45, 52),
-                wire: Color32::from_rgb(108, 112, 122),
+                canvas: Color32::from_rgb(11, 13, 16),
+                bg: Color32::from_rgb(20, 23, 28),
+                card: Color32::from_rgb(28, 33, 41),
+                card_alt: Color32::from_rgb(38, 44, 54),
+                border: Color32::from_rgb(50, 58, 70),
+                wire: Color32::from_rgb(108, 118, 132),
                 accent: Color32::from_rgb(41, 182, 246),
                 amp_mix: Color32::from_rgb(236, 64, 122),
-                empty: Color32::from_rgb(74, 78, 88),
+                empty: Color32::from_rgb(76, 84, 96),
                 text: Color32::from_rgb(242, 244, 248),
-                muted: Color32::from_rgb(138, 144, 156),
+                muted: Color32::from_rgb(142, 151, 164),
                 ok: Color32::from_rgb(67, 209, 88),
-                warn: Color32::from_rgb(232, 197, 71),
+                warn: Color32::from_rgb(242, 169, 59),
                 danger: Color32::from_rgb(229, 57, 53),
             },
             Self::WarmAmber => Palette {
-                canvas: Color32::from_rgb(10, 9, 8),
-                bg: Color32::from_rgb(21, 18, 16),
-                card: Color32::from_rgb(31, 27, 24),
-                card_alt: Color32::from_rgb(42, 36, 31),
-                border: Color32::from_rgb(62, 52, 44),
-                wire: Color32::from_rgb(122, 110, 98),
-                accent: Color32::from_rgb(245, 130, 32),
-                amp_mix: Color32::from_rgb(236, 64, 122),
-                empty: Color32::from_rgb(86, 78, 70),
-                text: Color32::from_rgb(245, 237, 226),
-                muted: Color32::from_rgb(165, 149, 132),
-                ok: Color32::from_rgb(67, 209, 88),
-                warn: Color32::from_rgb(232, 197, 71),
-                danger: Color32::from_rgb(229, 57, 53),
+                canvas: Color32::from_rgb(16, 12, 8),
+                bg: Color32::from_rgb(28, 21, 15),
+                card: Color32::from_rgb(42, 32, 23),
+                card_alt: Color32::from_rgb(58, 44, 31),
+                border: Color32::from_rgb(84, 65, 46),
+                wire: Color32::from_rgb(148, 124, 98),
+                accent: Color32::from_rgb(245, 158, 11),
+                amp_mix: Color32::from_rgb(244, 114, 182),
+                empty: Color32::from_rgb(98, 82, 66),
+                text: Color32::from_rgb(250, 242, 230),
+                muted: Color32::from_rgb(184, 160, 134),
+                ok: Color32::from_rgb(110, 214, 98),
+                warn: Color32::from_rgb(251, 191, 36),
+                danger: Color32::from_rgb(239, 83, 80),
             },
             Self::OledMono => Palette {
                 canvas: Color32::BLACK,
-                bg: Color32::from_rgb(10, 10, 12),
-                card: Color32::from_rgb(18, 18, 22),
-                card_alt: Color32::from_rgb(28, 28, 34),
-                border: Color32::from_rgb(44, 44, 52),
-                wire: Color32::from_rgb(112, 112, 122),
-                accent: Color32::from_rgb(235, 235, 245),
-                amp_mix: Color32::from_rgb(236, 64, 122),
-                empty: Color32::from_rgb(72, 72, 82),
-                text: Color32::from_rgb(246, 246, 250),
-                muted: Color32::from_rgb(140, 140, 150),
-                ok: Color32::from_rgb(67, 209, 88),
-                warn: Color32::from_rgb(232, 197, 71),
-                danger: Color32::from_rgb(229, 57, 53),
+                bg: Color32::from_rgb(6, 6, 8),
+                card: Color32::from_rgb(15, 15, 18),
+                card_alt: Color32::from_rgb(26, 26, 32),
+                border: Color32::from_rgb(54, 56, 64),
+                wire: Color32::from_rgb(122, 124, 134),
+                accent: Color32::from_rgb(232, 236, 244),
+                amp_mix: Color32::from_rgb(210, 214, 224),
+                empty: Color32::from_rgb(72, 74, 82),
+                text: Color32::from_rgb(250, 250, 252),
+                muted: Color32::from_rgb(150, 154, 164),
+                ok: Color32::from_rgb(102, 224, 122),
+                warn: Color32::from_rgb(236, 206, 88),
+                danger: Color32::from_rgb(235, 76, 72),
+            },
+            Self::StudioSlate => Palette {
+                canvas: Color32::from_rgb(10, 16, 28),
+                bg: Color32::from_rgb(18, 28, 44),
+                card: Color32::from_rgb(26, 40, 62),
+                card_alt: Color32::from_rgb(36, 54, 82),
+                border: Color32::from_rgb(56, 78, 112),
+                wire: Color32::from_rgb(112, 136, 170),
+                accent: Color32::from_rgb(45, 212, 191),
+                amp_mix: Color32::from_rgb(244, 114, 182),
+                empty: Color32::from_rgb(76, 94, 122),
+                text: Color32::from_rgb(236, 244, 252),
+                muted: Color32::from_rgb(144, 164, 192),
+                ok: Color32::from_rgb(52, 211, 153),
+                warn: Color32::from_rgb(250, 204, 21),
+                danger: Color32::from_rgb(248, 113, 113),
             },
         }
     }
@@ -183,6 +227,7 @@ enum SystemTab {
     Global,
     GlobalEq,
     TunerDrum,
+    Setlists,
     CtrlMap,
     CustomFw,
     Firmware,
@@ -462,6 +507,19 @@ pub struct OpenGp150App {
     exp_cal_step: u8,
     exp_cal_target: u8,
     exp_preview_pos: f32,
+    auto_trim_until: Option<std::time::Instant>,
+    auto_trim_peak: f32,
+    auto_trim_msg: String,
+    setlist_bank: opengp150_core::setlist::SetlistBank,
+    setlist_edit_idx: usize,
+    setlist_name_draft: String,
+    new_song_name: String,
+    new_song_preset: u8,
+    new_song_scene: u8,
+    new_song_bpm: u16,
+    ogp_share_code_open: bool,
+    ogp_share_code_buf: String,
+    ogp_missing_assets: Vec<String>,
 
     firmware: Option<FirmwarePackage>,
     firmware_path: Option<PathBuf>,
@@ -529,7 +587,7 @@ impl Default for OpenGp150App {
 
         let mut app = Self {
             db,
-            theme: ThemeKind::DarkStudio,
+            theme: load_saved_theme(),
             ui_scale: load_saved_ui_scale(),
             ports,
             selected_port,
@@ -610,6 +668,19 @@ impl Default for OpenGp150App {
             exp_cal_step: 0,
             exp_cal_target: 0,
             exp_preview_pos: 0.5,
+            auto_trim_until: None,
+            auto_trim_peak: 0.0,
+            auto_trim_msg: String::new(),
+            setlist_bank: opengp150_core::setlist::SetlistBank::empty(),
+            setlist_edit_idx: 0,
+            setlist_name_draft: String::new(),
+            new_song_name: String::new(),
+            new_song_preset: 1,
+            new_song_scene: 0,
+            new_song_bpm: 0,
+            ogp_share_code_open: false,
+            ogp_share_code_buf: String::new(),
+            ogp_missing_assets: Vec::new(),
             firmware: None,
             firmware_path: None,
             fw_progress: 0.0,
@@ -955,17 +1026,39 @@ impl OpenGp150App {
         self.reset_ota_state();
     }
 
-    fn nam_display_name(&self, slot_param: usize) -> String {
-        if slot_param == 0 {
-            return "Built-in A2 Drive".to_string();
+    fn set_cab_ir_precision_44k(&mut self, use_44k: bool) {
+        let next_sr = if use_44k { 44_100 } else { 48_000 };
+        self.audio_cfg.sample_rate = next_sr;
+        if let Some(link) = self.link.as_mut() {
+            match link.set_audio_cfg(self.audio_cfg) {
+                Ok(ack) => {
+                    self.audio_cfg = ack;
+                    self.custom_info = link.custom_info().ok();
+                    self.status_msg = format!(
+                        "IR Precision switched -> {} Hz ({}t FIR Cab).",
+                        ack.sample_rate, ack.ir_taps
+                    );
+                }
+                Err(e) => {
+                    self.status_msg = format!("IR Precision switch failed: {e}");
+                }
+            }
+        } else {
+            self.status_msg = format!(
+                "IR Precision set -> {} Hz (for next IR / .nam import).",
+                next_sr
+            );
         }
-        let idx = slot_param - 1;
+    }
+
+    fn nam_display_name(&self, slot_param: usize) -> String {
+        let idx = if slot_param == 0 { 0 } else { slot_param - 1 };
         if let Some((occ, nm)) = self.nam_slot_names.get(idx) {
             if *occ && !nm.trim().is_empty() {
                 return nm.trim().to_string();
             }
         }
-        format!("NAM Slot {slot_param} (Empty)")
+        format!("NAM Slot {} (Empty)", idx + 1)
     }
 
     fn cab_display_name(&self, slot_param: usize) -> String {
@@ -1915,15 +2008,27 @@ impl eframe::App for OpenGp150App {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = pal.bg;
         visuals.window_fill = pal.card;
+        visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
+        visuals.faint_bg_color = pal.card_alt;
         visuals.extreme_bg_color = pal.canvas;
+        visuals.override_text_color = Some(pal.text);
+        visuals.hyperlink_color = pal.accent;
         visuals.widgets.noninteractive.bg_fill = pal.card;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
         visuals.widgets.inactive.bg_fill = pal.card_alt;
+        visuals.widgets.inactive.weak_bg_fill = pal.card_alt;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 48, 56);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        visuals.widgets.hovered.bg_fill = pal.border;
+        visuals.widgets.hovered.weak_bg_fill = pal.border;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
-        visuals.widgets.active.bg_fill = pal.card_alt;
-        visuals.selection.bg_fill = pal.accent.linear_multiply(0.30);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        visuals.widgets.active.bg_fill = pal.accent.linear_multiply(0.28);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text);
+        visuals.widgets.open.bg_fill = pal.card_alt;
+        visuals.selection.bg_fill = pal.accent.linear_multiply(0.32);
         visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent);
         ctx.set_visuals(visuals);
 
@@ -2073,6 +2178,7 @@ impl eframe::App for OpenGp150App {
                                     (SystemTab::Global, "Global & EXP"),
                                     (SystemTab::GlobalEq, "Global EQ"),
                                     (SystemTab::TunerDrum, "Tuner & Drum"),
+                                    (SystemTab::Setlists, "Setlists"),
                                     (SystemTab::CtrlMap, "EXP / FS Assign"),
                                     (SystemTab::CustomFw, "Engine Telemetry"),
                                     (SystemTab::Firmware, "Firmware (.bin)"),
@@ -2086,6 +2192,7 @@ impl eframe::App for OpenGp150App {
                                 SystemTab::Global => self.render_global_tab(ui, pal),
                                 SystemTab::GlobalEq => self.render_global_eq_tab(ui, pal),
                                 SystemTab::TunerDrum => self.render_tuner_drum_tab(ui, pal),
+                                SystemTab::Setlists => self.render_setlists_tab(ui, pal),
                                 SystemTab::CtrlMap => self.render_ctrl_map_tab(ui, pal),
                                 SystemTab::CustomFw => self.render_custom_fw_tab(ui, pal),
                                 SystemTab::Firmware => self.render_firmware_tab(ui, pal),
@@ -2681,7 +2788,7 @@ impl OpenGp150App {
                             }
                         });
                         ui.separator();
-                        let is_44k = self.preset.cab_precision_is_44k();
+                        let is_44k = self.audio_cfg.sample_rate < 46_000;
                         if ui
                             .button(if is_44k {
                                 "IR Precision: 44.1 kHz"
@@ -2690,22 +2797,26 @@ impl OpenGp150App {
                             })
                             .clicked()
                         {
-                            let new_code = if is_44k { 0.0 } else { 3.0 };
-                            self.send_fx_param(6, 7, new_code);
+                            self.set_cab_ir_precision_44k(!is_44k);
                         }
                         ui.horizontal(|ui| {
                             ui.label("Theme:");
+                            let prev_theme = self.theme;
                             egui::ComboBox::from_id_salt("theme_combo")
-                                .selected_text(match self.theme {
-                                    ThemeKind::DarkStudio => "Studio Obsidian",
-                                    ThemeKind::WarmAmber => "Warm Amber",
-                                    ThemeKind::OledMono => "OLED Pure",
-                                })
+                                .selected_text(self.theme.label())
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.theme, ThemeKind::DarkStudio, "Studio Obsidian");
-                                    ui.selectable_value(&mut self.theme, ThemeKind::WarmAmber, "Warm Amber");
-                                    ui.selectable_value(&mut self.theme, ThemeKind::OledMono, "OLED Pure");
+                                    for tk in [
+                                        ThemeKind::DarkStudio,
+                                        ThemeKind::WarmAmber,
+                                        ThemeKind::OledMono,
+                                        ThemeKind::StudioSlate,
+                                    ] {
+                                        ui.selectable_value(&mut self.theme, tk, tk.label());
+                                    }
                                 });
+                            if self.theme != prev_theme {
+                                save_theme(self.theme);
+                            }
                         });
                         ui.horizontal(|ui| {
                             ui.label("Zoom:");
@@ -2832,6 +2943,94 @@ impl OpenGp150App {
                         }
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Export .ogp").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("OpenGP150 Bundle", &["ogp"])
+                            .set_file_name(format!("{}.ogp", self.preset.name.replace(' ', "_")))
+                            .save_file()
+                    {
+                        let p_raw = self.preset.to_bytes();
+                        let mut p_arr = [0u8; PRESET_LEN];
+                        if p_raw.len() == PRESET_LEN {
+                            p_arr.copy_from_slice(&p_raw);
+                        }
+                        let payload = crate::ogp_bundle::OgpSharePayload {
+                            version: crate::ogp_bundle::OGP_BUNDLE_VERSION,
+                            preset: p_arr,
+                            ctrl_map: self.ctrl_map,
+                            midi_cfg: self.midi_cfg,
+                            scenes: self.scenes,
+                            scene_led_colors: self.global.scene_led_colors,
+                        };
+                        let bundle = crate::ogp_bundle::OgpBundle::from_payload(payload);
+                        match fs::write(&path, bundle.to_json()) {
+                            Ok(()) => self.status_msg = format!("Exported .ogp to {}", path.display()),
+                            Err(e) => self.status_msg = format!(".ogp export failed: {e}"),
+                        }
+                    }
+                    if ui.small_button("Import .ogp").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("OpenGP150 Bundle", &["ogp", "json"])
+                            .pick_file()
+                    {
+                        match fs::read_to_string(&path).and_then(|s| {
+                            crate::ogp_bundle::OgpBundle::from_json(&s)
+                                .map_err(std::io::Error::other)
+                        }) {
+                            Ok(bundle) => {
+                                let nam_occ: Vec<bool> = self.nam_slot_names.iter().map(|s| s.0).collect();
+                                let ir_occ: Vec<bool> = self.cab_slot_names.iter().map(|s| s.0).collect();
+                                self.ogp_missing_assets = bundle.check_missing_assets(&nam_occ, &ir_occ);
+                                self.apply_ogp_payload(&bundle.payload);
+                                self.status_msg = format!("Imported .ogp bundle {}", path.display());
+                            }
+                            Err(e) => self.status_msg = format!(".ogp import failed: {e}"),
+                        }
+                    }
+                    if ui.small_button("Copy OGP1").clicked() {
+                        let code = self.build_ogp_share_code();
+                        ui.ctx().copy_text(code.clone());
+                        self.ogp_share_code_buf = code;
+                        self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
+                    }
+                    if ui.small_button("Paste OGP1").clicked() {
+                        self.ogp_share_code_open = !self.ogp_share_code_open;
+                    }
+                });
+                if self.ogp_share_code_open {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.ogp_share_code_buf)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Paste OGP1:... share code"),
+                    );
+                    if ui.small_button("Apply OGP1 Code").clicked() {
+                        match crate::ogp_bundle::OgpSharePayload::decode_share_code(&self.ogp_share_code_buf) {
+                            Ok(payload) => {
+                                let nam_occ: Vec<bool> = self.nam_slot_names.iter().map(|s| s.0).collect();
+                                let ir_occ: Vec<bool> = self.cab_slot_names.iter().map(|s| s.0).collect();
+                                self.ogp_missing_assets = payload.check_missing_assets(&nam_occ, &ir_occ);
+                                self.apply_ogp_payload(&payload);
+                                self.ogp_share_code_open = false;
+                                self.status_msg = "Applied OGP1: share code.".to_string();
+                            }
+                            Err(e) => self.status_msg = format!("OGP1 decode failed: {e}"),
+                        }
+                    }
+                }
+                if !self.ogp_missing_assets.is_empty() {
+                    Frame::new()
+                        .fill(pal.warn.linear_multiply(0.18))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                pal.warn,
+                                RichText::new(format!("Missing: {}", self.ogp_missing_assets.join(" | "))).small(),
+                            );
+                        });
+                }
                 ui.add_space(4.0);
                 let needle = self.preset_search.trim().to_lowercase();
                 let mut picked_slot: Option<u16> = None;
@@ -3035,6 +3234,16 @@ impl OpenGp150App {
                             .color(pal.muted),
                     );
                     if is_dual {
+                        let is_series = layout
+                            .amp_mix_slot
+                            .and_then(|s| self.preset.modules.get(s))
+                            .map(|m| m.params.get(15).copied().unwrap_or(0.0) >= 0.5)
+                            .unwrap_or(false);
+                        let mix_lbl = if is_series {
+                            "AMP MIX SERIES (A -> B)"
+                        } else {
+                            "AMP MIX DUAL PARALLEL (A + B)"
+                        };
                         Frame::new()
                             .fill(pal.amp_mix.gamma_multiply(0.22))
                             .corner_radius(CornerRadius::same(4))
@@ -3042,7 +3251,7 @@ impl OpenGp150App {
                             .stroke(Stroke::new(1.0_f32, pal.amp_mix))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("AMP MIX DUAL PARALLEL (A + B)")
+                                    RichText::new(mix_lbl)
                                         .strong()
                                         .small()
                                         .color(pal.amp_mix),
@@ -3050,6 +3259,9 @@ impl OpenGp150App {
                             });
                     }
                     if let Some(tel) = self.custom_telemetry {
+                        let exp_tag = if tel.exp1_b_active { "EXP 1-B" } else { "EXP 1-A" };
+                        let exp_col = if tel.exp1_b_active { pal.warn } else { pal.accent };
+                        ui.colored_label(exp_col, RichText::new(exp_tag).strong().small());
                         ui.colored_label(
                             pal.muted,
                             RichText::new(format!(
@@ -3092,11 +3304,20 @@ impl OpenGp150App {
                     for s_idx in 0..(SCENE_COUNT as u8) {
                         let active = cur_scene == s_idx;
                         let lbl = format!("S{}", s_idx + 1);
-                        let sc_col = match s_idx {
+                        let def_sc_col = match s_idx {
                             0 => pal.accent,
                             1 => pal.warn,
                             2 => pal.danger,
                             _ => pal.ok,
+                        };
+                        let sc_col = match self.global.scene_led_colors.get(s_idx as usize).copied().unwrap_or(0) {
+                            1 => pal.danger,
+                            2 => pal.ok,
+                            3 => pal.warn,
+                            4 => pal.accent,
+                            5 => pal.amp_mix,
+                            6 => pal.accent,
+                            _ => def_sc_col,
                         };
                         let btn = egui::Button::new(
                             RichText::new(lbl).strong().small().color(if active {
@@ -3153,6 +3374,21 @@ impl OpenGp150App {
                         .clicked()
                     {
                         self.arm_param_midi_learn(MidiCcParamMap::SLOT_SCENE_SELECT, 0);
+                    }
+                    const SC_LED_NAMES: [&str; 7] = ["Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan"];
+                    let cur_led = self.global.scene_led_colors[cur_scene as usize].min(6);
+                    let mut next_led = cur_led;
+                    egui::ComboBox::from_id_salt(("sc_led_col", cur_scene))
+                        .width(66.0)
+                        .selected_text(format!("LED:{}", SC_LED_NAMES[cur_led as usize]))
+                        .show_ui(ui, |ui| {
+                            for (ci, clbl) in SC_LED_NAMES.iter().enumerate() {
+                                ui.selectable_value(&mut next_led, ci as u8, *clbl);
+                            }
+                        });
+                    if next_led != cur_led {
+                        self.global.scene_led_colors[cur_scene as usize] = next_led;
+                        self.sync_global();
                     }
                     if let Some(nam_slot) = self.preset.modules.iter().position(|b| {
                         !opengp150_core::is_effect_empty(b.effect_id)
@@ -3254,6 +3490,14 @@ impl OpenGp150App {
                     {
                         post_fx = true;
                         cfg_dirty = true;
+                    }
+                    if ui
+                        .selectable_label(self.global.looper_bar_sync, RichText::new("Bar-Sync").small())
+                        .on_hover_text("Quantize Looper Rec/Play to drum bar downbeats")
+                        .clicked()
+                    {
+                        self.global.looper_bar_sync = !self.global.looper_bar_sync;
+                        self.sync_global();
                     }
                     ui.label(RichText::new("Lvl").small().color(pal.muted));
                     cfg_dirty |= ui
@@ -5192,10 +5436,20 @@ impl OpenGp150App {
         }
     }
 
+    fn slot_display_name(&self, slot: usize) -> String {
+        let s = slot.min(11);
+        let eids: [u32; opengp150_core::BLOCK_COUNT] =
+            std::array::from_fn(|i| self.preset.modules[i].effect_id);
+        let (buf, len) = opengp150_core::slot_display_label(&eids, s);
+        std::str::from_utf8(&buf[..len])
+            .unwrap_or(SLOT_SHORT_NAMES.get(s).copied().unwrap_or("BLK"))
+            .to_string()
+    }
+
     fn slot_glyph(&self, slot: usize) -> (&'static str, String) {
         let eid = self.preset.modules[slot].effect_id;
         if opengp150_core::is_amp_mix_effect(eid, slot) {
-            return ("MIX", "AMP MIX".to_string());
+            return ("MIX", self.slot_display_name(slot));
         }
         let cat = if opengp150_core::is_effect_empty(eid) {
             slot
@@ -5203,12 +5457,12 @@ impl OpenGp150App {
             effect_category_from_id(eid, slot)
         };
         let glyph = match cat {
-            0 => "NR",
-            1 => "FX1",
-            2 => "OD",
+            0 => "PRE",
+            1 => "WAH",
+            2 => "DST",
             3 => "NAM",
             4 => "AMP",
-            5 => "WAH",
+            5 => "NR",
             6 => "CAB",
             7 => "EQ",
             8 => "MOD",
@@ -5217,7 +5471,7 @@ impl OpenGp150App {
             11 => "VOL",
             _ => "MIX",
         };
-        let lbl = SLOT_SHORT_NAMES.get(slot).copied().unwrap_or("BLK").to_string();
+        let lbl = format!("#{} {}", slot + 1, self.slot_display_name(slot));
         (glyph, lbl)
     }
 
@@ -5234,7 +5488,7 @@ impl OpenGp150App {
             let s = match k {
                 StompTargetKind::BlockBypass => format!(
                     "{}{}",
-                    SLOT_SHORT_NAMES.get(t.slot as usize).copied().unwrap_or("BLK"),
+                    self.slot_display_name(t.slot as usize),
                     if t.invert { " (Inv)" } else { "" }
                 ),
                 StompTargetKind::MultiBlockBypass => {
@@ -5246,7 +5500,7 @@ impl OpenGp150App {
                     let mut names = Vec::new();
                     for s_i in 0..12 {
                         if ((mask >> s_i) & 1) != 0 {
-                            names.push(SLOT_SHORT_NAMES.get(s_i).copied().unwrap_or("BLK"));
+                            names.push(self.slot_display_name(s_i));
                         }
                     }
                     if names.is_empty() {
@@ -5257,14 +5511,13 @@ impl OpenGp150App {
                 }
                 StompTargetKind::SlotABSwap => format!(
                     "{} <-> {}",
-                    SLOT_SHORT_NAMES.get(t.slot as usize).copied().unwrap_or("A"),
-                    SLOT_SHORT_NAMES.get(t.param as usize).copied().unwrap_or("B")
+                    self.slot_display_name(t.slot as usize),
+                    self.slot_display_name(t.param as usize)
                 ),
                 StompTargetKind::AmpMixAB => "Amp Mix A/B".to_string(),
-                StompTargetKind::AmpModeSwitch => format!(
-                    "{} Mode",
-                    SLOT_SHORT_NAMES.get(t.slot as usize).copied().unwrap_or("BLK")
-                ),
+                StompTargetKind::AmpModeSwitch => {
+                    format!("{} Mode", self.slot_display_name(t.slot as usize))
+                }
                 StompTargetKind::SceneSelect => format!("S{}", (t.param % 4) + 1),
                 _ => k.label().to_string(),
             };
@@ -5436,7 +5689,7 @@ impl OpenGp150App {
                                 pal.bg
                             };
                             let stroke_col = if sel {
-                                Color32::from_rgb(0, 229, 255)
+                                pal.accent
                             } else if active {
                                 led_col
                             } else {
@@ -5682,7 +5935,7 @@ impl OpenGp150App {
                                             None
                                         };
                                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, 54.0), Sense::click());
-                                        let cyan = Color32::from_rgb(0, 229, 255);
+                                        let cyan = pal.accent;
                                         let fill = if selected { cat_col.linear_multiply(0.22) } else { pal.bg };
                                         let bcol = if selected { cyan } else { pal.border };
                                         ui.painter().rect(rect, CornerRadius::same(6), fill, Stroke::new(if selected { 1.8_f32 } else { 1.0_f32 }, bcol), egui::StrokeKind::Inside);
@@ -5712,7 +5965,7 @@ impl OpenGp150App {
                                                 Align2::CENTER_CENTER,
                                                 b_txt,
                                                 egui::FontId::proportional(10.5),
-                                                Color32::from_rgb(8, 12, 16),
+                                                pal.canvas,
                                             );
                                         }
                                         if resp.clicked() {
@@ -5753,12 +6006,13 @@ impl OpenGp150App {
                         2 => {
                             ui.label(RichText::new("Tap any System Action to bind directly to the selected switch:").small().color(pal.muted));
                             ui.add_space(6.0);
-                            let sys_actions: [(&str, u8, u8); 11] = [
+                            let sys_actions: [(&str, u8, u8); 12] = [
                                 ("Tuner Toggle", StompTargetKind::Tuner as u8, 0),
                                 ("Tap Tempo", StompTargetKind::TapTempo as u8, 0),
                                 ("Scene S1", StompTargetKind::SceneSelect as u8, 0),
                                 ("Scene S2", StompTargetKind::SceneSelect as u8, 1),
                                 ("Scene S3", StompTargetKind::SceneSelect as u8, 2),
+                                ("Scene S4", StompTargetKind::SceneSelect as u8, 3),
                                 ("Preset -", StompTargetKind::PresetDown as u8, 0),
                                 ("Preset +", StompTargetKind::PresetUp as u8, 0),
                                 ("Looper Rec/Play", StompTargetKind::LooperRecPlay as u8, 0),
@@ -5797,11 +6051,12 @@ impl OpenGp150App {
                                 ui.label("Ch (0=Omni):");
                                 ui.add(egui::DragValue::new(&mut m.midi_ch).range(0..=16));
                                 ui.label("Block:");
+                                let vis_cc_lbls: [String; 12] = std::array::from_fn(|si| this.slot_display_name(si));
                                 egui::ComboBox::from_id_salt(("vis_cc_blk", m_idx))
-                                    .selected_text(SLOT_SHORT_NAMES.get(m.block_slot as usize).copied().unwrap_or("Global"))
+                                    .selected_text(vis_cc_lbls.get(m.block_slot as usize).map(|s| s.as_str()).unwrap_or("Global"))
                                     .show_ui(ui, |ui| {
-                                        for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
-                                            ui.selectable_value(&mut m.block_slot, si as u8, *sn);
+                                        for (si, sn) in vis_cc_lbls.iter().enumerate() {
+                                            ui.selectable_value(&mut m.block_slot, si as u8, sn.as_str());
                                         }
                                         ui.selectable_value(&mut m.block_slot, MidiCcParamMap::SLOT_GLOBAL_VOL, "Master Vol");
                                         ui.selectable_value(&mut m.block_slot, MidiCcParamMap::SLOT_GLOBAL_INPUT, "Input Gain");
@@ -6096,31 +6351,27 @@ impl OpenGp150App {
                                     });
                                 if matches!(tgt.kind, 1 | 2 | 3 | 15 | 16) {
                                     ui.label(if tgt.kind == 16 { "Block A:" } else { "Block:" });
+                                    let slot_lbls: [String; 12] = std::array::from_fn(|si| {
+                                        format!("#{} {}", si + 1, self.slot_display_name(si))
+                                    });
                                     egui::ComboBox::from_id_salt(("stomp_tgt_slot", s_idx, ti))
-                                        .selected_text(
-                                            SLOT_SHORT_NAMES
-                                                .get(tgt.slot as usize)
-                                                .copied()
-                                                .unwrap_or("BLK"),
-                                        )
+                                        .selected_text(&slot_lbls[(tgt.slot as usize).min(11)])
                                         .show_ui(ui, |ui| {
-                                            for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
-                                                ui.selectable_value(&mut tgt.slot, si as u8, *sn);
+                                            for (si, slbl) in slot_lbls.iter().enumerate() {
+                                                ui.selectable_value(&mut tgt.slot, si as u8, slbl);
                                             }
                                         });
                                 }
                                 if tgt.kind == 16 {
                                     ui.label("Block B:");
+                                    let slot_lbls: [String; 12] = std::array::from_fn(|si| {
+                                        format!("#{} {}", si + 1, self.slot_display_name(si))
+                                    });
                                     egui::ComboBox::from_id_salt(("stomp_tgt_slotb", s_idx, ti))
-                                        .selected_text(
-                                            SLOT_SHORT_NAMES
-                                                .get(tgt.param as usize)
-                                                .copied()
-                                                .unwrap_or("BLK"),
-                                        )
+                                        .selected_text(&slot_lbls[(tgt.param as usize).min(11)])
                                         .show_ui(ui, |ui| {
-                                            for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
-                                                ui.selectable_value(&mut tgt.param, si as u8, *sn);
+                                            for (si, slbl) in slot_lbls.iter().enumerate() {
+                                                ui.selectable_value(&mut tgt.param, si as u8, slbl);
                                             }
                                         });
                                 } else if tgt.kind == 3 {
@@ -6301,20 +6552,21 @@ impl OpenGp150App {
                                         m.cc_lsb = if lsb_i16 < 0 { 0xFF } else { lsb_i16 as u8 };
                                     }
                                     ui.add(egui::DragValue::new(&mut m.midi_ch).range(0..=16));
+                                    let list_cc_lbls: [String; 12] = std::array::from_fn(|si| self.slot_display_name(si));
                                     let blk_name = match m.block_slot {
                                         MidiCcParamMap::SLOT_GLOBAL_PARAM => "Global Param",
                                         MidiCcParamMap::SLOT_LOOPER_LEVEL => "Looper Level",
                                         MidiCcParamMap::SLOT_SCENE_SELECT => "Scene S1-S4",
                                         MidiCcParamMap::SLOT_GLOBAL_VOL => "Global Vol",
                                         MidiCcParamMap::SLOT_GLOBAL_INPUT => "Input Gain",
-                                        s => SLOT_SHORT_NAMES.get(s as usize).copied().unwrap_or("BLK"),
+                                        s => list_cc_lbls.get(s as usize).map(|x| x.as_str()).unwrap_or("BLK"),
                                     };
                                     egui::ComboBox::from_id_salt(("cc_blk", i))
                                         .width(96.0)
                                         .selected_text(blk_name)
                                         .show_ui(ui, |ui| {
-                                            for (si, sn) in SLOT_SHORT_NAMES.iter().enumerate() {
-                                                ui.selectable_value(&mut m.block_slot, si as u8, *sn);
+                                            for (si, sn) in list_cc_lbls.iter().enumerate() {
+                                                ui.selectable_value(&mut m.block_slot, si as u8, sn.as_str());
                                             }
                                             ui.selectable_value(
                                                 &mut m.block_slot,
@@ -6634,6 +6886,23 @@ impl OpenGp150App {
                                                 self.cab_ir_previews[idx] =
                                                     Some(compute_ir_preview_curve(&cab_buf));
                                             }
+                                            if info.out_channels == 2 {
+                                                let cab_slot = self
+                                                    .preset
+                                                    .modules
+                                                    .iter()
+                                                    .enumerate()
+                                                    .position(|(i, m)| {
+                                                        !opengp150_core::is_effect_empty(m.effect_id)
+                                                            && opengp150_core::effect_category_from_id(m.effect_id, i) == 6
+                                                    })
+                                                    .unwrap_or(6);
+                                                self.send_fx_param(
+                                                    cab_slot,
+                                                    opengp150_core::CAB_MODE_PARAM_IDX as u8,
+                                                    1.0,
+                                                );
+                                            }
                                             self.upload_payload = Some(cab_buf);
                                             self.status_msg = format!(
                                                 "Prepared {} ({} ch, {} taps @ {} Hz) for CAB.",
@@ -6712,10 +6981,20 @@ impl OpenGp150App {
                 );
                 if ui.button("Load Full Rig").clicked() {
                     let nam_slot = (self.upload_slot as usize).min(NAM_BANK - 1) as u16;
+                    let cab_idx = self
+                        .preset
+                        .modules
+                        .iter()
+                        .enumerate()
+                        .position(|(i, m)| {
+                            !opengp150_core::is_effect_empty(m.effect_id)
+                                && opengp150_core::effect_category_from_id(m.effect_id, i) == 6
+                        })
+                        .unwrap_or(6);
                     let cab_slot = (self
                         .preset
                         .modules
-                        .get(6)
+                        .get(cab_idx)
                         .map(|m| m.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX].round() as usize)
                         .and_then(|v| (1..=CAB_IR_BANK).contains(&v).then_some(v - 1))
                         .unwrap_or(0)) as u16;
@@ -6882,15 +7161,23 @@ impl OpenGp150App {
                 "Connect to USB-MIDI hardware flashed with OpenGP150-FW or click 'OpenGP150-FW (Virtual)' above.",
             );
             ui.add_space(6.0);
-            if ui.button("Launch Virtual OpenGP150-FW Now").clicked() {
-                self.connect_virtual_fw();
-            }
-            if ui.button("Launch Hardware Emulator").clicked()
-                && let Ok(exe) = std::env::current_exe()
-            {
-                let _ = std::process::Command::new(exe).arg("--emulator").spawn();
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Launch Virtual OpenGP150-FW Now").clicked() {
+                    self.connect_virtual_fw();
+                }
+                if ui.button("Launch Hardware Emulator").clicked()
+                    && let Ok(exe) = std::env::current_exe()
+                {
+                    let _ = std::process::Command::new(exe).arg("--emulator").spawn();
+                }
+            });
             return;
+        }
+
+        if ui.button("Launch Hardware Emulator").clicked()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let _ = std::process::Command::new(exe).arg("--emulator").spawn();
         }
 
         let Some(info) = self.custom_info.clone() else {
@@ -6923,18 +7210,17 @@ impl OpenGp150App {
         );
         ui.separator();
 
-        // Real-time Sample Rate (44.1 kHz <-> 48 kHz) & FIR Cab Length (512 / 1024 / 2048 samples)
+        // Shared Cab IR Precision (44.1 kHz / 48.0 kHz) & persistent FIR Cab Length (512 / 1024 / 2048 samples)
         let mut cfg_changed = false;
         let mut next_cfg = self.audio_cfg;
+        let is_44k_ir = self.audio_cfg.sample_rate < 46_000;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Sample Rate:").strong());
-            if ui.selectable_label(next_cfg.sample_rate == 44_100, "44.1 kHz").clicked() {
-                next_cfg.sample_rate = 44_100;
-                cfg_changed = true;
+            ui.label(RichText::new("IR Precision:").strong());
+            if ui.selectable_label(is_44k_ir, "44.1 kHz").clicked() && !is_44k_ir {
+                self.set_cab_ir_precision_44k(true);
             }
-            if ui.selectable_label(next_cfg.sample_rate == 48_000, "48 kHz").clicked() {
-                next_cfg.sample_rate = 48_000;
-                cfg_changed = true;
+            if ui.selectable_label(!is_44k_ir, "48.0 kHz").clicked() && is_44k_ir {
+                self.set_cab_ir_precision_44k(false);
             }
             ui.separator();
             ui.label(RichText::new("Cab IR Window:").strong());
@@ -6943,6 +7229,7 @@ impl OpenGp150App {
                     .selectable_label(next_cfg.ir_taps == taps, format!("{taps} samples"))
                     .clicked()
                 {
+                    next_cfg.sample_rate = self.audio_cfg.sample_rate;
                     next_cfg.ir_taps = taps;
                     cfg_changed = true;
                 }
@@ -7295,9 +7582,9 @@ impl OpenGp150App {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Whitebox Netlist Text Config (.amp):").strong().color(pal.accent));
             if let Some(err) = &self.whitebox_text_err {
-                ui.colored_label(Color32::from_rgb(235, 95, 95), err);
+                ui.colored_label(pal.danger, err);
             } else {
-                ui.colored_label(Color32::from_rgb(100, 210, 140), "Valid Whitebox Netlist syntax");
+                ui.colored_label(pal.ok, "Valid Whitebox Netlist syntax");
             }
         });
         egui::ScrollArea::vertical()
@@ -7650,9 +7937,14 @@ impl OpenGp150App {
     }
 
     fn suite_update_release(&self) -> Option<&crate::ota::OtaReleaseInfo> {
-        self.ota_latest_release
-            .as_ref()
-            .filter(|r| crate::ota::is_newer_version(opengp150_core::FW_VERSION_STR, &r.version))
+        self.ota_latest_release.as_ref().filter(|r| {
+            crate::ota::is_update_available_with_identity(
+                opengp150_core::FW_VERSION_STR,
+                opengp150_core::FW_BUILD_ID,
+                Some(opengp150_core::FW_GIT_HASH),
+                r,
+            )
+        })
     }
 
     fn platform_suite_asset(rel: &crate::ota::OtaReleaseInfo) -> Option<(&'static str, &crate::ota::OtaAsset)> {
@@ -8461,17 +8753,27 @@ impl OpenGp150App {
                 let _ = link.write_slot_long_name(kind_code, slot as u8, &name);
             }
             if post == LibUploadPost::SequentialCab {
-                let cab_eid = self.preset.modules[6].effect_id;
-                let _ = link.set_fx_power(6, true);
+                let cab_idx = self
+                    .preset
+                    .modules
+                    .iter()
+                    .enumerate()
+                    .position(|(i, m)| {
+                        !opengp150_core::is_effect_empty(m.effect_id)
+                            && opengp150_core::effect_category_from_id(m.effect_id, i) == 6
+                    })
+                    .unwrap_or(6);
+                let cab_eid = self.preset.modules[cab_idx].effect_id;
+                let _ = link.set_fx_power(cab_idx as u8, true);
                 let _ = link.set_fx_param(
-                    6,
+                    cab_idx as u8,
                     cab_eid,
                     opengp150_core::CAB_IR_SLOT_PARAM_IDX as u8,
                     (slot + 1) as f32,
                 );
                 if self.pending_seq_cab.take().is_some_and(|(_, _, _, st)| st) {
                     let _ = link.set_fx_param(
-                        6,
+                        cab_idx as u8,
                         cab_eid,
                         opengp150_core::CAB_MODE_PARAM_IDX as u8,
                         1.0,
@@ -9083,12 +9385,13 @@ impl OpenGp150App {
                             ui.end_row();
 
                             ui.label("Footswitch Mode:");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 for (m, lbl) in [
                                     (0u8, "Patch"),
                                     (1u8, "Stomp"),
                                     (2u8, "Scenes"),
                                     (3u8, "Hybrid"),
+                                    (4u8, "Setlist"),
                                 ] {
                                     changed |= ui
                                         .selectable_value(&mut self.global.footswitch_mode, m, lbl)
@@ -9108,6 +9411,15 @@ impl OpenGp150App {
                                     .changed();
                                 changed |= ui
                                     .checkbox(&mut self.global.fine_param_step, "Extra-Fine Step (0.1)")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.global.reamp_dry_monitor, "Re-Amp Dry Monitor")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.global.preset_spillover, "Preset Spillover (Trails)")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.global.setlist_in_cycle, "Setlist in Hold FS B")
                                     .changed();
                             });
                             ui.label("EXP/FS Jack:");
@@ -9152,6 +9464,62 @@ impl OpenGp150App {
                                 changed |= cc_opt_drag(ui, "Stomp", &mut self.global.global_cc_stomp_mode);
                             });
                             ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    // === 5-Second "Strum Hard" Auto Input Trim Wizard ===
+                    Frame::new()
+                        .fill(pal.bg)
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::new(1.0_f32, if self.auto_trim_until.is_some() { pal.warn } else { pal.border }))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Auto Input Trim Wizard:").strong().color(pal.accent));
+                                if let Some(deadline) = self.auto_trim_until {
+                                    let live_pk = self
+                                        .custom_ext_diag
+                                        .map(|d| d.raw_adc_peak)
+                                        .unwrap_or(0.0)
+                                        .max(self.custom_telemetry.map(|t| t.input_peak).unwrap_or(0.0));
+                                    if live_pk > self.auto_trim_peak {
+                                        self.auto_trim_peak = live_pk;
+                                    }
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        let pk = self.auto_trim_peak;
+                                        self.auto_trim_until = None;
+                                        if pk < 0.001 {
+                                            self.auto_trim_msg = format!(
+                                                "Signal too quiet (<-60 dBFS); kept {} dB.",
+                                                self.global.input_level_db
+                                            );
+                                        } else {
+                                            let next_db = opengp150_core::recommend_input_trim_db(pk, self.global.input_level_db);
+                                            let pk_db = 20.0 * pk.max(1e-6).log10();
+                                            self.global.input_level_db = next_db;
+                                            self.auto_trim_msg = format!(
+                                                "Measured peak {pk_db:.1} dBFS -> Applied trim {next_db:+} dB (target -6 dBFS)."
+                                            );
+                                            changed = true;
+                                        }
+                                    } else {
+                                        let rem = deadline.duration_since(now).as_secs_f32();
+                                        ui.ctx().request_repaint();
+                                        ui.colored_label(pal.warn, format!("Strum hard! {rem:.1}s left"));
+                                        ui.add_sized(
+                                            Vec2::new(120.0, 12.0),
+                                            egui::ProgressBar::new(self.auto_trim_peak.clamp(0.0, 1.0)),
+                                        );
+                                    }
+                                } else if ui.button("Start 5s Auto Trim").clicked() {
+                                    self.auto_trim_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                                    self.auto_trim_peak = 0.0;
+                                    self.auto_trim_msg = "Strum your loudest chord for 5 seconds...".to_string();
+                                }
+                                if !self.auto_trim_msg.is_empty() && self.auto_trim_until.is_none() {
+                                    ui.colored_label(pal.ok, &self.auto_trim_msg);
+                                }
+                            });
                         });
                     ui.add_space(6.0);
                     self.render_bt_bridge_controls(ui, pal);
@@ -9341,6 +9709,170 @@ impl OpenGp150App {
         }
     }
 
+    fn build_ogp_share_code(&self) -> String {
+        let p_raw = self.preset.to_bytes();
+        let mut p_arr = [0u8; PRESET_LEN];
+        if p_raw.len() == PRESET_LEN {
+            p_arr.copy_from_slice(&p_raw);
+        }
+        let payload = crate::ogp_bundle::OgpSharePayload {
+            version: crate::ogp_bundle::OGP_BUNDLE_VERSION,
+            preset: p_arr,
+            ctrl_map: self.ctrl_map,
+            midi_cfg: self.midi_cfg,
+            scenes: self.scenes,
+            scene_led_colors: self.global.scene_led_colors,
+        };
+        payload.encode_share_code()
+    }
+
+    fn apply_ogp_payload(&mut self, payload: &crate::ogp_bundle::OgpSharePayload) {
+        if let Ok(p) = Preset::parse(&payload.preset) {
+            self.target_slot = normalize_preset_slot(p.slot);
+            self.name_draft = p.name.clone();
+            self.preset = p;
+            self.cache_current_preset_name();
+            self.preset_dirty = true;
+        }
+        self.ctrl_map = payload.ctrl_map;
+        self.sync_ctrl_map();
+        self.midi_cfg = payload.midi_cfg;
+        self.scenes = payload.scenes;
+        self.global.scene_led_colors = payload.scene_led_colors;
+        self.sync_global();
+    }
+
+    fn render_setlists_tab(&mut self, ui: &mut Ui, pal: Palette) {
+        use opengp150_core::setlist::{SETLIST_COUNT, SETLIST_MAX_SONGS, SongEntry};
+        let li = self.setlist_edit_idx.min(SETLIST_COUNT - 1);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            Frame::new()
+                .fill(pal.card)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("SETLIST & SONG MODE").strong().color(pal.accent));
+                        ui.separator();
+                        for i in 0..SETLIST_COUNT {
+                            if ui.selectable_label(li == i, format!("S{}", i + 1)).clicked() {
+                                self.setlist_edit_idx = i;
+                                self.setlist_name_draft = self.setlist_bank.lists[i].name_str().to_string();
+                            }
+                        }
+                        if ui.checkbox(&mut self.global.setlist_in_cycle, "In Hold FS B").changed() {
+                            self.sync_global();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if self.setlist_name_draft.is_empty() && self.setlist_bank.lists[li].name[0] != 0 {
+                        self.setlist_name_draft = self.setlist_bank.lists[li].name_str().to_string();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Name:");
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.setlist_name_draft).desired_width(150.0).char_limit(16));
+                        if r.changed() {
+                            self.setlist_bank.lists[li].set_name(&self.setlist_name_draft);
+                        }
+                        if ui.button("Load from Pedal").clicked() {
+                            if let Some(link) = self.link.as_mut() {
+                                match link.get_setlist(li as u8) {
+                                    Ok(sl) => {
+                                        self.setlist_name_draft = sl.name_str().to_string();
+                                        self.setlist_bank.lists[li] = sl;
+                                        self.status_msg = format!("Loaded Setlist {} ({} songs).", li + 1, sl.song_count);
+                                    }
+                                    Err(e) => self.status_msg = format!("Setlist load failed: {e}"),
+                                }
+                            }
+                        }
+                        if ui.button("Save to Pedal").clicked() {
+                            let sl = self.setlist_bank.lists[li];
+                            if let Some(link) = self.link.as_mut() {
+                                match link.write_setlist(li as u8, &sl) {
+                                    Ok(()) => self.status_msg = format!("Saved Setlist {} to pedal flash.", li + 1),
+                                    Err(e) => self.status_msg = format!("Setlist save failed: {e}"),
+                                }
+                            } else {
+                                self.status_msg = "Saved Setlist locally (Demo mode).".to_string();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let sl = &mut self.setlist_bank.lists[li];
+                    let cnt = (sl.song_count as usize).min(SETLIST_MAX_SONGS);
+                    let mut swap_req: Option<(usize, usize)> = None;
+                    let mut del_req: Option<usize> = None;
+                    let mut jump_req: Option<usize> = None;
+                    for si in 0..cnt {
+                        let s = sl.songs[si];
+                        ui.horizontal(|ui| {
+                            ui.monospace(format!("{:02}.", si + 1));
+                            ui.label(RichText::new(s.name_str()).strong());
+                            ui.colored_label(pal.muted, format!("P{:03}  S{}  {}", s.preset_idx, s.default_scene + 1, if s.bpm_tenths == 0 { "Preset BPM".to_string() } else { format!("{:.1} BPM", s.bpm_tenths as f32 * 0.1) }));
+                            if ui.small_button("Jump").clicked() {
+                                jump_req = Some(si);
+                            }
+                            if si > 0 && ui.small_button("Up").clicked() {
+                                swap_req = Some((si, si - 1));
+                            }
+                            if si + 1 < cnt && ui.small_button("Dn").clicked() {
+                                swap_req = Some((si, si + 1));
+                            }
+                            if ui.small_button("Del").clicked() {
+                                del_req = Some(si);
+                            }
+                        });
+                    }
+                    if let Some((a, b)) = swap_req {
+                        sl.songs.swap(a, b);
+                    }
+                    if let Some(d) = del_req {
+                        for k in d..cnt.saturating_sub(1) {
+                            sl.songs[k] = sl.songs[k + 1];
+                        }
+                        sl.song_count = (cnt.saturating_sub(1)) as u8;
+                    }
+                    if let Some(j) = jump_req {
+                        self.global.active_setlist_idx = li as u8;
+                        self.global.active_song_idx = j as u8;
+                        if let Some(link) = self.link.as_mut() {
+                            if let Err(e) = link.select_setlist_song(li as u8, j as u8) {
+                                self.status_msg = format!("Jump failed: {e}");
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Add Song:");
+                        ui.add(egui::TextEdit::singleline(&mut self.new_song_name).desired_width(120.0).char_limit(16).hint_text("Song Name"));
+                        ui.label("P");
+                        ui.add(egui::DragValue::new(&mut self.new_song_preset).range(1..=99));
+                        ui.label("Scn");
+                        let mut sc_disp = self.new_song_scene + 1;
+                        if ui.add(egui::DragValue::new(&mut sc_disp).range(1..=4)).changed() {
+                            self.new_song_scene = sc_disp.saturating_sub(1);
+                        }
+                        ui.label("BPM");
+                        ui.add(egui::DragValue::new(&mut self.new_song_bpm).range(0..=300));
+                        if ui.button("+ Add").clicked() && (sl.song_count as usize) < SETLIST_MAX_SONGS {
+                            let idx = sl.song_count as usize;
+                            let nm = if self.new_song_name.trim().is_empty() {
+                                format!("Song {}", idx + 1)
+                            } else {
+                                self.new_song_name.trim().to_string()
+                            };
+                            let bpm_t = if self.new_song_bpm == 0 { 0 } else { (self.new_song_bpm.clamp(40, 300)) * 10 };
+                            sl.songs[idx] = SongEntry::from_parts(&nm, self.new_song_preset, self.new_song_scene, bpm_t);
+                            sl.song_count = (idx + 1) as u8;
+                            self.new_song_name.clear();
+                        }
+                    });
+                });
+        });
+    }
+
     fn render_global_eq_tab(&mut self, ui: &mut Ui, pal: Palette) {
         let mut changed = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -9393,7 +9925,7 @@ impl OpenGp150App {
                     let (plot_rect, _) =
                         ui.allocate_exact_size(Vec2::new(plot_w, 168.0), Sense::hover());
                     let eq_col = if self.global.eq_enabled {
-                        Color32::from_rgb(38, 166, 154)
+                        pal.accent
                     } else {
                         pal.muted
                     };
@@ -9437,7 +9969,6 @@ impl OpenGp150App {
                                 (20.0_f32 * (1000.0_f32).powf(tx)).round().clamp(20.0, 20000.0) as u16;
                             self.global.eq_bands[bi].gain_db10 =
                                 ((12.0 - ty * 24.0) * 10.0).round().clamp(-120.0, 120.0) as i16;
-                            self.global.eq_enabled = true;
                         }
                         if resp.drag_stopped() {
                             changed = true;
@@ -9744,18 +10275,17 @@ impl OpenGp150App {
                         drum_changed |= ui.checkbox(&mut self.drum.enabled, "Play").changed();
                         drum_changed |= ui.checkbox(&mut self.drum.sync, "Tempo Sync").changed();
                         ui.separator();
-                        const STYLES: [&str; 7] = [
-                            "Rock", "Funk", "Drum&Bass", "Metal", "Pop", "Metronome", "Punk",
-                        ];
-                        for (i, &lbl) in STYLES.iter().enumerate() {
-                            if ui.selectable_label(self.drum.style == i as u8, lbl).clicked() {
+                        for (i, &lbl) in opengp150_core::drums::DRUM_STYLE_NAMES.iter().enumerate() {
+                            let sig = opengp150_core::drums::style_time_sig(i as u8);
+                            let full = if lbl.contains('/') { lbl.to_string() } else { format!("{lbl} {sig}") };
+                            if ui.selectable_label(self.drum.style == i as u8, full).clicked() {
                                 self.drum.style = i as u8;
                                 drum_changed = true;
                             }
                         }
                     });
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("BPM:");
                         drum_changed |= widget_committed(
                             &ui.add(egui::Slider::new(&mut self.drum.bpm, 40..=250).suffix(" bpm")),
@@ -9764,6 +10294,34 @@ impl OpenGp150App {
                         drum_changed |= widget_committed(
                             &ui.add(egui::Slider::new(&mut self.drum.volume, 0..=100).suffix("%")),
                         );
+                        ui.label("Tone:");
+                        if widget_committed(
+                            &ui.add(egui::Slider::new(&mut self.global.drum_tone, 0..=100).suffix("%")),
+                        ) {
+                            self.sync_global();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Drum Route:");
+                        if ui.selectable_label(!self.global.drum_phones_only, "Main + Phones").clicked() {
+                            self.global.drum_phones_only = false;
+                            self.sync_global();
+                        }
+                        if ui.selectable_label(self.global.drum_phones_only, "Phones Only").clicked() {
+                            self.global.drum_phones_only = true;
+                            self.sync_global();
+                        }
+                        ui.separator();
+                        ui.label("Looper Sync:");
+                        if ui.selectable_label(!self.global.looper_bar_sync, "Free").clicked() {
+                            self.global.looper_bar_sync = false;
+                            self.sync_global();
+                        }
+                        if ui.selectable_label(self.global.looper_bar_sync, "Bar-Quantized").clicked() {
+                            self.global.looper_bar_sync = true;
+                            self.sync_global();
+                        }
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -9802,7 +10360,7 @@ impl OpenGp150App {
             "Amp Gain",
             "Delay Mix",
             "Off",
-            "Whammy Pedal",
+            "Pitch Bend",
         ];
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -9937,28 +10495,55 @@ impl OpenGp150App {
                 .stroke(Stroke::new(1.0_f32, pal.border))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("PRESET ASSIGNMENTS (EXP / CTRL FOOTSWITCHES / QUICK KNOBS)")
-                            .strong()
-                            .color(pal.text),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("PRESET ASSIGNMENTS (EXP 1-A / 1-B / EXP 2 · CTRL · QUICK KNOBS)")
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Quick: VOL <-> WAH")
+                                .on_hover_text("Sets EXP 1-A = VOL Pedal, EXP 1-B = WAH Auto-Engage on heavy toe-press")
+                                .clicked()
+                            {
+                                let vol_slot = self.preset.modules.iter().enumerate().position(|(i, m)| {
+                                    !opengp150_core::is_effect_empty(m.effect_id)
+                                        && opengp150_core::effect_category_from_id(m.effect_id, i) == 11
+                                }).unwrap_or(11) as u8;
+                                let wah_slot = self.preset.modules.iter().enumerate().position(|(i, m)| {
+                                    !opengp150_core::is_effect_empty(m.effect_id)
+                                        && opengp150_core::effect_category_from_id(m.effect_id, i) == 1
+                                }).unwrap_or(1) as u8;
+                                self.ctrl_map.exp[0] = opengp150_core::ExpAssign { slot: vol_slot, param: 0, min_val: 0, max_val: 100 };
+                                self.ctrl_map.exp[1] = opengp150_core::ExpAssign { slot: wah_slot, param: 0, min_val: 0, max_val: 100 };
+                                self.ctrl_map.exp1_b_auto_action = 0;
+                                self.global.exp_target = 0;
+                                global_changed = true;
+                                ctrl_changed = true;
+                            }
+                        });
+                    });
                     ui.add_space(6.0);
+                    let exp_slot_lbls: [String; 12] = std::array::from_fn(|si| {
+                        format!("#{} {}", si + 1, self.slot_display_name(si))
+                    });
                     for (i, label) in ["EXP 1-A", "EXP 1-B", "EXP 2"].iter().enumerate() {
                         let e = &mut self.ctrl_map.exp[i];
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(*label).strong().color(pal.accent));
                             egui::ComboBox::from_id_salt(("exp_slot", i))
-                                .selected_text(SLOT_SHORT_NAMES[(e.slot as usize).min(11)])
-                                .width(68.0)
+                                .selected_text(&exp_slot_lbls[(e.slot as usize).min(11)])
+                                .width(86.0)
                                 .show_ui(ui, |ui| {
-                                    for (s, &sn) in SLOT_SHORT_NAMES.iter().enumerate() {
+                                    for (s, slbl) in exp_slot_lbls.iter().enumerate() {
                                         ctrl_changed |=
-                                            ui.selectable_value(&mut e.slot, s as u8, sn).changed();
+                                            ui.selectable_value(&mut e.slot, s as u8, slbl).changed();
                                     }
                                 });
                             ui.label("Param");
                             ctrl_changed |=
-                                ui.add(egui::DragValue::new(&mut e.param).range(0..=14)).changed();
+                                ui.add(egui::DragValue::new(&mut e.param).range(0..=17)).changed();
                             ui.label("Min");
                             ctrl_changed |= ui
                                 .add(egui::DragValue::new(&mut e.min_val).range(0..=100).suffix("%"))
@@ -9969,10 +10554,78 @@ impl OpenGp150App {
                                 .changed();
                         });
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("EXP 1-B Toe-Switch Action:");
+                        for (act, lbl) in [
+                            (0u8, "Toggle EXP 1-B Slot"),
+                            (1, "Toggle Custom Mask"),
+                            (2, "Sweep Only (No Toggle)"),
+                        ] {
+                            if ui.selectable_label(self.ctrl_map.exp1_b_auto_action == act, lbl).clicked() {
+                                self.ctrl_map.exp1_b_auto_action = act;
+                                ctrl_changed = true;
+                            }
+                        }
+                    });
+                    if self.ctrl_map.exp1_b_auto_action == 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("EXP 1-B Toggle Slots:");
+                            for (si, slbl) in exp_slot_lbls.iter().enumerate() {
+                                let mut on = ((self.ctrl_map.exp1_b_toggle_mask >> si) & 1) != 0;
+                                if ui.checkbox(&mut on, slbl).changed() {
+                                    if on {
+                                        self.ctrl_map.exp1_b_toggle_mask |= 1u16 << si;
+                                    } else {
+                                        self.ctrl_map.exp1_b_toggle_mask &= !(1u16 << si);
+                                    }
+                                    ctrl_changed = true;
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("MULTI-TARGET EXP MORPH (4 Targets Each)").small().strong().color(pal.accent));
+                    for is_b in [false, true] {
+                        let lbl = if is_b { "EXP 1-B" } else { "EXP 1-A" };
+                        let arr = if is_b { &mut self.ctrl_map.exp1b_morph } else { &mut self.ctrl_map.exp1a_morph };
+                        for (ti, t) in arr.iter_mut().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                ctrl_changed |= ui.checkbox(&mut t.enabled, format!("{lbl} T{}", ti + 1)).changed();
+                                egui::ComboBox::from_id_salt(("exp_morph_slot", is_b, ti))
+                                    .selected_text(&exp_slot_lbls[(t.slot as usize).min(11)])
+                                    .width(80.0)
+                                    .show_ui(ui, |ui| {
+                                        for (s, slbl) in exp_slot_lbls.iter().enumerate() {
+                                            ctrl_changed |= ui.selectable_value(&mut t.slot, s as u8, slbl).changed();
+                                        }
+                                    });
+                                ui.label("P");
+                                ctrl_changed |= ui.add(egui::DragValue::new(&mut t.param).range(0..=17)).changed();
+                                let mut min_pct = (t.min_tenths as f32) * 0.1;
+                                let mut max_pct = (t.max_tenths as f32) * 0.1;
+                                if ui.add(egui::DragValue::new(&mut min_pct).range(0.0..=100.0).speed(0.5).suffix("%")).changed() {
+                                    t.min_tenths = (min_pct * 10.0).round().clamp(0.0, 1000.0) as u16;
+                                    ctrl_changed = true;
+                                }
+                                ui.label("->");
+                                if ui.add(egui::DragValue::new(&mut max_pct).range(0.0..=100.0).speed(0.5).suffix("%")).changed() {
+                                    t.max_tenths = (max_pct * 10.0).round().clamp(0.0, 1000.0) as u16;
+                                    ctrl_changed = true;
+                                }
+                                for (ci, clbl) in [(0u8, "Lin"), (1, "Log"), (2, "Exp")] {
+                                    if ui.selectable_label(t.curve == ci, clbl).clicked() {
+                                        t.curve = ci;
+                                        ctrl_changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    }
                     ui.separator();
                     const CTRL_MODES: [&str; 6] =
                         ["Off", "Stomp", "Tap Tempo", "Tuner", "Drum", "Preset+"];
                     ui.horizontal_wrapped(|ui| {
+                        let ctrl_lbls: [String; 12] = std::array::from_fn(|si| self.slot_display_name(si));
                         for (i, label) in ["CTRL A (FS1)", "CTRL B (FS2)", "CTRL C (EXT)"].iter().enumerate() {
                             let c = &mut self.ctrl_map.ctrl[i];
                             Frame::new()
@@ -9995,16 +10648,16 @@ impl OpenGp150App {
                                             });
                                         egui::ComboBox::from_id_salt(("ctrl_slot", i))
                                             .selected_text(
-                                                SLOT_SHORT_NAMES[(c.target_slot as usize).min(11)],
+                                                ctrl_lbls[(c.target_slot as usize).min(11)].as_str(),
                                             )
-                                            .width(62.0)
+                                            .width(68.0)
                                             .show_ui(ui, |ui| {
-                                                for (s, &sn) in SLOT_SHORT_NAMES.iter().enumerate() {
+                                                for (s, sn) in ctrl_lbls.iter().enumerate() {
                                                     ctrl_changed |= ui
                                                         .selectable_value(
                                                             &mut c.target_slot,
                                                             s as u8,
-                                                            sn,
+                                                            sn.as_str(),
                                                         )
                                                         .changed();
                                                 }
@@ -10016,19 +10669,20 @@ impl OpenGp150App {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Quick Knobs (Para 1/2/3):").strong());
+                        let qk_lbls: [String; 12] = std::array::from_fn(|si| self.slot_display_name(si));
                         for i in 0..3 {
                             egui::ComboBox::from_id_salt(("qk", i))
                                 .selected_text(
-                                    SLOT_SHORT_NAMES[(self.ctrl_map.quick_knobs[i] as usize).min(11)],
+                                    qk_lbls[(self.ctrl_map.quick_knobs[i] as usize).min(11)].as_str(),
                                 )
-                                .width(68.0)
+                                .width(72.0)
                                 .show_ui(ui, |ui| {
-                                    for (s, &sn) in SLOT_SHORT_NAMES.iter().enumerate() {
+                                    for (s, sn) in qk_lbls.iter().enumerate() {
                                         ctrl_changed |= ui
                                             .selectable_value(
                                                 &mut self.ctrl_map.quick_knobs[i],
                                                 s as u8,
-                                                sn,
+                                                sn.as_str(),
                                             )
                                             .changed();
                                     }
@@ -10146,7 +10800,7 @@ impl OpenGp150App {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("EXP1 Auto-Engage:")
-                .on_hover_text("Heel-off auto-activation threshold for EXP1 Wah/Whammy (0% = Off)");
+                .on_hover_text("Heel-off auto-activation threshold for EXP1 Wah/Pitch (0% = Off)");
             global_changed |= widget_committed(
                 &ui.add(
                     egui::Slider::new(&mut self.global.exp_auto_engage, 0..=95)
@@ -10154,13 +10808,51 @@ impl OpenGp150App {
                 ),
             );
             ui.label("EXP2 Auto-Engage:")
-                .on_hover_text("Heel-off auto-activation threshold for External EXP2 Wah/Whammy (5% default)");
+                .on_hover_text("Heel-off auto-activation threshold for External EXP2 Wah/Pitch (5% default)");
             global_changed |= widget_committed(
                 &ui.add(
                     egui::Slider::new(&mut self.global.exp2_auto_engage, 0..=95)
                         .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
                 ),
             );
+            ui.label("EXP1 Toe-Switch:")
+                .on_hover_text("Heavy toe-press sensitivity for EXP 1-A <-> EXP 1-B switch (0 = Off)");
+            global_changed |= widget_committed(
+                &ui.add(
+                    egui::Slider::new(&mut self.global.exp1_toe_thresh, 0..=100)
+                        .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
+                ),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("EXP1 Pos Auto-Engage:");
+            for (m, lbl) in [(0u8, "Off"), (1, "Heel-Off"), (2, "Toe-Off")] {
+                if ui.selectable_label(self.global.exp1_auto_engage_mode == m, lbl).clicked() {
+                    self.global.exp1_auto_engage_mode = m;
+                    global_changed = true;
+                }
+            }
+            ui.separator();
+            ui.label("EXP2 Pos Auto-Engage:");
+            for (m, lbl) in [(0u8, "Off"), (1, "Heel-Off"), (2, "Toe-Off")] {
+                if ui.selectable_label(self.global.exp2_auto_engage_mode == m, lbl).clicked() {
+                    self.global.exp2_auto_engage_mode = m;
+                    global_changed = true;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Deadzone:");
+            global_changed |= widget_committed(
+                &ui.add(egui::Slider::new(&mut self.global.exp_auto_deadzone, 2..=20).suffix("%")),
+            );
+            ui.label("Disengage Delay:");
+            let mut delay_ms = (self.global.exp_disengage_delay_10ms.clamp(25, 60) as u16) * 10;
+            let resp = ui.add(egui::Slider::new(&mut delay_ms, 250..=600).suffix(" ms"));
+            if resp.changed() {
+                self.global.exp_disengage_delay_10ms = ((delay_ms + 5) / 10).clamp(25, 60) as u8;
+            }
+            global_changed |= widget_committed(&resp);
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("EXP1 Target:");
@@ -11326,20 +12018,20 @@ fn icon_button(
 ) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let fill = if !enabled {
-        bg.gamma_multiply(0.6)
-    } else if resp.hovered() {
-        Color32::from_rgb(44, 48, 56)
-    } else {
-        bg
-    };
-    ui.painter().rect_filled(rect, 5.0, fill);
-    ui.painter().rect_stroke(
-        rect,
-        5.0,
-        Stroke::new(1.0_f32, if resp.hovered() && enabled { fg } else { Color32::from_rgb(56, 62, 74) }),
-        egui::StrokeKind::Inside,
-    );
+        let fill = if !enabled {
+            bg.gamma_multiply(0.6)
+        } else if resp.hovered() {
+            bg.gamma_multiply(1.35)
+        } else {
+            bg
+        };
+        ui.painter().rect_filled(rect, 5.0, fill);
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0_f32, if resp.hovered() && enabled { fg } else { fg.gamma_multiply(0.28) }),
+            egui::StrokeKind::Inside,
+        );
     draw_ui_icon(ui.painter(), rect.shrink(4.0), icon, if enabled { fg } else { fg.gamma_multiply(0.45) });
     resp.on_hover_text(tooltip)
 }
@@ -11356,7 +12048,7 @@ fn icon_text_button(
     let size = Vec2::new(22.0 + text_w + 10.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let fill = if resp.hovered() {
-        Color32::from_rgb(44, 48, 56)
+        bg.gamma_multiply(1.35)
     } else {
         bg
     };
@@ -11364,7 +12056,7 @@ fn icon_text_button(
     ui.painter().rect_stroke(
         rect,
         5.0,
-        Stroke::new(1.0_f32, if resp.hovered() { fg } else { Color32::from_rgb(56, 62, 74) }),
+        Stroke::new(1.0_f32, if resp.hovered() { fg } else { fg.gamma_multiply(0.28) }),
         egui::StrokeKind::Inside,
     );
     let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 4.0), Vec2::splat(16.0));
@@ -11410,7 +12102,7 @@ fn load_saved_ui_scale() -> f32 {
     };
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
+        .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<f32>().ok()))
         .map(clamp_ui_scale)
         .unwrap_or(1.0)
 }
@@ -11422,7 +12114,34 @@ fn save_ui_scale(scale: f32) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, format!("{:.2}\n", clamp_ui_scale(scale)));
+    let theme = load_saved_theme();
+    let _ = std::fs::write(path, format!("{:.2}\ntheme={}\n", clamp_ui_scale(scale), theme.id()));
+}
+
+fn load_saved_theme() -> ThemeKind {
+    let Some(path) = ui_prefs_path() else {
+        return ThemeKind::DarkStudio;
+    };
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return ThemeKind::DarkStudio;
+    };
+    for line in txt.lines() {
+        if let Some(val) = line.strip_prefix("theme=") {
+            return ThemeKind::from_id(val);
+        }
+    }
+    ThemeKind::DarkStudio
+}
+
+fn save_theme(theme: ThemeKind) {
+    let Some(path) = ui_prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let scale = load_saved_ui_scale();
+    let _ = std::fs::write(path, format!("{:.2}\ntheme={}\n", clamp_ui_scale(scale), theme.id()));
 }
 
 fn load_app_icon() -> egui::IconData {

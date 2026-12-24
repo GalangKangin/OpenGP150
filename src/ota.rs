@@ -248,6 +248,25 @@ pub fn evaluate_ota_check_with_identity(
     }
 }
 
+/// Returns `true` when `release` is strictly newer than the installed identity
+/// (prioritizing monotonic `build_id`, then `git_hash`, then SemVer+hotfix).
+pub fn is_update_available_with_identity(
+    installed_version: &str,
+    installed_build_id: u32,
+    installed_git_hash: Option<&str>,
+    release: &OtaReleaseInfo,
+) -> bool {
+    matches!(
+        evaluate_ota_check_with_identity(
+            installed_version,
+            installed_build_id,
+            installed_git_hash,
+            Ok(release.clone()),
+        ),
+        OtaCheckState::UpdateAvailable { .. }
+    )
+}
+
 /// Maps a GitHub release query result into `UpToDate`, `UpdateAvailable`, or `CheckError`.
 pub fn evaluate_ota_check_result(
     installed_version: &str,

@@ -1311,6 +1311,23 @@ fn main() {
                 print_help();
                 0
             }
+            "--emu-snapshot" => {
+                let Some(screen) = args.get(1) else {
+                    eprintln!("Usage: opengp150 --emu-snapshot <stomp|setlist|rhythm|autotrim> <out.png>");
+                    process::exit(2);
+                };
+                let Some(out_path) = args.get(2) else {
+                    eprintln!("Usage: opengp150 --emu-snapshot <stomp|setlist|rhythm|autotrim> <out.png>");
+                    process::exit(2);
+                };
+                match opengp150::emulator::run_headless_page_screenshot(screen, out_path) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("Emulator snapshot error: {e}");
+                        1
+                    }
+                }
+            }
             "--emulator" => {
                 if let Some(pos) = args.iter().position(|a| a == "--headless-screenshot") {
                     let Some(out_path) = args.get(pos + 1) else {

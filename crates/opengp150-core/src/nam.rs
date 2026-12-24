@@ -961,13 +961,12 @@ impl NamA2LiteEngine {
         self.load_a2_lite_raw_weights_with_head_dilation(
             |i| {
                 let off = OPNM_V3_HDR_LEN + i * 4;
-                let v = f32::from_le_bytes([
+                f32::from_le_bytes([
                     bytes[off],
                     bytes[off + 1],
                     bytes[off + 2],
                     bytes[off + 3],
-                ]);
-                finite_or(v, 0.0)
+                ])
             },
             sr,
             in_g,

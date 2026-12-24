@@ -175,6 +175,8 @@ pub struct HardwareLooper {
     pub undo_len: usize,
     pub stereo_hw: bool,
     pub clip_flag: bool,
+    pub pending_rec_sync: bool,
+    pub pending_play_sync: bool,
     rng: u32,
 }
 
@@ -197,6 +199,8 @@ impl HardwareLooper {
             undo_len: 0,
             stereo_hw: false,
             clip_flag: false,
+            pending_rec_sync: false,
+            pending_play_sync: false,
             rng: 0x6D2B_79F5,
         }
     }
@@ -242,6 +246,60 @@ impl HardwareLooper {
             splice_loop_seam(br, len);
         }
         self.state = target_state;
+    }
+
+    /// Bar-quantized Rec/Play/Overdub trigger synced to the Drum Machine bar downbeat.
+    /// When `bar_sync && drum_running`, queues `Empty/Stopped -> Recording` or `Recording -> Playing`
+    /// until the next `on_drum_bar_downbeat()` call so loop lengths are exact integer bars.
+    pub fn trigger_rec_play_synced(
+        &mut self,
+        bar_sync: bool,
+        drum_running: bool,
+        buf_l: &mut [i16],
+        buf_r: Option<&mut [i16]>,
+        undo_l: Option<&mut [i16]>,
+        undo_r: Option<&mut [i16]>,
+    ) {
+        if bar_sync && drum_running {
+            match self.state {
+                LooperState::Empty | LooperState::Stopped => {
+                    self.pending_rec_sync = true;
+                    self.pending_play_sync = false;
+                    return;
+                }
+                LooperState::Recording => {
+                    self.pending_play_sync = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.pending_rec_sync = false;
+        self.pending_play_sync = false;
+        self.trigger_rec_play_odub(buf_l, buf_r, undo_l, undo_r);
+    }
+
+    /// Fires queued bar-quantized looper transitions at exact drum bar downbeats (`step % steps_per_bar == 0`).
+    pub fn on_drum_bar_downbeat(
+        &mut self,
+        buf_l: &mut [i16],
+        buf_r: Option<&mut [i16]>,
+        undo_l: Option<&mut [i16]>,
+        undo_r: Option<&mut [i16]>,
+    ) {
+        if self.pending_rec_sync {
+            self.pending_rec_sync = false;
+            self.pending_play_sync = false;
+            self.pos = 0;
+            self.loop_len = 0;
+            self.state = LooperState::Recording;
+        } else if self.pending_play_sync {
+            self.pending_play_sync = false;
+            if self.state == LooperState::Recording {
+                self.commit_recording(buf_l, buf_r, LooperState::Playing);
+                let _ = (undo_l, undo_r);
+            }
+        }
     }
 
     /// Standard single-footswitch action: `Empty->Rec`, `Rec->Play`, `Play->Overdub`, `Odub->Play`, `Stopped->Play`.

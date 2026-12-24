@@ -13,8 +13,26 @@ android {
         applicationId = "org.opengp150.suite"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.5.2" // x-release-please-version
+        val propVersionCode = (project.findProperty("opengp150VersionCode") as String?)?.toIntOrNull()
+        val propVersionName = project.findProperty("opengp150VersionName") as String?
+        val propBuildId = (project.findProperty("opengp150BuildId") as String?)?.trim()?.toLongOrNull()
+        val envBuildId = System.getenv("OPENGP150_BUILD_ID")?.trim()?.toLongOrNull()
+        val fileBuildId = rootProject.file("../BUILD_ID").takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+        val resolvedBuildId = propBuildId ?: envBuildId ?: fileBuildId ?: 0L
+        val propGitHash = (project.findProperty("opengp150GitHash") as String?)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val envGitHash = System.getenv("OPENGP150_GIT_HASH")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val resolvedGitHash = (propGitHash ?: envGitHash ?: runCatching {
+            val proc = ProcessBuilder("git", "rev-parse", "--short=8", "HEAD")
+                .directory(rootProject.projectDir)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText().trim().lowercase()
+            if (proc.waitFor() == 0 && out.matches(Regex("[0-9a-f]{7,}"))) out else ""
+        }.getOrDefault("")).take(8)
+        versionCode = propVersionCode ?: 13
+        versionName = propVersionName?.takeIf { it.isNotBlank() } ?: "0.5.3" // x-release-please-version
+        buildConfigField("long", "SUITE_BUILD_ID", "${resolvedBuildId}L")
+        buildConfigField("String", "SUITE_GIT_HASH", "\"$resolvedGitHash\"")
     }
 
     val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")

@@ -6,6 +6,7 @@
 #[cfg(not(target_os = "none"))]
 extern crate alloc;
 
+pub mod acoustic_sim;
 pub mod bt_proto;
 pub mod cab_sim;
 pub mod dataxfer;
@@ -17,12 +18,22 @@ pub mod fs_ctrl;
 pub mod fw_node;
 pub mod lcd_ui;
 pub mod looper;
+pub mod micro_doubler;
 pub mod midi;
 pub mod nam;
+#[cfg(not(target_os = "none"))]
+pub mod ogp_bundle;
 pub mod pmu;
+pub mod setlist;
 pub mod simd_arm;
+pub mod spillover;
 pub mod uac2;
 pub mod whitebox;
+
+pub use setlist::{
+    FLASH_SETLIST_BASE, FLASH_SETLIST_SECTOR_STRIDE, SETLIST_COUNT, SETLIST_MAX_SONGS, Setlist,
+    SetlistBank, SongEntry, setlist_flash_addr,
+};
 
 pub use bt_proto::{
     BULK_ASSET_MAX_LEN, BULK_OP_ABORT, BULK_OP_CHUNK, BULK_OP_COMMIT, BULK_OP_REBOOT,
@@ -106,6 +117,7 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+pub const CMD_CUSTOM_SETLIST: u32 = 0x330E3;
 pub const CMD_CUSTOM_LOOPER: u32 = 0x330E4;
 pub const CMD_CUSTOM_SCENES: u32 = 0x330E5;
 pub const CMD_CUSTOM_BULK_XFER: u32 = 0x330E6;
@@ -494,6 +506,8 @@ pub struct CustomTelemetry {
     pub preset_dirty: bool,
     /// True when the output recently hit clip (auto-cleared, never permanently latched).
     pub output_clip: bool,
+    /// True when virtual expression pedal `EXP 1-B` is engaged via heavy toe-press.
+    pub exp1_b_active: bool,
 }
 
 impl CustomTelemetry {
@@ -512,7 +526,8 @@ impl CustomTelemetry {
             | (u8::from(self.whitebox_active) << 2)
             | (u8::from(self.battery_charging) << 3)
             | (u8::from(self.preset_dirty) << 4)
-            | (u8::from(self.output_clip) << 5);
+            | (u8::from(self.output_clip) << 5)
+            | (u8::from(self.exp1_b_active) << 6);
         out[25] = u8::from(self.nam_active);
         out[26] = (self.ir_taps / 16).min(255) as u8;
         out[27] = (self.dsp_load_pct.clamp(0.0, 100.0) * 2.0) as u8;
@@ -540,6 +555,7 @@ impl CustomTelemetry {
         let battery_charging = bytes.len() >= 37 && (flags & 0x08) != 0;
         let preset_dirty = (flags & 0x10) != 0;
         let output_clip = (flags & 0x20) != 0;
+        let exp1_b_active = (flags & 0x40) != 0;
         let gr_raw = bytes.get(37).copied().unwrap_or(0).min(240);
         let gr_db = -(gr_raw as f32) * 0.125;
         let raw_in = f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
@@ -567,6 +583,7 @@ impl CustomTelemetry {
             gr_db,
             preset_dirty,
             output_clip,
+            exp1_b_active,
         })
     }
 }
@@ -1351,6 +1368,22 @@ pub struct GlobalSettings {
     pub global_cc_vol: u8,       // 0..=127 or 0xFF=Off (Global Output Volume CC#)
     pub global_cc_gain: u8,      // 0..=127 or 0xFF=Off (Global Input Gain CC#)
     pub global_cc_stomp_mode: u8,// 0..=127 or 0xFF=Off (Toggle Patch/Stomp Mode CC#)
+    pub exp1_toe_thresh: u8,     // 0=Off, 1..=100 heavy toe-press sensitivity for EXP 1-A/1-B switch
+    pub exp1_toe_cal_raw: u16,   // Calibrated "Press strongly" ADC value (0 = auto-derive from cal min/max)
+    pub ir_taps_pref: u8,        // Persistent global Cab IR window: 0=512, 1=1024, 2=2048
+    pub scene_led_colors: [u8; 4], // Per-scene HW FS LED colors (0=Auto, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan)
+    pub reamp_dry_monitor: bool, // Allow dry guitar monitoring when USB Re-Amp host playback is idle
+    pub preset_spillover: bool,  // Preserve decaying DLY/RVB tails across preset changes
+    pub exp1_auto_engage_mode: u8, // 0=Off, 1=Heel-Off, 2=Toe-Off
+    pub exp2_auto_engage_mode: u8, // 0=Off, 1=Heel-Off, 2=Toe-Off
+    pub exp_disengage_delay_10ms: u8, // 25..=60 (250..=600 ms disengage delay)
+    pub exp_auto_deadzone: u8,   // 2..=20 (%)
+    pub active_setlist_idx: u8,  // 0..=7
+    pub active_song_idx: u8,     // 0..=31
+    pub setlist_in_cycle: bool,  // Include Setlist mode in Hold FS B cycle
+    pub drum_phones_only: bool,  // Mute drums on main output when headphones are unplugged
+    pub looper_bar_sync: bool,   // Bar-quantize looper Rec/Stop to Drum Machine downbeat
+    pub drum_tone: u8,           // 0..=100 Drum EQ tilt (50=flat)
 }
 
 impl Default for GlobalSettings {
@@ -1386,8 +1419,32 @@ pub fn apply_exp_curve(norm: f32, curve: u8, invert: bool) -> f32 {
     }
 }
 
+/// Recommends a hardware input trim (`-20..=+12 dB`) targeting `-6.0 dBFS` peak headroom.
+/// Leaves `current_trim_db` unchanged when signal peak is below `-60 dBFS` (`< 0.001`).
+pub fn recommend_input_trim_db(peak_linear: f32, current_trim_db: i8) -> i8 {
+    if !peak_linear.is_finite() || peak_linear < 0.001 {
+        return current_trim_db.clamp(-20, 12);
+    }
+    let pk = peak_linear.clamp(0.001, 4.0);
+    // Approximate 20 * log10(pk) using IEEE-754 exponent + rational mantissa log2 (no_std).
+    let bits = pk.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let log2_pk = exp as f32 + t * (2.885_39 + t2 * (0.961_796_7 + 0.577_078 * t2));
+    let db = log2_pk * 6.020_6;
+    let delta = -6.0 - db;
+    let rounded = if delta >= 0.0 {
+        (delta + 0.5) as i32
+    } else {
+        (delta - 0.5) as i32
+    };
+    (current_trim_db as i32 + rounded).clamp(-20, 12) as i8
+}
+
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 64;
+    pub const WIRE_LEN: usize = 80;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -1433,6 +1490,22 @@ impl GlobalSettings {
             global_cc_vol: 0xFF,
             global_cc_gain: 0xFF,
             global_cc_stomp_mode: 0xFF,
+            exp1_toe_thresh: 0,
+            exp1_toe_cal_raw: 0,
+            ir_taps_pref: 0,
+            scene_led_colors: [2, 3, 5, 6],
+            reamp_dry_monitor: false,
+            preset_spillover: false,
+            exp1_auto_engage_mode: 0,
+            exp2_auto_engage_mode: 0,
+            exp_disengage_delay_10ms: 35,
+            exp_auto_deadzone: 6,
+            active_setlist_idx: 0,
+            active_song_idx: 0,
+            setlist_in_cycle: false,
+            drum_phones_only: false,
+            looper_bar_sync: false,
+            drum_tone: 50,
         }
     }
 
@@ -1480,6 +1553,22 @@ impl GlobalSettings {
             global_cc_vol: 0xFF,
             global_cc_gain: 0xFF,
             global_cc_stomp_mode: 0xFF,
+            exp1_toe_thresh: 60,
+            exp1_toe_cal_raw: 0,
+            ir_taps_pref: 0,
+            scene_led_colors: [2, 3, 5, 6], // Green, Amber, Magenta, Cyan
+            reamp_dry_monitor: false,
+            preset_spillover: false,
+            exp1_auto_engage_mode: 0,
+            exp2_auto_engage_mode: 0,
+            exp_disengage_delay_10ms: 35,
+            exp_auto_deadzone: 6,
+            active_setlist_idx: 0,
+            active_song_idx: 0,
+            setlist_in_cycle: false,
+            drum_phones_only: false,
+            looper_bar_sync: false,
+            drum_tone: 50,
         }
     }
 
@@ -1515,7 +1604,7 @@ impl GlobalSettings {
         out[31] = self.exp_curve.min(3);
         out[32] = u8::from(self.exp_invert);
         out[33] = self.exp_auto_engage.min(100);
-        out[34] = self.footswitch_mode.min(3);
+        out[34] = self.footswitch_mode.min(4);
         out[35] = u8::from(self.midi_tx_feedback);
         out[36] = u8::from(self.midi_clock_sync);
         out[37] = if self.global_cc_vol == 0xFF { 0xFF } else { self.global_cc_vol & 0x7F };
@@ -1542,6 +1631,27 @@ impl GlobalSettings {
         } else {
             self.exp2_auto_engage.min(100)
         };
+        out[64] = if self.exp1_toe_thresh == 0 {
+            0xFF
+        } else {
+            self.exp1_toe_thresh.min(100)
+        };
+        out[65..67].copy_from_slice(&self.exp1_toe_cal_raw.min(4095).to_le_bytes());
+        out[67] = self.ir_taps_pref.min(2);
+        out[68] = (self.scene_led_colors[0].min(6)) | ((self.scene_led_colors[1].min(6)) << 4);
+        out[69] = (self.scene_led_colors[2].min(6)) | ((self.scene_led_colors[3].min(6)) << 4);
+        out[70] = u8::from(self.reamp_dry_monitor)
+            | (u8::from(self.preset_spillover) << 1)
+            | ((self.exp1_auto_engage_mode.min(2)) << 2)
+            | ((self.exp2_auto_engage_mode.min(2)) << 4)
+            | (u8::from(self.drum_phones_only) << 6)
+            | (u8::from(self.looper_bar_sync) << 7);
+        out[71] = self.exp_disengage_delay_10ms.clamp(25, 60);
+        out[72] = self.exp_auto_deadzone.clamp(2, 20);
+        out[73] = self.active_setlist_idx.min((SETLIST_COUNT - 1) as u8);
+        out[74] = self.active_song_idx.min((SETLIST_MAX_SONGS - 1) as u8);
+        out[75] = u8::from(self.setlist_in_cycle);
+        out[76] = self.drum_tone.min(100);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1644,7 +1754,7 @@ impl GlobalSettings {
                 Some(0xFF) => 0,
                 Some(v) => v.min(100),
             },
-            footswitch_mode: bytes.get(34).copied().unwrap_or(0).min(3),
+            footswitch_mode: bytes.get(34).copied().unwrap_or(0).min(4),
             midi_tx_feedback: bytes.get(35).copied().map(|v| v != 0).unwrap_or(true),
             midi_clock_sync: bytes.get(36).copied().map(|v| v != 0).unwrap_or(true),
             auto_save_preset: bytes.get(61).copied().unwrap_or(0) != 0,
@@ -1652,6 +1762,49 @@ impl GlobalSettings {
             global_cc_vol: cc_opt(37),
             global_cc_gain: cc_opt(38),
             global_cc_stomp_mode: cc_opt(39),
+            exp1_toe_thresh: match bytes.get(64).copied() {
+                None | Some(0) => 60,
+                Some(0xFF) => 0,
+                Some(v) => v.min(100),
+            },
+            exp1_toe_cal_raw: if bytes.len() >= 67 {
+                u16::from_le_bytes([bytes[65], bytes[66]]).min(4095)
+            } else {
+                0
+            },
+            ir_taps_pref: bytes.get(67).copied().unwrap_or(0).min(2),
+            scene_led_colors: if bytes.len() >= 70 {
+                [
+                    (bytes[68] & 0x0F).min(6),
+                    ((bytes[68] >> 4) & 0x0F).min(6),
+                    (bytes[69] & 0x0F).min(6),
+                    ((bytes[69] >> 4) & 0x0F).min(6),
+                ]
+            } else {
+                [2, 3, 5, 6]
+            },
+            reamp_dry_monitor: bytes.get(70).copied().unwrap_or(0) & 0x01 != 0,
+            preset_spillover: bytes.get(70).copied().unwrap_or(0) & 0x02 != 0,
+            exp1_auto_engage_mode: ((bytes.get(70).copied().unwrap_or(0) >> 2) & 0x03).min(2),
+            exp2_auto_engage_mode: ((bytes.get(70).copied().unwrap_or(0) >> 4) & 0x03).min(2),
+            drum_phones_only: bytes.get(70).copied().unwrap_or(0) & 0x40 != 0,
+            looper_bar_sync: bytes.get(70).copied().unwrap_or(0) & 0x80 != 0,
+            exp_disengage_delay_10ms: match bytes.get(71).copied() {
+                None | Some(0) => 35,
+                Some(v) => v.clamp(25, 60),
+            },
+            exp_auto_deadzone: match bytes.get(72).copied() {
+                None | Some(0) => 6,
+                Some(v) => v.clamp(2, 20),
+            },
+            active_setlist_idx: bytes.get(73).copied().unwrap_or(0).min((SETLIST_COUNT - 1) as u8),
+            active_song_idx: bytes.get(74).copied().unwrap_or(0).min((SETLIST_MAX_SONGS - 1) as u8),
+            setlist_in_cycle: bytes.get(75).copied().unwrap_or(0) != 0,
+            drum_tone: if bytes.len() >= 77 {
+                bytes[76].min(100)
+            } else {
+                50
+            },
         })
     }
 }
@@ -1843,37 +1996,92 @@ pub struct CtrlAssign {
     pub target_slot: u8,
 }
 
+/// Single expression pedal morph target supporting tenths precision and per-target response curve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpMorphTarget {
+    pub slot: u8,
+    pub param: u8,
+    pub min_tenths: u16,
+    pub max_tenths: u16,
+    pub curve: u8, // 0=Linear, 1=Log, 2=Exp
+    pub enabled: bool,
+}
+
+impl ExpMorphTarget {
+    pub const fn disabled() -> Self {
+        Self {
+            slot: 0,
+            param: 0,
+            min_tenths: 0,
+            max_tenths: 1000,
+            curve: 0,
+            enabled: false,
+        }
+    }
+
+    pub const fn from_assign(a: ExpAssign) -> Self {
+        Self {
+            slot: a.slot,
+            param: a.param,
+            min_tenths: a.min_val as u16 * 10,
+            max_tenths: a.max_val as u16 * 10,
+            curve: 0,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    pub fn evaluate_value(&self, norm_01: f32, invert: bool) -> f32 {
+        let curved = apply_exp_curve(norm_01, self.curve.min(2), invert);
+        let lo = (self.min_tenths.min(1000) as f32) * 0.1;
+        let hi = (self.max_tenths.min(1000) as f32) * 0.1;
+        lo + (hi - lo) * curved
+    }
+
+    pub fn encode_to(&self, out: &mut [u8]) {
+        out[0] = self.slot.min((BLOCK_COUNT - 1) as u8);
+        out[1] = self.param.min(17);
+        out[2..4].copy_from_slice(&self.min_tenths.min(1000).to_le_bytes());
+        out[4..6].copy_from_slice(&self.max_tenths.min(1000).to_le_bytes());
+        out[6] = (self.curve.min(2)) | (u8::from(self.enabled) << 7);
+    }
+
+    pub fn decode_from(bytes: &[u8]) -> Self {
+        Self {
+            slot: bytes[0].min((BLOCK_COUNT - 1) as u8),
+            param: bytes[1].min(17),
+            min_tenths: u16::from_le_bytes([bytes[2], bytes[3]]).min(1000),
+            max_tenths: u16::from_le_bytes([bytes[4], bytes[5]]).min(1000),
+            curve: bytes[6] & 0x03,
+            enabled: (bytes[6] & 0x80) != 0,
+        }
+    }
+}
+
 /// Per-preset EXP, CTRL footswitch, and Quick-Knob control routing (`CMD_CUSTOM_CTRL_MAP` 0x330F6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetControlMap {
     pub exp: [ExpAssign; 3],
     pub ctrl: [CtrlAssign; 3],
     pub quick_knobs: [u8; 3],
+    /// Action performed on `EXP 1-A <-> EXP 1-B` heavy toe-press:
+    /// `0` = Toggle `exp[1].slot`, `1` = Toggle `exp1_b_toggle_mask`, `2` = None (sweep only).
+    pub exp1_b_auto_action: u8,
+    /// 12-bit chain slot mask toggled when `exp1_b_auto_action == 1`.
+    pub exp1_b_toggle_mask: u16,
+    /// Up to 4 simultaneous morph targets for `EXP 1-A` (slot 0 mirrors `exp[0]` by default).
+    pub exp1a_morph: [ExpMorphTarget; 4],
+    /// Up to 4 simultaneous morph targets for `EXP 1-B` (slot 0 mirrors `exp[1]` by default).
+    pub exp1b_morph: [ExpMorphTarget; 4],
 }
 
 impl Default for PresetControlMap {
     fn default() -> Self {
+        let e0 = ExpAssign { slot: 11, param: 0, min_val: 0, max_val: 100 };
+        let e1 = ExpAssign { slot: 1, param: 0, min_val: 0, max_val: 100 };
+        let e2 = ExpAssign { slot: 9, param: 0, min_val: 0, max_val: 100 };
         Self {
-            exp: [
-                ExpAssign {
-                    slot: 11,
-                    param: 0,
-                    min_val: 0,
-                    max_val: 100,
-                },
-                ExpAssign {
-                    slot: 1,
-                    param: 0,
-                    min_val: 0,
-                    max_val: 100,
-                },
-                ExpAssign {
-                    slot: 9,
-                    param: 0,
-                    min_val: 0,
-                    max_val: 100,
-                },
-            ],
+            exp: [e0, e1, e2],
             ctrl: [
                 CtrlAssign {
                     mode: 1,
@@ -1889,12 +2097,27 @@ impl Default for PresetControlMap {
                 },
             ],
             quick_knobs: [3, 9, 10],
+            exp1_b_auto_action: 0,
+            exp1_b_toggle_mask: 0,
+            exp1a_morph: [
+                ExpMorphTarget::from_assign(e0),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+            ],
+            exp1b_morph: [
+                ExpMorphTarget::from_assign(e1),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+            ],
         }
     }
 }
 
 impl PresetControlMap {
-    pub const WIRE_LEN: usize = 24;
+    pub const LEGACY_WIRE_LEN: usize = 28;
+    pub const WIRE_LEN: usize = 84;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -1909,6 +2132,10 @@ impl PresetControlMap {
                 target_slot: 0,
             }; 3],
             quick_knobs: [0; 3],
+            exp1_b_auto_action: 0,
+            exp1_b_toggle_mask: 0,
+            exp1a_morph: [ExpMorphTarget::disabled(); 4],
+            exp1b_morph: [ExpMorphTarget::disabled(); 4],
         }
     }
 
@@ -1917,22 +2144,32 @@ impl PresetControlMap {
         for (i, e) in self.exp.iter().enumerate() {
             let off = i * 4;
             out[off] = e.slot.min((BLOCK_COUNT - 1) as u8);
-            out[off + 1] = e.param.min(14);
+            out[off + 1] = e.param.min(17);
             out[off + 2] = e.min_val.min(100);
             out[off + 3] = e.max_val.min(100);
         }
         for (i, c) in self.ctrl.iter().enumerate() {
             let off = 12 + i * 2;
-            out[off] = c.mode.min(5);
+            out[off] = c.mode.min(8);
             out[off + 1] = c.target_slot.min((BLOCK_COUNT - 1) as u8);
         }
         for i in 0..3 {
             out[18 + i] = self.quick_knobs[i].min((BLOCK_COUNT - 1) as u8);
         }
+        out[24] = self.exp1_b_auto_action.min(2);
+        out[25..27].copy_from_slice(&(self.exp1_b_toggle_mask & 0x0FFF).to_le_bytes());
+        for (i, m) in self.exp1a_morph.iter().enumerate() {
+            let off = 28 + i * 7;
+            m.encode_to(&mut out[off..off + 7]);
+        }
+        for (i, m) in self.exp1b_morph.iter().enumerate() {
+            let off = 56 + i * 7;
+            m.encode_to(&mut out[off..off + 7]);
+        }
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::WIRE_LEN {
+        if bytes.len() < 24 {
             return None;
         }
         let mut map = Self::default();
@@ -1940,7 +2177,7 @@ impl PresetControlMap {
             let off = i * 4;
             map.exp[i] = ExpAssign {
                 slot: bytes[off].min((BLOCK_COUNT - 1) as u8),
-                param: bytes[off + 1].min(14),
+                param: bytes[off + 1].min(17),
                 min_val: bytes[off + 2].min(100),
                 max_val: bytes[off + 3].min(100),
             };
@@ -1948,12 +2185,39 @@ impl PresetControlMap {
         for i in 0..3 {
             let off = 12 + i * 2;
             map.ctrl[i] = CtrlAssign {
-                mode: bytes[off].min(5),
+                mode: bytes[off].min(8),
                 target_slot: bytes[off + 1].min((BLOCK_COUNT - 1) as u8),
             };
         }
         for i in 0..3 {
             map.quick_knobs[i] = bytes[18 + i].min((BLOCK_COUNT - 1) as u8);
+        }
+        if bytes.len() >= 27 {
+            map.exp1_b_auto_action = bytes[24].min(2);
+            map.exp1_b_toggle_mask = u16::from_le_bytes([bytes[25], bytes[26]]) & 0x0FFF;
+        }
+        if bytes.len() >= Self::WIRE_LEN {
+            for i in 0..4 {
+                let off = 28 + i * 7;
+                map.exp1a_morph[i] = ExpMorphTarget::decode_from(&bytes[off..off + 7]);
+            }
+            for i in 0..4 {
+                let off = 56 + i * 7;
+                map.exp1b_morph[i] = ExpMorphTarget::decode_from(&bytes[off..off + 7]);
+            }
+        } else {
+            map.exp1a_morph = [
+                ExpMorphTarget::from_assign(map.exp[0]),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+            ];
+            map.exp1b_morph = [
+                ExpMorphTarget::from_assign(map.exp[1]),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+                ExpMorphTarget::disabled(),
+            ];
         }
         Some(map)
     }
@@ -2046,7 +2310,7 @@ pub const CAB_MODE_PARAM_IDX: usize = 15;
 pub const MOD_STEREO_PARAM_IDX: usize = 15;
 /// RVB block parameter index selecting channel mode (`0` = Mono, `1` = Stereo; default `1` = Stereo).
 pub const RVB_STEREO_PARAM_IDX: usize = 15;
-/// NAM block parameter index selecting the NAM model slot (`0` = built-in, `1..=NAM_BANK` = user).
+/// NAM block parameter index selecting the user NAM model slot (`1..=NAM_BANK`).
 pub const NAM_SLOT_PARAM_IDX: usize = 6;
 /// NAM block parameter index selecting dedicated musical Gain (`0.0..=10.0`, default `5.0` = unity).
 pub const NAM_GAIN_PARAM_IDX: usize = 8;
@@ -2064,9 +2328,61 @@ pub const CAB_IR_BANK_TAPS: usize = 1024;
 pub const STIR_MAGIC: [u8; 4] = *b"STIR";
 /// Max taps per channel for stereo Cab IR (`16 + 960*2*4 = 7696 B <= 8140 B`; flash: `256 + 960*2*2 = 4096 B`).
 pub const CAB_STEREO_IR_TAPS: usize = 960;
-pub const NAM_BANK: usize = 10;
+pub const NAM_BANK: usize = 15;
 pub const SLOT_LONG_NAME_LEN: usize = 48;
 pub const SLOT_NAMES_WIRE_LEN: usize = 4 + (NAM_BANK + CAB_IR_BANK) * SLOT_LONG_NAME_LEN;
+
+/// Returns a short 1-indexed numbered label (e.g. `"MOD 1"`, `"MOD 2"`) when duplicate categories exist
+/// in the 12-slot chain, or the plain category tag (`"MOD"`, `"DLY"`, `"AMIX"`) when unique.
+pub fn slot_display_label(effect_ids: &[u32; BLOCK_COUNT], slot_idx: usize) -> ([u8; 5], usize) {
+    let s = slot_idx.min(BLOCK_COUNT - 1);
+    let eid = effect_ids[s];
+    if is_effect_empty(eid) {
+        return (*b"---  ", 3);
+    }
+    let cat = effect_category_from_id(eid, s);
+    let base: &[u8] = match cat {
+        0 => b"PRE",
+        1 => b"WAH",
+        2 => b"DST",
+        3 => b"NAM",
+        4 => b"AMP",
+        5 => b"NR",
+        6 => b"CAB",
+        7 => b"EQ",
+        8 => b"MOD",
+        9 => b"DLY",
+        10 => b"RVB",
+        11 => b"VOL",
+        CAT_AMP_MIX => b"AMIX",
+        _ => b"BLK",
+    };
+    let mut total = 0usize;
+    let mut ord = 1usize;
+    for i in 0..BLOCK_COUNT {
+        if !is_effect_empty(effect_ids[i]) && effect_category_from_id(effect_ids[i], i) == cat {
+            total += 1;
+            if i < s {
+                ord += 1;
+            }
+        }
+    }
+    let mut out = [b' '; 5];
+    let blen = base.len().min(4);
+    out[..blen].copy_from_slice(&base[..blen]);
+    if total > 1 {
+        if blen <= 3 {
+            out[blen] = b' ';
+            out[blen + 1] = b'0' + (ord.min(9) as u8);
+            (out, blen + 2)
+        } else {
+            out[4] = b'0' + (ord.min(9) as u8);
+            (out, 5)
+        }
+    } else {
+        (out, blen)
+    }
+}
 
 /// Sanitizes a user model/IR filename or display label into a 48-byte zero-padded UTF-8/ASCII buffer,
 /// trimming whitespace and stripping `.nam`, `.namb`, `.opnm`, `.wav`, `.amp` extensions case-insensitively.
@@ -2127,11 +2443,13 @@ pub const fn cab_slot_flash_addr(bank_idx: usize) -> Option<u32> {
 }
 
 /// Zero-data-loss SPI NOR flash byte address for NAM slot `0..NAM_BANK` (each 3 × 4 KiB = 12 KiB):
-/// - Slots `0..=3` (`NAM 1..4`): `0x00F7_0000..0x00F7_C000` (preserved in-place)
-/// - Slots `4..=9` (`NAM 5..10`): `0x00F7_C000..0x00F8_E000`
+/// - Slots `0..=9` (`NAM 1..10`): `0x00F7_0000..0x00F8_E000` (preserved in-place)
+/// - Slots `10..=14` (`NAM 11..15`): `0x00F9_4000..0x00FA_3000` (after Cab IR 9..10 at `0x00F9_0000..0x00F9_2000`)
 pub const fn nam_slot_flash_addr(bank_idx: usize) -> Option<u32> {
-    if bank_idx < NAM_BANK {
+    if bank_idx < 10 {
         Some(0x00F7_0000 + (bank_idx as u32) * (3 * 0x1000))
+    } else if bank_idx < NAM_BANK {
+        Some(0x00F9_4000 + ((bank_idx - 10) as u32) * (3 * 0x1000))
     } else {
         None
     }
@@ -2139,7 +2457,7 @@ pub const fn nam_slot_flash_addr(bank_idx: usize) -> Option<u32> {
 
 /// Distinct DSP models per category: `(short LCD name <= 6 chars, full name)`.
 pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
-    &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz"), ("PDROP", "Poly Drop")],
+    &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz"), ("PDROP", "Poly Drop"), ("ACOUST", "Acoustic Sim")],
     &[("CRYWEE", "Weeping Wah"), ("BRTWAH", "Brit 847 Wah"), ("AUTO", "Envelope Auto-Wah")],
     &[("GRNSK9", "Green Skreamer 9"), ("RODENT", "Alley Rodent Dist"), ("YLWOD1", "Yellow Super OD-1"), ("PIFUZZ", "Giant Pie Fuzz"), ("MYTHOS", "Golden Mythos OD"), ("ROUNDZ", "Round Fuzz 69"), ("ORGDST", "Tangerine Dist-1"), ("MTLZNE", "Iron Zone Metal"), ("BPREAM", "Blue Box Preamp"), ("OBSESS", "Obsessive Drive"), ("SK808", "Green Skreamer 808"), ("BLUBRK", "Brit Blues Cracker"), ("DAWNOD", "Dawn Glory OD")],
     &[("NAM", "NAM A2 Lite Loader")],
@@ -2156,7 +2474,7 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
     &[("CAB", "Whitebox Dual-Mic Cab / IR")],
     &[("PARA5", "5-Band Parametric EQ"), ("GTR7EQ", "Sculpt 7G (Guitar 7-Band EQ)"), ("BSS7EQ", "LowSculpt 7B (Bass 7-Band EQ)"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ")],
-    &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("WHAMMY", "Red Bend Pitch Whammy")],
+    &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("PITCH", "Red Bend Pitch Shifter"), ("DOUBLE", "Micro Doubler")],
     &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo"), ("STER", "Stereo Delay")],
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
     &[("VOLUME", "Volume")],
@@ -2298,6 +2616,7 @@ pub enum ParamUnit {
     CabRoomType,
     AmpMixModel,
     AmpMixFlags,
+    AmpMixRouting,
     PhaseInv,
     BoostVoice,
     Voltage918,
@@ -2545,7 +2864,7 @@ const PARAMS_NAM: [BlockParamDesc; 12] = [
     pdesc(3, "Middle", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(4, "Treble", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(5, "EQ", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(6, "NAM Slot", 0.0, 10.0, 1.0, 0.0, ParamUnit::SlotIndex, ParamTaper::Linear),
+    pdesc(6, "NAM Slot", 1.0, NAM_BANK as f32, 1.0, 1.0, ParamUnit::SlotIndex, ParamTaper::Linear),
     pdesc(7, "Norm", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(9, "In Cal", -20.0, 24.0, 1.0, 12.0, ParamUnit::Dbu, ParamTaper::Linear),
     pdesc(10, "Power Amp", 0.0, 4.0, 1.0, 0.0, ParamUnit::NamPowerAmp, ParamTaper::Linear),
@@ -2720,14 +3039,14 @@ const PARAMS_EQ_PARA5: [BlockParamDesc; 19] = [
     pdesc(17, "Level", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(MODEL_SELECT_PARAM_IDX as u8, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_MIX: [BlockParamDesc; 15] = [
-    pdesc(0, "Src A", 0.0, 17.0, 1.0, 0.0, ParamUnit::AmpMixModel, ParamTaper::Linear),
+const PARAMS_AMP_MIX: [BlockParamDesc; 16] = [
+    pdesc(0, "Src A", 0.0, (7 + NAM_BANK) as f32, 1.0, 0.0, ParamUnit::AmpMixModel, ParamTaper::Linear),
     pdesc(1, "Gain A", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Level A", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(3, "Bass A", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(4, "Mid A", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(5, "Treb A", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(6, "Src B", 0.0, 17.0, 1.0, 2.0, ParamUnit::AmpMixModel, ParamTaper::Linear),
+    pdesc(6, "Src B", 0.0, (7 + NAM_BANK) as f32, 1.0, 2.0, ParamUnit::AmpMixModel, ParamTaper::Linear),
     pdesc(7, "Gain B", 0.0, 100.0, 0.1, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(8, "Level B", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(9, "Bass B", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -2736,6 +3055,7 @@ const PARAMS_AMP_MIX: [BlockParamDesc; 15] = [
     pdesc(12, "Mix", 0.0, 100.0, 0.1, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(13, "Align B", 0.0, 5.0, 0.05, 0.0, ParamUnit::Ms, ParamTaper::Linear),
     pdesc(14, "Phs/Rte", 0.0, 3.0, 1.0, 0.0, ParamUnit::AmpMixFlags, ParamTaper::Linear),
+    pdesc(15, "Routing", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpMixRouting, ParamTaper::Linear),
 ];
 const PARAMS_EQ_GTR7: [BlockParamDesc; 9] = [
     pdesc(0, "100Hz", -15.0, 15.0, 0.1, 0.0, ParamUnit::Db, ParamTaper::Linear),
@@ -3021,6 +3341,26 @@ pub const fn default_effect_id_for_category(cat: usize) -> u32 {
     0xE400_0000 | ((c as u32) << 16) | var
 }
 
+const PARAMS_PRE_ACOUSTIC: [BlockParamDesc; 7] = [
+    pdesc(0, "Body", 0.0, 3.0, 1.0, 0.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Size/Top", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Body Res", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(3, "Air", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Input", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(5, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 5.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_MOD_MICRO_DOUBLER: [BlockParamDesc; 8] = [
+    pdesc(0, "Detune", 0.0, 35.0, 1.0, 9.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Spread", 5.0, 35.0, 0.5, 18.0, ParamUnit::Ms, ParamTaper::Linear),
+    pdesc(2, "HiCut", 2000.0, 16000.0, 200.0, 10000.0, ParamUnit::Hz, ParamTaper::Log),
+    pdesc(3, "Width", 0.0, 100.0, 1.0, 85.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Mix", 0.0, 100.0, 1.0, 45.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(5, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 8.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
+];
+
 pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [BlockParamDesc] {
     if is_effect_empty(effect_id) {
         return &[];
@@ -3032,7 +3372,8 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (0, 1) => &PARAMS_PRE_BOOST,
         (0, 2) => &PARAMS_PRE_TREBLE,
         (0, 3) => &PARAMS_PRE_OCTUP,
-        (0, _) => &PARAMS_PRE_POLY_DROP,
+        (0, 4) => &PARAMS_PRE_POLY_DROP,
+        (0, _) => &PARAMS_PRE_ACOUSTIC,
         (1, 2) => &PARAMS_WAH_AUTO,
         (1, _) => &PARAMS_WAH_PEDAL,
         (2, 1) => &PARAMS_DST_RODENT,
@@ -3072,6 +3413,7 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (8, 5) => &PARAMS_MOD_HRMTRM,
         (8, 6) => &PARAMS_MOD_ROTARY,
         (8, 7) => &PARAMS_MOD_WHAMMY,
+        (8, 8) => &PARAMS_MOD_MICRO_DOUBLER,
         (8, _) => &PARAMS_MOD_CHORUS,
         (9, m) => match DlyModel::from_usize(m) {
             DlyModel::AnalogBbd => &PARAMS_DLY_BBD,
@@ -3425,6 +3767,7 @@ pub fn step_param_value_with_mode(
         | ParamUnit::CabRoomType
         | ParamUnit::AmpMixModel
         | ParamUnit::AmpMixFlags
+        | ParamUnit::AmpMixRouting
         | ParamUnit::PhaseInv
         | ParamUnit::BoostVoice
         | ParamUnit::Voltage918
@@ -3732,6 +4075,9 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             let f = (v.max(0.0) + 0.5) as u8;
             push_bytes(out, &mut pos, if (f & 1) != 0 { b"INV/" } else { b"NRM/" });
             push_bytes(out, &mut pos, if (f & 2) != 0 { b"STER" } else { b"MONO" });
+        }
+        ParamUnit::AmpMixRouting => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"Ser A>B" } else { b"Paralll" });
         }
         ParamUnit::PhaseInv => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"Invert" } else { b"Norm" });

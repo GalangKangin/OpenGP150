@@ -243,6 +243,20 @@ object OtaUpdater {
     fun isNewerVersion(installed: String, candidate: String): Boolean =
         compareSemver(candidate, installed) > 0
 
+    /** Checks whether a Suite app update is needed, prioritizing monotonic `buildId`, then `gitHash`, then SemVer+hotfix. */
+    fun isSuiteUpdateAvailable(
+        installedVersion: String,
+        installedBuildId: Long,
+        installedGitHash: String?,
+        release: OtaRelease,
+    ): Boolean =
+        evaluateOtaCheckWithIdentity(
+            installedVersion,
+            installedBuildId,
+            installedGitHash,
+            Result.success(release),
+        ) is OtaCheckState.UpdateAvailable
+
     fun parseGithubReleasesJson(jsonText: String): OtaRelease {
         val parsed = MiniJsonParser(jsonText).parseValue()
         val list: List<Any?> = when (parsed) {

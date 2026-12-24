@@ -104,9 +104,10 @@ class StudioUiTest {
         val mixId = org.opengp150.suite.protocol.BlockCatalog.effectIdForModel(catMix, 0)
         assertEquals(catMix, org.opengp150.suite.protocol.BlockCatalog.categoryFromId(4, mixId))
         val mixSpecs = org.opengp150.suite.protocol.BlockCatalog.paramSpecs(4, mixId)
-        assertEquals(15, mixSpecs.size)
+        assertEquals(16, mixSpecs.size)
         assertEquals("Src A", mixSpecs.first { it.idx == 0 }.label)
         assertEquals("Src B", mixSpecs.first { it.idx == 6 }.label)
+        assertEquals("Routing", mixSpecs.first { it.idx == 15 }.label)
 
         // All 8 amps have Cab Match toggle (0..1) and zero cab dropdowns
         for (m in 0 until 8) {
@@ -162,5 +163,26 @@ class StudioUiTest {
         assertEquals(2500f, KnobMath.parseInput("2.5k", 20f, 20000f, "Hz")!!, 1e-4f)
         assertEquals(1200f, KnobMath.parseInput("1.2s", 1f, 2000f, "ms")!!, 1e-4f)
         assertEquals(null, KnobMath.parseInput("invalid", 0f, 100f, "%"))
+    }
+
+    @Test
+    fun allSuiteThemesHaveDistinctPalettesAndNoMaterialPurple() {
+        val m3PurpleArgb = setOf(
+            0xFF6650A4.toInt(),
+            0xFF6750A4.toInt(),
+            0xFFD0BCFF.toInt(),
+            0xFF625B71.toInt(),
+            0xFF7D5260.toInt(),
+            0xFF4F378B.toInt(),
+        )
+        val canvases = mutableSetOf<Int>()
+        for (t in org.opengp150.suite.ui.SuiteTheme.entries) {
+            val p = org.opengp150.suite.ui.paletteFor(t)
+            canvases.add(p.canvas.toArgb())
+            for (c in listOf(p.canvas, p.surfaceDark, p.cardDark, p.cardElevated, p.accent, p.amber, p.teal, p.text)) {
+                assertFalse("Material purple leaked in ${t.name}", c.toArgb() in m3PurpleArgb)
+            }
+        }
+        assertEquals(org.opengp150.suite.ui.SuiteTheme.entries.size, canvases.size)
     }
 }

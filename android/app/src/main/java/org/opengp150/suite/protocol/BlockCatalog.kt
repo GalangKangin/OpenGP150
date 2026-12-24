@@ -20,6 +20,8 @@ object BlockCatalog {
     const val CAT_AMP_MIX: Int = 12
     const val CATEGORY_COUNT: Int = 13
     const val MAX_SLOT_PARAMS: Int = 18
+    const val NAM_BANK: Int = 15
+    const val CAB_IR_RES_PARAM_IDX: Int = 16
 
     const val EQ_PARA5: Int = 0
     const val EQ_GTR7: Int = 1
@@ -35,7 +37,7 @@ object BlockCatalog {
     val CATEGORY_NAMES = SLOT_NAMES + "AMIX"
 
     val CAB_MODEL_NAMES = listOf(
-        "Matched Cab", "2x12 Double Clean", "2x12 Brit Blue", "4x12 Brit V30",
+        "Matched Cab", "2x12 Double Clean", "2x12 Brit Blue", "4x12 Brit V-Cone",
         "4x12 Citrus OB", "4x12 Vintage Green", "4x12 Tread OB", "Flat Full-Range"
     )
 
@@ -77,7 +79,7 @@ object BlockCatalog {
     )
 
     val EXP_TARGETS = listOf(
-        "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Whammy"
+        "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Pitch Bend"
     )
 
     fun isEmptyEffect(effectId: Long): Boolean =
@@ -143,7 +145,7 @@ object BlockCatalog {
     }
 
     fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, CATEGORY_COUNT - 1)) {
-        0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up", "Poly Drop")
+        0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up", "Poly Drop", "Acoustic Sim")
         1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah")
         2 -> listOf(
             "Green Skreamer 9", "Alley Rodent Dist", "Yellow Super OD-1", "Giant Pie Fuzz",
@@ -165,7 +167,7 @@ object BlockCatalog {
         )
         8 -> listOf(
             "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
-            "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Whammy"
+            "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Shifter", "Micro Doubler"
         )
         9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo", "Stereo Delay")
         10 -> listOf("Tight Room", "Concert Hall", "Studio Plate", "Spring Tank", "Shimmer FDN")
@@ -248,7 +250,7 @@ object BlockCatalog {
                 ParamSpec(3, "Middle", 0f, 10f, 0.1f, ""),
                 ParamSpec(4, "Treble", 0f, 10f, 0.1f, ""),
                 ParamSpec(5, "EQ", 0f, 1f, 1f, "", true),
-                ParamSpec(6, "NAM Slot", 0f, 10f, 1f, "", true),
+                ParamSpec(6, "NAM Slot", 1f, NAM_BANK.toFloat(), 1f, "", true),
                 ParamSpec(7, "Norm", 0f, 1f, 1f, "", true),
                 ParamSpec(9, "In Cal", -20f, 24f, 1f, "dBu"),
                 ParamSpec(10, "Power Amp", 0f, 4f, 1f, "", true),
@@ -403,13 +405,13 @@ object BlockCatalog {
                 add(ParamSpec(15, "Out Mode", 0f, 1f, 1f, "", true))
             }
             CAT_AMP_MIX -> listOf(
-                ParamSpec(0, "Src A", 0f, 17f, 1f, "", true),
+                ParamSpec(0, "Src A", 0f, (7 + NAM_BANK).toFloat(), 1f, "", true),
                 ParamSpec(1, "Gain A", 0f, 100f, 0.1f, "%"),
                 ParamSpec(2, "Level A", 0f, 100f, 0.1f, "%"),
                 ParamSpec(3, "Bass A", 0f, 100f, 0.1f, "%"),
                 ParamSpec(4, "Mid A", 0f, 100f, 0.1f, "%"),
                 ParamSpec(5, "Treb A", 0f, 100f, 0.1f, "%"),
-                ParamSpec(6, "Src B", 0f, 17f, 1f, "", true),
+                ParamSpec(6, "Src B", 0f, (7 + NAM_BANK).toFloat(), 1f, "", true),
                 ParamSpec(7, "Gain B", 0f, 100f, 0.1f, "%"),
                 ParamSpec(8, "Level B", 0f, 100f, 0.1f, "%"),
                 ParamSpec(9, "Bass B", 0f, 100f, 0.1f, "%"),
@@ -418,6 +420,7 @@ object BlockCatalog {
                 ParamSpec(12, "Mix", 0f, 100f, 0.1f, "%"),
                 ParamSpec(13, "Align B", 0f, 5f, 0.05f, "ms"),
                 ParamSpec(14, "Phs/Rte", 0f, 3f, 1f, "", true),
+                ParamSpec(15, "Routing", 0f, 1f, 1f, "", true),
             )
             else -> listOf(
                 ParamSpec(0, "Volume", 0f, 100f, 0.1f, "%"),
@@ -446,6 +449,7 @@ object BlockCatalog {
             }
             val i = v.roundToInt()
             return when {
+                cat == CAT_AMP_MIX && spec.idx == 15 -> if (i >= 1) "Series A->B" else "Parallel"
                 spec.max == 1f && (cat == 6 || cat == 8 || cat == 10) && spec.idx == 15 -> if (i >= 1) "Stereo" else "Mono"
                 spec.max == 1f -> if (i >= 1) "ON" else "OFF"
                 cat == 9 && spec.idx == 3 -> listOf("Off", "1/4", "1/8D", "1/8", "1/4T", "1/16", "1/2").getOrElse(i) { "#$i" }
@@ -463,7 +467,7 @@ object BlockCatalog {
                     val rte = if ((i and 2) != 0) "Stereo" else "Mono"
                     if ((i and 1) != 0) "$rte · 180°" else rte
                 }
-                cat == 3 && spec.idx == 6 -> if (i == 0) "Built-in A2 Drive" else "NAM #$i"
+                cat == 3 && spec.idx == 6 -> "NAM #${i.coerceAtLeast(1)}"
                 cat == 3 && spec.idx == 10 -> when (i) {
                     1 -> "6L6"
                     2 -> "EL34"

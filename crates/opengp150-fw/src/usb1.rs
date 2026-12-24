@@ -728,6 +728,18 @@ fn uac2_vol_q8_to_gain(vol_raw: u16) -> f32 {
     (f32::from_bits(bits) * p).clamp(0.0, 1.0)
 }
 
+/// Returns `true` when the USB host has enabled UAC2 capture streaming (`EP1 IN`).
+#[inline]
+pub fn uac2_in_active() -> bool {
+    EP1_IN_ALT.load(Ordering::Acquire) != 0
+}
+
+/// Returns `true` when the USB host has enabled UAC2 playback streaming (`EP1 OUT`).
+#[inline]
+pub fn uac2_out_active() -> bool {
+    EP1_OUT_ALT.load(Ordering::Acquire) != 0
+}
+
 /// Waits for `64` frames (1.33 ms) initial prefill to absorb USB microframe jitter without dropouts.
 #[unsafe(link_section = ".text.itcm_irq")]
 pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {

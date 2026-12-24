@@ -3,6 +3,7 @@ package org.opengp150.suite
 
 import android.bluetooth.BluetoothDevice
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -19,12 +20,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.BulkTarget
+import org.opengp150.suite.protocol.DrumState
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.HtfwValidator
 import org.opengp150.suite.protocol.LooperStatus
 import org.opengp150.suite.protocol.MidiCcParamMap
 import org.opengp150.suite.protocol.MidiDiagSnapshot
 import org.opengp150.suite.protocol.MidiLearnState
+import org.opengp150.suite.protocol.OgpSharePayload
 import org.opengp150.suite.protocol.OtaRelease
 import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.protocol.PresetMidiConfig
@@ -33,6 +36,7 @@ import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
 import org.opengp150.suite.protocol.UsbFirmwareUpdater
+import org.opengp150.suite.protocol.recommendInputTrimDb
 import org.opengp150.suite.transport.BleMidiBridge
 import org.opengp150.suite.transport.BleMidiScanner
 import org.opengp150.suite.transport.BleMidiTransport
@@ -41,6 +45,7 @@ import org.opengp150.suite.transport.DiscoveredBleDevice
 import org.opengp150.suite.transport.Gp150Transport
 import org.opengp150.suite.transport.TransportKind
 import org.opengp150.suite.transport.UsbMidiTransport
+import org.opengp150.suite.ui.SuiteTheme
 
 enum class FlashTransportMode { USB_OTG, BLE_OTA }
 
@@ -158,6 +163,8 @@ class MainViewModel : ViewModel() {
     private var lastObservedBlocksMask: Int = -1
     private var localEditCooldownUntilMs: Long = 0L
     private var lastPresetSwitchMs: Long = 0L
+    private var pendingPresetSlot: Int? = null
+    private var pendingPresetUntilMs: Long = 0L
     private var lastDragMs: Long = 0L
     private val paramLastTxMs = mutableMapOf<Pair<Int, Int>, Long>()
     private val paramPending = mutableMapOf<Pair<Int, Int>, Triple<Long, Float, Job?>>()
@@ -166,6 +173,18 @@ class MainViewModel : ViewModel() {
         private set
     var tuner by mutableStateOf(TunerState())
         private set
+    var drum by mutableStateOf(DrumState())
+        private set
+    var autoTrimActive by mutableStateOf(false)
+        private set
+    var autoTrimSecondsLeft by mutableIntStateOf(0)
+        private set
+    var autoTrimPeakLinear by mutableStateOf(0f)
+        private set
+    var autoTrimMessage by mutableStateOf("")
+        private set
+    private var autoTrimJob: Job? = null
+    private var latestInputPeakLinear: Float = 0f
     var stomps by mutableStateOf(PresetMidiConfig.defaultStomps())
         private set
     var ccMaps by mutableStateOf(List(12) { MidiCcParamMap() })
@@ -174,10 +193,21 @@ class MainViewModel : ViewModel() {
         private set
     var midiDiag by mutableStateOf(MidiDiagSnapshot())
         private set
-    var namSlots by mutableStateOf(List(10) { it to "(Empty)" })
+    var namSlots by mutableStateOf(List(BlockCatalog.NAM_BANK) { it to "(Empty)" })
         private set
     var cabSlots by mutableStateOf(List(10) { it to "(Empty)" })
         private set
+    var selectedTheme by mutableStateOf(SuiteTheme.STUDIO_GRAPHITE)
+        private set
+    var exp1BActive by mutableStateOf(false)
+        private set
+    var irTaps by mutableIntStateOf(512)
+        private set
+    var irSampleRate by mutableIntStateOf(48_000)
+        private set
+    var ctrlMap by mutableStateOf(org.opengp150.suite.protocol.PresetControlMap())
+        private set
+    private var prefs: SharedPreferences? = null
     var pendingSequentialRig by mutableStateOf<Pair<String, org.opengp150.suite.protocol.AssetPrep.SequentialRig>?>(null)
         private set
     var activeScene by mutableIntStateOf(0)
@@ -225,6 +255,12 @@ class MainViewModel : ViewModel() {
                         val now = System.currentTimeMillis()
                         batteryPct = t.batteryPct
                         batteryCharging = t.batteryCharging
+                        exp1BActive = t.exp1BActive
+                        val inPk = if (t.inputPeak.isFinite()) t.inputPeak.coerceIn(0f, 4f) else 0f
+                        latestInputPeakLinear = inPk
+                        if (autoTrimActive && inPk > autoTrimPeakLinear) {
+                            autoTrimPeakLinear = inPk
+                        }
                         val pk = maxOf(t.inputPeak, t.outputPeak).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
                         meterLevel = pk
                         if (t.outputClip || pk >= 0.999f) {
@@ -235,7 +271,12 @@ class MainViewModel : ViewModel() {
                         }
                         grDb = if (editGrSlot != null && t.grDb.isFinite()) t.grDb.coerceIn(-30f, 0f) else 0f
                         if (connectionKind != TransportKind.DEMO) {
-                            if (t.activeSlot in 1..99 && t.activeSlot != preset.slot && now - lastPresetSwitchMs > 600L) {
+                            if (pendingPresetSlot != null && now < pendingPresetUntilMs) {
+                                if (t.activeSlot == pendingPresetSlot) {
+                                    pendingPresetSlot = null
+                                }
+                            } else if (t.activeSlot in 1..99 && t.activeSlot != preset.slot && now - lastPresetSwitchMs > 600L) {
+                                pendingPresetSlot = null
                                 lastObservedBlocksMask = -1
                                 onExternalPresetSwitch(t.activeSlot)
                             } else {
@@ -426,6 +467,81 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun initPrefs(context: Context) {
+        val p = context.applicationContext.getSharedPreferences("opengp150_prefs", Context.MODE_PRIVATE)
+        prefs = p
+        selectedTheme = SuiteTheme.fromPrefKey(p.getString("suite_theme", null))
+    }
+
+    fun setSuiteTheme(theme: SuiteTheme) {
+        selectedTheme = theme
+        prefs?.edit()?.putString("suite_theme", theme.prefKey)?.apply()
+    }
+
+    fun setCabIrPrecision44k(use44k: Boolean) {
+        val sr = if (use44k) 44_100 else 48_000
+        irSampleRate = sr
+        viewModelScope.launch {
+            transport.setAudioCfg(sr, irTaps)?.let { (rSr, rTaps) ->
+                irSampleRate = rSr
+                irTaps = rTaps
+            }
+        }
+    }
+
+    fun setIrLengthTaps(taps: Int) {
+        val norm = when (taps) {
+            in 0..768 -> 512
+            in 769..1536 -> 1024
+            else -> 2048
+        }
+        val pref = when (norm) {
+            512 -> 0
+            2048 -> 2
+            else -> 1
+        }
+        irTaps = norm
+        val nextGlobal = global.copy(irTapsPref = pref)
+        global = nextGlobal
+        val cabSlot = preset.modules.indexOfFirst {
+            !BlockCatalog.isEmptyEffect(it.effectId) && BlockCatalog.categoryFromId(it.slot, it.effectId) == 6
+        }.let { if (it >= 0) it else 6 }
+        updateBlockParam(cabSlot, BlockCatalog.CAB_IR_RES_PARAM_IDX, pref.toFloat(), commit = true, step = 1f)
+        viewModelScope.launch {
+            transport.setGlobal(nextGlobal)?.let { global = it }
+            transport.setAudioCfg(irSampleRate, norm)?.let { (rSr, rTaps) ->
+                irSampleRate = rSr
+                irTaps = rTaps
+            }
+        }
+    }
+
+    fun updateCtrlMap(next: org.opengp150.suite.protocol.PresetControlMap) {
+        ctrlMap = next
+        viewModelScope.launch {
+            transport.setCtrlMap(next)?.let { ctrlMap = it }
+        }
+    }
+
+    fun applyQuickVolWahExp() {
+        val volSlot = preset.modules.indexOfFirst {
+            !BlockCatalog.isEmptyEffect(it.effectId) && BlockCatalog.categoryFromId(it.slot, it.effectId) == 11
+        }.let { if (it >= 0) it else 11 }
+        val wahSlot = preset.modules.indexOfFirst {
+            !BlockCatalog.isEmptyEffect(it.effectId) && BlockCatalog.categoryFromId(it.slot, it.effectId) == 1
+        }.let { if (it >= 0) it else 1 }
+        val next = ctrlMap.copy(
+            exp = listOf(
+                org.opengp150.suite.protocol.ExpAssign(slot = volSlot, param = 0, minVal = 0, maxVal = 100),
+                org.opengp150.suite.protocol.ExpAssign(slot = wahSlot, param = 0, minVal = 0, maxVal = 100),
+                ctrlMap.exp.getOrElse(2) { org.opengp150.suite.protocol.ExpAssign(slot = 9, param = 0) },
+            ),
+            exp1BAutoAction = 0,
+        )
+        updateCtrlMap(next)
+        updateGlobal(global.copy(expTarget = 0))
+    }
+
     fun refreshAll() {
         viewModelScope.launch {
             if (connectionKind != TransportKind.DEMO) {
@@ -439,8 +555,16 @@ class MainViewModel : ViewModel() {
                 installedFwGitHash = null
             }
             refreshPresetAndMidi()
-            transport.getGlobal()?.let { global = it }
+            transport.getGlobal()?.let {
+                global = it
+                irTaps = when (it.irTapsPref) {
+                    2 -> 2048
+                    1 -> 1024
+                    else -> 512
+                }
+            }
             transport.getTuner()?.let { tuner = it }
+            transport.getDrum()?.let { drum = it }
             transport.getActiveScene()?.let { activeScene = it }
             transport.getLooperStatus()?.let { looper = it }
             namSlots = transport.getLibrarySlots(isNam = true)
@@ -489,13 +613,17 @@ class MainViewModel : ViewModel() {
             learnState = lrn
             ccMaps = maps
         }
+        transport.getCtrlMap()?.let { ctrlMap = it }
         transport.getMidiDiag()?.let { midiDiag = it }
     }
 
     fun switchPresetSlot(slot: Int) {
         val target = slot.coerceIn(1, 99)
-        lastPresetSwitchMs = System.currentTimeMillis()
-        localEditCooldownUntilMs = lastPresetSwitchMs + 1200L
+        val now = System.currentTimeMillis()
+        lastPresetSwitchMs = now
+        pendingPresetSlot = target
+        pendingPresetUntilMs = now + 3000L
+        localEditCooldownUntilMs = now + 1200L
         paramPending.values.forEach { it.third?.cancel() }
         paramPending.clear()
         val prevSlot = preset.slot
@@ -515,8 +643,11 @@ class MainViewModel : ViewModel() {
                 presetNames = presetNames + (it.slot to it.name)
                 lastObservedBlocksMask = -1
             }
+            pendingPresetSlot = null
             if (activeTab == 1 || activeTab == 2) {
                 refreshPresetAndMidi(fetchPreset = false)
+            } else {
+                transport.getCtrlMap()?.let { ctrlMap = it }
             }
             transport.getActiveScene()?.let { activeScene = it }
         }
@@ -526,13 +657,17 @@ class MainViewModel : ViewModel() {
         val draggingNow = isUserDragging && (System.currentTimeMillis() - lastDragMs < 1500L)
         if (draggingNow || isSaving || slot !in 1..99) return
         val now = System.currentTimeMillis()
-        if (!presetDirty && preset.slot == slot && now - lastPresetSwitchMs < 400L) return
+        if (pendingPresetSlot != null && now < pendingPresetUntilMs) return
+        if (now < localEditCooldownUntilMs) return
+        if (presetDirty && preset.slot == slot) return
+        if (preset.slot == slot && now - lastPresetSwitchMs < 400L) return
         lastPresetSwitchMs = now
         paramPending.values.forEach { it.third?.cancel() }
         paramPending.clear()
         presetSwitchJob?.cancel()
         presetSwitchJob = viewModelScope.launch {
-            transport.readPreset(slot)?.let {
+            // Silent read (null) so external notifications never send a write-switch command back to the pedal.
+            transport.readPreset(null)?.let {
                 preset = it
                 presetDirty = false
                 presetNames = presetNames + (it.slot to it.name)
@@ -541,6 +676,8 @@ class MainViewModel : ViewModel() {
             }
             if (activeTab == 1 || activeTab == 2) {
                 refreshPresetAndMidi(fetchPreset = false)
+            } else {
+                transport.getCtrlMap()?.let { ctrlMap = it }
             }
             transport.getActiveScene()?.let { activeScene = it }
         }
@@ -652,12 +789,12 @@ class MainViewModel : ViewModel() {
     }
 
     fun namSlotDisplayName(slotParam: Int): String {
-        if (slotParam <= 0) return "Built-in A2 Drive"
-        val name = namSlots.firstOrNull { it.first == slotParam - 1 }?.second?.trim()
+        val idx = if (slotParam <= 0) 0 else slotParam - 1
+        val name = namSlots.firstOrNull { it.first == idx }?.second?.trim()
         return if (!name.isNullOrEmpty() && !name.equals("(Empty)", ignoreCase = true)) {
             name
         } else {
-            "NAM Slot $slotParam (Empty)"
+            "NAM Slot ${idx + 1} (Empty)"
         }
     }
 
@@ -762,8 +899,92 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch { transport.setTuner(next)?.let { tuner = it } }
     }
 
+    fun updateDrum(next: DrumState) {
+        drum = next
+        viewModelScope.launch { transport.setDrum(next)?.let { drum = it } }
+    }
+
+    fun startAutoInputTrimWizard() {
+        autoTrimJob?.cancel()
+        autoTrimActive = true
+        autoTrimPeakLinear = 0f
+        autoTrimSecondsLeft = 5
+        autoTrimMessage = "Strum your loudest chord for 5 seconds..."
+        autoTrimJob = viewModelScope.launch {
+            for (s in 5 downTo 1) {
+                autoTrimSecondsLeft = s
+                if (latestInputPeakLinear > autoTrimPeakLinear) {
+                    autoTrimPeakLinear = latestInputPeakLinear
+                }
+                delay(1000L)
+            }
+            autoTrimActive = false
+            autoTrimSecondsLeft = 0
+            val pk = autoTrimPeakLinear
+            val nextDb = recommendInputTrimDb(pk, global.inputLevelDb)
+            if (pk < 0.001f) {
+                autoTrimMessage = "Signal too quiet (<-60 dBFS); trim unchanged (${global.inputLevelDb} dB)."
+            } else {
+                val pkDb = 20.0 * kotlin.math.log10(pk.toDouble())
+                autoTrimMessage = "Peak %.1f dBFS -> Applied trim %+d dB (target -6 dBFS).".format(pkDb, nextDb)
+                updateGlobal(global.copy(inputLevelDb = nextDb))
+            }
+        }
+    }
+
+    fun exportOgpShareCode(): String {
+        val payload = OgpSharePayload(
+            preset = preset.encode(),
+            ctrlMap = ctrlMap,
+            midiCfg = PresetMidiConfig(stomps = stomps, ccMaps = ccMaps),
+            sceneLedColors = global.sceneLedColors,
+        )
+        return payload.encodeShareCode()
+    }
+
+    fun importOgpShareCode(code: String): Pair<Boolean, String> {
+        val res = OgpSharePayload.decodeShareCode(code)
+        val payload = res.getOrNull() ?: return false to (res.exceptionOrNull()?.message ?: "Invalid OGP1 code")
+        val decodedPreset = PresetSnapshot.decode(payload.preset) ?: return false to "Invalid preset data inside OGP1"
+        preset = decodedPreset
+        ctrlMap = payload.ctrlMap
+        stomps = payload.midiCfg.stomps
+        ccMaps = payload.midiCfg.ccMaps
+        global = global.copy(sceneLedColors = payload.sceneLedColors)
+        presetDirty = true
+        viewModelScope.launch {
+            transport.setChainOrder(decodedPreset.order)
+            for (m in decodedPreset.modules) {
+                transport.setBlockEffect(m.slot, m.effectId)
+                transport.setBlockPower(m.slot, m.enabled)
+            }
+            transport.setCtrlMap(payload.ctrlMap)
+            for (i in 0 until 12) {
+                transport.setStompSlot(i, payload.midiCfg.stomps[i])
+                transport.setCcMap(i, payload.midiCfg.ccMaps[i])
+            }
+            transport.setGlobal(global)
+        }
+        val namOcc = BooleanArray(BlockCatalog.NAM_BANK) { i ->
+            val nm = namSlots.getOrNull(i)?.second.orEmpty()
+            nm.isNotBlank() && nm != "(Empty)"
+        }
+        val irOcc = BooleanArray(10) { i ->
+            val nm = cabSlots.getOrNull(i)?.second.orEmpty()
+            nm.isNotBlank() && nm != "(Empty)"
+        }
+        val missing = payload.checkMissingAssets(namOcc, irOcc)
+        val msg = if (missing.isEmpty()) {
+            "Imported '${decodedPreset.name}'"
+        } else {
+            "Imported '${decodedPreset.name}' — Missing: ${missing.joinToString("; ")}"
+        }
+        statusText = msg
+        return true to msg
+    }
+
     fun setFootswitchMode(mode: Int) {
-        global = global.copy(footswitchMode = mode.coerceIn(0, 3))
+        global = global.copy(footswitchMode = mode.coerceIn(0, 4))
         viewModelScope.launch {
             transport.setFootswitchMode(mode)?.let { (fm, list) ->
                 global = global.copy(footswitchMode = fm)
@@ -963,14 +1184,18 @@ class MainViewModel : ViewModel() {
                 ).trimEnd('\u0000').ifEmpty { fileName.substringBeforeLast('.') }
 
                 val lowerName = fileName.lowercase()
+                val targetRate = irSampleRate
                 if (isNam || lowerName.endsWith(".nam")) {
                     val seqRes = withContext(Dispatchers.Default) {
-                        org.opengp150.suite.protocol.AssetPrep.parseSequentialNam(rawBytes, 48000)
+                        org.opengp150.suite.protocol.AssetPrep.parseSequentialNam(rawBytes, targetRate)
                     }
                     val seq = seqRes.getOrNull()
                     if (seq != null) {
                         pendingSequentialRig = cleanName to seq
-                        val cabSlot = ((preset.modules.getOrNull(6)?.params?.getOrNull(3)?.roundToInt() ?: 1) - 1)
+                        val cabIdx = preset.modules.indexOfFirst {
+                            !BlockCatalog.isEmptyEffect(it.effectId) && BlockCatalog.categoryFromId(it.slot, it.effectId) == 6
+                        }.let { if (it >= 0) it else 6 }
+                        val cabSlot = ((preset.modules.getOrNull(cabIdx)?.params?.getOrNull(3)?.roundToInt() ?: 1) - 1)
                             .coerceIn(0, 9)
                         val ok0 = transport.uploadLibraryAsset(true, slot, cleanName, seq.stage0Opnm) { pct, msg ->
                             uploadProgress = (pct * 0.5f).coerceIn(0f, 1f)
@@ -988,11 +1213,11 @@ class MainViewModel : ViewModel() {
                             statusText = "Sequential Stage 1 failed: ${transport.lastErrorMessage() ?: "retry"}"
                             return@launch
                         }
-                        val cabEid = preset.modules.getOrNull(6)?.effectId ?: BlockCatalog.effectIdForModel(6, 0)
-                        transport.setBlockPower(6, true)
-                        transport.setBlockParam(6, cabEid, 3, (cabSlot + 1).toFloat())
+                        val cabEid = preset.modules.getOrNull(cabIdx)?.effectId ?: BlockCatalog.effectIdForModel(6, 0)
+                        transport.setBlockPower(cabIdx, true)
+                        transport.setBlockParam(cabIdx, cabEid, 3, (cabSlot + 1).toFloat())
                         if (seq.stage1Summary.outChannels == 2) {
-                            transport.setBlockParam(6, cabEid, 15, 1f)
+                            transport.setBlockParam(cabIdx, cabEid, 15, 1f)
                         }
                         namSlots = transport.getLibrarySlots(true)
                         cabSlots = transport.getLibrarySlots(false)
@@ -1008,13 +1233,17 @@ class MainViewModel : ViewModel() {
 
                 uploadProgress = 0.03f
                 uploadStage = if (isNam) "Compiling NAM '$cleanName'..." else "Preparing 2048-tap IR '$cleanName'..."
+                var cabNamStereo = false
                 val compiledRes = withContext(Dispatchers.Default) {
                     if (isNam) {
                         org.opengp150.suite.protocol.AssetPrep.prepareNamA2Lite(rawBytes)
                     } else if (lowerName.endsWith(".nam") || lowerName.endsWith(".opnm")) {
-                        org.opengp150.suite.protocol.AssetPrep.prepareCabNam(rawBytes, 48000).map { it.first }
+                        org.opengp150.suite.protocol.AssetPrep.prepareCabNam(rawBytes, targetRate).map { (b, info) ->
+                            cabNamStereo = info.outChannels == 2
+                            b
+                        }
                     } else {
-                        org.opengp150.suite.protocol.AssetPrep.prepareIrWav(rawBytes, 48000)
+                        org.opengp150.suite.protocol.AssetPrep.prepareIrWav(rawBytes, targetRate)
                     }
                 }
                 val preparedBytes = compiledRes.getOrElse { err ->
@@ -1024,6 +1253,13 @@ class MainViewModel : ViewModel() {
                 val ok = transport.uploadLibraryAsset(isNam, slot, cleanName, preparedBytes) { pct, msg ->
                     uploadProgress = pct.coerceIn(0f, 1f)
                     uploadStage = msg
+                }
+                if (ok && !isNam && cabNamStereo) {
+                    val cabIdx = preset.modules.indexOfFirst {
+                        !BlockCatalog.isEmptyEffect(it.effectId) && BlockCatalog.categoryFromId(it.slot, it.effectId) == 6
+                    }.let { if (it >= 0) it else 6 }
+                    val cabEid = preset.modules.getOrNull(cabIdx)?.effectId ?: BlockCatalog.effectIdForModel(6, 0)
+                    transport.setBlockParam(cabIdx, cabEid, 15, 1f)
                 }
                 statusText = if (ok) {
                     "Uploaded '$cleanName' to ${if (isNam) "NAM" else "IR"} #${slot + 1}"
