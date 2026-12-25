@@ -228,7 +228,14 @@ class MainActivity : ComponentActivity() {
                                 1 -> StompDeckScreen(vm)
                                 2 -> MidiMapperScreen(vm)
                                 3 -> VaultScreen(vm)
-                                else -> SettingsTunerScreen(vm, onConnectBle = requestBleConnect)
+                                else -> SettingsTunerScreen(
+                                    vm,
+                                    onConnectBle = requestBleConnect,
+                                    onOpenMidiEditor = {
+                                        tab = 2
+                                        vm.activeTab = 2
+                                    },
+                                )
                             }
                         }
                     }

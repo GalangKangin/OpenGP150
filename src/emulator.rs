@@ -14,8 +14,9 @@ use opengp150_core::fs_ctrl::{
 };
 use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
 use opengp150_core::lcd_ui::{
-    DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_EQ_MENU_ITEMS, GLOBAL_MENU_ITEMS, HELP_GUIDE_PAGES,
-    LCD_HEIGHT, LCD_WIDTH, LcdSink, LcdUiState, UiPage, UiRenderCache, render_ui_frame,
+    DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_CATEGORY_COUNT, GLOBAL_EQ_MENU_ITEMS,
+    HELP_GUIDE_PAGES, LCD_HEIGHT, LCD_WIDTH, LcdSink, LcdUiState, UiPage, UiRenderCache,
+    global_category_items, global_subpage_item_idx, render_ui_frame,
 };
 use opengp150_core::looper::{LOOPER_MAX_SAMPLES, LooperState};
 use opengp150_core::midi::{MidiMessage, MidiTransport};
@@ -430,6 +431,7 @@ struct EmuRenderState<'a> {
     param_cursor: u8,
     param_scroll: u8,
     param_editing: bool,
+    global_subpage: Option<u8>,
     global_cursor: u8,
     global_eq_cursor: u8,
     exp_cursor: u8,
@@ -536,6 +538,7 @@ fn render_node_to_fb(
         param_scroll: rs.param_scroll,
         param_editing: rs.param_editing,
         global: &ui_global,
+        global_subpage: rs.global_subpage,
         global_cursor: rs.global_cursor,
         global_eq_cursor: rs.global_eq_cursor,
         exp_cursor: rs.exp_cursor,
@@ -627,6 +630,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
 
     let page;
     let mut selected_block = 4u8;
+    let mut global_subpage: Option<u8> = None;
     let mut global_cursor = 0u8;
     let mut auto_trim_rem_ms = 0u16;
     let mut auto_trim_peak = 0.0f32;
@@ -651,9 +655,40 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             page = UiPage::EditChain;
             selected_block = 4;
         }
-        "global" => {
+        "global" | "global_grid" => {
             page = UiPage::GlobalMenu;
-            global_cursor = 28; // scrolled tail showing Gain Calib & FactoryRst
+            global_subpage = None;
+            global_cursor = 0;
+        }
+        "global_audio" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(0);
+            global_cursor = 0;
+        }
+        "global_calib" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(1);
+            global_cursor = 0;
+        }
+        "global_midi_exp" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(2);
+            global_cursor = 0;
+        }
+        "global_engine" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(3);
+            global_cursor = 0;
+        }
+        "global_looper" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(4);
+            global_cursor = 0;
+        }
+        "global_system" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(5);
+            global_cursor = 0;
         }
         "setlist" => {
             node.global.footswitch_mode = 4;
@@ -703,6 +738,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         param_cursor: 0,
         param_scroll: 0,
         param_editing: false,
+        global_subpage,
         global_cursor,
         global_eq_cursor: 0,
         exp_cursor: 0,
@@ -748,7 +784,9 @@ pub fn run_headless_screenshot(path: &str) -> Result<(), String> {
 }
 
 /// Renders any supported emulator LCD screen (`home`, `stomp`, `params`, `chain`, `global`,
-/// `setlist`, `rhythm`, `looper`, `tuner`, `autotrim`) headlessly via `render_node_to_fb`.
+/// `global_grid`, `global_audio`, `global_calib`, `global_midi_exp`, `global_engine`,
+/// `global_looper`, `global_system`, `setlist`, `rhythm`, `looper`, `tuner`, `autotrim`)
+/// headlessly via `render_node_to_fb`.
 pub fn run_headless_page_screenshot(screen: &str, path: &str) -> Result<(), String> {
     let (key, fb) = render_snapshot_fb(screen);
     let (w, h, rgba) = fb.to_rgba_scaled(2);
@@ -778,6 +816,7 @@ struct EmulatorApp {
     param_cursor: u8,
     param_scroll: u8,
     param_editing: bool,
+    global_subpage: Option<u8>,
     global_cursor: u8,
     global_eq_cursor: u8,
     exp_cursor: u8,
@@ -840,6 +879,7 @@ impl EmulatorApp {
             param_cursor: 0,
             param_scroll: 0,
             param_editing: false,
+            global_subpage: None,
             global_cursor: 0,
             global_eq_cursor: 0,
             exp_cursor: 0,
@@ -1057,21 +1097,30 @@ impl EmulatorApp {
                     self.clamp_param_menu(false);
                 }
             }
-            UiPage::GlobalMenu => {
-                if self.param_editing {
-                    let cur = self.global_cursor as usize;
-                    if cur == 7 {
-                        self.bt_active = !self.bt_active;
-                    } else {
-                        let _ = adjust_global_item(&mut self.node, cur, delta);
-                    }
-                } else {
+            UiPage::GlobalMenu => match self.global_subpage {
+                None => {
                     self.factory_reset_arm = false;
                     self.global_cursor = ((self.global_cursor as i16 + delta as i16)
-                        .rem_euclid(GLOBAL_MENU_ITEMS as i16))
+                        .rem_euclid(GLOBAL_CATEGORY_COUNT as i16))
                         as u8;
                 }
-            }
+                Some(cat) => {
+                    let items = global_category_items(cat);
+                    if self.param_editing {
+                        let cur = global_subpage_item_idx(cat, self.global_cursor);
+                        if cur == 7 {
+                            self.bt_active = !self.bt_active;
+                        } else {
+                            let _ = adjust_global_item(&mut self.node, cur, delta);
+                        }
+                    } else {
+                        self.factory_reset_arm = false;
+                        self.global_cursor = ((self.global_cursor as i16 + delta as i16)
+                            .rem_euclid(items.len() as i16))
+                            as u8;
+                    }
+                }
+            },
             UiPage::GlobalEqMenu => {
                 if self.param_editing {
                     let _ = adjust_global_eq_item(&mut self.node, self.global_eq_cursor as usize, delta);
@@ -1153,59 +1202,77 @@ impl EmulatorApp {
             UiPage::BlockParams | UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
                 self.param_editing = !self.param_editing;
             }
-            UiPage::GlobalMenu => match self.global_cursor {
-                12 => {
-                    self.page = UiPage::GlobalEqMenu;
+            UiPage::GlobalMenu => match self.global_subpage {
+                None => {
+                    let cat = self.global_cursor.min((GLOBAL_CATEGORY_COUNT - 1) as u8);
+                    self.global_subpage = Some(cat);
+                    self.global_cursor = 0;
                     self.param_editing = false;
+                    self.factory_reset_arm = false;
                     self.dirty_full = true;
                 }
-                13 => {
-                    self.page = UiPage::ExpMenu;
-                    self.exp_draft.begin(&self.node.global);
-                    self.param_editing = false;
-                    self.dirty_full = true;
-                }
-                24 => {
-                    self.page = UiPage::Looper;
-                    self.param_editing = false;
-                    self.dirty_full = true;
-                }
-                25 => {
-                    self.page = UiPage::HelpGuide;
-                    self.help_page = 0;
-                    self.param_editing = false;
-                    self.dirty_full = true;
-                }
-                26 => {
-                    self.status_msg = "DFU Mode requested (simulated — no hardware reboot)".to_string();
-                }
-                27 => {
-                    self.page = UiPage::AutoTrimWizard;
-                    self.auto_trim_until_ms = now_ms.wrapping_add(5000);
-                    self.auto_trim_peak = 0.0;
-                    self.auto_trim_live_peak = 0.0;
-                    self.param_editing = false;
-                    self.dirty_full = true;
-                }
-                28 => {
-                    if !self.factory_reset_arm {
-                        self.factory_reset_arm = true;
-                        self.status_msg = "Factory Reset ARMED — push PARA again to confirm".to_string();
-                    } else {
-                        self.factory_reset_arm = false;
-                        self.node.perform_factory_reset(2);
-                        self.node.setlist_bank = SetlistBank::defaults();
-                        self.page = UiPage::Home;
-                        self.selected_block = 0;
+                Some(cat) => match global_subpage_item_idx(cat, self.global_cursor) {
+                    12 => {
+                        self.page = UiPage::GlobalEqMenu;
                         self.param_editing = false;
-                        self.preset_dirty = false;
                         self.dirty_full = true;
-                        self.status_msg = "Factory Reset complete (simulated)".to_string();
                     }
-                }
-                _ => {
-                    self.param_editing = !self.param_editing;
-                }
+                    13 => {
+                        self.page = UiPage::ExpMenu;
+                        self.exp_draft.begin(&self.node.global);
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
+                    24 => {
+                        self.page = UiPage::Looper;
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
+                    25 => {
+                        self.page = UiPage::HelpGuide;
+                        self.help_page = 0;
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
+                    26 => {
+                        self.status_msg = "DFU Mode requested (simulated — no hardware reboot)".to_string();
+                    }
+                    27 => {
+                        self.page = UiPage::AutoTrimWizard;
+                        self.auto_trim_until_ms = now_ms.wrapping_add(5000);
+                        self.auto_trim_peak = 0.0;
+                        self.auto_trim_live_peak = 0.0;
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
+                    28 => {
+                        if !self.factory_reset_arm {
+                            self.factory_reset_arm = true;
+                            self.status_msg = "Factory Reset ARMED — push PARA again to confirm".to_string();
+                        } else {
+                            self.factory_reset_arm = false;
+                            self.node.perform_factory_reset(2);
+                            self.node.setlist_bank = SetlistBank::defaults();
+                            self.page = UiPage::Home;
+                            self.global_subpage = None;
+                            self.selected_block = 0;
+                            self.param_editing = false;
+                            self.preset_dirty = false;
+                            self.dirty_full = true;
+                            self.status_msg = "Factory Reset complete (simulated)".to_string();
+                        }
+                    }
+                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23) => {
+                        if cur == 7 {
+                            self.bt_active = !self.bt_active;
+                        } else {
+                            let _ = adjust_global_item(&mut self.node, cur, 1);
+                        }
+                    }
+                    _ => {
+                        self.param_editing = !self.param_editing;
+                    }
+                },
             },
             UiPage::ExpMenu => {
                 let cur = self.exp_cursor as usize;
@@ -1264,6 +1331,15 @@ impl EmulatorApp {
         } else if self.page == UiPage::GlobalMenu && self.factory_reset_arm {
             self.factory_reset_arm = false;
             self.status_msg = "Factory Reset cancelled".to_string();
+        } else if self.page == UiPage::GlobalMenu && self.param_editing {
+            self.param_editing = false;
+        } else if self.page == UiPage::GlobalMenu && self.global_subpage.is_some() {
+            let cat = self.global_subpage.unwrap_or(0);
+            self.global_subpage = None;
+            self.global_cursor = cat.min((GLOBAL_CATEGORY_COUNT - 1) as u8);
+            self.param_editing = false;
+            self.factory_reset_arm = false;
+            self.dirty_full = true;
         } else if self.page == UiPage::ExpMenu && self.exp_draft.dirty {
             self.exp_draft.cancel(&self.node.global);
             self.param_editing = false;
@@ -1299,10 +1375,17 @@ impl EmulatorApp {
                 adjust_block_param(&mut self.node, sel, row, delta);
                 self.preset_dirty = true;
             }
-            UiPage::GlobalMenu => {
-                self.global_cursor = ((self.global_cursor as i16 + delta as i16)
-                    .rem_euclid(GLOBAL_MENU_ITEMS as i16)) as u8;
-            }
+            UiPage::GlobalMenu => match self.global_subpage {
+                None => {
+                    self.global_cursor = ((self.global_cursor as i16 + delta as i16)
+                        .rem_euclid(GLOBAL_CATEGORY_COUNT as i16)) as u8;
+                }
+                Some(cat) => {
+                    let items = global_category_items(cat);
+                    self.global_cursor = ((self.global_cursor as i16 + delta as i16)
+                        .rem_euclid(items.len() as i16)) as u8;
+                }
+            },
             UiPage::SavePrompt => {
                 if idx == 0 {
                     self.save_cursor = ((self.save_cursor as i16 + delta as i16).rem_euclid(16)) as u8;
@@ -1538,6 +1621,7 @@ impl eframe::App for EmulatorApp {
             param_cursor: self.param_cursor,
             param_scroll: self.param_scroll,
             param_editing: self.param_editing,
+            global_subpage: self.global_subpage,
             global_cursor: self.global_cursor,
             global_eq_cursor: self.global_eq_cursor,
             exp_cursor: self.exp_cursor,
@@ -1656,12 +1740,19 @@ impl eframe::App for EmulatorApp {
                         self.dirty_full = true;
                     }
                     if ui.button("EDIT").clicked() {
-                        self.page = UiPage::BlockParams;
-                        self.clamp_param_menu(false);
-                        self.dirty_full = true;
+                        if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
+                            self.apply_para_push(now_ms);
+                        } else {
+                            self.page = UiPage::BlockParams;
+                            self.clamp_param_menu(false);
+                            self.dirty_full = true;
+                        }
                     }
                     if ui.button("GLOBAL").clicked() {
                         self.page = UiPage::GlobalMenu;
+                        self.global_subpage = None;
+                        self.global_cursor = 0;
+                        self.param_editing = false;
                         self.factory_reset_arm = false;
                         self.dirty_full = true;
                     }

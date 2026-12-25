@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -1423,7 +1425,7 @@ private fun SavePresetDialog(
 fun StompDeckScreen(vm: MainViewModel) {
     val context = LocalContext.current
     val isWide = LocalConfiguration.current.screenWidthDp >= 600
-    var visualMode by remember { mutableStateOf(true) }
+    var visualMode by remember(vm.defaultStompVisual) { mutableStateOf(vm.defaultStompVisual) }
     var actionTab by remember { mutableIntStateOf(0) } // 0=FX Multi, 1=A/B Swap, 2=System, 3=Param CC
     var swapPickSide by remember { mutableIntStateOf(0) } // 0=Source A, 1=Source B
 
@@ -2437,797 +2439,300 @@ fun VaultScreen(vm: MainViewModel) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SettingsTunerScreen(
     vm: MainViewModel,
     onConnectBle: (() -> Unit)? = null,
+    onOpenMidiEditor: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val pal = LocalStudioColors.current
     var showGlobalEq by remember { mutableStateOf(false) }
     if (showGlobalEq) {
         GlobalEqSubmenu(vm = vm, onBack = { showGlobalEq = false })
         return
     }
-    val g = vm.global
     val tuner = vm.tuner
     val noteNames = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    val isWide = LocalConfiguration.current.screenWidthDp >= 600
+    val filterIdx = vm.settingsFilterIdx.coerceIn(0, 5)
+    fun isExpanded(blockIdx: Int): Boolean = (vm.settingsCollapsedMask and (1 shl blockIdx)) == 0
 
-    Column(modifier = Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("CONNECTION", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-                    Text(
-                        vm.connectionKind.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = when (vm.connectionKind) {
-                            org.opengp150.suite.transport.TransportKind.BLE_MIDI -> StudioColors.Accent
-                            org.opengp150.suite.transport.TransportKind.USB_OTG -> StudioColors.Green
-                            org.opengp150.suite.transport.TransportKind.DEMO -> StudioColors.Amber
-                        },
-                    )
-                }
-                Text(vm.connectionLabel, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
-                vm.uploadProgress?.let { p ->
-                    LinearProgressIndicator(
-                        progress = { p },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = StudioColors.Accent,
-                    )
-                    Text(
-                        "${(p * 100).toInt()}%  ${vm.uploadStage}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = StudioColors.Muted,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { (onConnectBle ?: { vm.openBleScanner(context) }).invoke() },
-                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Accent),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        modifier = Modifier.weight(1.2f),
-                    ) {
-                        Icon(
-                            Icons.Default.Bluetooth,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Connect BLE", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(
-                        onClick = { vm.tryConnectUsb(context) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("USB-C OTG", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = { vm.switchToDemo() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                        modifier = Modifier.weight(0.75f),
-                    ) {
-                        Text("Demo", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        OtaCard(vm)
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val nLabel = if (tuner.noteIdx in 0..11) "${noteNames[tuner.noteIdx]}${tuner.octave}" else "--"
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("TUNER", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = StudioColors.Amber)
-                        Text(
-                            "$nLabel  (${tuner.cents} cents)",
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    StudioCompactSwitch(
-                        checked = tuner.enabled,
-                        onCheckedChange = { vm.updateTuner(tuner.copy(enabled = it)) },
-                        accentColor = StudioColors.Amber,
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { ((tuner.cents + 50).coerceIn(0, 100)) / 100f },
-                    color = StudioColors.Amber,
-                    trackColor = StudioColors.Canvas,
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("GLOBAL MIDI & HARDWARE I/O", fontWeight = FontWeight.Bold, color = StudioColors.Amber)
-
-                Text("EXP/FS 6.35mm Jack Mode:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Dual FS", "Ext EXP", "TRS MIDI"),
-                    selectedIndex = g.extJackMode.coerceIn(0, 2),
-                    onSelect = { m ->
-                        val nextSrc = when {
-                            m != 1 -> 0
-                            g.expSource == 0 -> 2
-                            else -> g.expSource
-                        }
-                        vm.updateGlobal(g.copy(extJackMode = m, expSource = nextSrc))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Text("MIDI Input Source:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("TRS", "USB", "BLE", "All"),
-                    selectedIndex = g.midiInSource.coerceIn(0, 3),
-                    onSelect = { s -> vm.updateGlobal(g.copy(midiInSource = s)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Text("MIDI CC Profile:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Factory CC Map", "Custom"),
-                    selectedIndex = g.midiCcProfile.coerceIn(0, 1),
-                    onSelect = { p -> vm.updateGlobal(g.copy(midiCcProfile = p)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("MIDI TX Feedback")
-                    StudioCompactSwitch(checked = g.midiTxFeedback, onCheckedChange = { vm.updateGlobal(g.copy(midiTxFeedback = it)) })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("MIDI Clock Delay Sync")
-                    StudioCompactSwitch(checked = g.midiClockSync, onCheckedChange = { vm.updateGlobal(g.copy(midiClockSync = it)) })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Auto-Save Preset on Switch")
-                    StudioCompactSwitch(checked = g.autoSavePreset, onCheckedChange = { vm.updateGlobal(g.copy(autoSavePreset = it)) })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Extra-Fine Knob Step (0.1)")
-                    StudioCompactSwitch(checked = g.fineParamStep, onCheckedChange = { vm.updateGlobal(g.copy(fineParamStep = it)) })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Re-Amp Dry Monitor")
-                    StudioCompactSwitch(checked = g.reampDryMonitor, onCheckedChange = { vm.updateGlobal(g.copy(reampDryMonitor = it)) })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Preset Spillover (Trails)")
-                    StudioCompactSwitch(checked = g.presetSpillover, onCheckedChange = { vm.updateGlobal(g.copy(presetSpillover = it)) })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Include Setlist in Hold FS B")
-                    StudioCompactSwitch(checked = g.setlistInCycle, onCheckedChange = { vm.updateGlobal(g.copy(setlistInCycle = it)) })
-                }
-
-                Text("Input Gain: ${g.inputLevelDb} dB", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { vm.startAutoInputTrimWizard() },
-                        enabled = !vm.autoTrimActive,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text(if (vm.autoTrimActive) "Strum (${vm.autoTrimSecondsLeft}s)..." else "Start 5s Gain Calibration", style = MaterialTheme.typography.labelSmall)
-                    }
-                    if (vm.autoTrimActive) {
-                        OutlinedButton(
-                            onClick = { vm.cancelGainCalibration() },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            Text("Cancel", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                    if (vm.autoTrimActive || vm.autoTrimMessage.isNotBlank()) {
-                        Text(
-                            vm.autoTrimMessage,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (vm.autoTrimActive) StudioColors.Amber else StudioColors.Green,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                if (vm.autoTrimActive) {
-                    val liveDb = 20.0 * kotlin.math.log10(vm.autoTrimLiveLinear.coerceAtLeast(1e-5f).toDouble())
-                    val barFrac = ((liveDb + 60.0) / 60.0).toFloat().coerceIn(0f, 1f)
-                    LinearProgressIndicator(
-                        progress = { barFrac },
-                        color = if (vm.autoTrimPeakLinear > 0.84f) StudioColors.Red else StudioColors.Green,
-                        trackColor = StudioColors.Canvas,
-                        modifier = Modifier.fillMaxWidth().height(6.dp),
-                    )
-                }
-
-                Text("Main Out Mode:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Stereo", "Mono Sum", "Left Only"),
-                    selectedIndex = g.mainOutMode.coerceIn(0, 2),
-                    onSelect = { m -> vm.updateGlobal(g.copy(mainOutMode = m)) },
-                )
-
-                Text("Master Output: ${g.outputVol}%")
-                Slider(
-                    value = g.outputVol.toFloat(),
-                    onValueChange = { vm.updateGlobal(g.copy(outputVol = it.toInt())) },
-                    valueRange = 0f..100f,
-                )
-
-                Text("EXP1 Target:", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    BlockCatalog.EXP_TARGETS.forEachIndexed { idx, lbl ->
-                        FilterChip(
-                            selected = g.expTarget == idx,
-                            onClick = { vm.updateGlobal(g.copy(expTarget = idx)) },
-                            label = { Text(lbl) },
-                        )
-                    }
-                }
-
-                if (g.extJackMode == 1) {
-                    Text("EXP Source:", style = MaterialTheme.typography.labelMedium)
-                    StudioSegmentedControl(
-                        options = listOf("Built-In", "Ext EXP", "Both"),
-                        selectedIndex = g.expSource.coerceIn(0, 2),
-                        onSelect = { src -> vm.updateGlobal(g.copy(expSource = src)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text("EXP2 (External) Target:", style = MaterialTheme.typography.labelMedium)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        BlockCatalog.EXP_TARGETS.forEachIndexed { idx, lbl ->
-                            FilterChip(
-                                selected = g.exp2Target == idx,
-                                onClick = { vm.updateGlobal(g.copy(exp2Target = idx)) },
-                                label = { Text(lbl) },
-                            )
-                        }
-                    }
-                }
-
-                Text("EXP1 Auto-Engage: ${if (g.expAutoEngage <= 0) "Off" else "${g.expAutoEngage}%"}")
-                Slider(
-                    value = g.expAutoEngage.toFloat(),
-                    onValueChange = { vm.updateGlobal(g.copy(expAutoEngage = it.roundToInt().coerceIn(0, 95))) },
-                    valueRange = 0f..95f,
-                )
-
-                Text("EXP1 Toe-Switch Sensitivity (1-A ↔ 1-B): ${if (g.exp1ToeThresh <= 0) "Off" else "${g.exp1ToeThresh}%"}")
-                Slider(
-                    value = g.exp1ToeThresh.toFloat(),
-                    onValueChange = { vm.updateGlobal(g.copy(exp1ToeThresh = it.roundToInt().coerceIn(0, 100))) },
-                    valueRange = 0f..100f,
-                )
-
-                val cm = vm.ctrlMap
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (vm.exp1BActive) "EXP 1-A / 1-B (Active: 1-B)" else "EXP 1-A / 1-B (Active: 1-A)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (vm.exp1BActive) StudioColors.Amber else StudioColors.Accent,
-                    )
-                    OutlinedButton(
-                        onClick = { vm.applyQuickVolWahExp() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(26.dp),
-                    ) { Text("Quick: VOL <-> WAH", style = MaterialTheme.typography.labelSmall) }
-                }
-                for ((ei, elbl) in listOf(0 to "EXP 1-A Slot", 1 to "EXP 1-B Slot")) {
-                    val ea = cm.exp.getOrElse(ei) { org.opengp150.suite.protocol.ExpAssign() }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().background(pal.canvas),
+        contentPadding = PaddingValues(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "connection") {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = pal.cardDark),
+                border = BorderStroke(1.dp, pal.border),
+                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("$elbl: #${ea.slot + 1} ${BlockCatalog.SLOT_NAMES.getOrElse(ea.slot) { "BLK" }}", style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val nextExp = cm.exp.toMutableList()
-                                    nextExp[ei] = ea.copy(slot = (ea.slot + 11) % 12)
-                                    vm.updateCtrlMap(cm.copy(exp = nextExp))
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.height(26.dp),
-                            ) { Text("-", style = MaterialTheme.typography.labelSmall) }
-                            OutlinedButton(
-                                onClick = {
-                                    val nextExp = cm.exp.toMutableList()
-                                    nextExp[ei] = ea.copy(slot = (ea.slot + 1) % 12)
-                                    vm.updateCtrlMap(cm.copy(exp = nextExp))
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.height(26.dp),
-                            ) { Text("+", style = MaterialTheme.typography.labelSmall) }
-                        }
-                    }
-                }
-                Text("EXP 1-B Auto-Action:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Toggle 1-B Slot", "Custom Mask", "None"),
-                    selectedIndex = cm.exp1BAutoAction.coerceIn(0, 2),
-                    onSelect = { idx -> vm.updateCtrlMap(cm.copy(exp1BAutoAction = idx)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Text("EXP2 Auto-Engage: ${if (g.exp2AutoEngage <= 0) "Off" else "${g.exp2AutoEngage}%"}")
-                Slider(
-                    value = g.exp2AutoEngage.toFloat(),
-                    onValueChange = { vm.updateGlobal(g.copy(exp2AutoEngage = it.roundToInt().coerceIn(0, 95))) },
-                    valueRange = 0f..95f,
-                )
-
-                Text("EXP1 Position Auto-Engage:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Off", "Heel-Off", "Toe-Off"),
-                    selectedIndex = g.exp1AutoEngageMode.coerceIn(0, 2),
-                    onSelect = { m -> vm.updateGlobal(g.copy(exp1AutoEngageMode = m)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("EXP2 Position Auto-Engage:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Off", "Heel-Off", "Toe-Off"),
-                    selectedIndex = g.exp2AutoEngageMode.coerceIn(0, 2),
-                    onSelect = { m -> vm.updateGlobal(g.copy(exp2AutoEngageMode = m)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("Auto-Engage Deadzone: ${g.expAutoDeadzone}%  |  Disengage: ${g.expDisengageDelay10Ms * 10} ms", style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Slider(
-                        value = g.expAutoDeadzone.toFloat(),
-                        onValueChange = { vm.updateGlobal(g.copy(expAutoDeadzone = it.roundToInt().coerceIn(2, 20))) },
-                        valueRange = 2f..20f,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Slider(
-                        value = g.expDisengageDelay10Ms.toFloat(),
-                        onValueChange = { vm.updateGlobal(g.copy(expDisengageDelay10Ms = it.roundToInt().coerceIn(25, 60))) },
-                        valueRange = 25f..60f,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                Text("EXP 1-A / 1-B 4-Target Morph:", style = MaterialTheme.typography.labelMedium, color = StudioColors.Accent)
-                for ((isB, label) in listOf(false to "1-A", true to "1-B")) {
-                    val list = if (isB) cm.exp1BMorph else cm.exp1AMorph
-                    for (ti in 0 until 4) {
-                        val t = list.getOrElse(ti) { ExpMorphTarget() }
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                StudioCompactSwitch(
-                                    checked = t.enabled,
-                                    onCheckedChange = { en ->
-                                        val nl = list.toMutableList()
-                                        nl[ti] = t.copy(enabled = en)
-                                        vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
-                                    },
-                                )
-                                Text(
-                                    "$label T${ti + 1}: #${t.slot + 1} P${t.param} ${t.minTenths / 10}-${t.maxTenths / 10}%",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val cLbl = when (t.curve) { 1 -> "Log"; 2 -> "Exp"; else -> "Lin" }
-                                OutlinedButton(
-                                    onClick = {
-                                        val nl = list.toMutableList()
-                                        nl[ti] = t.copy(curve = (t.curve + 1) % 3)
-                                        vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp),
-                                    modifier = Modifier.height(24.dp),
-                                ) { Text(cLbl, style = MaterialTheme.typography.labelSmall) }
-                            }
-                            if (t.enabled) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    val updateT: (ExpMorphTarget) -> Unit = { updated ->
-                                        val nl = list.toMutableList()
-                                        nl[ti] = updated
-                                        vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
-                                    }
-                                    OutlinedButton(onClick = { updateT(t.copy(slot = (t.slot + 11) % 12)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("S-", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(slot = (t.slot + 1) % 12)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("S+", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(param = (t.param + 17) % 18)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("P-", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(param = (t.param + 1) % 18)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("P+", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(minTenths = (t.minTenths - 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Lo-", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(minTenths = (t.minTenths + 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Lo+", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(maxTenths = (t.maxTenths - 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Hi-", style = MaterialTheme.typography.labelSmall) }
-                                    OutlinedButton(onClick = { updateT(t.copy(maxTenths = (t.maxTenths + 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Hi+", style = MaterialTheme.typography.labelSmall) }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Text("CPU Power Mode:", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf("Auto", "Eco 528", "Stock 600", "Boost 720", "Turbo 792", "Extreme 864").forEachIndexed { idx, lbl ->
-                        FilterChip(
-                            selected = g.cpuMode == idx,
-                            onClick = { vm.updateGlobal(g.copy(cpuMode = idx)) },
-                            label = { Text(lbl) },
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            val dr = vm.drum
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("RHYTHM / DRUM MACHINE (16 GROOVES)", fontWeight = FontWeight.Bold, color = StudioColors.Green)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Drum Play")
-                    StudioCompactSwitch(checked = dr.enabled, onCheckedChange = { vm.updateDrum(dr.copy(enabled = it)) }, accentColor = StudioColors.Green)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Tempo Sync")
-                    StudioCompactSwitch(checked = dr.sync, onCheckedChange = { vm.updateDrum(dr.copy(sync = it)) })
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    DrumState.STYLE_NAMES.forEachIndexed { idx, nm ->
-                        FilterChip(
-                            selected = dr.style == idx,
-                            onClick = { vm.updateDrum(dr.copy(style = idx)) },
-                            label = { Text(nm, style = MaterialTheme.typography.labelSmall) },
-                        )
-                    }
-                }
-                Text("BPM: ${dr.bpm}  |  Volume: ${dr.volume}%  |  Tone: ${g.drumTone}%", style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
-                Slider(value = dr.bpm.toFloat(), onValueChange = { vm.updateDrum(dr.copy(bpm = it.roundToInt().coerceIn(40, 250))) }, valueRange = 40f..250f)
-                Slider(value = dr.volume.toFloat(), onValueChange = { vm.updateDrum(dr.copy(volume = it.roundToInt().coerceIn(0, 100))) }, valueRange = 0f..100f)
-                Slider(value = g.drumTone.toFloat(), onValueChange = { vm.updateGlobal(g.copy(drumTone = it.roundToInt().coerceIn(0, 100))) }, valueRange = 0f..100f)
-                Text("Drum Output Route:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Main + Phones", "Phones Only"),
-                    selectedIndex = if (g.drumPhonesOnly) 1 else 0,
-                    onSelect = { idx -> vm.updateGlobal(g.copy(drumPhonesOnly = idx == 1)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("Looper Sync:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("Free", "Bar-Quantized"),
-                    selectedIndex = if (g.looperBarSync) 1 else 0,
-                    onSelect = { idx -> vm.updateGlobal(g.copy(looperBarSync = idx == 1)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            val sl = vm.activeSetlist
-            var newSongName by remember { mutableStateOf("") }
-            var newSongPreset by remember { mutableIntStateOf(1) }
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("SETLIST & SONG MODE", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (i in 0 until 8) {
-                        FilterChip(
-                            selected = vm.activeSetlistIdx == i,
-                            onClick = { vm.loadSetlist(i) },
-                            label = { Text("S${i + 1}", style = MaterialTheme.typography.labelSmall) },
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { vm.loadSetlist(vm.activeSetlistIdx) }) { Text("Load") }
-                    Button(onClick = { vm.saveActiveSetlist() }) { Text("Save to Pedal") }
-                }
-                if (vm.setlistStatus.isNotBlank()) {
-                    Text(vm.setlistStatus, style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
-                }
-                for (si in 0 until sl.songCount.coerceIn(0, 32)) {
-                    val song = sl.songs[si]
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("${si + 1}. ${song.name.ifBlank { "Song ${si + 1}" }} (P%03d S${song.defaultScene + 1})".format(song.presetIdx), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        OutlinedButton(onClick = { vm.jumpSetlistSong(si) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp), modifier = Modifier.height(24.dp)) { Text("Jump", style = MaterialTheme.typography.labelSmall) }
-                        OutlinedButton(onClick = {
-                            val nextSongs = sl.songs.toMutableList()
-                            for (k in si until sl.songCount - 1) nextSongs[k] = nextSongs[k + 1]
-                            vm.activeSetlist = sl.copy(songCount = (sl.songCount - 1).coerceAtLeast(0), songs = nextSongs)
-                        }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp), modifier = Modifier.height(24.dp)) { Text("Del", style = MaterialTheme.typography.labelSmall) }
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = newSongName, onValueChange = { newSongName = it.take(16) }, label = { Text("Song") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedButton(onClick = { newSongPreset = ((newSongPreset - 2 + 99) % 99) + 1 }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.height(28.dp)) { Text("P-", style = MaterialTheme.typography.labelSmall) }
-                    Text("P%02d".format(newSongPreset), style = MaterialTheme.typography.labelSmall)
-                    OutlinedButton(onClick = { newSongPreset = (newSongPreset % 99) + 1 }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.height(28.dp)) { Text("P+", style = MaterialTheme.typography.labelSmall) }
-                    Button(onClick = {
-                        if (sl.songCount < 32) {
-                            val nextSongs = sl.songs.toMutableList()
-                            nextSongs[sl.songCount] = org.opengp150.suite.protocol.SongEntry(
-                                name = newSongName.trim().ifEmpty { "Song ${sl.songCount + 1}" },
-                                presetIdx = newSongPreset,
-                                defaultScene = 0,
-                                bpmTenths = 0,
-                            )
-                            vm.activeSetlist = sl.copy(songCount = sl.songCount + 1, songs = nextSongs)
-                            newSongName = ""
-                        }
-                    }, contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.height(28.dp)) { Text("+Add", style = MaterialTheme.typography.labelSmall) }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            var pendingResetScope by remember { mutableStateOf<Int?>(null) }
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("FACTORY RESET", fontWeight = FontWeight.Bold, color = StudioColors.Red)
-                Text(
-                    "Reset globals, presets/scenes/MIDI/setlists, or perform a complete wipe of OpenGP150 data.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioColors.Muted,
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = { pendingResetScope = 0 }) { Text("Reset Global") }
-                    OutlinedButton(onClick = { pendingResetScope = 1 }) { Text("Reset Patches") }
-                    Button(
-                        onClick = { pendingResetScope = 2 },
-                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Red),
-                    ) { Text("Full Factory Reset", color = StudioColors.Text) }
-                }
-            }
-            pendingResetScope?.let { scope ->
-                val title = when (scope) {
-                    0 -> "Reset Global Settings?"
-                    1 -> "Reset Patches & Setlists?"
-                    else -> "Full Factory Reset?"
-                }
-                val body = when (scope) {
-                    0 -> "All Global Settings will return to defaults."
-                    1 -> "All presets, scenes, MIDI/stomp maps, and setlists will be erased and reset."
-                    else -> "This erases ALL globals, presets, scenes, MIDI/stomp maps, setlists, NAM captures, and Cab IRs on OpenGP150."
-                }
-                AlertDialog(
-                    onDismissRequest = { pendingResetScope = null },
-                    title = { Text(title) },
-                    text = { Text(body) },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                pendingResetScope = null
-                                vm.factoryReset(scope)
+                        Text("CONNECTION", fontWeight = FontWeight.Bold, color = pal.accent)
+                        Text(
+                            vm.connectionKind.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = when (vm.connectionKind) {
+                                org.opengp150.suite.transport.TransportKind.BLE_MIDI -> pal.accent
+                                org.opengp150.suite.transport.TransportKind.USB_OTG -> pal.green
+                                org.opengp150.suite.transport.TransportKind.DEMO -> pal.amber
                             },
-                            colors = if (scope == 2) ButtonDefaults.buttonColors(containerColor = StudioColors.Red) else ButtonDefaults.buttonColors(),
-                        ) { Text("Confirm Reset") }
-                    },
-                    dismissButton = {
-                        OutlinedButton(onClick = { pendingResetScope = null }) { Text("Cancel") }
-                    },
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            val clipboard = LocalClipboardManager.current
-            var shareText by remember { mutableStateOf("") }
-            var shareStatus by remember { mutableStateOf("") }
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("PRESET SHARE (OGP1:)", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        val code = vm.exportOgpShareCode()
-                        clipboard.setText(AnnotatedString(code))
-                        shareText = code
-                        shareStatus = "Copied OGP1 code (${code.length} chars) to clipboard."
-                    }) { Text("Copy OGP1") }
-                    Button(onClick = {
-                        val (_, msg) = vm.importOgpShareCode(shareText)
-                        shareStatus = msg
-                    }) { Text("Import OGP1") }
-                }
-                OutlinedTextField(
-                    value = shareText,
-                    onValueChange = { shareText = it },
-                    label = { Text("Paste OGP1: share code") },
-                    singleLine = false,
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (shareStatus.isNotBlank()) {
-                    Text(
-                        shareStatus,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (shareStatus.contains("Missing") || shareStatus.contains("Invalid")) StudioColors.Amber else StudioColors.Green,
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("SUITE THEME", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-                StudioSegmentedControl(
-                    options = listOf("Graphite", "Amber", "OLED", "Slate"),
-                    selectedIndex = SuiteTheme.entries.indexOf(vm.selectedTheme).coerceAtLeast(0),
-                    onSelect = { idx -> vm.setSuiteTheme(SuiteTheme.entries[idx]) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("ENGINE TELEMETRY & IR SETTINGS", fontWeight = FontWeight.Bold, color = StudioColors.Teal)
-                Text("IR Length (persists across presets):", style = MaterialTheme.typography.labelMedium)
-                val irIdx = when (vm.irTaps) {
-                    512 -> 0
-                    2048 -> 2
-                    else -> 1
-                }
-                StudioSegmentedControl(
-                    options = listOf("512", "1024", "2048"),
-                    selectedIndex = irIdx,
-                    onSelect = { idx ->
-                        val taps = when (idx) {
-                            0 -> 512
-                            2 -> 2048
-                            else -> 1024
+                        )
+                    }
+                    Text(vm.connectionLabel, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium, color = pal.text)
+                    Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = pal.muted)
+                    vm.uploadProgress?.let { p ->
+                        LinearProgressIndicator(
+                            progress = { p },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = pal.accent,
+                            trackColor = pal.canvas,
+                        )
+                        Text(
+                            "${(p * 100).toInt()}%  ${vm.uploadStage}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = pal.muted,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = { (onConnectBle ?: { vm.openBleScanner(context) }).invoke() },
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = pal.canvas),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1.2f).heightIn(min = 44.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Bluetooth,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Connect BLE", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
                         }
-                        vm.setIrLengthTaps(taps)
-                    },
-                    accentColor = StudioColors.Teal,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                val is44k = vm.irSampleRate < 46_000
-                Text("IR Precision:", style = MaterialTheme.typography.labelMedium)
-                StudioSegmentedControl(
-                    options = listOf("48.0 kHz", "44.1 kHz"),
-                    selectedIndex = if (is44k) 1 else 0,
-                    onSelect = { idx -> vm.setCabIrPrecision44k(idx == 1) },
-                    accentColor = StudioColors.Teal,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("BT MIDI CONTROLLER BRIDGE", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
-                Text(
-                    vm.btBridgeConnectedName?.let { "Bridged: $it (${vm.btBridgeRxCount} fwd)" }
-                        ?: "Pair wireless BLE MIDI foot controller -> GP-150",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (vm.btBridgeConnectedName != null) StudioColors.Green else StudioColors.Muted,
-                )
-                if (vm.btBridgeConnectedName != null) {
-                    OutlinedButton(onClick = { vm.disconnectBtMidiController() }) { Text("Disconnect") }
-                } else {
-                    OutlinedButton(
-                        onClick = { vm.scanBtMidiControllers(context) },
-                        enabled = !vm.btBridgeScanning,
-                    ) { Text(if (vm.btBridgeScanning) "Scanning..." else "Scan BT Pedal") }
-                }
-                if (vm.btBridgeDevices.isNotEmpty() && vm.btBridgeConnectedName == null) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (dev in vm.btBridgeDevices.take(4)) {
-                            OutlinedButton(onClick = { vm.connectBtMidiController(context, dev) }) {
-                                Text("${dev.name} (${dev.rssi}dBm)", style = MaterialTheme.typography.labelSmall)
-                            }
+                        OutlinedButton(
+                            onClick = { vm.tryConnectUsb(context) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        ) {
+                            Text("USB-C OTG", color = pal.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { vm.switchToDemo() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(0.75f).heightIn(min = 44.dp),
+                        ) {
+                            Text("Demo", color = pal.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-            border = BorderStroke(1.dp, StudioColors.Border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        item(key = "tuner") {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = pal.cardDark),
+                border = BorderStroke(1.dp, pal.border),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             ) {
-                Column {
-                    Text("GLOBAL PARAMETRIC EQ", fontWeight = FontWeight.Bold, color = StudioColors.Teal)
-                    Text(
-                        if (g.eqEnabled) "Active (${if (g.eqPost) "Post" else "Pre"}-Chain)" else "Bypassed",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioColors.Muted,
+                Column(Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clickable { vm.updateTuner(tuner.copy(enabled = !tuner.enabled)) },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val nLabel = if (tuner.noteIdx in 0..11) "${noteNames[tuner.noteIdx]}${tuner.octave}" else "--"
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("TUNER", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = pal.amber)
+                            Text(
+                                "$nLabel  (${tuner.cents} cents)",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = pal.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        StudioCompactSwitch(
+                            checked = tuner.enabled,
+                            onCheckedChange = { vm.updateTuner(tuner.copy(enabled = it)) },
+                            accentColor = pal.amber,
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { ((tuner.cents + 50).coerceIn(0, 100)) / 100f },
+                        color = pal.amber,
+                        trackColor = pal.canvas,
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     )
                 }
-                Button(onClick = { showGlobalEq = true }) {
-                    Text("Global EQ >")
+            }
+        }
+
+        stickyHeader(key = "filter_bar") {
+            SettingsFilterBar(
+                selectedIndex = filterIdx,
+                onSelect = { vm.settingsFilterIdx = it },
+            )
+        }
+
+        if (filterIdx == 0 && isWide) {
+            item(key = "row_audio_control") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    AudioSettingsBlock(
+                        vm = vm,
+                        expanded = isExpanded(0),
+                        onToggleExpand = { vm.toggleSettingsBlock(0) },
+                        onOpenGlobalEq = { showGlobalEq = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ControlSettingsBlock(
+                        vm = vm,
+                        expanded = isExpanded(1),
+                        onToggleExpand = { vm.toggleSettingsBlock(1) },
+                        onOpenMidiEditor = onOpenMidiEditor,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            item(key = "row_engine_looper") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    EngineTelemetryBlock(
+                        vm = vm,
+                        expanded = isExpanded(2),
+                        onToggleExpand = { vm.toggleSettingsBlock(2) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    LooperRhythmBlock(
+                        vm = vm,
+                        expanded = isExpanded(3),
+                        onToggleExpand = { vm.toggleSettingsBlock(3) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            item(key = "row_system") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    AppearanceUiBlock(
+                        vm = vm,
+                        expanded = isExpanded(4),
+                        onToggleExpand = { vm.toggleSettingsBlock(4) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    DeviceFirmwareBlock(
+                        vm = vm,
+                        expanded = isExpanded(5),
+                        onToggleExpand = { vm.toggleSettingsBlock(5) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        } else if (filterIdx == 5 && isWide) {
+            item(key = "row_system_only") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    AppearanceUiBlock(
+                        vm = vm,
+                        expanded = true,
+                        onToggleExpand = { vm.toggleSettingsBlock(4) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    DeviceFirmwareBlock(
+                        vm = vm,
+                        expanded = true,
+                        onToggleExpand = { vm.toggleSettingsBlock(5) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        } else {
+            if (filterIdx == 0 || filterIdx == 1) {
+                item(key = "blk_audio") {
+                    AudioSettingsBlock(
+                        vm = vm,
+                        expanded = if (filterIdx == 1) true else isExpanded(0),
+                        onToggleExpand = { vm.toggleSettingsBlock(0) },
+                        onOpenGlobalEq = { showGlobalEq = true },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
+            if (filterIdx == 0 || filterIdx == 2) {
+                item(key = "blk_control") {
+                    ControlSettingsBlock(
+                        vm = vm,
+                        expanded = if (filterIdx == 2) true else isExpanded(1),
+                        onToggleExpand = { vm.toggleSettingsBlock(1) },
+                        onOpenMidiEditor = onOpenMidiEditor,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
+            if (filterIdx == 0 || filterIdx == 3) {
+                item(key = "blk_engine") {
+                    EngineTelemetryBlock(
+                        vm = vm,
+                        expanded = if (filterIdx == 3) true else isExpanded(2),
+                        onToggleExpand = { vm.toggleSettingsBlock(2) },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
+            if (filterIdx == 0 || filterIdx == 4) {
+                item(key = "blk_looper") {
+                    LooperRhythmBlock(
+                        vm = vm,
+                        expanded = if (filterIdx == 4) true else isExpanded(3),
+                        onToggleExpand = { vm.toggleSettingsBlock(3) },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
+            if (filterIdx == 0 || filterIdx == 5) {
+                item(key = "blk_appearance") {
+                    AppearanceUiBlock(
+                        vm = vm,
+                        expanded = if (filterIdx == 5) true else isExpanded(4),
+                        onToggleExpand = { vm.toggleSettingsBlock(4) },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+                item(key = "blk_device") {
+                    DeviceFirmwareBlock(
+                        vm = vm,
+                        expanded = if (filterIdx == 5) true else isExpanded(5),
+                        onToggleExpand = { vm.toggleSettingsBlock(5) },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
                 }
             }
         }
@@ -3236,12 +2741,14 @@ fun SettingsTunerScreen(
 
 @Composable
 private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
+    val pal = LocalStudioColors.current
     val g = vm.global
     val bands = g.eqBands.ifEmpty { GlobalEqBand.defaults() }
     var eqTab by remember { mutableIntStateOf(0) }
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(pal.canvas)
             .verticalScroll(rememberScrollState())
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -3253,19 +2760,19 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
         ) {
             OutlinedButton(
                 onClick = onBack,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
-            ) { Text("< Back", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) { Text("< Back", color = pal.text, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
             Text(
                 "GLOBAL EQ",
                 fontWeight = FontWeight.Bold,
-                color = StudioColors.Teal,
+                color = pal.teal,
                 maxLines = 1,
             )
             StudioCompactSwitch(
                 checked = g.eqEnabled,
                 onCheckedChange = { vm.updateGlobal(g.copy(eqEnabled = it)) },
-                accentColor = StudioColors.Teal,
+                accentColor = pal.teal,
             )
         }
         Row(
@@ -3277,21 +2784,21 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                 options = listOf("Pre", "Post"),
                 selectedIndex = if (g.eqPost) 1 else 0,
                 onSelect = { idx -> vm.updateGlobal(g.copy(eqPost = idx == 1)) },
-                accentColor = StudioColors.Teal,
+                accentColor = pal.teal,
                 modifier = Modifier.weight(1f),
             )
             OutlinedButton(
                 onClick = {
                     vm.updateGlobal(g.copy(eqLowCutHz = 0, eqHighCutHz = 0, eqBandTypes = 0, eqBands = GlobalEqBand.defaults()))
                 },
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
-            ) { Text("Flat", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) { Text("Flat", color = pal.text, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
         }
         StudioEqVisualizer(
             eqSettings = g,
             enabled = g.eqEnabled,
-            accentColor = StudioColors.Teal,
+            accentColor = pal.teal,
             bandLabels = listOf("B1", "B2", "B3", "B4"),
             onBandDrag = { bi, hz, db, _ ->
                 val b = bands.getOrNull(bi) ?: return@StudioEqVisualizer
@@ -3308,17 +2815,17 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
             options = listOf("B1", "B2", "B3", "B4", "Cuts"),
             selectedIndex = eqTab,
             onSelect = { eqTab = it },
-            accentColor = StudioColors.Amber,
+            accentColor = pal.amber,
             modifier = Modifier.fillMaxWidth(),
         )
         if (eqTab == 4) {
             Card(
-                colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-                border = BorderStroke(1.dp, StudioColors.Border),
+                colors = CardDefaults.cardColors(containerColor = pal.cardDark),
+                border = BorderStroke(1.dp, pal.border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(12.dp)) {
-                    Text("Low Cut: ${if (g.eqLowCutHz == 0) "Off" else "${g.eqLowCutHz} Hz"}", fontWeight = FontWeight.SemiBold)
+                    Text("Low Cut: ${if (g.eqLowCutHz == 0) "Off" else "${g.eqLowCutHz} Hz"}", color = pal.text, fontWeight = FontWeight.SemiBold)
                     Slider(
                         value = g.eqLowCutHz.toFloat(),
                         onValueChange = { v ->
@@ -3327,7 +2834,7 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                         },
                         valueRange = 0f..500f,
                     )
-                    Text("High Cut: ${if (g.eqHighCutHz == 0) "Off" else "${g.eqHighCutHz} Hz"}", fontWeight = FontWeight.SemiBold)
+                    Text("High Cut: ${if (g.eqHighCutHz == 0) "Off" else "${g.eqHighCutHz} Hz"}", color = pal.text, fontWeight = FontWeight.SemiBold)
                     Slider(
                         value = if (g.eqHighCutHz == 0) 20000f else g.eqHighCutHz.toFloat(),
                         onValueChange = { v ->
@@ -3342,8 +2849,8 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
             val idx = eqTab.coerceIn(0, bands.lastIndex)
             val b = bands[idx]
             Card(
-                colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
-                border = BorderStroke(1.dp, StudioColors.Border),
+                colors = CardDefaults.cardColors(containerColor = pal.cardDark),
+                border = BorderStroke(1.dp, pal.border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3354,6 +2861,7 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                     ) {
                         Text(
                             "Band ${idx + 1}: ${b.freqHz} Hz · ${"%.1f".format(b.gainDb10 * 0.1f)} dB · Q ${"%.1f".format(b.qX10 * 0.1f)}",
+                            color = pal.text,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f),
                             maxLines = 1,
@@ -3370,12 +2878,12 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                                     val nextTypes = if (wantPk) (g.eqBandTypes or bit) else (g.eqBandTypes and bit.inv())
                                     vm.updateGlobal(g.copy(eqBandTypes = nextTypes))
                                 },
-                                accentColor = StudioColors.Teal,
+                                accentColor = pal.teal,
                                 modifier = Modifier.width(142.dp),
                             )
                         }
                     }
-                    Text("Freq: ${b.freqHz} Hz", style = MaterialTheme.typography.labelMedium, color = StudioColors.Muted)
+                    Text("Freq: ${b.freqHz} Hz", style = MaterialTheme.typography.labelMedium, color = pal.muted)
                     Slider(
                         value = b.freqHz.toFloat(),
                         onValueChange = { nv ->
@@ -3385,7 +2893,7 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                         },
                         valueRange = 20f..20000f,
                     )
-                    Text("Gain: ${"%.1f".format(b.gainDb10 * 0.1f)} dB", style = MaterialTheme.typography.labelMedium, color = StudioColors.Muted)
+                    Text("Gain: ${"%.1f".format(b.gainDb10 * 0.1f)} dB", style = MaterialTheme.typography.labelMedium, color = pal.muted)
                     Slider(
                         value = b.gainDb10 * 0.1f,
                         onValueChange = { nv ->
@@ -3395,7 +2903,7 @@ private fun GlobalEqSubmenu(vm: MainViewModel, onBack: () -> Unit) {
                         },
                         valueRange = -12f..12f,
                     )
-                    Text("Q: ${"%.1f".format(b.qX10 * 0.1f)}", style = MaterialTheme.typography.labelMedium, color = StudioColors.Muted)
+                    Text("Q: ${"%.1f".format(b.qX10 * 0.1f)}", style = MaterialTheme.typography.labelMedium, color = pal.muted)
                     Slider(
                         value = b.qX10 * 0.1f,
                         onValueChange = { nv ->

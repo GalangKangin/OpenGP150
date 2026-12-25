@@ -9326,680 +9326,1690 @@ impl OpenGp150App {
     }
 
     fn render_global_tab(&mut self, ui: &mut Ui, pal: Palette) {
-        let mut changed = false;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // === Card 1: Interactive I/O Signal Flow Diagram ===
-            Frame::new()
-                .fill(pal.card)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("I/O SIGNAL ROUTING & MIXER")
+        let filter_id = egui::Id::new("opengp150_global_filter_idx");
+        let collapse_id = egui::Id::new("opengp150_global_collapsed");
+        let mut filter_idx: u8 = ui.ctx().data(|d| d.get_temp::<u8>(filter_id).unwrap_or(0)).min(5);
+        let mut collapsed: [bool; 6] = ui
+            .ctx()
+            .data(|d| d.get_temp::<[bool; 6]>(collapse_id).unwrap_or([false; 6]));
+
+        // === Sticky Top Filter Pill Bar (pinned above ScrollArea) ===
+        Frame::new()
+            .fill(pal.card)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    const FILTERS: [(u8, &str); 6] = [
+                        (0, "All"),
+                        (1, "Audio"),
+                        (2, "Control"),
+                        (3, "Engine"),
+                        (4, "Looper"),
+                        (5, "System"),
+                    ];
+                    for (idx, lbl) in FILTERS {
+                        let active = filter_idx == idx;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .small()
                                 .strong()
+                                .color(if active { pal.canvas } else { pal.text }),
+                        )
+                        .fill(if active { pal.accent } else { pal.card_alt })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { pal.accent } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(12));
+                        if ui.add(btn).clicked() {
+                            filter_idx = idx;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let any_open = collapsed.iter().any(|&c| !c);
+                        let toggle_lbl = if any_open { "Collapse All" } else { "Expand All" };
+                        if ui.small_button(toggle_lbl).clicked() {
+                            collapsed = [any_open; 6];
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(8.0);
+
+        let mut changed = false;
+        let mut drum_changed = false;
+        let avail_w = ui.available_width();
+        let use_two_col = filter_idx == 0 && avail_w >= 760.0;
+
+        egui::ScrollArea::vertical()
+            .id_salt("global_6block_scroll")
+            .show(ui, |ui| {
+                if use_two_col {
+                    // Row 1: Audio | Control
+                    ui.columns(2, |cols| {
+                        changed |= self.render_global_card_audio(&mut cols[0], pal, &mut collapsed[0]);
+                        changed |= self.render_global_card_control(&mut cols[1], pal, &mut collapsed[1]);
+                    });
+                    ui.add_space(10.0);
+                    // Row 2: Engine & Telemetry | Looper & Rhythm
+                    ui.columns(2, |cols| {
+                        changed |= self.render_global_card_engine(&mut cols[0], pal, &mut collapsed[2]);
+                        let (c4, d4) = self.render_global_card_looper(&mut cols[1], pal, &mut collapsed[3]);
+                        changed |= c4;
+                        drum_changed |= d4;
+                    });
+                    ui.add_space(10.0);
+                    // Row 3: Appearance & UI | Device & Firmware
+                    ui.columns(2, |cols| {
+                        changed |= self.render_global_card_appearance(&mut cols[0], pal, &mut collapsed[4]);
+                        changed |= self.render_global_card_device(&mut cols[1], pal, &mut collapsed[5]);
+                    });
+                } else {
+                    let show = |idx: u8| filter_idx == 0 || filter_idx == idx;
+                    if show(1) {
+                        changed |= self.render_global_card_audio(ui, pal, &mut collapsed[0]);
+                        ui.add_space(8.0);
+                    }
+                    if show(2) {
+                        changed |= self.render_global_card_control(ui, pal, &mut collapsed[1]);
+                        ui.add_space(8.0);
+                    }
+                    if show(3) {
+                        changed |= self.render_global_card_engine(ui, pal, &mut collapsed[2]);
+                        ui.add_space(8.0);
+                    }
+                    if show(4) {
+                        let (c4, d4) = self.render_global_card_looper(ui, pal, &mut collapsed[3]);
+                        changed |= c4;
+                        drum_changed |= d4;
+                        ui.add_space(8.0);
+                    }
+                    if show(5) {
+                        changed |= self.render_global_card_appearance(ui, pal, &mut collapsed[4]);
+                        ui.add_space(8.0);
+                        changed |= self.render_global_card_device(ui, pal, &mut collapsed[5]);
+                    }
+                }
+                ui.add_space(6.0);
+            });
+
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(filter_id, filter_idx);
+            d.insert_temp(collapse_id, collapsed);
+        });
+
+        if changed {
+            self.sync_global();
+        }
+        if drum_changed {
+            self.sync_drum();
+        }
+    }
+
+    fn global_swatch_color(idx: u8, pal: Palette) -> Color32 {
+        match idx {
+            1 => pal.danger,
+            2 => pal.ok,
+            3 => pal.warn,
+            4 => pal.accent,
+            5 => pal.amp_mix,
+            6 => pal.accent.linear_multiply(0.8).gamma_multiply(1.15),
+            _ => pal.muted,
+        }
+    }
+
+    fn global_block_card(
+        ui: &mut Ui,
+        id_salt: &str,
+        title: &str,
+        badge: &str,
+        collapsed: &mut bool,
+        pal: Palette,
+        add_body: impl FnOnce(&mut Ui),
+    ) {
+        Frame::new()
+            .fill(pal.card)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(200.0));
+                let hdr_resp = ui
+                    .horizontal(|ui| {
+                        let arrow = if *collapsed { "▸" } else { "▾" };
+                        ui.label(
+                            RichText::new(format!("{arrow}  {title}"))
+                                .strong()
+                                .size(13.0)
                                 .color(pal.accent),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("Click output nodes to toggle No-Cab / TRS / USB / BT")
-                                    .small()
-                                    .color(pal.muted),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    // Interactive visual routing schematic
-                    let avail_w = ui.available_width().max(520.0);
-                    let (diag_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(avail_w, 152.0), Sense::hover());
-                    let p = ui.painter_at(diag_rect);
-                    p.rect_filled(diag_rect, 6.0, pal.canvas);
-                    p.rect_stroke(
-                        diag_rect,
-                        6.0,
-                        Stroke::new(1.0_f32, pal.border),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let cy = diag_rect.center().y;
-                    let x_in = diag_rect.left() + 14.0;
-                    let x_dsp = diag_rect.left() + (avail_w * 0.25).max(126.0);
-                    let x_split = diag_rect.left() + (avail_w * 0.47).max(246.0);
-                    let x_out = diag_rect.left() + (avail_w * 0.56).max(286.0);
-                    let out_w = (diag_rect.right() - x_out - 14.0).max(170.0);
-
-                    let in_rect = Rect::from_min_size(Pos2::new(x_in, cy - 24.0), Vec2::new(98.0, 48.0));
-                    let dsp_rect = Rect::from_min_size(Pos2::new(x_dsp, cy - 26.0), Vec2::new(108.0, 52.0));
-                    let row_h = 24.0;
-                    let row_gap = 4.0;
-                    let y0 = diag_rect.top() + 8.0;
-                    let out_l_rect = Rect::from_min_size(Pos2::new(x_out, y0), Vec2::new(out_w * 0.48, row_h));
-                    let out_r_rect = Rect::from_min_size(
-                        Pos2::new(x_out + out_w * 0.52, y0),
-                        Vec2::new(out_w * 0.48, row_h),
-                    );
-                    let main_out_rect =
-                        Rect::from_min_size(Pos2::new(x_out, y0 + row_h + row_gap), Vec2::new(out_w, row_h));
-                    let hp_rect =
-                        Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 2.0), Vec2::new(out_w, row_h));
-                    let usb_rect =
-                        Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 3.0), Vec2::new(out_w, row_h));
-                    let bt_rect =
-                        Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 4.0), Vec2::new(out_w, row_h));
-
-                    let wire_st = Stroke::new(1.5_f32, pal.wire);
-                    p.line_segment([Pos2::new(in_rect.right(), cy), Pos2::new(dsp_rect.left(), cy)], wire_st);
-                    p.line_segment([Pos2::new(dsp_rect.right(), cy), Pos2::new(x_split, cy)], wire_st);
-                    let bus_top = out_l_rect.center().y;
-                    let bus_bot = bt_rect.center().y;
-                    p.line_segment([Pos2::new(x_split, bus_top), Pos2::new(x_split, bus_bot)], wire_st);
-                    for ry in [
-                        bus_top,
-                        main_out_rect.center().y,
-                        hp_rect.center().y,
-                        usb_rect.center().y,
-                        bus_bot,
-                    ] {
-                        p.line_segment([Pos2::new(x_split, ry), Pos2::new(x_out, ry)], wire_st);
-                    }
-
-                    // Guitar In box
-                    p.rect_filled(in_rect, 5.0, pal.card);
-                    p.rect_stroke(in_rect, 5.0, Stroke::new(1.2_f32, pal.accent), egui::StrokeKind::Inside);
-                    p.text(
-                        Pos2::new(in_rect.center().x, in_rect.top() + 14.0),
-                        Align2::CENTER_CENTER,
-                        "GUITAR IN",
-                        egui::FontId::proportional(10.5),
-                        pal.accent,
-                    );
-                    p.text(
-                        Pos2::new(in_rect.center().x, in_rect.top() + 32.0),
-                        Align2::CENTER_CENTER,
-                        format!("{:+} dB", self.global.input_level_db),
-                        egui::FontId::monospace(12.0),
-                        pal.text,
-                    );
-
-                    // 12-Block DSP Core box
-                    p.rect_filled(dsp_rect, 5.0, pal.card_alt);
-                    p.rect_stroke(dsp_rect, 5.0, Stroke::new(1.2_f32, pal.ok), egui::StrokeKind::Inside);
-                    p.text(
-                        Pos2::new(dsp_rect.center().x, dsp_rect.top() + 16.0),
-                        Align2::CENTER_CENTER,
-                        "12-BLOCK DSP",
-                        egui::FontId::proportional(10.5),
-                        pal.text,
-                    );
-                    let eq_tag = if self.global.eq_enabled {
-                        if self.global.eq_post { "EQ: POST" } else { "EQ: PRE" }
-                    } else {
-                        "EQ: OFF"
-                    };
-                    p.text(
-                        Pos2::new(dsp_rect.center().x, dsp_rect.top() + 35.0),
-                        Align2::CENTER_CENTER,
-                        eq_tag,
-                        egui::FontId::monospace(10.5),
-                        if self.global.eq_enabled { pal.accent } else { pal.muted },
-                    );
-
-                    // Interactive output pills
-                    let draw_pill = |r: Rect, label: &str, col: Color32, active: bool| {
-                        let fill = if active { col.linear_multiply(0.22) } else { pal.card };
-                        p.rect_filled(r, 4.0, fill);
-                        p.rect_stroke(
-                            r,
-                            4.0,
-                            Stroke::new(1.1_f32, if active { col } else { pal.border }),
-                            egui::StrokeKind::Inside,
-                        );
-                        p.text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            egui::FontId::proportional(10.5),
-                            if active { pal.text } else { pal.muted },
-                        );
-                    };
-
-                    let l_lbl = if self.global.no_cab_left { "MAIN L: NO-CAB" } else { "MAIN L: CAB ON" };
-                    let r_lbl = if self.global.no_cab_right { "MAIN R: NO-CAB" } else { "MAIN R: CAB ON" };
-                    draw_pill(out_l_rect, l_lbl, if self.global.no_cab_left { pal.warn } else { pal.ok }, true);
-                    draw_pill(out_r_rect, r_lbl, if self.global.no_cab_right { pal.warn } else { pal.ok }, true);
-
-                    let main_out_lbl = match self.global.main_out_mode {
-                        1 => "MAIN OUT: Mono Sum (L+R)",
-                        2 => "MAIN OUT: Left Only",
-                        _ => "MAIN OUT: Stereo",
-                    };
-                    draw_pill(
-                        main_out_rect,
-                        main_out_lbl,
-                        if self.global.main_out_mode == 0 { pal.ok } else { pal.accent },
-                        true,
-                    );
-
-                    let hp_lbl = if self.global.hp_mode == 0 {
-                        "PHONES: TRS (Stereo)"
-                    } else {
-                        "PHONES: TRRS (Headset)"
-                    };
-                    draw_pill(hp_rect, hp_lbl, pal.accent, true);
-
-                    const USB_MODES: [&str; 3] = ["Normal", "Dry", "Reamp"];
-                    let usb_lbl = format!(
-                        "USB-C UAC2: {}  (Play {}% / Rec {}%)",
-                        USB_MODES[(self.global.usb_mode as usize).min(2)],
-                        self.global.usb_audio_vol,
-                        self.global.usb_rec_vol
-                    );
-                    draw_pill(usb_rect, &usb_lbl, pal.accent, true);
-
-                    let bt_state = if !self.bt_enabled {
-                        "OFF (Click to Enable)"
-                    } else {
-                        match (self.bt_audio_connected, self.ble_connected) {
-                            (true, true) => "ON — Audio + BLE",
-                            (true, false) => "ON — Audio",
-                            (false, true) => "ON — BLE",
-                            (false, false) => "ON — Discoverable",
-                        }
-                    };
-                    let bt_lbl = format!("BLUETOOTH: {bt_state} ({}%)", self.global.bt_vol);
-                    draw_pill(bt_rect, &bt_lbl, Color32::from_rgb(64, 156, 255), self.bt_enabled);
-
-                    if ui.interact(out_l_rect, ui.id().with("io_l"), Sense::click()).clicked() {
-                        self.global.no_cab_left = !self.global.no_cab_left;
-                        changed = true;
-                    }
-                    if ui.interact(out_r_rect, ui.id().with("io_r"), Sense::click()).clicked() {
-                        self.global.no_cab_right = !self.global.no_cab_right;
-                        changed = true;
-                    }
-                    if ui.interact(main_out_rect, ui.id().with("io_main_mode"), Sense::click()).clicked() {
-                        self.global.main_out_mode = (self.global.main_out_mode + 1) % 3;
-                        changed = true;
-                    }
-                    if ui.interact(hp_rect, ui.id().with("io_hp"), Sense::click()).clicked() {
-                        self.global.hp_mode = u8::from(self.global.hp_mode == 0);
-                        changed = true;
-                    }
-                    if ui.interact(usb_rect, ui.id().with("io_usb"), Sense::click()).clicked() {
-                        self.global.usb_mode = (self.global.usb_mode + 1) % 3;
-                        changed = true;
-                    }
-                    if ui.interact(bt_rect, ui.id().with("io_bt"), Sense::click()).clicked() {
-                        let next = !self.bt_enabled;
-                        let res = self.link.as_mut().map(|l| l.set_bt_enabled(next));
-                        match res {
-                            Some(Ok(bt)) => {
-                                self.apply_bt_diag(&bt);
-                                self.status_msg = format!(
-                                    "Bluetooth turned {}",
-                                    if self.bt_enabled { "ON" } else { "OFF" }
-                                );
-                            }
-                            Some(Err(e)) => self.status_msg = format!("BT toggle failed: {e}"),
-                            None => self.bt_enabled = next,
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    egui::Grid::new("global_io_sliders")
-                        .num_columns(4)
-                        .spacing([14.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Input Trim:");
-                            changed |= widget_committed(
-                                &ui.add(
-                                    egui::Slider::new(&mut self.global.input_level_db, -20..=20)
-                                        .suffix(" dB"),
-                                ),
-                            );
-                            ui.label("Main Output:");
-                            changed |= widget_committed(
-                                &ui.add(
-                                    egui::Slider::new(&mut self.global.output_vol, 0..=100)
-                                        .suffix("%"),
-                                ),
-                            );
-                            ui.end_row();
-
-                            ui.label("USB Play Vol:");
-                            changed |= widget_committed(
-                                &ui.add(
-                                    egui::Slider::new(&mut self.global.usb_audio_vol, 0..=100)
-                                        .suffix("%"),
-                                ),
-                            );
-                            ui.label("USB Rec Vol:");
-                            changed |= widget_committed(
-                                &ui.add(
-                                    egui::Slider::new(&mut self.global.usb_rec_vol, 0..=100)
-                                        .suffix("%"),
-                                ),
-                            );
-                            ui.end_row();
-
-                            ui.label("BT Audio Vol:");
-                            changed |= widget_committed(
-                                &ui.add(
-                                    egui::Slider::new(&mut self.global.bt_vol, 0..=100).suffix("%"),
-                                ),
-                            );
-                            ui.label("MIDI In / Ch:");
-                            ui.horizontal(|ui| {
-                                const MIDI_SRCS: [&str; 4] = ["TRS IN", "USB", "BT MIDI", "All"];
-                                egui::ComboBox::from_id_salt("g_midi_src")
-                                    .width(74.0)
-                                    .selected_text(
-                                        MIDI_SRCS[(self.global.midi_in_source as usize).min(3)],
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for (i, &lbl) in MIDI_SRCS.iter().enumerate() {
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut self.global.midi_in_source,
-                                                    i as u8,
-                                                    lbl,
-                                                )
-                                                .changed();
-                                        }
+                            if !badge.is_empty() {
+                                Frame::new()
+                                    .fill(pal.card_alt)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(badge).small().color(pal.muted));
                                     });
-                                ui.label("Ch:");
-                                changed |= widget_committed(
-                                    &ui.add(
-                                        egui::DragValue::new(&mut self.global.midi_channel)
-                                            .range(0..=16),
-                                    ),
-                                );
-                            });
-                            ui.end_row();
-
-                            ui.label("MIDI CC Profile:");
-                            ui.horizontal(|ui| {
-                                changed |= ui
-                                    .selectable_value(&mut self.global.midi_cc_profile, 0, "Factory CC Map")
-                                    .changed();
-                                changed |= ui
-                                    .selectable_value(&mut self.global.midi_cc_profile, 1, "Custom")
-                                    .changed();
-                            });
-                            ui.end_row();
-
-                            ui.label("Footswitch Mode:");
-                            ui.horizontal_wrapped(|ui| {
-                                for (m, lbl) in [
-                                    (0u8, "Patch"),
-                                    (1u8, "Stomp"),
-                                    (2u8, "Scenes"),
-                                    (3u8, "Hybrid"),
-                                    (4u8, "Setlist"),
-                                ] {
-                                    changed |= ui
-                                        .selectable_value(&mut self.global.footswitch_mode, m, lbl)
-                                        .changed();
-                                }
-                            });
-                            ui.label("MIDI Sync & TX:");
-                            ui.horizontal_wrapped(|ui| {
-                                changed |= ui
-                                    .checkbox(&mut self.global.midi_tx_feedback, "TX Feedback")
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.global.midi_clock_sync, "Clock BPM")
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.global.auto_save_preset, "Auto-Save Preset")
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.global.fine_param_step, "Extra-Fine Step (0.1)")
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.global.reamp_dry_monitor, "Re-Amp Dry Monitor")
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.global.preset_spillover, "Preset Spillover (Trails)")
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.global.setlist_in_cycle, "Setlist in Hold FS B")
-                                    .changed();
-                            });
-                            ui.label("EXP/FS Jack:");
-                            ui.horizontal(|ui| {
-                                for (m, lbl) in [(0u8, "Dual FS"), (1, "Ext EXP"), (2, "TRS MIDI")] {
-                                    if ui
-                                        .selectable_value(&mut self.global.ext_jack_mode, m, lbl)
-                                        .changed()
-                                    {
-                                        if m != 1 {
-                                            self.global.exp_source = 0;
-                                        } else if self.global.exp_source == 0 {
-                                            self.global.exp_source = 2;
-                                        }
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            ui.label("Global CCs:");
-                            ui.horizontal(|ui| {
-                                fn cc_opt_drag(ui: &mut Ui, label: &str, cc: &mut u8) -> bool {
-                                    ui.label(label);
-                                    let mut v = if *cc == 0xFF { -1i16 } else { (*cc & 0x7F) as i16 };
-                                    let resp = ui.add(
-                                        egui::DragValue::new(&mut v).range(-1..=127).custom_formatter(
-                                            |x, _| {
-                                                if (x as i16) < 0 {
-                                                    "Off".to_string()
-                                                } else {
-                                                    format!("CC{}", x as i16)
-                                                }
-                                            },
-                                        ),
-                                    );
-                                    if resp.changed() {
-                                        *cc = if v < 0 { 0xFF } else { (v as u8) & 0x7F };
-                                    }
-                                    widget_committed(&resp)
-                                }
-                                changed |= cc_opt_drag(ui, "Vol", &mut self.global.global_cc_vol);
-                                changed |= cc_opt_drag(ui, "In", &mut self.global.global_cc_gain);
-                                changed |= cc_opt_drag(ui, "Stomp", &mut self.global.global_cc_stomp_mode);
-                            });
-                            ui.end_row();
+                            }
                         });
-                    ui.add_space(6.0);
-                    // === 5-Second "Strum Hard" Gain Calibration ===
-                    Frame::new()
-                        .fill(pal.bg)
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0_f32, if self.auto_trim_until.is_some() { pal.warn } else { pal.border }))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Gain Calibration:").strong().color(pal.accent));
-                                if let Some(deadline) = self.auto_trim_until {
-                                    let now = std::time::Instant::now();
-                                    if now >= deadline {
-                                        let pk = self.auto_trim_peak;
-                                        self.auto_trim_until = None;
-                                        if pk < 0.001 {
-                                            self.auto_trim_msg = format!(
-                                                "Signal too quiet (<-60 dBFS); kept {} dB.",
-                                                self.global.input_level_db
-                                            );
-                                        } else {
-                                            let next_db = opengp150_core::recommend_gain_calibration_db(pk, self.global.input_level_db);
-                                            let pk_db = 20.0 * pk.max(1e-6).log10();
-                                            self.global.input_level_db = next_db;
-                                            self.auto_trim_msg = format!(
-                                                "Raw peak {pk_db:.1} dBFS -> Applied gain {next_db:+} dB (target -6 dBFS)."
-                                            );
-                                            changed = true;
-                                        }
-                                    } else {
-                                        let rem = deadline.duration_since(now).as_secs_f32();
-                                        let live_db = 20.0 * self.auto_trim_live_peak.max(1e-5).log10();
-                                        let pk_db = 20.0 * self.auto_trim_peak.max(1e-5).log10();
-                                        let bar_frac = ((live_db + 60.0) / 60.0).clamp(0.0, 1.0);
-                                        ui.ctx().request_repaint();
-                                        ui.colored_label(
-                                            pal.warn,
-                                            format!("Strum hard! {rem:.1}s left | Live {live_db:.0} dBFS | Peak {pk_db:.1} dBFS"),
-                                        );
-                                        ui.add_sized(
-                                            Vec2::new(140.0, 12.0),
-                                            egui::ProgressBar::new(bar_frac),
-                                        );
-                                        if ui.button("Cancel").clicked() {
-                                            self.auto_trim_until = None;
-                                            self.auto_trim_msg = "Gain Calibration cancelled.".to_string();
-                                        }
-                                    }
-                                } else if ui.button("Start 5s Gain Calibration").clicked() {
-                                    self.auto_trim_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
-                                    self.auto_trim_peak = 0.0;
-                                    self.auto_trim_live_peak = 0.0;
-                                    self.auto_trim_msg = "Strum your loudest chord for 5 seconds...".to_string();
-                                }
-                                if !self.auto_trim_msg.is_empty() && self.auto_trim_until.is_none() {
-                                    ui.colored_label(pal.ok, &self.auto_trim_msg);
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
-                    self.render_bt_bridge_controls(ui, pal);
-                });
+                    })
+                    .response;
+                if ui
+                    .interact(hdr_resp.rect, ui.id().with(("gblk_hdr", id_salt)), Sense::click())
+                    .clicked()
+                {
+                    *collapsed = !*collapsed;
+                }
+                if !*collapsed {
+                    ui.add_space(2.0);
+                    add_body(ui);
+                }
+            });
+    }
 
-            ui.add_space(8.0);
+    fn global_sub_header(ui: &mut Ui, title: &str, pal: Palette) {
+        ui.add_space(6.0);
+        ui.label(RichText::new(title).size(10.0).strong().color(pal.muted));
+        let (r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), 2.0), Sense::hover());
+        ui.painter().line_segment(
+            [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
+            Stroke::new(1.0_f32, pal.border),
+        );
+        ui.add_space(4.0);
+    }
 
-            // === Card 2: Global Parametric EQ Summary Link (dedicated tab) ===
+    fn global_setting_row(
+        ui: &mut Ui,
+        label: &str,
+        pal: Palette,
+        add_right: impl FnOnce(&mut Ui),
+    ) {
+        let row_w = ui.available_width().max(180.0);
+        let label_w = if row_w >= 340.0 { 138.0 } else { (row_w * 0.36).clamp(92.0, 128.0) };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized(
+                Vec2::new(label_w, 18.0),
+                egui::Label::new(RichText::new(label).small().color(pal.text)).wrap(),
+            );
+            add_right(ui);
+        });
+        let (r, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
+            Stroke::new(0.6_f32, pal.border.linear_multiply(0.5)),
+        );
+        ui.add_space(3.0);
+    }
+
+    fn global_dbfs_bar(ui: &mut Ui, label: &str, peak: f32, pal: Palette) {
+        let pk = peak.max(0.0);
+        let db = 20.0 * pk.max(1e-5).log10();
+        let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let clipping = db >= -0.5;
+        let bar_col = if clipping {
+            pal.danger
+        } else if db >= -6.0 {
+            pal.warn
+        } else {
+            pal.ok
+        };
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                Vec2::new(92.0, 16.0),
+                egui::Label::new(RichText::new(label).small().color(pal.muted)),
+            );
+            let bar_w = (ui.available_width() - 96.0).max(60.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 3.0, pal.canvas);
+            p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+            if frac > 0.002 {
+                let fill_r =
+                    Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
+                p.rect_filled(fill_r, 3.0, bar_col);
+            }
+            let db_txt = if pk < 0.001 {
+                "<-60 dB".to_string()
+            } else {
+                format!("{db:+.1} dB")
+            };
+            ui.add_sized(
+                Vec2::new(56.0, 16.0),
+                egui::Label::new(
+                    RichText::new(db_txt)
+                        .monospace()
+                        .small()
+                        .color(if clipping { pal.danger } else { pal.text }),
+                ),
+            );
+            let (led_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            ui.painter().circle_filled(
+                led_r.center(),
+                4.2,
+                if clipping { pal.danger } else { pal.card_alt },
+            );
+            ui.painter().circle_stroke(
+                led_r.center(),
+                4.2,
+                Stroke::new(0.8_f32, if clipping { pal.danger } else { pal.border }),
+            );
+        });
+    }
+
+    fn render_global_io_diagram(&mut self, ui: &mut Ui, pal: Palette) -> bool {
+        let mut changed = false;
+        let avail_w = ui.available_width().max(260.0);
+        if avail_w < 380.0 {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(
+                        self.global.no_cab_left,
+                        if self.global.no_cab_left { "L: NO-CAB" } else { "L: CAB ON" },
+                    )
+                    .clicked()
+                {
+                    self.global.no_cab_left = !self.global.no_cab_left;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(
+                        self.global.no_cab_right,
+                        if self.global.no_cab_right { "R: NO-CAB" } else { "R: CAB ON" },
+                    )
+                    .clicked()
+                {
+                    self.global.no_cab_right = !self.global.no_cab_right;
+                    changed = true;
+                }
+                let eq_tag = if self.global.eq_enabled {
+                    if self.global.eq_post { "EQ: POST" } else { "EQ: PRE" }
+                } else {
+                    "EQ: OFF"
+                };
+                if ui.selectable_label(self.global.eq_enabled, eq_tag).clicked() {
+                    self.global.eq_enabled = !self.global.eq_enabled;
+                    changed = true;
+                }
+            });
+            return changed;
+        }
+
+        let (diag_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 134.0), Sense::hover());
+        let p = ui.painter_at(diag_rect);
+        p.rect_filled(diag_rect, 6.0, pal.canvas);
+        p.rect_stroke(
+            diag_rect,
+            6.0,
+            Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let cy = diag_rect.center().y;
+        let pad = 10.0;
+        let x_in = diag_rect.left() + pad;
+        let in_w = (avail_w * 0.17).clamp(72.0, 96.0);
+        let dsp_w = (avail_w * 0.19).clamp(80.0, 108.0);
+        let x_dsp = x_in + in_w + (avail_w * 0.03).clamp(10.0, 22.0);
+        let x_split = x_dsp + dsp_w + (avail_w * 0.03).clamp(10.0, 22.0);
+        let x_out = x_split + (avail_w * 0.03).clamp(10.0, 20.0);
+        let out_w = (diag_rect.right() - x_out - pad).max(120.0);
+
+        let in_rect = Rect::from_min_size(Pos2::new(x_in, cy - 22.0), Vec2::new(in_w, 44.0));
+        let dsp_rect = Rect::from_min_size(Pos2::new(x_dsp, cy - 24.0), Vec2::new(dsp_w, 48.0));
+        let row_h = 20.0;
+        let row_gap = 4.0;
+        let y0 = diag_rect.top() + 9.0;
+        let out_l_rect = Rect::from_min_size(Pos2::new(x_out, y0), Vec2::new(out_w * 0.485, row_h));
+        let out_r_rect = Rect::from_min_size(
+            Pos2::new(x_out + out_w * 0.515, y0),
+            Vec2::new(out_w * 0.485, row_h),
+        );
+        let main_out_rect =
+            Rect::from_min_size(Pos2::new(x_out, y0 + row_h + row_gap), Vec2::new(out_w, row_h));
+        let hp_rect =
+            Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 2.0), Vec2::new(out_w, row_h));
+        let usb_rect =
+            Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 3.0), Vec2::new(out_w, row_h));
+        let bt_rect =
+            Rect::from_min_size(Pos2::new(x_out, y0 + (row_h + row_gap) * 4.0), Vec2::new(out_w, row_h));
+
+        let wire_st = Stroke::new(1.3_f32, pal.wire);
+        p.line_segment([Pos2::new(in_rect.right(), cy), Pos2::new(dsp_rect.left(), cy)], wire_st);
+        p.line_segment([Pos2::new(dsp_rect.right(), cy), Pos2::new(x_split, cy)], wire_st);
+        let bus_top = out_l_rect.center().y;
+        let bus_bot = bt_rect.center().y;
+        p.line_segment([Pos2::new(x_split, bus_top), Pos2::new(x_split, bus_bot)], wire_st);
+        for ry in [
+            bus_top,
+            main_out_rect.center().y,
+            hp_rect.center().y,
+            usb_rect.center().y,
+            bus_bot,
+        ] {
+            p.line_segment([Pos2::new(x_split, ry), Pos2::new(x_out, ry)], wire_st);
+        }
+
+        p.rect_filled(in_rect, 5.0, pal.card);
+        p.rect_stroke(in_rect, 5.0, Stroke::new(1.1_f32, pal.accent), egui::StrokeKind::Inside);
+        p.text(
+            Pos2::new(in_rect.center().x, in_rect.top() + 13.0),
+            Align2::CENTER_CENTER,
+            "GUITAR IN",
+            egui::FontId::proportional(9.5),
+            pal.accent,
+        );
+        p.text(
+            Pos2::new(in_rect.center().x, in_rect.top() + 29.0),
+            Align2::CENTER_CENTER,
+            format!("{:+} dB", self.global.input_level_db),
+            egui::FontId::monospace(11.0),
+            pal.text,
+        );
+
+        p.rect_filled(dsp_rect, 5.0, pal.card_alt);
+        p.rect_stroke(dsp_rect, 5.0, Stroke::new(1.1_f32, pal.ok), egui::StrokeKind::Inside);
+        p.text(
+            Pos2::new(dsp_rect.center().x, dsp_rect.top() + 15.0),
+            Align2::CENTER_CENTER,
+            "12-BLOCK DSP",
+            egui::FontId::proportional(9.5),
+            pal.text,
+        );
+        let eq_tag = if self.global.eq_enabled {
+            if self.global.eq_post { "EQ: POST" } else { "EQ: PRE" }
+        } else {
+            "EQ: OFF"
+        };
+        p.text(
+            Pos2::new(dsp_rect.center().x, dsp_rect.top() + 32.0),
+            Align2::CENTER_CENTER,
+            eq_tag,
+            egui::FontId::monospace(9.5),
+            if self.global.eq_enabled { pal.accent } else { pal.muted },
+        );
+
+        let draw_pill = |r: Rect, label: &str, col: Color32, active: bool| {
+            let fill = if active { col.linear_multiply(0.22) } else { pal.card };
+            p.rect_filled(r, 4.0, fill);
+            p.rect_stroke(
+                r,
+                4.0,
+                Stroke::new(1.0_f32, if active { col } else { pal.border }),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(9.5),
+                if active { pal.text } else { pal.muted },
+            );
+        };
+
+        let l_lbl = if self.global.no_cab_left { "L: NO-CAB" } else { "L: CAB" };
+        let r_lbl = if self.global.no_cab_right { "R: NO-CAB" } else { "R: CAB" };
+        draw_pill(out_l_rect, l_lbl, if self.global.no_cab_left { pal.warn } else { pal.ok }, true);
+        draw_pill(out_r_rect, r_lbl, if self.global.no_cab_right { pal.warn } else { pal.ok }, true);
+
+        let main_out_lbl = match self.global.main_out_mode {
+            1 => "MAIN: Mono Sum",
+            2 => "MAIN: Left Only",
+            _ => "MAIN: Stereo",
+        };
+        draw_pill(
+            main_out_rect,
+            main_out_lbl,
+            if self.global.main_out_mode == 0 { pal.ok } else { pal.accent },
+            true,
+        );
+        let hp_lbl = if self.global.hp_mode == 0 { "HP: TRS" } else { "HP: TRRS" };
+        draw_pill(hp_rect, hp_lbl, pal.accent, true);
+
+        const USB_MODES: [&str; 3] = ["Normal", "DryOut", "Re-Amp"];
+        let usb_lbl = format!(
+            "USB: {} ({}%/{}%)",
+            USB_MODES[(self.global.usb_mode as usize).min(2)],
+            self.global.usb_audio_vol,
+            self.global.usb_rec_vol
+        );
+        draw_pill(usb_rect, &usb_lbl, pal.accent, true);
+
+        let bt_state = if !self.bt_enabled {
+            "OFF"
+        } else {
+            match (self.bt_audio_connected, self.ble_connected) {
+                (true, true) => "Audio+BLE",
+                (true, false) => "Audio",
+                (false, true) => "BLE",
+                (false, false) => "Ready",
+            }
+        };
+        draw_pill(
+            bt_rect,
+            &format!("BT: {bt_state} ({}%)", self.global.bt_vol),
+            pal.accent,
+            self.bt_enabled,
+        );
+
+        if ui.interact(out_l_rect, ui.id().with("io_l"), Sense::click()).clicked() {
+            self.global.no_cab_left = !self.global.no_cab_left;
+            changed = true;
+        }
+        if ui.interact(out_r_rect, ui.id().with("io_r"), Sense::click()).clicked() {
+            self.global.no_cab_right = !self.global.no_cab_right;
+            changed = true;
+        }
+        if ui.interact(main_out_rect, ui.id().with("io_main_mode"), Sense::click()).clicked() {
+            self.global.main_out_mode = (self.global.main_out_mode + 1) % 3;
+            changed = true;
+        }
+        if ui.interact(hp_rect, ui.id().with("io_hp"), Sense::click()).clicked() {
+            self.global.hp_mode = u8::from(self.global.hp_mode == 0);
+            changed = true;
+        }
+        if ui.interact(usb_rect, ui.id().with("io_usb"), Sense::click()).clicked() {
+            self.global.usb_mode = (self.global.usb_mode + 1) % 3;
+            changed = true;
+        }
+        if ui.interact(bt_rect, ui.id().with("io_bt"), Sense::click()).clicked() {
+            let next = !self.bt_enabled;
+            let res = self.link.as_mut().map(|l| l.set_bt_enabled(next));
+            match res {
+                Some(Ok(bt)) => {
+                    self.apply_bt_diag(&bt);
+                    self.status_msg = format!(
+                        "Bluetooth turned {}",
+                        if self.bt_enabled { "ON" } else { "OFF" }
+                    );
+                }
+                Some(Err(e)) => self.status_msg = format!("BT toggle failed: {e}"),
+                None => self.bt_enabled = next,
+            }
+        }
+        changed
+    }
+
+    fn render_global_card_audio(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
+        let mut changed = false;
+        let out_badge = format!("{:+} dB | {}%", self.global.input_level_db, self.global.output_vol);
+        Self::global_block_card(ui, "audio", "AUDIO", &out_badge, collapsed, pal, |ui| {
+            Self::global_sub_header(ui, "I/O & ROUTING", pal);
+            changed |= self.render_global_io_diagram(ui, pal);
+            ui.add_space(6.0);
+
+            Self::global_setting_row(ui, "Main Out Mode", pal, |ui| {
+                for (m, lbl) in [(0u8, "Stereo"), (1, "Mono Sum"), (2, "Left Only")] {
+                    if ui.selectable_label(self.global.main_out_mode == m, lbl).clicked() {
+                        self.global.main_out_mode = m;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "Output Vol", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.global.output_vol, 0..=100).suffix("%")),
+                );
+            });
+            Self::global_setting_row(ui, "No-Cab L / R", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.no_cab_left, "Left").changed();
+                changed |= ui.checkbox(&mut self.global.no_cab_right, "Right").changed();
+            });
+            Self::global_setting_row(ui, "HP Out Mode", pal, |ui| {
+                for (m, lbl) in [(0u8, "TRS"), (1, "TRRS")] {
+                    if ui.selectable_label(self.global.hp_mode == m, lbl).clicked() {
+                        self.global.hp_mode = m;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "USB Routing", pal, |ui| {
+                for (m, lbl) in [(0u8, "Normal"), (1, "DryOut"), (2, "Re-Amp")] {
+                    if ui.selectable_label(self.global.usb_mode == m, lbl).clicked() {
+                        self.global.usb_mode = m;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "USB Play Vol", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.global.usb_audio_vol, 0..=100).suffix("%")),
+                );
+            });
+            Self::global_setting_row(ui, "USB Rec Vol", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.global.usb_rec_vol, 0..=100).suffix("%")),
+                );
+            });
+            Self::global_setting_row(ui, "Re-Amp Dry Monitor", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.reamp_dry_monitor, "On").changed();
+            });
+            Self::global_setting_row(ui, "Global EQ", pal, |ui| {
+                if ui
+                    .selectable_label(
+                        self.global.eq_enabled,
+                        if self.global.eq_enabled { "On" } else { "Off" },
+                    )
+                    .clicked()
+                {
+                    self.global.eq_enabled = !self.global.eq_enabled;
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(if self.global.eq_post { "Post" } else { "Pre" })
+                        .small()
+                        .color(pal.muted),
+                );
+                if ui.small_button("Open Global EQ >").clicked() {
+                    self.system_tab = SystemTab::GlobalEq;
+                }
+            });
+            Self::global_setting_row(ui, "Preset Spillover", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.preset_spillover, "Trails On").changed();
+            });
+
+            Self::global_sub_header(ui, "INPUT CALIBRATION", pal);
+            Self::global_setting_row(ui, "Input Trim / Pad", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(
+                        egui::Slider::new(&mut self.global.input_level_db, -12..=12)
+                            .clamping(egui::SliderClamping::Never)
+                            .suffix(" dB"),
+                    )
+                    .on_hover_text("Range: -12..+12 dB (preserves ±20 dB firmware calibration)"),
+                );
+                if ui.small_button("0.0 dB").clicked() {
+                    self.global.input_level_db = 0;
+                    changed = true;
+                }
+            });
+
+            // 5-Second "Strum Hard" Gain Calibration wizard
             Frame::new()
-                .fill(pal.card)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .inner_margin(Margin::same(10))
+                .fill(pal.bg)
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if self.auto_trim_until.is_some() { pal.warn } else { pal.border },
+                ))
+                .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("5s Gain Cal:").small().strong().color(pal.accent));
+                        if let Some(deadline) = self.auto_trim_until {
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                let pk = self.auto_trim_peak;
+                                self.auto_trim_until = None;
+                                if pk < 0.001 {
+                                    self.auto_trim_msg = format!(
+                                        "Signal too quiet (<-60 dBFS); kept {} dB.",
+                                        self.global.input_level_db
+                                    );
+                                } else {
+                                    let next_db = opengp150_core::recommend_gain_calibration_db(
+                                        pk,
+                                        self.global.input_level_db,
+                                    );
+                                    let pk_db = 20.0 * pk.max(1e-6).log10();
+                                    self.global.input_level_db = next_db;
+                                    self.auto_trim_msg = format!(
+                                        "Raw peak {pk_db:.1} dBFS -> Applied {next_db:+} dB (target -6 dBFS)."
+                                    );
+                                    changed = true;
+                                }
+                            } else {
+                                let rem = deadline.duration_since(now).as_secs_f32();
+                                let live_db = 20.0 * self.auto_trim_live_peak.max(1e-5).log10();
+                                let pk_db = 20.0 * self.auto_trim_peak.max(1e-5).log10();
+                                let bar_frac = ((live_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                                ui.ctx().request_repaint();
+                                ui.colored_label(
+                                    pal.warn,
+                                    format!("Strum hard! {rem:.1}s | Live {live_db:.0} | Pk {pk_db:.1} dBFS"),
+                                );
+                                ui.add_sized(Vec2::new(110.0, 10.0), egui::ProgressBar::new(bar_frac));
+                                if ui.small_button("Cancel").clicked() {
+                                    self.auto_trim_until = None;
+                                    self.auto_trim_msg = "Gain Calibration cancelled.".to_string();
+                                }
+                            }
+                        } else if ui.small_button("Start 5s Gain Calibration").clicked() {
+                            self.auto_trim_until =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                            self.auto_trim_peak = 0.0;
+                            self.auto_trim_live_peak = 0.0;
+                            self.auto_trim_msg = "Strum your loudest chord for 5 seconds...".to_string();
+                        }
+                        if !self.auto_trim_msg.is_empty() && self.auto_trim_until.is_none() {
+                            ui.colored_label(pal.ok, RichText::new(&self.auto_trim_msg).small());
+                        }
+                    });
+                });
+
+            ui.add_space(5.0);
+            let raw_pk = self
+                .custom_ext_diag
+                .map(|e| e.raw_adc_peak)
+                .or_else(|| self.custom_telemetry.map(|t| t.input_peak))
+                .unwrap_or(0.0);
+            let post_pk = self
+                .custom_ext_diag
+                .map(|e| e.post_dsp_peak)
+                .or_else(|| self.custom_telemetry.map(|t| t.output_peak))
+                .unwrap_or(0.0);
+            Self::global_dbfs_bar(ui, "Raw ADC dBFS", raw_pk, pal);
+            ui.add_space(2.0);
+            Self::global_dbfs_bar(ui, "Post-DSP dBFS", post_pk, pal);
+            ui.label(
+                RichText::new("Clip LED trips at >= -0.5 dBFS")
+                    .size(9.5)
+                    .color(pal.muted),
+            );
+        });
+        changed
+    }
+
+    fn render_global_card_control(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
+        let mut changed = false;
+        const EXP_TARGETS: [&str; 8] = [
+            "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Pitch Bend",
+        ];
+        const FS_MODES: [(u8, &str); 5] = [
+            (0, "Preset"),
+            (1, "Stomp"),
+            (2, "Scene"),
+            (3, "Hybrid"),
+            (4, "Setlist"),
+        ];
+        let badge = format!(
+            "Ch {} | {}",
+            if self.global.midi_channel == 0 {
+                "Omni".to_string()
+            } else {
+                self.global.midi_channel.to_string()
+            },
+            FS_MODES[(self.global.footswitch_mode as usize).min(4)].1
+        );
+        Self::global_block_card(ui, "control", "CONTROL", &badge, collapsed, pal, |ui| {
+            // --- MIDI ---
+            Self::global_sub_header(ui, "MIDI", pal);
+            Self::global_setting_row(ui, "MIDI Channel", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::DragValue::new(&mut self.global.midi_channel).range(0..=16)),
+                );
+                ui.label(RichText::new("(0 = Omni)").small().color(pal.muted));
+            });
+            Self::global_setting_row(ui, "MIDI Input Source", pal, |ui| {
+                for (src_id, lbl) in [(3u8, "All"), (0, "TRS"), (1, "USB"), (2, "BLE")] {
+                    if ui.selectable_label(self.global.midi_in_source == src_id, lbl).clicked() {
+                        self.global.midi_in_source = src_id;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "CC Profile", pal, |ui| {
+                changed |= ui
+                    .selectable_value(&mut self.global.midi_cc_profile, 0, "Factory CC Map")
+                    .changed();
+                changed |= ui
+                    .selectable_value(&mut self.global.midi_cc_profile, 1, "Custom")
+                    .changed();
+            });
+            Self::global_setting_row(ui, "TX & Clock Sync", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.midi_tx_feedback, "TX Feedback").changed();
+                changed |= ui.checkbox(&mut self.global.midi_clock_sync, "Clock Sync").changed();
+            });
+            Self::global_setting_row(ui, "Global CCs", pal, |ui| {
+                fn cc_opt_drag(ui: &mut Ui, label: &str, cc: &mut u8, pal: Palette) -> bool {
+                    ui.label(RichText::new(label).small().color(pal.muted));
+                    let mut v = if *cc == 0xFF { -1i16 } else { (*cc & 0x7F) as i16 };
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut v).range(-1..=127).custom_formatter(|x, _| {
+                            if (x as i16) < 0 {
+                                "Off".to_string()
+                            } else {
+                                format!("CC{}", x as i16)
+                            }
+                        }),
+                    );
+                    if resp.changed() {
+                        *cc = if v < 0 { 0xFF } else { (v as u8) & 0x7F };
+                    }
+                    widget_committed(&resp)
+                }
+                changed |= cc_opt_drag(ui, "Vol", &mut self.global.global_cc_vol, pal);
+                changed |= cc_opt_drag(ui, "In", &mut self.global.global_cc_gain, pal);
+                changed |= cc_opt_drag(ui, "Stomp", &mut self.global.global_cc_stomp_mode, pal);
+            });
+            self.render_bt_bridge_controls(ui, pal);
+            ui.add_space(4.0);
+            // Compact Live MIDI Monitor chips
+            let md = self.midi_diag;
+            let last_tr = if md.last_status == 0 {
+                "--"
+            } else {
+                match md.last_transport {
+                    1 => "BLE",
+                    2 => "TRS",
+                    _ => "USB",
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, val) in [
+                    ("USB", md.usb_midi_rx),
+                    ("BLE", md.ble_midi_rx),
+                    ("TRS", md.trs_midi_rx),
+                    ("TX", md.usb_midi_tx),
+                ] {
+                    Frame::new()
+                        .fill(pal.bg)
+                        .corner_radius(CornerRadius::same(5))
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.monospace(RichText::new(format!("{lbl}:{val}")).small().color(pal.text));
+                        });
+                }
+                let last_txt = if md.last_status == 0 {
+                    "Last: --".to_string()
+                } else {
+                    format!("{last_tr} {:02X} {:02X} {:02X}", md.last_status, md.last_d1, md.last_d2)
+                };
+                ui.label(RichText::new(last_txt).monospace().small().color(pal.muted));
+                if ui.small_button("Visual 2x6 MIDI/Stomp >").clicked() {
+                    self.midi_view_visual = true;
+                    self.workspace_view = WorkspaceView::Stomps;
+                }
+            });
+
+            // --- EXPRESSION (EXP 1-A / 1-B) ---
+            Self::global_sub_header(ui, "EXPRESSION (EXP 1-A / 1-B)", pal);
+            Self::global_setting_row(ui, "EXP/FS 6.35mm Jack", pal, |ui| {
+                for (m, lbl) in [(0u8, "Dual FS"), (1, "Ext EXP"), (2, "TRS MIDI")] {
+                    if ui.selectable_label(self.global.ext_jack_mode == m, lbl).clicked() {
+                        self.global.ext_jack_mode = m;
+                        if m != 1 {
+                            self.global.exp_source = 0;
+                        } else if self.global.exp_source == 0 {
+                            self.global.exp_source = 2;
+                        }
+                        changed = true;
+                    }
+                }
+                let exp1b = self.custom_telemetry.is_some_and(|t| t.exp1_b_active);
+                let ped_col = if exp1b { pal.warn } else { pal.ok };
+                Frame::new()
+                    .fill(ped_col.linear_multiply(0.18))
+                    .corner_radius(CornerRadius::same(5))
+                    .stroke(Stroke::new(1.0_f32, ped_col))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
                         ui.label(
-                            RichText::new("GLOBAL PARAMETRIC EQ (4 Bands + Low/High Cut)")
+                            RichText::new(if exp1b { "EXP 1-B" } else { "EXP 1-A" })
+                                .size(10.0)
                                 .strong()
-                                .color(Color32::from_rgb(38, 166, 154)),
+                                .color(ped_col),
                         );
-                        ui.add_space(8.0);
+                    });
+            });
+            Self::global_setting_row(ui, "EXP1 Target / Cal", pal, |ui| {
+                egui::ComboBox::from_id_salt("g6_exp1_tgt")
+                    .width(86.0)
+                    .selected_text(EXP_TARGETS[(self.global.exp_target as usize).min(7)])
+                    .show_ui(ui, |ui| {
+                        for (i, &lbl) in EXP_TARGETS.iter().enumerate() {
+                            changed |= ui.selectable_value(&mut self.global.exp_target, i as u8, lbl).changed();
+                        }
+                    });
+                changed |= widget_committed(&ui.add(egui::DragValue::new(&mut self.global.exp_cal_min).range(0..=4095)));
+                ui.label(RichText::new("..").small().color(pal.muted));
+                changed |= widget_committed(&ui.add(egui::DragValue::new(&mut self.global.exp_cal_max).range(0..=4095)));
+            });
+            Self::global_setting_row(ui, "EXP2 Target / Cal", pal, |ui| {
+                egui::ComboBox::from_id_salt("g6_exp2_tgt")
+                    .width(86.0)
+                    .selected_text(EXP_TARGETS[(self.global.exp2_target as usize).min(7)])
+                    .show_ui(ui, |ui| {
+                        for (i, &lbl) in EXP_TARGETS.iter().enumerate() {
+                            changed |= ui.selectable_value(&mut self.global.exp2_target, i as u8, lbl).changed();
+                        }
+                    });
+                changed |= widget_committed(&ui.add(egui::DragValue::new(&mut self.global.exp2_cal_min).range(0..=4095)));
+                ui.label(RichText::new("..").small().color(pal.muted));
+                changed |= widget_committed(&ui.add(egui::DragValue::new(&mut self.global.exp2_cal_max).range(0..=4095)));
+            });
+            Self::global_setting_row(ui, "Curve / Invert", pal, |ui| {
+                for (ci, lbl) in [(0u8, "Lin"), (1, "Log"), (2, "Exp"), (3, "S-Curve")] {
+                    if ui.selectable_label(self.global.exp_curve == ci, lbl).clicked() {
+                        self.global.exp_curve = ci;
+                        changed = true;
+                    }
+                }
+                if ui.selectable_label(self.global.exp_invert, "Invert").clicked() {
+                    self.global.exp_invert = !self.global.exp_invert;
+                    changed = true;
+                }
+            });
+            Self::global_setting_row(ui, "Toe-Press Sens", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(
+                        egui::Slider::new(&mut self.global.exp1_toe_thresh, 0..=100).custom_formatter(
+                            |v, _| if v < 0.5 { "Off".to_string() } else { format!("{v:.0}%") },
+                        ),
+                    ),
+                );
+            });
+            Self::global_setting_row(ui, "Auto-Engage Thr", pal, |ui| {
+                ui.label(RichText::new("EXP1").small().color(pal.muted));
+                changed |= widget_committed(
+                    &ui.add(
+                        egui::DragValue::new(&mut self.global.exp_auto_engage)
+                            .range(0..=95)
+                            .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{v:.0}%") }),
+                    ),
+                );
+                ui.label(RichText::new("EXP2").small().color(pal.muted));
+                changed |= widget_committed(
+                    &ui.add(
+                        egui::DragValue::new(&mut self.global.exp2_auto_engage)
+                            .range(0..=95)
+                            .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{v:.0}%") }),
+                    ),
+                );
+            });
+            Self::global_setting_row(ui, "EXP1 Pos Engage", pal, |ui| {
+                for (m, lbl) in [(0u8, "Off"), (1, "Heel-Off"), (2, "Toe-Off")] {
+                    if ui.selectable_label(self.global.exp1_auto_engage_mode == m, lbl).clicked() {
+                        self.global.exp1_auto_engage_mode = m;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "EXP2 Pos Engage", pal, |ui| {
+                for (m, lbl) in [(0u8, "Off"), (1, "Heel-Off"), (2, "Toe-Off")] {
+                    if ui.selectable_label(self.global.exp2_auto_engage_mode == m, lbl).clicked() {
+                        self.global.exp2_auto_engage_mode = m;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "Deadzone / Delay", pal, |ui| {
+                ui.label(RichText::new("DZ").small().color(pal.muted));
+                changed |= widget_committed(
+                    &ui.add(egui::DragValue::new(&mut self.global.exp_auto_deadzone).range(2..=20).suffix("%")),
+                );
+                ui.label(RichText::new("Delay").small().color(pal.muted));
+                let mut delay_ms = (self.global.exp_disengage_delay_10ms.clamp(25, 60) as u16) * 10;
+                let resp = ui.add(egui::DragValue::new(&mut delay_ms).range(250..=600).suffix(" ms"));
+                if resp.changed() {
+                    self.global.exp_disengage_delay_10ms = ((delay_ms + 5) / 10).clamp(25, 60) as u8;
+                }
+                changed |= widget_committed(&resp);
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("EXP / FS Assign >").clicked() {
+                        self.system_tab = SystemTab::CtrlMap;
+                    }
+                });
+            });
+
+            // --- FOOTSWITCHES & LEDS ---
+            Self::global_sub_header(ui, "FOOTSWITCHES & LEDS", pal);
+            Self::global_setting_row(ui, "Footswitch Mode", pal, |ui| {
+                let mut mode_req: Option<u8> = None;
+                for (m, lbl) in FS_MODES {
+                    if ui.selectable_label(self.global.footswitch_mode == m, lbl).clicked() {
+                        mode_req = Some(m);
+                    }
+                }
+                if let Some(m) = mode_req {
+                    self.global.footswitch_mode = m;
+                    if let Some(link) = self.link.as_mut()
+                        && let Ok((fm, stomps)) = link.set_footswitch_mode(m)
+                    {
+                        self.global.footswitch_mode = fm;
+                        self.midi_cfg.stomps = stomps;
+                    }
+                    changed = true;
+                }
+            });
+            Self::global_setting_row(ui, "Setlist in Hold FS B", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.setlist_in_cycle, "Include").changed();
+            });
+            const LED_NAMES: [&str; 7] = ["Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan"];
+            let mut stomp_update: Option<(usize, StompAssign)> = None;
+            for (idx, fs_lbl) in [(0usize, "FS A Hold & LED"), (1usize, "FS B Hold & LED")] {
+                if let Some(st_copy) = self.midi_cfg.stomps.get(idx).copied() {
+                    let mut st = st_copy;
+                    let mut dirty = false;
+                    Self::global_setting_row(ui, fs_lbl, pal, |ui| {
+                        let is_hold = st.behavior == 1;
                         if ui
-                            .selectable_label(self.global.eq_enabled, if self.global.eq_enabled { "EQ: ON" } else { "EQ: OFF" })
+                            .selectable_label(is_hold, if is_hold { "Hold" } else { "Latch" })
+                            .on_hover_text("Toggle Latch vs Momentary Hold behavior")
                             .clicked()
                         {
-                            self.global.eq_enabled = !self.global.eq_enabled;
-                            changed = true;
+                            st.behavior = if is_hold { 0 } else { 1 };
+                            dirty = true;
                         }
-                        ui.label(if self.global.eq_post { "Post-Chain" } else { "Pre-Chain" });
-                        if ui.button("Open Global EQ Editor >").clicked() {
-                            self.system_tab = SystemTab::GlobalEq;
-                        }
-                    });
-                });
-
-            ui.add_space(8.0);
-
-            // === Card 3: Real PMU Battery Telemetry, Hardware Power & System ===
-            Frame::new()
-                .fill(pal.card)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("POWER, REAL BATTERY PMU & HARDWARE SYSTEM")
-                                .strong()
-                                .color(pal.warn),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Open EXP / Calibration & Footswitches ->").clicked() {
-                                self.system_tab = SystemTab::CtrlMap;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    // Real PMU / Battery Telemetry Strip
-                    Frame::new()
-                        .fill(pal.bg)
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            let ed = self.custom_ext_diag;
-                            let telem = self.custom_telemetry;
-                            let pct = telem.map(|t| t.battery_pct).or_else(|| ed.map(|e| e.bat_pct)).unwrap_or(255);
-                            let chg_state = ed
-                                .map(|e| PmuChargeState::from_u8(e.pmu_chg_state))
-                                .unwrap_or(PmuChargeState::Discharging);
-                            let show_plus = chg_state == PmuChargeState::ChargingCcCv;
-                            let state_col = match chg_state {
-                                PmuChargeState::ChargingCcCv => pal.accent,
-                                PmuChargeState::ChargeDone => pal.ok,
-                                PmuChargeState::ExternalIdle | PmuChargeState::ReverseOtg => pal.warn,
-                                PmuChargeState::Calibrating => pal.muted,
-                                PmuChargeState::Discharging => {
-                                    if pct <= 20 { pal.danger } else { pal.ok }
-                                }
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                let pct_txt = if pct <= 100 {
-                                    if show_plus { format!("BAT +{pct}%") } else { format!("BAT {pct}%") }
-                                } else {
-                                    "BAT --% (Offline)".to_string()
-                                };
-                                ui.label(RichText::new(pct_txt).size(15.0).strong().color(state_col));
-                                ui.separator();
-                                ui.label(RichText::new(chg_state.label()).strong().color(state_col));
-                                if let Some(e) = ed {
-                                    ui.separator();
-                                    let vbus = (e.pmu_flags & 0x01) != 0;
-                                    let chg_pin = (e.pmu_flags & 0x40) != 0;
-                                    ui.monospace(format!(
-                                        "V_meas={}mV  V_ocv={}mV  V_filt={}mV  raw_soc={}%  vbus={vbus}  chg_pin={chg_pin}",
-                                        e.bat_mv, e.pmu_ocv_mv, e.pmu_filt_mv, e.pmu_raw_soc
-                                    ));
-                                    if e.pmu_raw_len > 0 {
-                                        let hex: String = e.pmu_raw[..e.pmu_raw_len.min(8) as usize]
-                                            .iter()
-                                            .map(|b| format!("{b:02X}"))
-                                            .collect::<Vec<_>>()
-                                            .join(" ");
-                                        ui.separator();
-                                        ui.colored_label(pal.muted, RichText::new(format!("CH641: [{hex}]")).monospace().small());
-                                    }
-                                }
-                            });
-                        });
-
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("CPU Power Mode:");
-                        const CPU_MODES: [(u8, &str); 6] = [
-                            (0, "Auto (528-792)"),
-                            (1, "Eco 528"),
-                            (2, "Stock 600"),
-                            (3, "Boost 720"),
-                            (4, "Turbo 792"),
-                            (5, "Extreme 864"),
-                        ];
-                        for (m, lbl) in CPU_MODES {
-                            if ui.selectable_label(self.global.cpu_mode == m, lbl).clicked() {
-                                self.global.cpu_mode = m;
-                                changed = true;
+                        for ci in 0..7u8 {
+                            let col = Self::global_swatch_color(ci, pal);
+                            let sel = st.led_color == ci;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+                            ui.painter().circle_filled(r.center(), 5.0, col);
+                            ui.painter().circle_stroke(
+                                r.center(),
+                                5.5,
+                                Stroke::new(
+                                    if sel { 1.8_f32 } else { 0.8_f32 },
+                                    if sel { pal.text } else { pal.border },
+                                ),
+                            );
+                            if resp.on_hover_text(LED_NAMES[ci as usize]).clicked() {
+                                st.led_color = ci;
+                                dirty = true;
                             }
                         }
-                        if let Some(nd) = self.custom_nam_diag
-                            && nd.cpu_mhz > 0
-                        {
-                            ui.colored_label(
-                                pal.accent,
-                                format!("Live: {} MHz | {}°C", nd.cpu_mhz, nd.die_temp_c),
+                    });
+                    if dirty {
+                        stomp_update = Some((idx, st));
+                    }
+                }
+            }
+            if let Some((idx, st)) = stomp_update {
+                self.push_stomp_update(idx, st);
+            }
+            Self::global_setting_row(ui, "Scene LEDs (S1–S4)", pal, |ui| {
+                for s_idx in 0..4usize {
+                    let cur = self.global.scene_led_colors[s_idx].min(6);
+                    let col = Self::global_swatch_color(cur, pal);
+                    let btn = egui::Button::new(
+                        RichText::new(format!("S{}", s_idx + 1))
+                            .small()
+                            .strong()
+                            .color(pal.canvas),
+                    )
+                    .fill(col)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui
+                        .add(btn)
+                        .on_hover_text(format!("S{}: {} (click to cycle)", s_idx + 1, LED_NAMES[cur as usize]))
+                        .clicked()
+                    {
+                        self.global.scene_led_colors[s_idx] = (cur + 1) % 7;
+                        changed = true;
+                    }
+                }
+            });
+        });
+        changed
+    }
+
+    fn render_global_card_engine(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
+        let mut changed = false;
+        let is_44k = self.audio_cfg.sample_rate < 46_000;
+        let badge = if is_44k { "44.1 kHz" } else { "48.0 kHz" };
+        Self::global_block_card(ui, "engine", "ENGINE & TELEMETRY", badge, collapsed, pal, |ui| {
+            Self::global_sub_header(ui, "CPU & IR ENGINE", pal);
+            Self::global_setting_row(ui, "CPU Mode", pal, |ui| {
+                const CPU_MODES: [(u8, &str); 6] = [
+                    (1, "ECO"),
+                    (0, "AUTO"),
+                    (2, "STOCK"),
+                    (3, "BOOST"),
+                    (4, "TURBO"),
+                    (5, "EXTREME"),
+                ];
+                for (m, lbl) in CPU_MODES {
+                    if ui.selectable_label(self.global.cpu_mode == m, lbl).clicked() {
+                        self.global.cpu_mode = m;
+                        changed = true;
+                    }
+                }
+            });
+            let temp_c = self.custom_nam_diag.map(|n| n.die_temp_c);
+            let bat_pct = self
+                .custom_telemetry
+                .map(|t| t.battery_pct)
+                .or_else(|| self.custom_ext_diag.map(|e| e.bat_pct))
+                .unwrap_or(255);
+            let guard_msg = if let Some(t) = temp_c && t >= 78 {
+                ("Thermal Guard: Active (High Temp)", pal.danger)
+            } else if bat_pct <= 15 {
+                ("Battery Guard: Low Battery", pal.warn)
+            } else {
+                ("Thermal / Battery Guard: Nominal", pal.ok)
+            };
+            ui.label(RichText::new(guard_msg.0).small().color(guard_msg.1));
+            ui.add_space(4.0);
+
+            Self::global_setting_row(ui, "IR Resolution", pal, |ui| {
+                let cur_taps = if matches!(self.audio_cfg.ir_taps, 512 | 1024 | 2048) {
+                    self.audio_cfg.ir_taps
+                } else {
+                    match self.global.ir_taps_pref {
+                        1 => 1024,
+                        2 => 2048,
+                        _ => 512,
+                    }
+                };
+                for (taps, pref) in [(512u16, 0u8), (1024, 1), (2048, 2)] {
+                    if ui.selectable_label(cur_taps == taps, format!("{taps}")).clicked() {
+                        self.global.ir_taps_pref = pref;
+                        changed = true;
+                        let mut next_cfg = self.audio_cfg;
+                        next_cfg.ir_taps = taps;
+                        self.audio_cfg = next_cfg;
+                        if let Some(link) = self.link.as_mut() {
+                            match link.set_audio_cfg(next_cfg) {
+                                Ok(ack) => {
+                                    self.audio_cfg = ack;
+                                    self.custom_info = link.custom_info().ok();
+                                    self.poll_custom_telemetry();
+                                    self.status_msg = format!(
+                                        "IR Resolution switched -> {} samples @ {} Hz.",
+                                        ack.ir_taps, ack.sample_rate
+                                    );
+                                }
+                                Err(e) => self.status_msg = format!("IR Resolution switch failed: {e}"),
+                            }
+                        }
+                    }
+                }
+            });
+
+            // Unified IR Precision (exact shared handler with top-bar contextual menu & Engine tab)
+            Self::global_setting_row(ui, "IR Precision", pal, |ui| {
+                if ui.selectable_label(is_44k, "44.1 kHz").clicked() && !is_44k {
+                    self.set_cab_ir_precision_44k(true);
+                }
+                if ui.selectable_label(!is_44k, "48.0 kHz").clicked() && is_44k {
+                    self.set_cab_ir_precision_44k(false);
+                }
+            });
+            Self::global_setting_row(ui, "Knob Step", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.fine_param_step, "Fine 0.1").changed();
+            });
+            Self::global_setting_row(ui, "Auto-Save Preset", pal, |ui| {
+                changed |= ui.checkbox(&mut self.global.auto_save_preset, "On Switch").changed();
+            });
+
+            // --- LIVE TELEMETRY ---
+            Self::global_sub_header(ui, "LIVE TELEMETRY", pal);
+            let tel = self.custom_telemetry;
+            let nd = self.custom_nam_diag;
+            let dsp_pct = tel.map(|t| t.dsp_load_pct).unwrap_or(0.0);
+            let dsp_col = if dsp_pct >= 88.0 {
+                pal.danger
+            } else if dsp_pct >= 70.0 {
+                pal.warn
+            } else {
+                pal.ok
+            };
+            let mhz = nd.map(|n| n.cpu_mhz).unwrap_or(0);
+            let die_c = nd.map(|n| n.die_temp_c).unwrap_or(0);
+            let temp_col = if die_c >= 80 {
+                pal.danger
+            } else if die_c >= 68 {
+                pal.warn
+            } else {
+                pal.ok
+            };
+            let skips = nd.map(|n| n.overrun_skips).unwrap_or(0);
+            let blocks = tel.map(|t| t.sai_blocks).unwrap_or(0);
+
+            let tile_fn = |ui: &mut Ui, lbl: &str, val: String, col: Color32, bar: Option<f32>| {
+                Frame::new()
+                    .fill(pal.bg)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().max(64.0));
+                        ui.label(RichText::new(lbl).size(9.5).color(pal.muted));
+                        ui.label(RichText::new(val).monospace().strong().size(13.0).color(col));
+                        if let Some(frac) = bar {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().max(40.0), 5.0),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter_at(r);
+                            p.rect_filled(r, 2.0, pal.canvas);
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    r.min,
+                                    Vec2::new(r.width() * frac.clamp(0.0, 1.0), r.height()),
+                                ),
+                                2.0,
+                                col,
                             );
                         }
                     });
+            };
+            ui.columns(2, |cols| {
+                tile_fn(&mut cols[0], "DSP %", format!("{dsp_pct:.1}%"), dsp_col, Some(dsp_pct / 100.0));
+                tile_fn(
+                    &mut cols[1],
+                    "ACTIVE MHZ",
+                    if mhz > 0 { format!("{mhz} MHz") } else { "--".to_string() },
+                    pal.accent,
+                    None,
+                );
+            });
+            ui.add_space(4.0);
+            ui.columns(2, |cols| {
+                tile_fn(
+                    &mut cols[0],
+                    "DIE TEMP °C",
+                    if mhz > 0 || die_c != 0 { format!("{die_c}°C") } else { "--".to_string() },
+                    temp_col,
+                    None,
+                );
+                tile_fn(
+                    &mut cols[1],
+                    "OVERRUNS X / Y",
+                    format!("{skips} / {blocks}"),
+                    if skips > 0 { pal.warn } else { pal.text },
+                    None,
+                );
+            });
 
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("USB Charge:");
-                        const USB_CHARGES: [(u8, &str); 3] = [(0, "Charge"), (1, "No Power"), (2, "Reverse")];
-                        for (c, lbl) in USB_CHARGES {
-                            if ui.selectable_label(self.global.usb_charge == c, lbl).clicked() {
-                                self.global.usb_charge = c;
-                                changed = true;
+            if let Some(n) = nd {
+                ui.add_space(6.0);
+                let eff_hz = if n.cpu_mhz > 0 {
+                    n.cpu_mhz as u64 * 1_000_000
+                } else {
+                    600_000_000
+                };
+                let budget = ((eff_hz * opengp150_core::AUDIO_BLOCK_SAMPLES as u64)
+                    / opengp150_core::SAMPLE_RATE as u64)
+                    .max(1) as f32;
+                let nam_c = n.nam_cycles as f32;
+                let cab_c = (n.cab_cycles + n.ir_b_cycles) as f32;
+                let fx_c = (n.wb_cycles
+                    + n.eq_cycles
+                    + n.mod_cycles
+                    + n.delay_cycles
+                    + n.reverb_cycles
+                    + n.other_fx_cycles) as f32;
+                let tot_c = n.isr_cycles as f32;
+                for (lbl, cyc, col) in [
+                    ("NAM", nam_c, pal.amp_mix),
+                    ("CAB", cab_c, pal.accent),
+                    ("FX", fx_c, pal.ok),
+                    ("Total cyc", tot_c, dsp_col),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            Vec2::new(62.0, 14.0),
+                            egui::Label::new(RichText::new(lbl).small().color(pal.muted)),
+                        );
+                        let bw = (ui.available_width() - 80.0).max(50.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(bw, 7.0), Sense::hover());
+                        let p = ui.painter_at(r);
+                        p.rect_filled(r, 2.0, pal.canvas);
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                r.min,
+                                Vec2::new(r.width() * (cyc / budget).clamp(0.0, 1.0), r.height()),
+                            ),
+                            2.0,
+                            col,
+                        );
+                        ui.monospace(RichText::new(format!("{:.0}", cyc)).small().color(pal.text));
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Engine Telemetry >").clicked() {
+                        self.system_tab = SystemTab::CustomFw;
+                    }
+                });
+            });
+        });
+        changed
+    }
+
+    fn render_global_card_looper(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> (bool, bool) {
+        let mut changed = false;
+        let mut drum_changed = false;
+        let badge = format!("{} BPM", self.drum.bpm);
+        Self::global_block_card(ui, "looper", "LOOPER & RHYTHM", &badge, collapsed, pal, |ui| {
+            Self::global_sub_header(ui, "LOOPER", pal);
+            let lp = self.looper;
+            let mut lp_dirty = false;
+            let mut post_fx = lp.post_fx;
+            let mut lvl = lp.level_pct;
+            let mut fdbk = lp.feedback_pct;
+            Self::global_setting_row(ui, "Placement", pal, |ui| {
+                if ui.selectable_label(!post_fx, "Pre-FX").clicked() {
+                    post_fx = false;
+                    lp_dirty = true;
+                }
+                if ui.selectable_label(post_fx, "Post-FX").clicked() {
+                    post_fx = true;
+                    lp_dirty = true;
+                }
+            });
+            Self::global_setting_row(ui, "Sync Mode", pal, |ui| {
+                if ui.selectable_label(!self.global.looper_bar_sync, "Free").clicked() {
+                    self.global.looper_bar_sync = false;
+                    changed = true;
+                }
+                if ui.selectable_label(self.global.looper_bar_sync, "Bar-Quantized").clicked() {
+                    self.global.looper_bar_sync = true;
+                    changed = true;
+                }
+            });
+            Self::global_setting_row(ui, "Loop Level", pal, |ui| {
+                lp_dirty |= widget_committed(&ui.add(egui::Slider::new(&mut lvl, 0..=100).suffix("%")));
+            });
+            Self::global_setting_row(ui, "Overdub Feedback", pal, |ui| {
+                lp_dirty |= widget_committed(&ui.add(egui::Slider::new(&mut fdbk, 0..=100).suffix("%")));
+            });
+            if lp_dirty {
+                if let Some(link) = self.link.as_mut() {
+                    if let Ok(next_lp) = link.set_looper_config(lvl, fdbk, post_fx) {
+                        self.looper = next_lp;
+                    }
+                } else {
+                    self.looper.post_fx = post_fx;
+                    self.looper.level_pct = lvl;
+                    self.looper.feedback_pct = fdbk;
+                }
+            }
+
+            Self::global_sub_header(ui, "DRUM / METRONOME", pal);
+            Self::global_setting_row(ui, "Drum Play / Sync", pal, |ui| {
+                drum_changed |= ui.checkbox(&mut self.drum.enabled, "Play").changed();
+                drum_changed |= ui.checkbox(&mut self.drum.sync, "Tempo Sync").changed();
+            });
+            Self::global_setting_row(ui, "Groove", pal, |ui| {
+                let cur_i = (self.drum.style as usize)
+                    .min(opengp150_core::drums::DRUM_STYLE_NAMES.len() - 1);
+                let cur_lbl = opengp150_core::drums::DRUM_STYLE_NAMES[cur_i];
+                egui::ComboBox::from_id_salt("g6_drum_style")
+                    .width(140.0)
+                    .selected_text(cur_lbl)
+                    .show_ui(ui, |ui| {
+                        for (i, &lbl) in opengp150_core::drums::DRUM_STYLE_NAMES.iter().enumerate() {
+                            let sig = opengp150_core::drums::style_time_sig(i as u8);
+                            let full = if lbl.contains('/') {
+                                lbl.to_string()
+                            } else {
+                                format!("{lbl} {sig}")
+                            };
+                            if ui.selectable_label(self.drum.style == i as u8, full).clicked() {
+                                self.drum.style = i as u8;
+                                drum_changed = true;
                             }
                         }
+                    });
+            });
+            Self::global_setting_row(ui, "Division", pal, |ui| {
+                for (i, &lbl) in opengp150_core::drums::DRUM_SUBDIV_NAMES.iter().enumerate() {
+                    if ui.selectable_label(self.drum.subdivision == i as u8, lbl).clicked() {
+                        self.drum.subdivision = i as u8;
+                        drum_changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "BPM", pal, |ui| {
+                drum_changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.drum.bpm, 40..=250).suffix(" bpm")),
+                );
+            });
+            Self::global_setting_row(ui, "Drum Volume", pal, |ui| {
+                drum_changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.drum.volume, 0..=100).suffix("%")),
+                );
+            });
+            Self::global_setting_row(ui, "Drum Tone", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.global.drum_tone, 0..=100).suffix("%")),
+                );
+            });
+            Self::global_setting_row(ui, "Drum Route", pal, |ui| {
+                if ui.selectable_label(!self.global.drum_phones_only, "Main + Phones").clicked() {
+                    self.global.drum_phones_only = false;
+                    changed = true;
+                }
+                if ui.selectable_label(self.global.drum_phones_only, "Phones Only").clicked() {
+                    self.global.drum_phones_only = true;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Tuner & Drum >").clicked() {
+                        self.system_tab = SystemTab::TunerDrum;
+                    }
+                });
+            });
+        });
+        (changed, drum_changed)
+    }
+
+    fn render_global_card_appearance(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
+        let mut changed = false;
+        Self::global_block_card(ui, "appearance", "APPEARANCE & UI", self.theme.label(), collapsed, pal, |ui| {
+            Self::global_sub_header(ui, "THEME & DISPLAY", pal);
+            Self::global_setting_row(ui, "Live Theme", pal, |ui| {
+                for tk in [
+                    ThemeKind::DarkStudio,
+                    ThemeKind::WarmAmber,
+                    ThemeKind::OledMono,
+                    ThemeKind::StudioSlate,
+                ] {
+                    let sel = self.theme == tk;
+                    let tk_pal = tk.palette();
+                    let btn = egui::Button::new(
+                        RichText::new(tk.label())
+                            .small()
+                            .color(if sel { pal.canvas } else { pal.text }),
+                    )
+                    .fill(if sel { pal.accent } else { pal.bg })
+                    .stroke(Stroke::new(
+                        1.2_f32,
+                        if sel { pal.accent } else { tk_pal.accent.linear_multiply(0.8) },
+                    ))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() && self.theme != tk {
+                        self.theme = tk;
+                        save_theme(tk);
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "Screen Brightness", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.global.lcd_brightness, 10..=100).suffix("%")),
+                );
+            });
+            Self::global_setting_row(ui, "Stomp / MIDI View", pal, |ui| {
+                if ui.selectable_label(self.midi_view_visual, "Visual").clicked() {
+                    self.midi_view_visual = true;
+                }
+                if ui.selectable_label(!self.midi_view_visual, "List").clicked() {
+                    self.midi_view_visual = false;
+                }
+            });
+            Self::global_setting_row(ui, "UI Scaling", pal, |ui| {
+                if ui.small_button("-").clicked() {
+                    self.ui_scale = clamp_ui_scale(self.ui_scale - 0.1);
+                    save_ui_scale(self.ui_scale);
+                }
+                if ui.small_button(format!("{:.0}%", self.ui_scale * 100.0)).clicked() {
+                    self.ui_scale = 1.0;
+                    save_ui_scale(self.ui_scale);
+                }
+                if ui.small_button("+").clicked() {
+                    self.ui_scale = clamp_ui_scale(self.ui_scale + 0.1);
+                    save_ui_scale(self.ui_scale);
+                }
+            });
+            Self::global_setting_row(ui, "Sidebar Panel", pal, |ui| {
+                ui.checkbox(&mut self.show_sidebar, "Show Sidebar");
+            });
+        });
+        changed
+    }
+
+    fn render_global_card_device(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
+        let mut changed = false;
+        let fw_badge = format!("v{}", opengp150_core::FW_VERSION_STR);
+        Self::global_block_card(ui, "device", "DEVICE & FIRMWARE", &fw_badge, collapsed, pal, |ui| {
+            // --- POWER & WIRELESS ---
+            Self::global_sub_header(ui, "POWER & WIRELESS", pal);
+            Frame::new()
+                .fill(pal.bg)
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    let ed = self.custom_ext_diag;
+                    let telem = self.custom_telemetry;
+                    let pct = telem
+                        .map(|t| t.battery_pct)
+                        .or_else(|| ed.map(|e| e.bat_pct))
+                        .unwrap_or(255);
+                    let chg_state = ed
+                        .map(|e| PmuChargeState::from_u8(e.pmu_chg_state))
+                        .unwrap_or(PmuChargeState::Discharging);
+                    let show_plus = chg_state == PmuChargeState::ChargingCcCv;
+                    let state_col = match chg_state {
+                        PmuChargeState::ChargingCcCv => pal.accent,
+                        PmuChargeState::ChargeDone => pal.ok,
+                        PmuChargeState::ExternalIdle | PmuChargeState::ReverseOtg => pal.warn,
+                        PmuChargeState::Calibrating => pal.muted,
+                        PmuChargeState::Discharging => {
+                            if pct <= 20 { pal.danger } else { pal.ok }
+                        }
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        let pct_txt = if pct <= 100 {
+                            if show_plus { format!("BAT +{pct}%") } else { format!("BAT {pct}%") }
+                        } else {
+                            "BAT --% (Offline)".to_string()
+                        };
+                        ui.label(RichText::new(pct_txt).size(14.0).strong().color(state_col));
                         ui.separator();
-                        ui.label("LCD Brightness:");
-                        changed |= widget_committed(
-                            &ui.add(
-                                egui::Slider::new(&mut self.global.lcd_brightness, 10..=100)
-                                    .suffix("%"),
-                            ),
+                        ui.label(RichText::new(chg_state.label()).small().strong().color(state_col));
+                        if let Some(e) = ed {
+                            ui.separator();
+                            let vbus = (e.pmu_flags & 0x01) != 0;
+                            let chg_pin = (e.pmu_flags & 0x40) != 0;
+                            ui.monospace(
+                                RichText::new(format!(
+                                    "{}mV (ocv {} / filt {}) raw={}% vbus={vbus} chg={chg_pin}",
+                                    e.bat_mv, e.pmu_ocv_mv, e.pmu_filt_mv, e.pmu_raw_soc
+                                ))
+                                .small(),
+                            );
+                            if e.pmu_raw_len > 0 {
+                                let hex: String = e.pmu_raw[..e.pmu_raw_len.min(8) as usize]
+                                    .iter()
+                                    .map(|b| format!("{b:02X}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                ui.colored_label(
+                                    pal.muted,
+                                    RichText::new(format!("CH641: [{hex}]")).monospace().small(),
+                                );
+                            }
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+            Self::global_setting_row(ui, "USB Charge", pal, |ui| {
+                for (c, lbl) in [(0u8, "Charge"), (1, "No Power"), (2, "Reverse")] {
+                    if ui.selectable_label(self.global.usb_charge == c, lbl).clicked() {
+                        self.global.usb_charge = c;
+                        changed = true;
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "Bluetooth Enable", pal, |ui| {
+                let bt_lbl = if !self.bt_enabled {
+                    "OFF"
+                } else {
+                    match (self.bt_audio_connected, self.ble_connected) {
+                        (true, true) => "ON — Audio+BLE",
+                        (true, false) => "ON — Audio",
+                        (false, true) => "ON — BLE",
+                        (false, false) => "ON — Ready",
+                    }
+                };
+                if ui.selectable_label(self.bt_enabled, bt_lbl).clicked() {
+                    let next = !self.bt_enabled;
+                    let res = self.link.as_mut().map(|l| l.set_bt_enabled(next));
+                    match res {
+                        Some(Ok(bt)) => {
+                            self.apply_bt_diag(&bt);
+                            self.status_msg = format!(
+                                "Bluetooth turned {}",
+                                if self.bt_enabled { "ON" } else { "OFF" }
+                            );
+                        }
+                        Some(Err(e)) => self.status_msg = format!("BT toggle failed: {e}"),
+                        None => self.bt_enabled = next,
+                    }
+                }
+            });
+            Self::global_setting_row(ui, "BT Audio Vol", pal, |ui| {
+                changed |= widget_committed(
+                    &ui.add(egui::Slider::new(&mut self.global.bt_vol, 0..=100).suffix("%")),
+                );
+            });
+
+            // --- FIRMWARE & UPDATES ---
+            Self::global_sub_header(ui, "FIRMWARE & UPDATES", pal);
+            Self::global_setting_row(ui, "Version / Build", pal, |ui| {
+                Frame::new()
+                    .fill(pal.bg)
+                    .corner_radius(CornerRadius::same(5))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.monospace(
+                            RichText::new(format!(
+                                "v{} · {} · {}",
+                                opengp150_core::FW_VERSION_STR,
+                                opengp150_core::FW_BUILD_ID,
+                                opengp150_core::FW_GIT_HASH
+                            ))
+                            .small()
+                            .color(pal.accent),
                         );
                     });
+                if ui.small_button("Firmware (.bin) >").clicked() {
+                    self.system_tab = SystemTab::Firmware;
+                }
+            });
 
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (scope, lbl) in [(0u8, "Reset Global"), (1, "Reset Patches"), (2, "Full Factory Reset")] {
-                            let btn = if scope == 2 {
-                                egui::Button::new(egui::RichText::new(lbl).color(egui::Color32::from_rgb(255, 110, 110)))
-                            } else {
-                                egui::Button::new(lbl)
-                            };
-                            if ui.add(btn).clicked() {
-                                self.pending_factory_reset_scope = Some(scope);
-                            }
+            // --- BACKUP & TOOLS ---
+            Self::global_sub_header(ui, "BACKUP & TOOLS", pal);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Copy OGP1").clicked() {
+                    let code = self.build_ogp_share_code();
+                    ui.ctx().copy_text(code.clone());
+                    self.ogp_share_code_buf = code;
+                    self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
+                }
+                if ui.small_button("Paste OGP1").clicked() {
+                    self.ogp_share_code_open = !self.ogp_share_code_open;
+                }
+                if ui.small_button("Setlists >").clicked() {
+                    self.system_tab = SystemTab::Setlists;
+                }
+                if ui.small_button("SysEx Trace >").clicked() {
+                    self.system_tab = SystemTab::SysExLog;
+                }
+            });
+            if self.ogp_share_code_open {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.ogp_share_code_buf)
+                        .desired_rows(2)
+                        .hint_text("Paste OGP1:... share code"),
+                );
+                if ui.small_button("Apply OGP1 Code").clicked() {
+                    match crate::ogp_bundle::OgpSharePayload::decode_share_code(&self.ogp_share_code_buf) {
+                        Ok(payload) => {
+                            self.apply_ogp_payload(&payload);
+                            self.ogp_share_code_open = false;
+                            self.status_msg = "Applied OGP1: share code.".to_string();
                         }
-                    });
-                    if let Some(scope) = self.pending_factory_reset_scope {
-                        let desc = match scope {
-                            0 => "Reset all Global Settings to defaults?",
-                            1 => "Reset all presets, scenes, MIDI/stomp maps & setlists?",
-                            _ => "FULL FACTORY RESET: erase all globals, presets, scenes, MIDI/stomp maps, setlists, NAMs & IRs?",
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(egui::Color32::from_rgb(255, 140, 80), desc);
-                            if ui.button(egui::RichText::new("Confirm Reset").color(egui::Color32::from_rgb(255, 95, 95))).clicked() {
-                                self.pending_factory_reset_scope = None;
-                                if let Some(link) = self.link.as_mut() {
-                                    match link.factory_reset(scope) {
-                                        Ok(()) => {
-                                            if let Ok(g) = link.get_global() {
-                                                self.global = g;
-                                            }
-                                            if let Ok(p) = link.read_preset(None) {
-                                                self.preset = p;
-                                            }
-                                            if let Ok(sc) = link.get_scenes() {
-                                                self.scenes = sc;
-                                            }
-                                            if let Ok(cm) = link.get_ctrl_map() {
-                                                self.ctrl_map = cm;
-                                            }
-                                            if let Ok(d) = link.get_drum() {
-                                                self.drum = d;
-                                            }
-                                            if scope >= 1 {
-                                                self.setlist_bank = opengp150_core::setlist::SetlistBank::defaults();
-                                            }
-                                            if scope >= 2 {
-                                                self.nam_slot_names = vec![(false, String::new()); opengp150_core::NAM_BANK];
-                                                self.cab_slot_names = vec![(false, String::new()); opengp150_core::CAB_IR_BANK];
-                                            }
-                                            self.status_msg = format!("Factory reset (scope {scope}) complete.");
-                                        }
-                                        Err(e) => self.status_msg = format!("Factory reset error: {e}"),
+                        Err(e) => self.status_msg = format!("OGP1 decode failed: {e}"),
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (scope, lbl) in [
+                    (0u8, "Reset Global"),
+                    (1, "Reset Patches"),
+                    (2, "Full Factory Reset"),
+                ] {
+                    let btn = if scope == 2 {
+                        egui::Button::new(RichText::new(lbl).small().color(pal.danger))
+                    } else {
+                        egui::Button::new(RichText::new(lbl).small())
+                    };
+                    if ui.add(btn).clicked() {
+                        self.pending_factory_reset_scope = Some(scope);
+                    }
+                }
+            });
+            if let Some(scope) = self.pending_factory_reset_scope {
+                let desc = match scope {
+                    0 => "Reset all Global Settings to defaults?",
+                    1 => "Reset all presets, scenes, MIDI/stomp maps & setlists?",
+                    _ => "FULL FACTORY RESET: erase all globals, presets, scenes, MIDI/stomp maps, setlists, NAMs & IRs?",
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(pal.warn, RichText::new(desc).small());
+                    if ui.button(RichText::new("Confirm Reset").color(pal.danger)).clicked() {
+                        self.pending_factory_reset_scope = None;
+                        if let Some(link) = self.link.as_mut() {
+                            match link.factory_reset(scope) {
+                                Ok(()) => {
+                                    if let Ok(g) = link.get_global() {
+                                        self.global = g;
                                     }
-                                } else {
-                                    if scope == 0 || scope >= 2 {
-                                        self.global = GlobalSettings::defaults();
+                                    if let Ok(p) = link.read_preset(None) {
+                                        self.preset = p;
+                                    }
+                                    if let Ok(sc) = link.get_scenes() {
+                                        self.scenes = sc;
+                                    }
+                                    if let Ok(cm) = link.get_ctrl_map() {
+                                        self.ctrl_map = cm;
+                                    }
+                                    if let Ok(d) = link.get_drum() {
+                                        self.drum = d;
                                     }
                                     if scope >= 1 {
                                         self.setlist_bank = opengp150_core::setlist::SetlistBank::defaults();
                                     }
-                                    self.status_msg = format!("Factory reset (scope {scope}) (Demo).");
+                                    if scope >= 2 {
+                                        self.nam_slot_names =
+                                            vec![(false, String::new()); opengp150_core::NAM_BANK];
+                                        self.cab_slot_names =
+                                            vec![(false, String::new()); opengp150_core::CAB_IR_BANK];
+                                    }
+                                    self.status_msg = format!("Factory reset (scope {scope}) complete.");
                                 }
+                                Err(e) => self.status_msg = format!("Factory reset error: {e}"),
                             }
-                            if ui.button("Cancel").clicked() {
-                                self.pending_factory_reset_scope = None;
+                        } else {
+                            if scope == 0 || scope >= 2 {
+                                self.global = GlobalSettings::defaults();
                             }
-                        });
+                            if scope >= 1 {
+                                self.setlist_bank = opengp150_core::setlist::SetlistBank::defaults();
+                            }
+                            self.status_msg = format!("Factory reset (scope {scope}) (Demo).");
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pending_factory_reset_scope = None;
                     }
                 });
+            }
         });
-        if changed {
-            self.sync_global();
-        }
+        changed
     }
 
     fn build_ogp_share_code(&self) -> String {

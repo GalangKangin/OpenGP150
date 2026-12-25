@@ -172,7 +172,7 @@ unsafe fn lpspi_set_frame_bits(base: usize, bits: u16) {
     unsafe {
         lpspi_wait_idle(base);
         mmio_modify32(base + LPSPI_TCR, |tcr| {
-            (tcr & !0xFFF) | (bits.saturating_sub(1) as u32 & 0xFFF)
+            (tcr & !(0xFFF | (0xF << 18))) | (bits.saturating_sub(1) as u32 & 0xFFF)
         });
     }
 }
@@ -595,8 +595,9 @@ pub unsafe fn lcd_fill_solid(x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
         }
         lpspi_wait_idle(LPSPI4_BASE);
         mmio_write32(LPSPI4_BASE + LPSPI_FCR, 0);
-        mmio_write32(LPSPI4_BASE + LPSPI_TCR, old_tcr & !LPSPI_TCR_RXMSK);
-        mmio_modify32(LPSPI4_BASE + LPSPI_CR, |cr| cr | (1 << 9)); // RRF
+        mmio_modify32(LPSPI4_BASE + LPSPI_CR, |cr| cr | (1 << 8) | (1 << 9)); // RTF | RRF
+        dsb();
+        mmio_write32(LPSPI4_BASE + LPSPI_TCR, old_tcr & !(0xF << 18));
         mmio_write32(LPSPI4_BASE + LPSPI_SR, 0x3F00);
         lpspi_wait_idle(LPSPI4_BASE);
     }
@@ -835,8 +836,10 @@ const SPLASH_WORDMARK_FG: u16 = rgb565(243, 245, 247);
 const SPLASH_SLATE_VER: u16 = rgb565(124, 133, 145);
 const SPLASH_TRACK_BG: u16 = rgb565(28, 33, 40);
 
-unsafe fn lcd_fill_circle(cx: i32, cy: i32, r: i32, color: u16) {
+unsafe fn lcd_fb_fill_circle(fb: &mut [u16], cx: i32, cy: i32, r: i32, color: u16) {
+    let pix = color.swap_bytes();
     let r2 = r * r;
+    let stride = LCD_WIDTH as usize;
     let mut dy = -r;
     while dy <= r {
         let py = cy + dy;
@@ -845,17 +848,19 @@ unsafe fn lcd_fill_circle(cx: i32, cy: i32, r: i32, color: u16) {
             while (dx + 1) * (dx + 1) + dy * dy <= r2 {
                 dx += 1;
             }
-            let x0 = (cx - dx).max(0) as u16;
-            let x1 = (cx + dx).min(LCD_WIDTH as i32 - 1) as u16;
+            let x0 = (cx - dx).max(0) as usize;
+            let x1 = (cx + dx).min(LCD_WIDTH as i32 - 1) as usize;
             if x0 <= x1 {
-                unsafe { lcd_fill_solid(x0, py as u16, x1, py as u16, color) };
+                let row_off = (py as usize) * stride;
+                fb[row_off + x0..=row_off + x1].fill(pix);
             }
         }
         dy += 1;
     }
 }
 
-unsafe fn lcd_draw_thick_segment(
+unsafe fn lcd_fb_draw_thick_segment_stream(
+    fb: &mut [u16],
     x0: u16,
     y0: u16,
     x1: u16,
@@ -867,40 +872,91 @@ unsafe fn lcd_draw_thick_segment(
     let dx = x1 as i32 - x0 as i32;
     let dy = y1 as i32 - y0 as i32;
     let steps = dx.abs().max(dy.abs()).max(1);
-    // Subtle anti-aliased halo pass before crisp core stroke
+    let pad = (radius + 1) as u16;
+    let bx0 = x0.min(x1).saturating_sub(pad);
+    let by0 = y0.min(y1).saturating_sub(pad);
+    let bx1 = x0.max(x1).saturating_add(pad).min(LCD_WIDTH - 1);
+    let by1 = y0.max(y1).saturating_add(pad).min(LCD_HEIGHT - 1);
+    // Subtle anti-aliased halo pass before crisp core stroke in LCD_FB
     for i in 0..=steps {
         let px = x0 as i32 + (dx * i + steps / 2) / steps;
         let py = y0 as i32 + (dy * i + steps / 2) / steps;
-        unsafe { lcd_fill_circle(px, py, radius + 1, aa_col) };
+        unsafe { lcd_fb_fill_circle(fb, px, py, radius + 1, aa_col) };
     }
     for i in 0..=steps {
         let px = x0 as i32 + (dx * i + steps / 2) / steps;
         let py = y0 as i32 + (dy * i + steps / 2) / steps;
-        unsafe { lcd_fill_circle(px, py, radius, core_col) };
+        unsafe { lcd_fb_fill_circle(fb, px, py, radius, core_col) };
     }
+    unsafe { lcd_stream_fb_rect(bx0, by0, bx1, by1) };
 }
 
-/// Draws the matte-obsidian + orange pulse `OpenGP150` splash with brisk ~280 ms pulse trace.
+/// Draws the matte-obsidian + orange pulse `OpenGP150` splash smoothly via `LCD_FB`
+/// bursts with brisk ~280 ms pulse trace (zero per-glyph SPI TCR glitches).
 pub unsafe fn lcd_draw_boot_splash_init(ver_str: &[u8]) {
     let pts = opengp150_core::scale_splash_pulse(18, 56, 104, 104);
     unsafe {
+        let fb = LCD_FB.get_mut();
+        fb.fill(SPLASH_OBSIDIAN_BG.swap_bytes());
+        lcd_stream_fb_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1);
+
         // Subtle 2 px dim trace rail across pulse span before animation
-        lcd_draw_rect(pts[0].0, pts[0].1.saturating_sub(1), pts[6].0 - pts[0].0, 2, SPLASH_ORANGE_DIM);
+        {
+            let mut sink = FbSink::new(fb);
+            let rail_x0 = pts[0].0;
+            let rail_y0 = pts[0].1.saturating_sub(1);
+            let rail_x1 = pts[6].0.saturating_sub(1).min(LCD_WIDTH - 1);
+            let rail_y1 = rail_y0.saturating_add(1).min(LCD_HEIGHT - 1);
+            sink.fill_solid(rail_x0, rail_y0, rail_x1, rail_y1, SPLASH_ORANGE_DIM);
+            lcd_stream_fb_rect(rail_x0, rail_y0, rail_x1, rail_y1);
+        }
         for seg in 0..6 {
             let (ax, ay) = pts[seg];
             let (bx, by) = pts[seg + 1];
-            lcd_draw_thick_segment(ax, ay, bx, by, 2, SPLASH_ORANGE_PULSE, SPLASH_ORANGE_DIM);
+            lcd_fb_draw_thick_segment_stream(
+                fb,
+                ax,
+                ay,
+                bx,
+                by,
+                2,
+                SPLASH_ORANGE_PULSE,
+                SPLASH_ORANGE_DIM,
+            );
             delay_ms(45);
         }
-        // Horizontal bold OpenGP150 lockup (two-pass crisp 3x bitmap weight + highlight)
-        lcd_draw_bytes(112, 97, b"OpenGP150", SPLASH_WORDMARK_FG, SPLASH_OBSIDIAN_BG, 3);
+        // Horizontal bold OpenGP150 lockup composed into LCD_FB and burst atomically
+        let word = b"OpenGP150";
+        let wx = 112u16;
+        let wy = 97u16;
+        {
+            let mut sink = FbSink::new(fb);
+            let mut cx = wx;
+            for &b in word {
+                sink.draw_char(cx, wy, b, SPLASH_WORDMARK_FG, SPLASH_OBSIDIAN_BG, 3);
+                cx += 18;
+            }
+        }
+        lcd_stream_fb_rect(wx, wy, wx + (word.len() as u16) * 18 - 1, wy + 20);
 
         // Centered version string near bottom + 2 px dark track
         let total_chars = (ver_str.len() + 1).min(24) as u16;
         let vx = (LCD_WIDTH.saturating_sub(total_chars * 6)) / 2;
-        lcd_draw_char(vx, 192, b'v', SPLASH_SLATE_VER, SPLASH_OBSIDIAN_BG, 1);
-        lcd_draw_bytes(vx + 6, 192, ver_str, SPLASH_SLATE_VER, SPLASH_OBSIDIAN_BG, 1);
-        lcd_draw_rect(60, 212, 200, 2, SPLASH_TRACK_BG);
+        {
+            let mut sink = FbSink::new(fb);
+            sink.draw_char(vx, 192, b'v', SPLASH_SLATE_VER, SPLASH_OBSIDIAN_BG, 1);
+            let mut cx = vx + 6;
+            for &b in ver_str.iter().take(23) {
+                if cx + 6 > LCD_WIDTH {
+                    break;
+                }
+                sink.draw_char(cx, 192, b, SPLASH_SLATE_VER, SPLASH_OBSIDIAN_BG, 1);
+                cx += 6;
+            }
+            sink.fill_solid(60, 212, 259, 213, SPLASH_TRACK_BG);
+        }
+        lcd_stream_fb_rect(vx, 192, (vx + total_chars * 6 - 1).min(LCD_WIDTH - 1), 198);
+        lcd_stream_fb_rect(60, 212, 259, 213);
     }
 }
 
@@ -912,8 +968,9 @@ pub unsafe fn lcd_draw_boot_progress(pct: u8) {
 
 
 pub use opengp150_core::lcd_ui::{
-    DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_EQ_MENU_ITEMS, GLOBAL_MENU_ITEMS, HELP_GUIDE_PAGES,
-    LcdSink, LcdUiState, UiPage, UiRenderCache, render_ui_frame,
+    DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_CATEGORY_COUNT, GLOBAL_EQ_MENU_ITEMS,
+    HELP_GUIDE_PAGES, LcdSink, LcdUiState, UiPage, UiRenderCache, global_category_items,
+    global_subpage_item_idx, global_subpage_item_scroll, render_ui_frame,
 };
 
 static LCD_TE_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1002,8 +1059,9 @@ unsafe fn lcd_stream_fb_rect(x0: u16, y0: u16, x1: u16, y1: u16) {
         }
         lpspi_wait_idle(LPSPI4_BASE);
         mmio_write32(LPSPI4_BASE + LPSPI_FCR, 0);
-        mmio_write32(LPSPI4_BASE + LPSPI_TCR, old_tcr & !LPSPI_TCR_RXMSK);
-        mmio_modify32(LPSPI4_BASE + LPSPI_CR, |cr| cr | (1 << 9)); // RRF
+        mmio_modify32(LPSPI4_BASE + LPSPI_CR, |cr| cr | (1 << 8) | (1 << 9)); // RTF | RRF
+        dsb();
+        mmio_write32(LPSPI4_BASE + LPSPI_TCR, old_tcr & !(0xF << 18));
         mmio_write32(LPSPI4_BASE + LPSPI_SR, 0x3F00);
         lpspi_wait_idle(LPSPI4_BASE);
     }

@@ -157,6 +157,18 @@ class MainViewModel : ViewModel() {
         private set
     var meterClip by mutableStateOf(false)
         private set
+    var dspLoadPct by mutableStateOf(0f)
+        private set
+    var inputPeakLinear by mutableStateOf(0f)
+        private set
+    var outputPeakLinear by mutableStateOf(0f)
+        private set
+    var rawAdcPeakLinear by mutableStateOf(0f)
+        private set
+    var defaultStompVisual by mutableStateOf(true)
+        private set
+    var settingsFilterIdx by mutableIntStateOf(0)
+    var settingsCollapsedMask by mutableIntStateOf(0)
     private var meterClipUntilMs: Long = 0L
     private var presetScanJob: Job? = null
     private var presetSwitchJob: Job? = null
@@ -266,7 +278,15 @@ class MainViewModel : ViewModel() {
                         batteryCharging = t.batteryCharging
                         exp1BActive = t.exp1BActive
                         val inPk = if (t.inputPeak.isFinite()) t.inputPeak.coerceIn(0f, 4f) else 0f
+                        val outPk = if (t.outputPeak.isFinite()) t.outputPeak.coerceIn(0f, 4f) else 0f
                         latestInputPeakLinear = inPk
+                        inputPeakLinear = inPk
+                        outputPeakLinear = outPk
+                        dspLoadPct = if (t.dspLoadPct.isFinite()) t.dspLoadPct.coerceIn(0f, 100f) else 0f
+                        if (!autoTrimActive) {
+                            val trimLin = Math.pow(10.0, global.inputLevelDb.toDouble() / 20.0).toFloat().coerceAtLeast(0.05f)
+                            rawAdcPeakLinear = (inPk / trimLin).coerceIn(0f, 4f)
+                        }
                         if (autoTrimActive && inPk > autoTrimPeakLinear) {
                             autoTrimPeakLinear = inPk
                         }
@@ -480,11 +500,23 @@ class MainViewModel : ViewModel() {
         val p = context.applicationContext.getSharedPreferences("opengp150_prefs", Context.MODE_PRIVATE)
         prefs = p
         selectedTheme = SuiteTheme.fromPrefKey(p.getString("suite_theme", null))
+        defaultStompVisual = p.getBoolean("default_stomp_visual", true)
     }
 
     fun setSuiteTheme(theme: SuiteTheme) {
         selectedTheme = theme
         prefs?.edit()?.putString("suite_theme", theme.prefKey)?.apply()
+    }
+
+    fun updateDefaultStompVisual(visual: Boolean) {
+        defaultStompVisual = visual
+        prefs?.edit()?.putBoolean("default_stomp_visual", visual)?.apply()
+    }
+
+    fun toggleSettingsBlock(blockIdx: Int) {
+        if (blockIdx !in 0..5) return
+        val bit = 1 shl blockIdx
+        settingsCollapsedMask = settingsCollapsedMask xor bit
     }
 
     fun setCabIrPrecision44k(use44k: Boolean) {
@@ -968,6 +1000,7 @@ class MainViewModel : ViewModel() {
                     (latestInputPeakLinear / trimLin).coerceIn(0f, 4f)
                 }
                 autoTrimLiveLinear = maxOf(rawPk, autoTrimLiveLinear * 0.85f)
+                rawAdcPeakLinear = rawPk
                 if (rawPk > autoTrimPeakLinear) {
                     autoTrimPeakLinear = rawPk
                 }

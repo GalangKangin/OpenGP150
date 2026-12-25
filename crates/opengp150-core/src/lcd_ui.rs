@@ -195,10 +195,291 @@ pub enum UiPage {
 }
 
 pub const GLOBAL_MENU_ITEMS: usize = 29;
+pub const GLOBAL_CATEGORY_COUNT: usize = 6;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 15;
 pub const DRUM_MENU_ITEMS: usize = 6;
 pub const HELP_GUIDE_PAGES: u8 = 5;
+
+/// Canonical 6-category partition of all 29 `GLOBAL_MENU_ITEMS` indices (`0..29`).
+pub const GLOBAL_CAT_AUDIO: &[u8] = &[1, 23, 2, 3, 14, 4, 5, 6, 12];
+pub const GLOBAL_CAT_CALIB: &[u8] = &[0, 27];
+pub const GLOBAL_CAT_MIDI_EXP: &[u8] = &[9, 10, 11, 19, 20, 13, 18];
+pub const GLOBAL_CAT_ENGINE: &[u8] = &[16, 22, 21];
+pub const GLOBAL_CAT_LOOPER: &[u8] = &[24];
+pub const GLOBAL_CAT_SYSTEM: &[u8] = &[17, 7, 8, 15, 25, 26, 28];
+
+pub const fn global_category_items(cat: u8) -> &'static [u8] {
+    match cat {
+        0 => GLOBAL_CAT_AUDIO,
+        1 => GLOBAL_CAT_CALIB,
+        2 => GLOBAL_CAT_MIDI_EXP,
+        3 => GLOBAL_CAT_ENGINE,
+        4 => GLOBAL_CAT_LOOPER,
+        5 => GLOBAL_CAT_SYSTEM,
+        _ => GLOBAL_CAT_AUDIO,
+    }
+}
+
+/// Resolves a category sub-page row cursor into the underlying `GLOBAL_MENU_ITEMS` index (`0..29`).
+pub fn global_subpage_item_idx(cat: u8, cursor: u8) -> usize {
+    let items = global_category_items(cat);
+    let idx = (cursor as usize).min(items.len().saturating_sub(1));
+    items[idx] as usize
+}
+
+/// Returns the first visible item index (matching the `y = 60..213` divided sub-page layout)
+/// so hardware knobs K1..K3 always track visible rows.
+pub fn global_subpage_item_scroll(cat: u8, cursor: usize) -> usize {
+    let items = global_category_items(cat);
+    if items.is_empty() {
+        return 0;
+    }
+    let cur = cursor.min(items.len() - 1);
+    let mut rows: [(u8, bool); 14] = [(0, false); 14];
+    let (row_len, cur_row) = build_global_subpage_rows(cat, cur, &mut rows);
+    let top_row = compute_global_subpage_top_row(&rows[..row_len], cur_row);
+    for &(val, is_hdr) in &rows[top_row..row_len] {
+        if !is_hdr {
+            return val as usize;
+        }
+    }
+    0
+}
+
+const GLOBAL_TILE_LABELS: [&[u8]; GLOBAL_CATEGORY_COUNT] = [
+    b"AUDIO",
+    b"CALIB",
+    b"MIDI/EXP",
+    b"ENGINE",
+    b"LOOPER",
+    b"SYSTEM",
+];
+
+const GLOBAL_TILE_ACCENTS: [u16; GLOBAL_CATEGORY_COUNT] = [
+    rgb565(41, 182, 246),  // AUDIO    #29B6F6 Cyan
+    rgb565(232, 197, 71),  // CALIB    #E8C547 Amber
+    rgb565(38, 166, 154),  // MIDI/EXP #26A69A Teal
+    rgb565(245, 130, 32),  // ENGINE   #F58220 Orange
+    rgb565(67, 209, 88),   // LOOPER   #43D158 Green
+    rgb565(170, 180, 198), // SYSTEM   #AAB4C6 Slate
+];
+
+/// Strictly `const` 16x12 pixel-art icons stored in flash `.rodata` (rendered at 2x = 32x24).
+const GLOBAL_TILE_ICONS: [[u16; 12]; GLOBAL_CATEGORY_COUNT] = [
+    // 0: AUDIO (speaker cone + waves)
+    [
+        0b0000_0010_0000_0000,
+        0b0000_0110_0000_0100,
+        0b0000_1110_0010_0010,
+        0b0111_1110_0001_0001,
+        0b0111_1110_0001_0001,
+        0b0111_1110_0001_0001,
+        0b0111_1110_0001_0001,
+        0b0111_1110_0001_0001,
+        0b0000_1110_0010_0010,
+        0b0000_0110_0000_0100,
+        0b0000_0010_0000_0000,
+        0b0000_0000_0000_0000,
+    ],
+    // 1: CALIB (precision crosshair gauge)
+    [
+        0b0000_0001_1000_0000,
+        0b0000_0111_1110_0000,
+        0b0000_1101_1011_0000,
+        0b0001_1000_0001_1000,
+        0b0011_0001_1000_1100,
+        0b0111_1011_1101_1110,
+        0b0011_0001_1000_1100,
+        0b0001_1000_0001_1000,
+        0b0000_1101_1011_0000,
+        0b0000_0111_1110_0000,
+        0b0000_0001_1000_0000,
+        0b0000_0000_0000_0000,
+    ],
+    // 2: MIDI/EXP (5-pin DIN socket)
+    [
+        0b0000_0111_1110_0000,
+        0b0001_1000_0001_1000,
+        0b0010_0001_1000_0100,
+        0b0100_0001_1000_0010,
+        0b0100_1100_0011_0010,
+        0b0100_1100_0011_0010,
+        0b0100_0000_0000_0010,
+        0b0101_1000_0001_1010,
+        0b0010_0011_1100_0100,
+        0b0001_1000_0001_1000,
+        0b0000_0111_1110_0000,
+        0b0000_0000_0000_0000,
+    ],
+    // 3: ENGINE (IC processor with pins)
+    [
+        0b0000_1010_0101_0000,
+        0b0000_1010_0101_0000,
+        0b0011_1111_1111_1100,
+        0b0010_0000_0000_0100,
+        0b1110_0111_1110_0111,
+        0b0010_0111_1110_0100,
+        0b1110_0111_1110_0111,
+        0b0010_0000_0000_0100,
+        0b0011_1111_1111_1100,
+        0b0000_1010_0101_0000,
+        0b0000_1010_0101_0000,
+        0b0000_0000_0000_0000,
+    ],
+    // 4: LOOPER (circular loop arrows)
+    [
+        0b0000_0111_1100_0000,
+        0b0001_1000_0011_0000,
+        0b0010_0000_0001_1000,
+        0b0100_0000_0111_1100,
+        0b0100_0000_0001_1000,
+        0b0000_0000_0000_0010,
+        0b0000_0000_0000_0010,
+        0b0001_1000_0000_0010,
+        0b0011_1110_0000_0010,
+        0b0001_1000_0000_0100,
+        0b0000_1100_0001_1000,
+        0b0000_0011_1110_0000,
+    ],
+    // 5: SYSTEM (settings gear)
+    [
+        0b0000_0110_0110_0000,
+        0b0001_1111_1111_1000,
+        0b0011_1000_0001_1100,
+        0b0111_0011_1100_1110,
+        0b0110_0110_0110_0110,
+        0b1110_0110_0110_0111,
+        0b1110_0110_0110_0111,
+        0b0110_0110_0110_0110,
+        0b0111_0011_1100_1110,
+        0b0011_1000_0001_1100,
+        0b0001_1111_1111_1000,
+        0b0000_0110_0110_0000,
+    ],
+];
+
+const GLOBAL_SUB_HEADERS: [&[u8]; 11] = [
+    b"OUTPUTS",                 // 0
+    b"USB AUDIO",               // 1
+    b"MASTER EQ",               // 2
+    b"INPUT GAIN & CAL",        // 3
+    b"MIDI ROUTING",            // 4
+    b"PEDAL & SWITCH",          // 5
+    b"PERFORMANCE & WORKFLOW",  // 6
+    b"PHRASE LOOPER",           // 7
+    b"DISPLAY & WIRELESS",      // 8
+    b"POWER",                   // 9
+    b"DEVICE & FIRMWARE",       // 10
+];
+
+fn build_global_subpage_rows(cat: u8, cur_item_pos: usize, out: &mut [(u8, bool); 14]) -> (usize, usize) {
+    let mut len = 0usize;
+    let mut cur_row = 0usize;
+    let mut push = |val: u8, is_hdr: bool| {
+        if len < out.len() {
+            if !is_hdr && val as usize == cur_item_pos {
+                cur_row = len;
+            }
+            out[len] = (val, is_hdr);
+            len += 1;
+        }
+    };
+    match cat {
+        0 => {
+            // AUDIO: 1, 23, 2, 3, 14 | 4, 5, 6 | 12
+            push(0, true);
+            for p in 0..5 { push(p, false); }
+            push(1, true);
+            for p in 5..8 { push(p, false); }
+            push(2, true);
+            push(8, false);
+        }
+        1 => {
+            // CALIB: 0, 27
+            push(3, true);
+            push(0, false);
+            push(1, false);
+        }
+        2 => {
+            // MIDI/EXP: 9, 10, 11, 19, 20 | 13, 18
+            push(4, true);
+            for p in 0..5 { push(p, false); }
+            push(5, true);
+            push(5, false);
+            push(6, false);
+        }
+        3 => {
+            // ENGINE: 16, 22, 21
+            push(6, true);
+            push(0, false);
+            push(1, false);
+            push(2, false);
+        }
+        4 => {
+            // LOOPER: 24
+            push(7, true);
+            push(0, false);
+        }
+        _ => {
+            // SYSTEM: 17, 7, 8 | 15 | 25, 26, 28
+            push(8, true);
+            for p in 0..3 { push(p, false); }
+            push(9, true);
+            push(3, false);
+            push(10, true);
+            for p in 4..7 { push(p, false); }
+        }
+    }
+    (len, cur_row)
+}
+
+const GLOBAL_LIST_BUDGET_PX: u16 = 154; // y = 60..213
+
+fn global_row_pitch(is_hdr: bool) -> u16 {
+    if is_hdr { 14 } else { 28 }
+}
+
+fn compute_global_subpage_top_row(rows: &[(u8, bool)], cur_row: usize) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let target = cur_row.min(rows.len() - 1);
+    let mut top = 0usize;
+    loop {
+        let mut h = 0u16;
+        let mut fits = false;
+        for (i, &(_, is_hdr)) in rows.iter().enumerate().skip(top) {
+            let p = global_row_pitch(is_hdr);
+            if h + p > GLOBAL_LIST_BUDGET_PX {
+                break;
+            }
+            h += p;
+            if i == target {
+                fits = true;
+                break;
+            }
+        }
+        if fits || top >= target {
+            break;
+        }
+        top += 1;
+    }
+    top
+}
+
+#[allow(unused_unsafe)]
+fn draw_icon_16x12_2x<S: LcdSink>(sink: &mut S, x: u16, y: u16, icon: &[u16; 12], fg: u16) {
+    for (ry, &row) in icon.iter().enumerate() {
+        let py = y + (ry as u16) * 2;
+        for col in 0..16u16 {
+            if ((row >> (15 - col)) & 1) != 0 {
+                let px = x + col * 2;
+                unsafe { lcd_draw_rect(sink, px, py, 2, 2, fg) };
+            }
+        }
+    }
+}
 
 /// Snapshot passed to the ST7789V status UI renderer.
 pub struct LcdUiState<'a> {
@@ -237,6 +518,7 @@ pub struct LcdUiState<'a> {
     pub param_scroll: u8,
     pub param_editing: bool,
     pub global: &'a crate::GlobalSettings,
+    pub global_subpage: Option<u8>,
     pub global_cursor: u8,
     pub global_eq_cursor: u8,
     pub exp_cursor: u8,
@@ -464,6 +746,7 @@ struct CachedUiState {
     param_scroll: u8,
     param_editing: bool,
     global: crate::GlobalSettings,
+    global_subpage: Option<u8>,
     global_cursor: u8,
     global_eq_cursor: u8,
     exp_cursor: u8,
@@ -1107,6 +1390,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         param_scroll: state.param_scroll,
         param_editing: state.param_editing,
         global: *state.global,
+        global_subpage: state.global_subpage,
         global_cursor: state.global_cursor,
         global_eq_cursor: state.global_eq_cursor,
         exp_cursor: state.exp_cursor,
@@ -1162,9 +1446,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         let toast_dismissed = prev_opt
             .map(|p| p.mode_toast_hash != 0 && cur_snap.mode_toast_hash == 0)
             .unwrap_or(false);
+        let global_subpage_changed = prev_opt
+            .map(|p| state.page == UiPage::GlobalMenu && p.global_subpage != state.global_subpage)
+            .unwrap_or(false);
         let redraw_all = full_clear
             || prev_opt.is_none()
             || page_changed
+            || global_subpage_changed
             || cal_mode_changed
             || ota_mode_changed
             || toast_dismissed
@@ -1176,6 +1464,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             if full_clear
                 || prev_opt.is_none()
                 || page_changed
+                || global_subpage_changed
                 || ota_mode_changed
                 || prev.bootloader_mode != state.bootloader_mode
             {
@@ -1199,6 +1488,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             || state.cpu_guard_banner != prev.cpu_guard_banner
             || state.preset_dirty != prev.preset_dirty
             || page_changed
+            || global_subpage_changed
             || (state.page == UiPage::Home && (state.slot != prev.slot || preset_name != prev.preset_name)))
         {
             lcd_draw_rect(sink, 4, 4, 178, 18, TOP_BG);
@@ -1235,7 +1525,15 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             b"CHAIN EDITOR"
                         }
                     }
-                    UiPage::GlobalMenu => b"GLOBAL SETUP",
+                    UiPage::GlobalMenu => match state.global_subpage {
+                        None => b"GLOBAL SETUP",
+                        Some(0) => b"SETUP:AUDIO ",
+                        Some(1) => b"SETUP:CALIB ",
+                        Some(2) => b"SETUP:MIDI  ",
+                        Some(3) => b"SETUP:ENGINE",
+                        Some(4) => b"SETUP:LOOPER",
+                        Some(_) => b"SETUP:SYSTEM",
+                    },
                     UiPage::GlobalEqMenu => b"GLOBAL EQ   ",
                     UiPage::ExpMenu => b"EXP PEDAL   ",
                     UiPage::StompGig => b"STOMP DECK  ",
@@ -2488,181 +2786,368 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 }
             }
             UiPage::GlobalMenu => {
-                if redraw_all {
-                    lcd_draw_rect(sink, 8, 34, 304, 26, CARD_BG);
-                }
                 let g = state.global;
-                let cursor = (state.global_cursor as usize).min(GLOBAL_MENU_ITEMS - 1);
-                let prev_cursor = (prev.global_cursor as usize).min(GLOBAL_MENU_ITEMS - 1);
-                let show_eq_plot = cursor == 11;
-                let prev_show_eq_plot = !redraw_all && prev_cursor == 11;
+                match state.global_subpage {
+                    None => {
+                        // 2x3 Category Tile Grid (`320x240`, body `y=27..239`).
+                        let sel = (state.global_cursor as usize).min(GLOBAL_CATEGORY_COUNT - 1);
+                        let prev_sel = (prev.global_cursor as usize).min(GLOBAL_CATEGORY_COUNT - 1);
+                        for cat in 0..GLOBAL_CATEGORY_COUNT {
+                            let is_cur = cat == sel;
+                            let was_cur = !redraw_all && cat == prev_sel;
+                            let data_dirty = match cat {
+                                0 => g.output_vol != prev.global.output_vol || g.eq_enabled != prev.global.eq_enabled,
+                                1 => g.input_level_db != prev.global.input_level_db,
+                                2 => g.midi_channel != prev.global.midi_channel,
+                                3 => g.cpu_mode != prev.global.cpu_mode,
+                                5 => g.lcd_brightness != prev.global.lcd_brightness || state.bt_active != prev.bt_active,
+                                _ => false,
+                            };
+                            if !(redraw_all || is_cur != was_cur || data_dirty) {
+                                continue;
+                            }
+                            let col_i = (cat % 3) as u16;
+                            let row_i = (cat / 3) as u16;
+                            let tx = 8 + col_i * 104; // 96w + 8 gap
+                            let ty = 36 + row_i * 92; // 84h + 8 gap
+                            let tw = 96u16;
+                            let th = 84u16;
+                            let accent = GLOBAL_TILE_ACCENTS[cat];
+                            let bg = if is_cur { ROW_SEL_BG } else { CARD_BG };
 
-                if redraw_all || state.param_editing != prev.param_editing || show_eq_plot != prev_show_eq_plot {
-                    lcd_draw_rect(sink, 12, 36, 200, 22, CARD_BG);
-                    let (hint, col): (&[u8; 32], u16) = if state.param_editing {
-                        (b"EDITING VALUE (PARA/KNOB, Push) ", AMBER)
-                    } else if show_eq_plot {
-                        (b"GLOBAL PARAMETRIC EQ (Press>)   ", CYAN)
-                    } else {
-                        (b"GLOBAL MENU (PARA:Sel Push:Edit)", MUTED)
-                    };
-                    lcd_draw_bytes(sink, 14, 43, hint, col, CARD_BG, 1);
-                }
-
-                if show_eq_plot {
-                    if redraw_all
-                        || !prev_show_eq_plot
-                        || !global_item_eq(11, g, &prev.global)
-                    {
-                        draw_mini_global_eq_curve(sink, 214, 36, 94, 22, g, DIM_PILL, BORDER, CYAN, MUTED);
-                    }
-                } else if redraw_all
-                    || prev_show_eq_plot
-                    || state.exp_raw != prev.exp_raw
-                    || state.exp_pct != prev.exp_pct
-                {
-                    lcd_draw_rect(sink, 214, 36, 94, 22, CARD_BG);
-                    let mut exp_hdr = *b"EXP:0000 000%";
-                    format_u16_pad(state.exp_raw.min(4095), &mut exp_hdr[4..8], 4);
-                    format_u16_pad(state.exp_pct.min(100) as u16, &mut exp_hdr[9..12], 3);
-                    lcd_draw_bytes(sink, 222, 43, &exp_hdr, CYAN, CARD_BG, 1);
-                }
-
-                let visible = 5usize;
-                let scroll = cursor.saturating_sub(visible - 1);
-                let prev_scroll = prev_cursor.saturating_sub(visible - 1);
-
-                for row in 0..visible {
-                    let y = 66 + (row as u16) * 33;
-                    let idx = scroll + row;
-                    let is_cur = idx == cursor;
-                    let was_cur = !redraw_all && idx == prev_cursor;
-                    let row_bg = if is_cur && state.param_editing {
-                        EDIT_BG
-                    } else if is_cur {
-                        ROW_SEL_BG
-                    } else {
-                        CARD_BG
-                    };
-
-                    let row_bg_changed = redraw_all
-                        || scroll != prev_scroll
-                        || (is_cur != was_cur)
-                        || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
-
-                    let (name, val_txt): (&[u8], [u8; 8]) = match idx {
-                        0 => (b"Input dB  ", fmt_i32_8(g.input_level_db as i32)),
-                        1 => (b"Output Vol", fmt_i32_8(g.output_vol as i32)),
-                        2 => (b"No-Cab L  ", fmt_bool_8(g.no_cab_left)),
-                        3 => (b"No-Cab R  ", fmt_bool_8(g.no_cab_right)),
-                        4 => (b"USB Mode  ", match g.usb_mode { 0 => *b"Normal  ", 1 => *b"DryOut  ", _ => *b"Reamp   " }),
-                        5 => (b"USB Play  ", fmt_i32_8(g.usb_audio_vol as i32)),
-                        6 => (b"USB Rec   ", fmt_i32_8(g.usb_rec_vol as i32)),
-                        7 => (b"Bluetooth ", fmt_bool_8(state.bt_active)),
-                        8 => (b"BT Vol    ", fmt_i32_8(g.bt_vol as i32)),
-                        9 => (b"MIDI Ch   ", if g.midi_channel == 0 { *b"Omni    " } else { fmt_i32_8(g.midi_channel as i32) }),
-                        10 => (b"MIDI Src  ", match g.midi_in_source {
-                            0 => *b"TRS IN  ",
-                            1 => *b"USB     ",
-                            2 => *b"BT MIDI ",
-                            _ => *b"All     ",
-                        }),
-                        11 => (b"CC Profile", if g.midi_cc_profile == 0 { *b"Factory " } else { *b"Custom  " }),
-                        12 => (
-                            b"Global EQ ",
-                            if !g.eq_enabled {
-                                *b"OFF    >"
-                            } else if g.eq_post {
-                                *b"ON PST >"
+                            lcd_draw_rect(sink, tx, ty, tw, th, bg);
+                            if is_cur {
+                                draw_box_outline(sink, tx, ty, tw, th, 2, accent);
                             } else {
-                                *b"ON PRE >"
-                            },
-                        ),
-                        13 => (b"EXP Pedal ", *b"OPEN >  "),
-                        14 => (b"HP Out    ", if g.hp_mode == 0 { *b"TRS     " } else { *b"TRRS    " }),
-                        15 => (b"USB Chrg  ", match g.usb_charge { 0 => *b"Charge  ", 1 => *b"NoPower ", _ => *b"Reverse " }),
-                        16 => (b"CPU Mode  ", match g.cpu_mode {
-                            0 => *b"AUTO    ",
-                            1 => *b"ECO 528 ",
-                            2 => *b"STK 600 ",
-                            3 => *b"BST 720 ",
-                            4 => *b"TRB 792 ",
-                            _ => *b"EXT 864 ",
-                        }),
-                        17 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
-                        18 => (b"FS Mode   ", match g.footswitch_mode {
-                            0 => *b"Patch   ",
-                            1 => *b"Stomp   ",
-                            2 => *b"Scenes  ",
-                            3 => *b"Hybrid  ",
-                            _ => *b"Setlist ",
-                        }),
-                        19 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
-                        20 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
-                        21 => (b"Auto Save ", fmt_bool_8(g.auto_save_preset)),
-                        22 => (
-                            b"Knob Step ",
-                            if g.fine_param_step { *b"Fine 0.1" } else { *b"Norm 1.0" },
-                        ),
-                        23 => (
-                            b"Main Out  ",
-                            match g.main_out_mode {
-                                1 => *b"Mono Sum",
-                                2 => *b"LeftOnly",
-                                _ => *b"Stereo  ",
-                            },
-                        ),
-                        24 => (b"Looper    ", *b"OPEN >  "),
-                        25 => (b"Help Guide", *b"OPEN >  "),
-                        26 => (b"DFU Mode  ", *b"REBOOT >"),
-                        27 => (b"Gain Calib", *b"RUN 5s >"),
-                        _ => (
-                            b"FactoryRst",
-                            if state.factory_reset_arm {
-                                *b"CONFIRM!"
-                            } else {
-                                *b"FULL RST"
-                            },
-                        ),
-                    };
+                                draw_box_outline(sink, tx, ty, tw, th, 1, BORDER);
+                            }
+                            // Top accent strip
+                            lcd_draw_rect(sink, tx + 3, ty + 3, tw - 6, 3, accent);
 
-                    if row_bg_changed {
-                        lcd_draw_rect(sink, 8, y, 304, 30, row_bg);
-                        if is_cur {
-                            draw_box_outline(sink, 
-                                8,
-                                y,
-                                304,
-                                30,
-                                1,
-                                if state.param_editing { AMBER } else { CYAN },
+                            // Small item-count badge in top-right corner
+                            let count_ch = b'0' + (global_category_items(cat as u8).len() as u8);
+                            sink.draw_char(tx + tw - 12, ty + 9, count_ch, if is_cur { accent } else { EMPTY_COL }, bg, 1);
+
+                            // Centered 32x24 (2x) flash-resident bitmap icon
+                            draw_icon_16x12_2x(
+                                sink,
+                                tx + 32,
+                                ty + 15,
+                                &GLOBAL_TILE_ICONS[cat],
+                                if is_cur { accent } else { WHITE },
                             );
-                        }
-                        if row < 3 {
-                            let ktag = [b'K', b'1' + (row as u8)];
-                            lcd_draw_bytes(sink, 14, y + 11, &ktag, AMBER, row_bg, 1);
-                        }
-                        lcd_draw_bytes(sink, 38, y + 8, name, WHITE, row_bg, 2);
-                    }
 
-                    let val_changed = if idx == 7 {
-                        state.bt_active != prev.bt_active
-                    } else if idx == 28 {
-                        state.factory_reset_arm != prev.factory_reset_arm
-                    } else {
-                        !global_item_eq(idx, g, &prev.global)
-                    };
-                    if row_bg_changed || val_changed {
-                        let val_col = if idx == 28 && state.factory_reset_arm {
-                            RED
-                        } else if matches!(idx, 12 | 13) || idx >= 21 {
-                            AMBER
-                        } else if is_cur {
-                            CYAN
-                        } else {
-                            GREEN
-                        };
-                        lcd_draw_bytes(sink, 204, y + 8, &val_txt, val_col, row_bg, 2);
+                            // Centered category label (scale 1, max 8 chars = 48px inside 96px)
+                            let label = GLOBAL_TILE_LABELS[cat];
+                            let lx = tx + (tw.saturating_sub((label.len() as u16) * 6)) / 2;
+                            lcd_draw_bytes(sink, lx, ty + 47, label, WHITE, bg, 1);
+
+                            // Centered live summary badge (7 chars max = 42px)
+                            let summary: [u8; 7] = match cat {
+                                0 => {
+                                    let mut b = *b"OUT 000";
+                                    format_u16_pad(g.output_vol.min(100) as u16, &mut b[4..7], 3);
+                                    b
+                                }
+                                1 => {
+                                    let mut b = *b"IN +0dB";
+                                    let v = g.input_level_db.clamp(-24, 24);
+                                    if v < 0 {
+                                        b[2] = b'-';
+                                        format_u16_pad((-v) as u16, &mut b[3..5], 2);
+                                        if (-v) < 10 { b[2] = b' '; b[3] = b'-'; }
+                                    } else {
+                                        b[2] = b'+';
+                                        format_u16_pad(v as u16, &mut b[3..5], 2);
+                                        if v < 10 { b[2] = b' '; b[3] = b'+'; }
+                                    }
+                                    b
+                                }
+                                2 => {
+                                    if g.midi_channel == 0 {
+                                        *b"CH OMNI"
+                                    } else {
+                                        let mut b = *b"CH   01";
+                                        format_u16_pad(g.midi_channel as u16, &mut b[5..7], 2);
+                                        b
+                                    }
+                                }
+                                3 => match g.cpu_mode {
+                                    0 => *b" AUTO  ",
+                                    1 => *b"ECO 528",
+                                    2 => *b"STK 600",
+                                    3 => *b"BST 720",
+                                    4 => *b"TRB 792",
+                                    _ => *b"EXT 864",
+                                },
+                                4 => *b"180s ST",
+                                _ => {
+                                    let mut b = *b"BRT 075";
+                                    format_u16_pad(g.lcd_brightness.clamp(10, 100) as u16, &mut b[4..7], 3);
+                                    b
+                                }
+                            };
+                            let sx = tx + (tw.saturating_sub(7 * 6)) / 2;
+                            lcd_draw_bytes(sink, sx, ty + 62, &summary, if is_cur { accent } else { MUTED }, bg, 1);
+                        }
+
+                        if redraw_all {
+                            lcd_draw_rect(sink, 8, 218, 304, 18, TOP_BG);
+                            lcd_draw_rect(sink, 8, 218, 304, 1, BORDER);
+                            let hint = b"PARA:Select  EDIT:Enter  HOME:Back";
+                            let hx = 8 + (304 - (hint.len() as u16) * 6) / 2;
+                            lcd_draw_bytes(sink, hx, 224, hint, MUTED, TOP_BG, 1);
+                        }
+                    }
+                    Some(cat_raw) => {
+                        let cat = cat_raw.min((GLOBAL_CATEGORY_COUNT - 1) as u8);
+                        let accent = GLOBAL_TILE_ACCENTS[cat as usize];
+                        let items = global_category_items(cat);
+                        let cur_pos = (state.global_cursor as usize).min(items.len() - 1);
+                        let prev_pos = (prev.global_cursor as usize).min(items.len() - 1);
+                        let cur_item_idx = items[cur_pos] as usize;
+                        let prev_item_idx = items[prev_pos] as usize;
+                        let show_eq_plot = cat == 0 && cur_item_idx == 12;
+                        let prev_show_eq_plot = !redraw_all && cat == 0 && prev_item_idx == 12;
+
+                        let mut rows: [(u8, bool); 14] = [(0, false); 14];
+                        let (row_len, cur_row) = build_global_subpage_rows(cat, cur_pos, &mut rows);
+                        let top_row = compute_global_subpage_top_row(&rows[..row_len], cur_row);
+                        let mut prev_rows: [(u8, bool); 14] = [(0, false); 14];
+                        let (prev_row_len, prev_cur_row) = build_global_subpage_rows(cat, prev_pos, &mut prev_rows);
+                        let prev_top_row = compute_global_subpage_top_row(&prev_rows[..prev_row_len], prev_cur_row);
+                        let scroll_changed = redraw_all || top_row != prev_top_row;
+
+                        // Sub-page context bar (x=8, y=32, w=304, h=24)
+                        if redraw_all
+                            || state.param_editing != prev.param_editing
+                            || show_eq_plot != prev_show_eq_plot
+                            || cur_pos != prev_pos
+                        {
+                            lcd_draw_rect(sink, 8, 32, 304, 24, CARD_BG);
+                            lcd_draw_rect(sink, 8, 32, 3, 24, accent);
+                            let (hint, hcol): (&[u8], u16) = if state.param_editing {
+                                (b"EDITING (PARA/KNOB, Push:OK)", AMBER)
+                            } else if show_eq_plot {
+                                (b"GLOBAL PARAMETRIC EQ (Push>)", CYAN)
+                            } else {
+                                match cat {
+                                    0 => (b"OUTPUTS, USB AUDIO & EQ", accent),
+                                    1 => (b"INPUT TRIM & AUTO-CALIB", accent),
+                                    2 => (b"MIDI, EXP PEDAL & SWITCH", accent),
+                                    3 => (b"DSP CLOCK, KNOBS & SAVE", accent),
+                                    4 => (b"STEREO 180s PHRASE LOOPER", accent),
+                                    _ => (b"DISPLAY, BT, POWER & FW", accent),
+                                }
+                            };
+                            lcd_draw_bytes(sink, 16, 41, hint, hcol, CARD_BG, 1);
+                        }
+
+                        if show_eq_plot {
+                            if redraw_all || !prev_show_eq_plot || !global_item_eq(12, g, &prev.global) {
+                                draw_mini_global_eq_curve(sink, 214, 34, 94, 20, g, DIM_PILL, BORDER, CYAN, MUTED);
+                            }
+                        } else if cat == 2 {
+                            if redraw_all
+                                || prev_show_eq_plot
+                                || state.exp_raw != prev.exp_raw
+                                || state.exp_pct != prev.exp_pct
+                            {
+                                lcd_draw_rect(sink, 214, 34, 94, 20, CARD_BG);
+                                let mut exp_hdr = *b"EXP:0000 000%";
+                                format_u16_pad(state.exp_raw.min(4095), &mut exp_hdr[4..8], 4);
+                                format_u16_pad(state.exp_pct.min(100) as u16, &mut exp_hdr[9..12], 3);
+                                lcd_draw_bytes(sink, 224, 41, &exp_hdr, accent, CARD_BG, 1);
+                            }
+                        } else if redraw_all || cur_pos != prev_pos {
+                            lcd_draw_rect(sink, 260, 34, 48, 20, CARD_BG);
+                            let mut pos_buf = *b"01/09";
+                            format_u16_pad((cur_pos + 1) as u16, &mut pos_buf[0..2], 2);
+                            format_u16_pad(items.len() as u16, &mut pos_buf[3..5], 2);
+                            lcd_draw_bytes(sink, 274, 41, &pos_buf, MUTED, CARD_BG, 1);
+                        }
+
+                        // Clear list area when scroll or subpage changes so headers/rows never leave ghosts
+                        if scroll_changed {
+                            lcd_draw_rect(sink, 8, 60, 304, 154, BG);
+                        }
+
+                        let mut y = 60u16;
+                        let mut vis_item_n = 0usize;
+                        for &(val, is_hdr) in &rows[top_row..row_len] {
+                            let pitch = global_row_pitch(is_hdr);
+                            if y + pitch > 214 {
+                                break;
+                            }
+                            if is_hdr {
+                                if scroll_changed {
+                                    let hdr = GLOBAL_SUB_HEADERS[(val as usize).min(GLOBAL_SUB_HEADERS.len() - 1)];
+                                    lcd_draw_rect(sink, 10, y + 6, 300, 1, BORDER);
+                                    let hw = (hdr.len() as u16) * 6 + 8;
+                                    lcd_draw_rect(sink, 10, y + 2, hw, 9, BG);
+                                    lcd_draw_bytes(sink, 14, y + 3, hdr, accent, BG, 1);
+                                }
+                                y += pitch;
+                                continue;
+                            }
+
+                            let pos = val as usize;
+                            let idx = items[pos] as usize;
+                            let is_cur = pos == cur_pos;
+                            let was_cur = !redraw_all && pos == prev_pos;
+                            let row_bg = if is_cur && state.param_editing {
+                                EDIT_BG
+                            } else if is_cur {
+                                ROW_SEL_BG
+                            } else {
+                                CARD_BG
+                            };
+                            let row_bg_changed = scroll_changed
+                                || (is_cur != was_cur)
+                                || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
+
+                            let (name, val_txt): (&[u8], [u8; 8]) = match idx {
+                                0 => (b"Input dB  ", fmt_i32_8(g.input_level_db as i32)),
+                                1 => (b"Output Vol", fmt_i32_8(g.output_vol as i32)),
+                                2 => (b"No-Cab L  ", fmt_bool_8(g.no_cab_left)),
+                                3 => (b"No-Cab R  ", fmt_bool_8(g.no_cab_right)),
+                                4 => (b"USB Mode  ", match g.usb_mode { 0 => *b"Normal  ", 1 => *b"DryOut  ", _ => *b"Reamp   " }),
+                                5 => (b"USB Play  ", fmt_i32_8(g.usb_audio_vol as i32)),
+                                6 => (b"USB Rec   ", fmt_i32_8(g.usb_rec_vol as i32)),
+                                7 => (b"Bluetooth ", fmt_bool_8(state.bt_active)),
+                                8 => (b"BT Vol    ", fmt_i32_8(g.bt_vol as i32)),
+                                9 => (b"MIDI Ch   ", if g.midi_channel == 0 { *b"Omni    " } else { fmt_i32_8(g.midi_channel as i32) }),
+                                10 => (b"MIDI Src  ", match g.midi_in_source {
+                                    0 => *b"TRS IN  ",
+                                    1 => *b"USB     ",
+                                    2 => *b"BT MIDI ",
+                                    _ => *b"All     ",
+                                }),
+                                11 => (b"CC Profile", if g.midi_cc_profile == 0 { *b"Factory " } else { *b"Custom  " }),
+                                12 => (
+                                    b"Global EQ ",
+                                    if !g.eq_enabled {
+                                        *b"OFF    >"
+                                    } else if g.eq_post {
+                                        *b"ON PST >"
+                                    } else {
+                                        *b"ON PRE >"
+                                    },
+                                ),
+                                13 => (b"EXP Pedal ", *b"OPEN >  "),
+                                14 => (b"HP Out    ", if g.hp_mode == 0 { *b"TRS     " } else { *b"TRRS    " }),
+                                15 => (b"USB Chrg  ", match g.usb_charge { 0 => *b"Charge  ", 1 => *b"NoPower ", _ => *b"Reverse " }),
+                                16 => (b"CPU Mode  ", match g.cpu_mode {
+                                    0 => *b"AUTO    ",
+                                    1 => *b"ECO 528 ",
+                                    2 => *b"STK 600 ",
+                                    3 => *b"BST 720 ",
+                                    4 => *b"TRB 792 ",
+                                    _ => *b"EXT 864 ",
+                                }),
+                                17 => (b"Screen Brt", fmt_pct_8(g.lcd_brightness)),
+                                18 => (b"FS Mode   ", match g.footswitch_mode {
+                                    0 => *b"Patch   ",
+                                    1 => *b"Stomp   ",
+                                    2 => *b"Scenes  ",
+                                    3 => *b"Hybrid  ",
+                                    _ => *b"Setlist ",
+                                }),
+                                19 => (b"MIDI TX   ", fmt_bool_8(g.midi_tx_feedback)),
+                                20 => (b"MIDI Clk  ", fmt_bool_8(g.midi_clock_sync)),
+                                21 => (b"Auto Save ", fmt_bool_8(g.auto_save_preset)),
+                                22 => (
+                                    b"Knob Step ",
+                                    if g.fine_param_step { *b"Fine 0.1" } else { *b"Norm 1.0" },
+                                ),
+                                23 => (
+                                    b"Main Out  ",
+                                    match g.main_out_mode {
+                                        1 => *b"Mono Sum",
+                                        2 => *b"LeftOnly",
+                                        _ => *b"Stereo  ",
+                                    },
+                                ),
+                                24 => (b"Looper    ", *b"OPEN >  "),
+                                25 => (b"Help Guide", *b"OPEN >  "),
+                                26 => (b"DFU Mode  ", *b"REBOOT >"),
+                                27 => (b"Gain Calib", *b"RUN 5s >"),
+                                _ => (
+                                    b"FactoryRst",
+                                    if state.factory_reset_arm {
+                                        *b"CONFIRM!"
+                                    } else {
+                                        *b"FULL RST"
+                                    },
+                                ),
+                            };
+
+                            if row_bg_changed {
+                                lcd_draw_rect(sink, 8, y, 304, 26, row_bg);
+                                if is_cur {
+                                    draw_box_outline(
+                                        sink,
+                                        8,
+                                        y,
+                                        304,
+                                        26,
+                                        1,
+                                        if state.param_editing { AMBER } else { accent },
+                                    );
+                                }
+                                if vis_item_n < 3 {
+                                    let ktag = [b'K', b'1' + (vis_item_n as u8)];
+                                    lcd_draw_bytes(sink, 14, y + 9, &ktag, AMBER, row_bg, 1);
+                                }
+                                lcd_draw_bytes(sink, 34, y + 6, name, WHITE, row_bg, 2);
+                            }
+
+                            let val_changed = if idx == 7 {
+                                state.bt_active != prev.bt_active
+                            } else if idx == 28 {
+                                state.factory_reset_arm != prev.factory_reset_arm
+                            } else {
+                                !global_item_eq(idx, g, &prev.global)
+                            };
+                            if row_bg_changed || val_changed {
+                                let pill_bg = if is_cur && state.param_editing {
+                                    EDIT_BG
+                                } else {
+                                    DIM_PILL
+                                };
+                                let pill_border = if is_cur && state.param_editing {
+                                    AMBER
+                                } else if is_cur {
+                                    accent
+                                } else {
+                                    BORDER
+                                };
+                                lcd_draw_rect(sink, 200, y + 3, 104, 20, pill_bg);
+                                draw_box_outline(sink, 200, y + 3, 104, 20, 1, pill_border);
+                                let val_col = if idx == 28 && state.factory_reset_arm {
+                                    RED
+                                } else if is_cur && state.param_editing {
+                                    AMBER
+                                } else if matches!(idx, 12 | 13 | 24 | 25 | 26 | 27) {
+                                    AMBER
+                                } else if is_cur {
+                                    accent
+                                } else {
+                                    GREEN
+                                };
+                                lcd_draw_bytes(sink, 204, y + 6, &val_txt, val_col, pill_bg, 2);
+                            }
+                            vis_item_n += 1;
+                            y += pitch;
+                        }
+
+                        if redraw_all {
+                            lcd_draw_rect(sink, 8, 218, 304, 18, TOP_BG);
+                            lcd_draw_rect(sink, 8, 218, 304, 1, BORDER);
+                            let hint = b"PARA:Sel  Push:Edit  BACK:Grid";
+                            let hx = 8 + (304 - (hint.len() as u16) * 6) / 2;
+                            lcd_draw_bytes(sink, hx, 224, hint, MUTED, TOP_BG, 1);
+                        }
                     }
                 }
             }
