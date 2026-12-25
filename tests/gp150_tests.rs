@@ -6578,7 +6578,7 @@ fn empty_slot_is_zero_cost_passthrough_and_survives_preset_roundtrip() {
     assert_eq!(r, orig_r);
 
     // toggle_slot_power on Empty slot is a no-op and saves cleanly into bank + survives migration
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.set_slot_effect_id(8, EFFECT_ID_EMPTY);
     node.toggle_slot_power(8);
@@ -6651,7 +6651,7 @@ fn ten_nam_and_ten_cab_slots_and_non_overlapping_flash_layout() {
     }
 
     // Verify slots 9 & 10 (IR & NAM) work end-to-end on FwNode
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     let ir10_name = *b"Test_IR_Slot10  ";
     let mut ir10_taps = [0i16; 128];
@@ -9935,7 +9935,7 @@ fn pass3_nam_zero_silence_taper_and_persistence() {
     assert_eq!(std::str::from_utf8(&fbuf[..n]).unwrap(), "Mute");
 
     // 2. Gain = 0.0 yields true silence (0.0x) and NEVER snaps back across save/reload
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     let opnm = build_test_nam_opnm(1.0, 0.0);
     node.restore_nam_bank_slot(0, b"Test_NAM_Gain0  ", &opnm);
@@ -10146,7 +10146,7 @@ fn pass3_fine_step_global_and_cab_ir_display_name() {
     assert!((step_param_value_with_mode(out_desc, 0.0, 1, true) - 0.1).abs() < 1e-5);
 
     // 3. FwNode::cab_slot_display_name returns Whitebox Cab for 0 and uploaded IR name for 1..=10
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     assert_eq!(node.cab_slot_display_name(0), "Whitebox Cab");
     assert_eq!(node.cab_slot_display_name(1), "IR Slot 1 (Empty)");
@@ -10889,7 +10889,7 @@ fn amp_mix_dedicated_category_dual_nam_and_phase_coherence() {
     let mut opnm_b = [0u8; OPNM_WIRE_LEN];
     eng_b.encode_opnm(&mut opnm_b);
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.restore_nam_bank_slot(0, b"CleanCapt1\0\0\0\0\0\0", &opnm_a);
     node.restore_nam_bank_slot(1, b"HotCapt2\0\0\0\0\0\0\0\0", &opnm_b);
@@ -10959,7 +10959,7 @@ fn amp_cab_match_toggle_syncs_builtin_cab_preserves_user_ir() {
     }
 
     // 2. Switching Whitebox Amp with Cab Match On syncs Built-In CAB p[6]
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.set_slot_effect_id(6, effect_id_for_model(6, 0));
     node.set_slot_param(6, CAB_IR_SLOT_PARAM_IDX, 0.0); // Built-in CAB
@@ -11412,7 +11412,7 @@ fn hotfix_eq_model_id_parity_and_acoustic_proofs() {
 
     // 4. 5-Band Parametric EQ: all 18 params round-trip, p[14] does NOT switch model, and all 5 bands + Cuts shape audio
     {
-        let mut node = Box::new(FwNode::new());
+        let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
         node.init_defaults();
         let eid = effect_id_for_model(CAT_EQ, EqModel::Para5Band as usize);
         node.set_slot_effect_id(7, eid);
@@ -11444,7 +11444,7 @@ fn hotfix_eq_model_id_parity_and_acoustic_proofs() {
         let raw_snap = node.active_preset;
         assert_eq!(u16::from_le_bytes([raw_snap[PRESET_SCHEMA_OFFSET], raw_snap[PRESET_SCHEMA_OFFSET + 1]]), PRESET_SCHEMA_V9);
 
-        let mut node2 = Box::new(FwNode::new());
+        let mut node2 = Box::new(opengp150_core::fw_node::FwNode::new());
         node2.active_preset = raw_snap;
         node2.sync_dsp_from_active();
         for &(pi, v) in &custom_vals {
@@ -12344,7 +12344,7 @@ fn gateway_v1_1_mono_to_stereo_linear_nam_cab_parity() {
     assert_eq!(sum.out_channels, 2);
     assert_eq!(&payload[0..4], &STIR_MAGIC);
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     for s in 0..BLOCK_COUNT {
         node.dsp.slots[s].enabled = s == 6;
@@ -13337,7 +13337,7 @@ fn midi_assign_scenes_looper_and_all_18_block_params() {
         assert_eq!(dec, m);
     }
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.ensure_host_looper_buf(4096);
     node.select_scene(0);
@@ -15365,7 +15365,7 @@ fn test_four_scenes_parity_and_zero_latency_switch() {
     assert_eq!(dec_leg.scenes[3].bypass_mask, dec_leg.scenes[0].bypass_mask);
 
     // MIDI CC#69 selects S1..S4 and zero-latency select_scene_rt avoids asset reload on bypass toggle
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.active_scenes = sc;
     for idx in 0..4u8 {
@@ -15522,7 +15522,7 @@ fn tuner_mute_bypass_and_hold_to_switch_mode() {
     assert_eq!(fc.update(0, 2600, FsContext::Normal, false, 0, 0), FsAction::None);
 
     // 2. Hold FS A >= 500 ms enters Tap Tempo; subsequent taps spaced 500 ms converge BPM to 120; times out after 2.5 s
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     assert_eq!(fc.update(FS_BIT_A, 3000, FsContext::Normal, false, 0, 0), FsAction::None);
     assert_eq!(fc.update(FS_BIT_A, 3550, FsContext::Normal, false, 0, 0), FsAction::TapTempoHit);
@@ -15649,7 +15649,7 @@ fn quick_gapless_scene_nam_switching_sdram_cache() {
     use opengp150_core::nam::{OPNM_WIRE_LEN, NamA2LiteEngine};
 
     // Build two distinct valid OPNM v2/v3 images by modifying clean-tube default weights/gain
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.set_slot_power(3, true); // enable NAM slot 3
     node.set_slot_power(4, false); // disable AMP slot 4
@@ -15700,7 +15700,7 @@ fn factory_midi_cc_map_and_on_pedal_ir_res() {
     use opengp150_core::fw_node::FwNode;
     use opengp150_core::midi::{MidiMessage, MidiTransport};
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.global.midi_cc_profile = 0; // Factory CC Map
 
@@ -15879,7 +15879,7 @@ fn stomp_duplicate_slot_mod_independence_and_multi_toggle() {
         effect_id_for_model, fw_node::FwNode, midi::StompTargetKind, slot_display_label,
     };
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     let mod_eid = effect_id_for_model(8, 0);
     node.set_slot_effect_id(6, mod_eid);
@@ -15938,7 +15938,7 @@ fn exp1_ab_toe_switch_vol_to_wah_and_any_effect() {
     assert!(det.poll(4095, 32, 4060, 4095, 60, 250));
     assert!(!det.poll(4095, 32, 4060, 4095, 60, 400), "Latched detector must not re-fire while held");
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.set_slot_effect_id(1, effect_id_for_model(1, 0)); // WAH
     node.set_slot_power(1, false);
@@ -16091,7 +16091,7 @@ fn low_level_sustain_no_phantom_gate_regression() {
 fn gapless_scene_switch_and_midi_led_color_sync() {
     use opengp150_core::{GlobalSettings, fw_node::FwNode, midi::{MidiMessage, MidiTransport}};
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.global.scene_led_colors = [1, 4, 5, 6]; // Red, Blue, Magenta, Cyan
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
@@ -16122,7 +16122,7 @@ fn ir_length_persists_across_preset_changes_and_15_nam_slots() {
     assert!(nam_slot_flash_addr(14).is_some());
     assert!(nam_slot_flash_addr(15).is_none());
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     assert!(!node.nam_slot_display_name(0).contains("Built-in A2 Drive"));
     node.set_slot_param(6, CAB_IR_RES_PARAM_IDX, 2.0); // 2048 taps
@@ -16140,7 +16140,7 @@ fn ir_length_persists_across_preset_changes_and_15_nam_slots() {
 fn amp_mix_src_a_loads_even_with_bypassed_slot3_nam() {
     use opengp150_core::{CAT_AMP_MIX, default_params_for_effect, effect_id_for_model, fw_node::FwNode};
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     let opnm_a = build_test_nam_opnm(0.9, 0.0);
     let opnm_b = build_test_nam_opnm(1.7, 0.1);
@@ -16191,7 +16191,7 @@ fn decode_opnm_v3_rejects_nan_and_inf_weights_315() {
 fn stomp_looper_undo_clear_triggers_clear_not_undo() {
     use opengp150_core::{fw_node::FwNode, looper::LooperState, midi::StompTargetKind};
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     let buf = vec![0i16; 48_000];
     let undo = vec![0i16; 48_000];
@@ -16231,7 +16231,7 @@ fn dsp_reset_defaults_restores_all_non_zero_ocram_bss_sentinels() {
     dsp.reset_defaults();
     assert!(dsp.ocram_bss_sentinels_ok(), "All non-zero .ocram_bss sentinels must be restored in reset_defaults()");
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     assert_eq!(node.exp1_raw, 0xFFFF);
     assert_eq!(node.exp2_raw, 0xFFFF);
@@ -16243,7 +16243,7 @@ fn dsp_reset_defaults_restores_all_non_zero_ocram_bss_sentinels() {
 fn cab_ir_res_syncs_to_slot_param_across_preset_load_and_param7_untouched() {
     use opengp150_core::{CAB_IR_RES_PARAM_IDX, fw_node::FwNode};
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.set_slot_param(6, 7, 2.0); // Mic A Type = Cond 87
     node.set_slot_param(6, CAB_IR_RES_PARAM_IDX, 2.0); // 2048 taps
@@ -16262,7 +16262,7 @@ fn cab_ir_res_syncs_to_slot_param_across_preset_load_and_param7_untouched() {
 fn nonlinear_cab_nam_persists_across_slot_switch() {
     use opengp150_core::{CMD_UPLOAD_CAB, fw_node::FwNode, nam::OPNM_WIRE_LEN};
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     let opnm = build_test_nam_opnm(1.2, 0.0);
     let mut body = vec![0u8; 28 + OPNM_WIRE_LEN];
@@ -16334,7 +16334,7 @@ fn setlist_bank_roundtrip_and_song_navigation() {
     rec[12] ^= 0xFF;
     assert!(Setlist::decode_flash_record(&rec).is_none());
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.setlist_bank.lists[0].songs[1] = SongEntry::from_parts("Chorus Test", 2, 1, 1340);
     node.setlist_bank.lists[0].song_count = 3;
@@ -16357,7 +16357,7 @@ fn exp_multi_morph_4_targets_curves_and_position_auto_engage() {
         ExpMorphTarget, GlobalSettings, PresetControlMap, fw_node::FwNode,
     };
 
-    let mut node = Box::new(FwNode::new());
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
     node.init_defaults();
     node.ctrl_map.exp1a_morph = [
         ExpMorphTarget { slot: 11, param: 0, min_tenths: 0, max_tenths: 1000, curve: 0, enabled: true },
@@ -17009,3 +17009,22 @@ fn ogfx_packager_rejects_bad_elf_and_parses_param_spec() {
 
 
 
+
+#[test]
+fn factory_opening_preset_seeds_only_p001_and_only_when_enabled() {
+    // Default (host/tests/existing behaviour): clean P001.
+    let mut plain = Box::new(opengp150_core::fw_node::FwNode::new());
+    plain.init_defaults();
+    assert!(plain.dsp.slots[4].effect_id != 0xE40C_0001);
+
+    // Device boot on blank flash: P001 becomes the opening preset, other banks stay clean.
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
+    node.seed_opening_preset = true;
+    node.init_defaults();
+    assert_eq!(&node.active_preset[0x2c..0x2c + 5], b"Punky");
+    assert_eq!(node.dsp.slots[4].effect_id, 0xE40C_0001);
+    assert!(node.dsp.slots[4].enabled && node.dsp.slots[5].enabled);
+    assert_eq!(node.dsp.order[0], 5);
+    let p2 = node.bank_presets_mut()[2];
+    assert_eq!(&p2[0x2c..0x2c + 14], b"OpenGP150 Bank");
+}

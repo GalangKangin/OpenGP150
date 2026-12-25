@@ -37,7 +37,7 @@
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Linux (Qt6), Android",
-    "softwareVersion": "v0.5.3-hotfix.4",
+    "softwareVersion": "v0.5.3-hotfix.5",
     "author": {
       "@type": "Person",
       "name": "GalangKangin",
@@ -378,7 +378,7 @@
               <span>Download latest release</span>
             </a>
             <p id="release-status-text" class="ui-text text-silver tabular">
-              Latest release: v0.5.3-hotfix.4 (Build #2026122504), open-source GPLv3
+              Latest release: v0.5.3-hotfix.5 (Build #2026122505), open-source GPLv3
             </p>
           </div>
         </div>
@@ -747,7 +747,7 @@
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 01</div>
                 <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Download &amp; verify SHA-256</h4>
                 <p id="inst-step1-text" class="ui-text text-silver mt-2">
-                  Grab <span class="text-alabaster">OpenGP150-FW-0.5.3-hotfix.4.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
+                  Grab <span class="text-alabaster">OpenGP150-FW-0.5.3-hotfix.5.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
                 </p>
               </div>
               <pre id="inst-step1-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">shasum -a 256 -c SHA256SUMS.txt</pre>
@@ -762,7 +762,7 @@
                   Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.
                 </p>
               </div>
-              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.4.bin
+              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.5.bin
 # SAFE FOR PHYSICAL GP-150 HARDWARE</pre>
             </div>
 
@@ -775,7 +775,7 @@
                   Plug into the rear USB-C port (callout 1). Works from App Mode (<span class="tabular">0x0186</span>) or Mode 2 Bootloader (<span class="tabular">0x0187</span>).
                 </p>
               </div>
-              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.4.bin</pre>
+              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.5.bin</pre>
             </div>
 
             <!-- Step 4 -->
@@ -784,7 +784,7 @@
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 04</div>
                 <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Boot check &amp; Auto Trim</h4>
                 <p id="inst-step4-text" class="ui-text text-silver mt-2">
-                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122504</span>, then run the 5s "Strum Hard" Auto Input Trim Wizard (<span class="tabular">-6 dBFS</span> target).
+                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122505</span>, then run the 5s "Strum Hard" Auto Input Trim Wizard (<span class="tabular">-6 dBFS</span> target).
                 </p>
               </div>
               <div class="grid grid-cols-3 gap-1.5 pt-1">
@@ -1146,7 +1146,7 @@ opengp150 --classify-fx 0 mod</pre>
               </div>
               <div class="pb-4 border-b border-hairline">
                 <div class="ui-text text-silver">Release artifact</div>
-                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.5.3-hotfix.4.bin</div>
+                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.5.3-hotfix.5.bin</div>
               </div>
               <div>
                 <div class="ui-text text-silver">Verification and install</div>
@@ -1243,7 +1243,7 @@ opengp150 --classify-fx 0 mod</pre>
          2. Dynamic GitHub Releases Version Fetch (Includes Pre-Releases)
       --------------------------------------------------------------- */
       const releaseStatusText = document.getElementById('release-status-text');
-      let latestTag = 'v0.5.3-hotfix.4';
+      let latestTag = 'v0.5.3-hotfix.5';
 
       async function fetchLatestRelease() {
         try {
@@ -2648,31 +2648,31 @@ opengp150 --classify-fx 0 mod</pre>
       --------------------------------------------------------------- */
       const installOsData = {
         desktop: {
-          s1t: 'Grab OpenGP150-FW-0.5.3-hotfix.4.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
+          s1t: 'Grab OpenGP150-FW-0.5.3-hotfix.5.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
           s1c: 'shasum -a 256 -c SHA256SUMS.txt\n# Windows: Get-FileHash OpenGP150-* -Algorithm SHA256',
           s2t: 'Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.',
-          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.4.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
+          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.5.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
           s3t: 'Plug into the rear USB-C port (callout 1). Works from App Mode (0x0186) or Mode 2 Bootloader (0x0187).',
-          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.4.bin',
-          s4t: 'Wait ~4 s for reboot, confirm Build #2026122504, then run the 5s "Strum Hard" Auto Input Trim Wizard (-6 dBFS target).'
+          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.5.bin',
+          s4t: 'Wait ~4 s for reboot, confirm Build #2026122505, then run the 5s "Strum Hard" Auto Input Trim Wizard (-6 dBFS target).'
         },
         linux: {
-          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.4-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
+          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.5-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
           s1c: 'sha256sum -c SHA256SUMS.txt\ntar -xzf OpenGP150-Suite-*-linux-x64-qt.tar.gz',
           s2t: 'Install Qt6 wrapper, CLI binaries, desktop entry, and non-root udev rules (84ef:0186, 84ef:0187, 1fc9:0135).',
           s2c: 'cd OpenGP150-Suite-*-linux-x64-qt\nsudo ./install-linux.sh',
           s3t: 'Open opengp150-qt -> Firmware Updater tab (runs --verify-fw automatically before flashing over USB-C).',
           s3c: 'opengp150-qt   # or: opengp150 --flash-fw <fw.bin>',
-          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122504, and run Auto Trim.'
+          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122505, and run Auto Trim.'
         },
         android: {
-          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.4-android.apk and install it on Android 8.0+ (API 26+).',
+          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.5-android.apk and install it on Android 8.0+ (API 26+).',
           s1c: 'Setup -> Firmware Update\nChoose: GitHub Release OR Local .bin Picker',
           s2t: 'The Android updater runs full pre-flash safety verification inside UsbFirmwareUpdater before erasing any region.',
           s2c: 'Transport: USB-C OTG (Fast)\nFallback:  BLE OTA (Wireless)',
           s3t: 'Connect phone to the GP-150 rear USB-C port with an OTG adapter, grant USB permission, and tap Flash Firmware.',
           s3c: 'Mode 2 Bootloader (0x0187) & App Mode\n(0x0186) both supported over USB-C OTG',
-          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122504, upload .ogfx FX, and run Auto Trim.'
+          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122505, upload .ogfx FX, and run Auto Trim.'
         }
       };
 

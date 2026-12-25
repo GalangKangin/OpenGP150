@@ -1,6 +1,6 @@
 # OpenGP150 Custom C/C++ Effect Plugin SDK (`.ogfx`)
 
-OpenGP150 `v0.5.3-hotfix.4+` includes a real-time C/C++ plugin hook that lets you write, compile, classify, upload, and run your own custom guitar effects directly on the GP-150's NXP i.MX RT1062 Cortex-M7F hardware — without recompiling the main firmware.
+OpenGP150 `v0.5.3-hotfix.5+` includes a real-time C/C++ plugin hook that lets you write, compile, classify, upload, and run your own custom guitar effects directly on the GP-150's NXP i.MX RT1062 Cortex-M7F hardware — without recompiling the main firmware.
 
 ---
 

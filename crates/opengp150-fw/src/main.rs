@@ -2921,6 +2921,7 @@ mod bare_metal {
             let sysex_buf = SYSEX_FRAME_BUF.borrow_mut();
             let _ = FLASH_QE_STATE.load(core::sync::atomic::Ordering::Relaxed);
             lpspi::lcd_draw_boot_progress(60);
+            node.seed_opening_preset = true;
             node.init_defaults();
             node.attach_ota_stage_buf(OTA_STAGE_BUF.borrow_mut());
             node.looper.init_defaults();

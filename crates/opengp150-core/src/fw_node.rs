@@ -309,6 +309,8 @@ pub struct FwNode {
     pub exp2_disengage_blocks: u16,
     pub pending_exp_disengage_mask: u16,
     pub dirty_factory_reset: Option<u8>,
+    /// When `true`, factory-default initialization seeds `P001` with the `Punky` opening preset (set by device firmware).
+    pub seed_opening_preset: bool,
     pub dirty_setlist_save: Option<u8>,
     pub dirty_user_fx_mask: u8,
     pub erase_user_fx_mask: u8,
@@ -463,6 +465,7 @@ impl FwNode {
             exp2_disengage_blocks: 0,
             pending_exp_disengage_mask: 0,
             dirty_factory_reset: None,
+            seed_opening_preset: false,
             dirty_setlist_save: None,
             dirty_user_fx_mask: 0,
             erase_user_fx_mask: 0,
@@ -661,9 +664,92 @@ impl FwNode {
         for bs in self.bank_scenes_mut().iter_mut() {
             *bs = base_scenes;
         }
+        if self.seed_opening_preset {
+            self.apply_factory_opening_preset();
+        }
         self.looper.init_defaults();
         self.sync_dsp_from_active();
         self.mark_preset_saved();
+    }
+
+    /// Factory opening preset (`P001`, "Punky"): parallel dual-amp rhythm tone (Brit Stack 800 + Dual Tread Ch3)
+    /// with gate, built-in dual-mic 4x12, studio EQ and tight room. Only seeded when presets are initialized
+    /// from factory defaults (blank flash or explicit factory reset); presets restored from flash always win,
+    /// so a user's own saved P001 is never replaced.
+    pub fn apply_factory_opening_preset(&mut self) {
+        fn put(dsp: &mut crate::dsp::DspEngine, slot: usize, id: u32, on: bool, p: &[(usize, f32)]) {
+            let s = &mut dsp.slots[slot];
+            s.effect_id = id;
+            s.params = crate::default_params_for_effect(id, slot);
+            for &(i, v) in p {
+                s.params[i] = v;
+            }
+            s.enabled = on;
+        }
+        for s in self.dsp.slots.iter_mut() {
+            s.enabled = false;
+        }
+        put(&mut self.dsp, 2, 0xE402_000B, false, &[(0, 12.0), (1, 62.0), (2, 62.0)]);
+        put(
+            &mut self.dsp,
+            4,
+            0xE40C_0001,
+            true,
+            &[
+                (0, 2.0), (1, 64.0), (2, 55.0), (3, 46.0), (4, 68.0), (5, 72.0),
+                (6, 7.0), (7, 74.0), (8, 52.0), (9, 58.0), (10, 42.0), (11, 68.0),
+                (12, 52.0), (13, 0.0), (14, 0.0), (15, 0.0),
+            ],
+        );
+        put(
+            &mut self.dsp,
+            5,
+            0xE405_0001,
+            true,
+            &[(0, -56.0), (1, 55.0), (2, 4.0), (3, 0.0), (4, -60.0)],
+        );
+        put(
+            &mut self.dsp,
+            6,
+            0xE406_0001,
+            true,
+            &[
+                (0, 56.0), (1, 85.0), (2, 9500.0), (3, 0.0), (4, 85.0), (5, 58.0), (6, 3.0),
+                (7, 0.0), (8, 22.0), (9, 15.0), (10, 2.0), (11, 48.0), (12, 28.0), (13, 0.0),
+                (14, 12.0), (15, 0.0),
+            ],
+        );
+        put(
+            &mut self.dsp,
+            7,
+            0xE407_0001,
+            true,
+            &[
+                (0, 80.0), (1, 140.0), (2, 1.2), (3, 1.0), (4, 360.0), (5, -2.2), (6, 1.4),
+                (7, 1600.0), (8, 1.8), (9, 1.2), (10, 4200.0), (11, -1.5), (12, 2.2),
+                (13, 7500.0), (14, 1.0), (15, 0.8), (16, 11500.0), (17, 0.0),
+            ],
+        );
+        put(&mut self.dsp, 8, 0xE408_0001, false, &[(0, 38.0), (1, 0.85), (2, 52.0)]);
+        put(
+            &mut self.dsp,
+            9,
+            0xE409_0001,
+            false,
+            &[(0, 22.0), (1, 28.0), (2, 340.0), (4, 150.0), (5, 5500.0)],
+        );
+        put(
+            &mut self.dsp,
+            10,
+            0xE40A_0001,
+            true,
+            &[(0, 10.0), (1, 650.0), (2, 10.0), (3, 5000.0), (7, 180.0), (8, 7000.0), (15, 1.0)],
+        );
+        put(&mut self.dsp, 11, 0xE40B_0000, true, &[(0, 75.0)]);
+        self.dsp.order = [5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11];
+        self.write_preset_snapshot(PRESET_SLOT_MIN, b"Punky");
+        let p1 = self.active_preset;
+        self.bank_presets_mut()[PRESET_SLOT_MIN as usize] = p1;
     }
 
     fn write_preset_snapshot(&mut self, slot: u16, name: &[u8]) {
@@ -1736,6 +1822,9 @@ impl FwNode {
                 }
                 for bs in self.bank_scenes_mut().iter_mut() {
                     *bs = base_scenes;
+                }
+                if self.seed_opening_preset {
+                    self.apply_factory_opening_preset();
                 }
                 self.sync_dsp_from_active();
                 self.mark_preset_saved();
