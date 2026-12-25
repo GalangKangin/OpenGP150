@@ -158,7 +158,7 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
             g.no_cab_right = !g.no_cab_right;
             node.dsp.no_cab_right = g.no_cab_right;
         }
-        4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(3) as u8,
+        4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(4) as u8,
         5 => g.usb_audio_vol = (g.usb_audio_vol as i32 + d).clamp(0, 100) as u8,
         6 => g.usb_rec_vol = (g.usb_rec_vol as i32 + d).clamp(0, 100) as u8,
         8 => g.bt_vol = (g.bt_vol as i32 + d).clamp(0, 100) as u8,
@@ -166,7 +166,12 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
         10 => g.midi_in_source = (g.midi_in_source as i32 + d).rem_euclid(4) as u8,
         11 => g.midi_cc_profile = u8::from(g.midi_cc_profile == 0),
         12 => g.eq_enabled = !g.eq_enabled,
-        14 => g.hp_mode = u8::from(g.hp_mode == 0),
+        14 => {
+            g.hp_mode = u8::from(g.hp_mode == 0);
+            if g.hp_mode == 0 {
+                g.trrs_mic_enabled = false;
+            }
+        }
         15 => g.usb_charge = (g.usb_charge as i32 + d).rem_euclid(3) as u8,
         16 => g.cpu_mode = (g.cpu_mode as i32 + d).rem_euclid(6) as u8,
         17 => g.lcd_brightness = (g.lcd_brightness as i32 + d * 5).clamp(10, 100) as u8,
@@ -176,6 +181,17 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
         21 => g.auto_save_preset = !g.auto_save_preset,
         22 => g.fine_param_step = !g.fine_param_step,
         23 => g.main_out_mode = (g.main_out_mode as i32 + d).rem_euclid(3) as u8,
+        29 => {
+            g.trrs_mic_enabled = !g.trrs_mic_enabled;
+            if g.trrs_mic_enabled {
+                g.hp_mode = 1;
+            }
+        }
+        30 => {
+            let step = if g.fine_param_step { 1 } else { 5 };
+            g.trrs_mic_vol = (g.trrs_mic_vol as i32 + d * step).clamp(0, 100) as u8;
+        }
+        31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
         _ => return false,
     }
     true
@@ -538,6 +554,10 @@ fn render_node_to_fb(
         param_scroll: rs.param_scroll,
         param_editing: rs.param_editing,
         global: &ui_global,
+        usb_loop_status: 0,
+        usb_loop_diag: (0, 0),
+        ext_host: opengp150_core::ext_host::HostView::EMPTY,
+        ext_host_cursor: 0,
         global_subpage: rs.global_subpage,
         global_cursor: rs.global_cursor,
         global_eq_cursor: rs.global_eq_cursor,
@@ -1262,7 +1282,7 @@ impl EmulatorApp {
                             self.status_msg = "Factory Reset complete (simulated)".to_string();
                         }
                     }
-                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23) => {
+                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31) => {
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
                         } else {

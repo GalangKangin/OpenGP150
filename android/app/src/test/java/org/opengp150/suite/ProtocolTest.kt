@@ -10,6 +10,63 @@ import org.junit.Test
 
 class ProtocolTest {
     @Test
+    fun usbFxLoopModeAndCatalogMatchFirmware() {
+        val wire = GlobalSettings(usbMode = 3).encode()
+        assertEquals(3, wire[6].toInt())
+        assertEquals(3, GlobalSettings.decode(wire)?.usbMode)
+        val category = BlockCatalog.CAT_USB_FX_LOOP
+        val id = BlockCatalog.effectIdForModel(category, 0)
+        assertEquals(0xE40D0001L, id)
+        assertEquals(category, BlockCatalog.categoryFromId(0, id))
+        assertTrue(BlockCatalog.paramSpecs(0, id).isEmpty())
+    }
+
+    @Test
+    fun trrsMicSettingsRoundtripAndLegacyCompat() {
+        // Explicit 0% encodes as 1 so legacy byte 0 decodes to default 80%.
+        val g0 = GlobalSettings(
+            trrsMicEnabled = true,
+            trrsMicVol = 0,
+            trrsMicRoute = GlobalSettings.TRRS_MIC_ROUTE_USB_34,
+        )
+        val w0 = g0.encode()
+        assertEquals(80, w0.size)
+        assertEquals(1, w0[77].toInt() and 0xFF)
+        assertEquals(1, w0[78].toInt() and 0xFF)
+        assertEquals(2, w0[79].toInt() and 0xFF)
+        val d0 = GlobalSettings.decode(w0)
+        assertNotNull(d0)
+        assertTrue(d0!!.trrsMicEnabled)
+        assertEquals(0, d0.trrsMicVol)
+        assertEquals(GlobalSettings.TRRS_MIC_ROUTE_USB_34, d0.trrsMicRoute)
+
+        // All 3 routes and 100% volume round-trip.
+        for (route in 0..2) {
+            val g = GlobalSettings(trrsMicEnabled = (route != 1), trrsMicVol = 100, trrsMicRoute = route)
+            val w = g.encode()
+            assertEquals(101, w[78].toInt() and 0xFF)
+            assertEquals(g, GlobalSettings.decode(w))
+        }
+
+        // Legacy byte 0 at index 78 -> default 80%; truncated 77-byte payload -> safe defaults.
+        val legacy = GlobalSettings().encode()
+        legacy[77] = 0
+        legacy[78] = 0
+        legacy[79] = 0
+        val dLegacy = GlobalSettings.decode(legacy)
+        assertNotNull(dLegacy)
+        assertFalse(dLegacy!!.trrsMicEnabled)
+        assertEquals(80, dLegacy.trrsMicVol)
+        assertEquals(GlobalSettings.TRRS_MIC_ROUTE_PHONE_CAM, dLegacy.trrsMicRoute)
+
+        val dTrunc = GlobalSettings.decode(legacy.copyOfRange(0, 77))
+        assertNotNull(dTrunc)
+        assertFalse(dTrunc!!.trrsMicEnabled)
+        assertEquals(80, dTrunc.trrsMicVol)
+        assertEquals(GlobalSettings.TRRS_MIC_ROUTE_PHONE_CAM, dTrunc.trrsMicRoute)
+    }
+
+    @Test
     fun globalSettingsRoundtripAndLegacy34ByteMigration() {
         val g = GlobalSettings(
             outputVol = 72,

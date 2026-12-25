@@ -83,6 +83,44 @@ pub const FULL_SCALE_24_IN_32: f32 = 2_147_483_648.0;
 /// Glitch-free preset-switch fade-out / fade-in length in samples (`384` samples = 8.0 ms @ 48 kHz).
 pub const SWITCH_FADE_SAMPLES: u16 = 384;
 
+/// One stereo exchange at the first enabled USB FX Loop slot. Missing return means silence, not dry pass-through.
+pub struct UsbFxLoopBlock<'a> {
+    send: &'a mut [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2],
+    returns: Option<&'a [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2]>,
+    visited: bool,
+}
+
+impl<'a> UsbFxLoopBlock<'a> {
+    pub fn new(
+        send: &'a mut [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2],
+        returns: Option<&'a [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2]>,
+    ) -> Self {
+        send.fill([0.0; crate::AUDIO_BLOCK_SAMPLES]);
+        Self { send, returns, visited: false }
+    }
+
+    pub fn visited(&self) -> bool {
+        self.visited
+    }
+
+    fn exchange(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.visited {
+            return;
+        }
+        self.visited = true;
+        let n = left.len();
+        self.send[0][..n].copy_from_slice(left);
+        self.send[1][..n].copy_from_slice(right);
+        if let Some(returns) = self.returns {
+            left.copy_from_slice(&returns[0][..n]);
+            right.copy_from_slice(&returns[1][..n]);
+        } else {
+            left.fill(0.0);
+            right.fill(0.0);
+        }
+    }
+}
+
 /// Dual-gain ADC input front-end matching GP-150 hardware (`ES7243`/`ES7243E` Left `0 dB`, Right `+20 dB`).
 /// DC-blocks both channels and smoothly crossfades from `Right / 10.01` (low noise floor) to
 /// `Left` (high headroom) based on `env(|Left|)` with a smooth clip guard on `Right`.
@@ -285,6 +323,306 @@ impl DualAdcInput {
         self.hold_samples = hold_samples;
         self.raw_adc_peak = raw_adc_peak;
         self.raw_adc_block_peak = raw_adc_block_peak;
+    }
+}
+
+/// Bus-routing decisions for TRRS headset mic audio (`SAI1_RX_DATA02`) given `(route, usb_mode)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrrsMicRouting {
+    /// Mix TRRS mic (scaled by `out_trim`) into live DAC Left/Right (`Main` + `Phones`).
+    pub mix_to_dac: bool,
+    /// Mix TRRS mic into USB Capture Ch 1–2 (guaranteed `false` in `USB_MODE_FX_LOOP`).
+    pub mix_to_usb_ch12: bool,
+    /// Route isolated TRRS mic onto USB Capture Ch 3–4 (replaces Dry DI on Ch 3–4).
+    pub replace_usb_ch34: bool,
+    /// Mix TRRS mic into USB Capture Ch 5–6 (loopback / FX Loop wet record).
+    pub mix_to_usb_ch56: bool,
+}
+
+impl TrrsMicRouting {
+    /// Returns `true` when USB Capture Ch 5–6 needs an explicit mic sum (i.e. not already mixed
+    /// into Ch 5–6 via the live DAC loopback bus).
+    #[inline]
+    pub const fn usb_ch56_needs_separate_mix(self, ch56_is_dac_mix: bool) -> bool {
+        self.mix_to_usb_ch56 && !(self.mix_to_dac && ch56_is_dac_mix)
+    }
+}
+
+/// Computes exact TRRS headset mic bus routing for `route` (`0..=2`) and `usb_mode` (`0..=3`).
+#[inline]
+pub const fn trrs_mic_routing(route: u8, usb_mode: u8) -> TrrsMicRouting {
+    let fx_loop = usb_mode == crate::USB_MODE_FX_LOOP;
+    match route {
+        crate::TRRS_MIC_ROUTE_MONITOR_LIVE => TrrsMicRouting {
+            mix_to_dac: true,
+            mix_to_usb_ch12: !fx_loop,
+            replace_usb_ch34: false,
+            mix_to_usb_ch56: true,
+        },
+        crate::TRRS_MIC_ROUTE_USB_34 => TrrsMicRouting {
+            mix_to_dac: false,
+            mix_to_usb_ch12: false,
+            replace_usb_ch34: true,
+            mix_to_usb_ch56: false,
+        },
+        _ => TrrsMicRouting {
+            // TRRS_MIC_ROUTE_PHONE_CAM (0): Phone / Camera stock OTG default
+            mix_to_dac: false,
+            mix_to_usb_ch12: !fx_loop,
+            replace_usb_ch34: false,
+            mix_to_usb_ch56: true,
+        },
+    }
+}
+
+/// Applies TRRS headset mic routing across live DAC and USB 6-channel capture buses.
+///
+/// - When `ch56_is_dac_mix` is `true` (Normal/Dry/Reamp), `usb_ch56` is assumed to mirror `dac`
+///   after DAC mixing, so `MONITOR_LIVE` does not double-add mic audio into `usb_ch56`.
+/// - In `USB_MODE_FX_LOOP` (`ch56_is_dac_mix = false`), `usb_ch12` (the FX Loop send) is never
+///   modified in any route mode.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_irq"))]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_trrs_mic_routing(
+    dac_l: &mut [f32],
+    dac_r: &mut [f32],
+    usb_ch12_l: &mut [f32],
+    usb_ch12_r: &mut [f32],
+    usb_ch34_l: &mut [f32],
+    usb_ch34_r: &mut [f32],
+    usb_ch56_l: &mut [f32],
+    usb_ch56_r: &mut [f32],
+    mic_l: &[f32],
+    mic_r: &[f32],
+    out_trim: f32,
+    route: u8,
+    usb_mode: u8,
+    ch56_is_dac_mix: bool,
+) -> TrrsMicRouting {
+    let r = trrs_mic_routing(route, usb_mode);
+    let n = mic_l
+        .len()
+        .min(mic_r.len())
+        .min(dac_l.len())
+        .min(dac_r.len())
+        .min(usb_ch12_l.len())
+        .min(usb_ch12_r.len())
+        .min(usb_ch34_l.len())
+        .min(usb_ch34_r.len())
+        .min(usb_ch56_l.len())
+        .min(usb_ch56_r.len());
+
+    if r.mix_to_dac {
+        let trim = if out_trim.is_finite() { out_trim.clamp(0.0, 1.0) } else { 0.0 };
+        for i in 0..n {
+            dac_l[i] += mic_l[i] * trim;
+            dac_r[i] += mic_r[i] * trim;
+        }
+    }
+    if r.mix_to_usb_ch12 {
+        for i in 0..n {
+            usb_ch12_l[i] = (usb_ch12_l[i] + mic_l[i]).clamp(-1.0, 1.0);
+            usb_ch12_r[i] = (usb_ch12_r[i] + mic_r[i]).clamp(-1.0, 1.0);
+        }
+    }
+    if r.replace_usb_ch34 {
+        usb_ch34_l[..n].copy_from_slice(&mic_l[..n]);
+        usb_ch34_r[..n].copy_from_slice(&mic_r[..n]);
+    }
+    if r.usb_ch56_needs_separate_mix(ch56_is_dac_mix) {
+        for i in 0..n {
+            usb_ch56_l[i] = (usb_ch56_l[i] + mic_l[i]).clamp(-1.0, 1.0);
+            usb_ch56_r[i] = (usb_ch56_r[i] + mic_r[i]).clamp(-1.0, 1.0);
+        }
+    }
+    r
+}
+
+/// Zero-allocation, `no_std` TRRS headset mic front-end (`SAI1_RX_DATA02`).
+///
+/// Applies a 1-pole ~80 Hz DC-blocking high-pass filter, click-free per-sample linear volume ramp
+/// (~8 ms full-scale slew @ 48 kHz), and C1-smooth soft-clip protection (`|y| < 0.98`).
+#[derive(Debug, Clone, Copy)]
+pub struct TrrsMicProcessor {
+    hp_x1_l: f32,
+    hp_y1_l: f32,
+    hp_x1_r: f32,
+    hp_y1_r: f32,
+    gain_cur: f32,
+    pub block_peak: f32,
+}
+
+impl Default for TrrsMicProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrrsMicProcessor {
+    /// 1-pole ~80 Hz HPF pole at 48 kHz: `R = exp(-2*pi*80/48000) ≈ 0.989582`.
+    const HP_POLE: f32 = 0.989_582;
+    /// Unity high-frequency passband gain `(1 + R) / 2`.
+    const HP_GAIN: f32 = 0.5 * (1.0 + Self::HP_POLE);
+    /// Full-scale linear gain ramp step per sample (`1 / 384` = 8.0 ms @ 48 kHz, click-free).
+    const GAIN_SLEW_PER_SAMPLE: f32 = 1.0 / (SWITCH_FADE_SAMPLES as f32);
+
+    pub const fn new() -> Self {
+        Self {
+            hp_x1_l: 0.0,
+            hp_y1_l: 0.0,
+            hp_x1_r: 0.0,
+            hp_y1_r: 0.0,
+            gain_cur: 0.0,
+            block_peak: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hp_x1_l = 0.0;
+        self.hp_y1_l = 0.0;
+        self.hp_x1_r = 0.0;
+        self.hp_y1_r = 0.0;
+        self.gain_cur = 0.0;
+        self.block_peak = 0.0;
+    }
+
+    #[inline]
+    pub fn current_gain(&self) -> f32 {
+        self.gain_cur
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.gain_cur > 0.0
+    }
+
+    #[inline(always)]
+    fn soft_clip(x: f32) -> f32 {
+        let a = x.abs();
+        if a <= 0.75 {
+            x
+        } else {
+            let over = a - 0.75;
+            let shaped = 0.75 + 0.23 * over / (over + 0.23);
+            if x < 0.0 { -shaped } else { shaped }
+        }
+    }
+
+    #[inline(always)]
+    fn step_sample(&mut self, xl_raw: f32, xr_raw: f32, target_gain: f32) -> (f32, f32) {
+        let xl = if xl_raw.is_finite() { xl_raw.clamp(-4.0, 4.0) } else { 0.0 };
+        let xr = if xr_raw.is_finite() { xr_raw.clamp(-4.0, 4.0) } else { 0.0 };
+
+        let mut yl = Self::HP_GAIN * (xl - self.hp_x1_l) + Self::HP_POLE * self.hp_y1_l;
+        let mut yr = Self::HP_GAIN * (xr - self.hp_x1_r) + Self::HP_POLE * self.hp_y1_r;
+        if !yl.is_finite() || yl.abs() < 1.0e-20 {
+            yl = 0.0;
+        }
+        if !yr.is_finite() || yr.abs() < 1.0e-20 {
+            yr = 0.0;
+        }
+        self.hp_x1_l = xl;
+        self.hp_y1_l = yl;
+        self.hp_x1_r = xr;
+        self.hp_y1_r = yr;
+
+        let diff = target_gain - self.gain_cur;
+        if diff > Self::GAIN_SLEW_PER_SAMPLE {
+            self.gain_cur += Self::GAIN_SLEW_PER_SAMPLE;
+        } else if diff < -Self::GAIN_SLEW_PER_SAMPLE {
+            self.gain_cur -= Self::GAIN_SLEW_PER_SAMPLE;
+        } else {
+            self.gain_cur = target_gain;
+        }
+
+        let g = self.gain_cur;
+        (Self::soft_clip(yl * g), Self::soft_clip(yr * g))
+    }
+
+    /// Processes normalized stereo TRRS mic audio into `(out_l, out_r)`.
+    ///
+    /// Returns `true` when mic output is non-idle (enabled or ramping down to zero), or `false`
+    /// when fully disabled/muted (zeroing `out_l`/`out_r` with zero bleed).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_irq"))]
+    pub fn process_block(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        active: bool,
+        vol: u8,
+    ) -> bool {
+        let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
+        let target = if active { (vol.min(100) as f32) * 0.01 } else { 0.0 };
+        if target == 0.0 && self.gain_cur == 0.0 {
+            out_l[..n].fill(0.0);
+            out_r[..n].fill(0.0);
+            self.hp_x1_l = 0.0;
+            self.hp_y1_l = 0.0;
+            self.hp_x1_r = 0.0;
+            self.hp_y1_r = 0.0;
+            self.block_peak = 0.0;
+            return false;
+        }
+
+        let mut pk = 0.0f32;
+        for i in 0..n {
+            let (ol, or) = self.step_sample(in_l[i], in_r[i], target);
+            out_l[i] = ol;
+            out_r[i] = or;
+            let a = ol.abs().max(or.abs());
+            if a > pk {
+                pk = a;
+            }
+        }
+        self.block_peak = pk;
+        true
+    }
+
+    /// Processes `AUDIO_BLOCK_SAMPLES` frames directly from the 6-slot FCOMB=2 SAI1 RX DMA half
+    /// (`rx[i*6 + 2]` = `DATA02` Left, `rx[i*6 + 5]` = `DATA02` Right).
+    ///
+    /// Returns `true` when mic output is active/ramping and should be routed; `false` when idle.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_irq"))]
+    pub fn process_block_sai6(
+        &mut self,
+        rx_sai6: &[i32],
+        out_l: &mut [f32; crate::AUDIO_BLOCK_SAMPLES],
+        out_r: &mut [f32; crate::AUDIO_BLOCK_SAMPLES],
+        active: bool,
+        vol: u8,
+    ) -> bool {
+        const INV_SCALE: f32 = 1.0 / FULL_SCALE_24_IN_32;
+        let target = if active { (vol.min(100) as f32) * 0.01 } else { 0.0 };
+        if rx_sai6.len() < crate::AUDIO_BLOCK_SAMPLES * 6 || (target == 0.0 && self.gain_cur == 0.0) {
+            out_l.fill(0.0);
+            out_r.fill(0.0);
+            if target == 0.0 && self.gain_cur == 0.0 {
+                self.hp_x1_l = 0.0;
+                self.hp_y1_l = 0.0;
+                self.hp_x1_r = 0.0;
+                self.hp_y1_r = 0.0;
+            }
+            self.block_peak = 0.0;
+            return false;
+        }
+
+        let mut pk = 0.0f32;
+        for i in 0..crate::AUDIO_BLOCK_SAMPLES {
+            let base = i * 6;
+            let xl = (rx_sai6[base + 2] as f32) * INV_SCALE;
+            let xr = (rx_sai6[base + 5] as f32) * INV_SCALE;
+            let (ol, or) = self.step_sample(xl, xr, target);
+            out_l[i] = ol;
+            out_r[i] = or;
+            let a = ol.abs().max(or.abs());
+            if a > pk {
+                pk = a;
+            }
+        }
+        self.block_peak = pk;
+        true
     }
 }
 
@@ -2948,8 +3286,17 @@ impl DspEngine {
     }
 
     /// Processes stereo `(left, right)` blocks (`<= 64` samples) through the 12-slot signal chain.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_stereo_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_stereo_block_with_usb_loop(left, right, None);
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn process_stereo_block_with_usb_loop(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        mut usb_loop: Option<&mut UsbFxLoopBlock<'_>>,
+    ) {
         self.step_midi_param_smoothers();
         let n = left.len().min(right.len()).min(64);
         let left = &mut left[..n];
@@ -3066,6 +3413,16 @@ impl DspEngine {
                         amp_bank += 1;
                     } else if cat == 8 {
                         mod_bank += 1;
+                    }
+                    continue;
+                }
+                if cat == crate::CAT_USB_FX_LOOP {
+                    if let Some(loop_block) = usb_loop.as_deref_mut() {
+                        if !is_stereo {
+                            right.copy_from_slice(left);
+                        }
+                        loop_block.exchange(left, right);
+                        is_stereo = true;
                     }
                     continue;
                 }

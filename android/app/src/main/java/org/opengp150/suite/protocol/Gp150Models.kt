@@ -78,6 +78,9 @@ data class GlobalSettings(
     val drumPhonesOnly: Boolean = false,
     val looperBarSync: Boolean = false,
     val drumTone: Int = 50,             // 0..100
+    val trrsMicEnabled: Boolean = false,
+    val trrsMicVol: Int = 80,           // 0..100
+    val trrsMicRoute: Int = TRRS_MIC_ROUTE_PHONE_CAM, // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
 ) {
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
@@ -87,7 +90,7 @@ data class GlobalSettings(
         out[3] = if (noCabRight) 1 else 0
         out[4] = usbAudioVol.coerceIn(0, 100).toByte()
         out[5] = usbRecVol.coerceIn(0, 100).toByte()
-        out[6] = usbMode.coerceIn(0, 2).toByte()
+        out[6] = usbMode.coerceIn(0, USB_MODE_FX_LOOP).toByte()
         out[7] = btVol.coerceIn(0, 100).toByte()
         out[8] = midiChannel.coerceIn(0, 16).toByte()
         out[9] = midiInSource.coerceIn(0, 3).toByte()
@@ -168,11 +171,18 @@ data class GlobalSettings(
         out[74] = activeSongIdx.coerceIn(0, 31).toByte()
         out[75] = if (setlistInCycle) 1 else 0
         out[76] = drumTone.coerceIn(0, 100).toByte()
+        out[77] = if (trrsMicEnabled) 1 else 0
+        out[78] = (trrsMicVol.coerceIn(0, 100) + 1).toByte()
+        out[79] = trrsMicRoute.coerceIn(0, 2).toByte()
         return out
     }
 
     companion object {
         const val WIRE_LEN = 80
+        const val USB_MODE_FX_LOOP = 3
+        const val TRRS_MIC_ROUTE_PHONE_CAM = 0
+        const val TRRS_MIC_ROUTE_MONITOR_LIVE = 1
+        const val TRRS_MIC_ROUTE_USB_34 = 2
 
         /** Recommends hardware input trim (`-20..+12 dB`) targeting `-6.0 dBFS` peak headroom. */
         fun recommendInputTrimDb(peakLinear: Float, currentTrimDb: Int): Int {
@@ -236,7 +246,7 @@ data class GlobalSettings(
                 noCabRight = bytes[3].toInt() != 0,
                 usbAudioVol = (bytes[4].toInt() and 0xFF).coerceIn(0, 100),
                 usbRecVol = (bytes[5].toInt() and 0xFF).coerceIn(0, 100),
-                usbMode = (bytes[6].toInt() and 0xFF).coerceIn(0, 2),
+                usbMode = (bytes[6].toInt() and 0xFF).coerceIn(0, USB_MODE_FX_LOOP),
                 btVol = (bytes[7].toInt() and 0xFF).coerceIn(0, 100),
                 midiChannel = (bytes[8].toInt() and 0xFF).coerceIn(0, 16),
                 midiInSource = midiSrc,
@@ -319,6 +329,14 @@ data class GlobalSettings(
                 activeSongIdx = if (bytes.size > 74) (bytes[74].toInt() and 0xFF).coerceIn(0, 31) else 0,
                 setlistInCycle = bytes.size > 75 && bytes[75].toInt() != 0,
                 drumTone = if (bytes.size >= 77) (bytes[76].toInt() and 0xFF).coerceIn(0, 100) else 50,
+                trrsMicEnabled = bytes.size > 77 && bytes[77].toInt() != 0,
+                trrsMicVol = if (bytes.size <= 78) {
+                    80
+                } else {
+                    val v = bytes[78].toInt() and 0xFF
+                    if (v == 0) 80 else (v - 1).coerceIn(0, 100)
+                },
+                trrsMicRoute = if (bytes.size > 79) (bytes[79].toInt() and 0xFF).coerceIn(0, 2) else TRRS_MIC_ROUTE_PHONE_CAM,
             )
         }
     }
@@ -754,6 +772,7 @@ data class CustomFwInfoSnapshot(
     val banner: String,
     val buildId: Long = 0L,
     val gitHash: String? = null,
+    val supportsUsbFxLoop: Boolean = false,
 ) {
     val displayVersion: String
         get() = versionStr?.takeIf { it.isNotBlank() } ?: "$major.$minor.$patch"
@@ -762,6 +781,7 @@ data class CustomFwInfoSnapshot(
         const val LEGACY_WIRE_LEN = 44
         const val V2_WIRE_LEN = 64
         const val WIRE_LEN = 76
+        private const val CAP_USB_FX_LOOP = 1 shl 1
 
         fun decode(bytes: ByteArray): CustomFwInfoSnapshot? {
             if (bytes.size < LEGACY_WIRE_LEN) return null
@@ -805,6 +825,7 @@ data class CustomFwInfoSnapshot(
                 banner = banner,
                 buildId = buildId,
                 gitHash = gitHash,
+                supportsUsbFxLoop = bytes[7].toInt() and CAP_USB_FX_LOOP != 0,
             )
         }
     }

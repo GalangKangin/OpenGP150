@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.0](https://github.com/GalangKangin/OpenGP150/compare/v0.5.3-hotfix.5...v0.6.0) (2026-12-25)
+
+### Highlights
+
+* **usb,dsp,fw,ui,android,scripts:** add **External USB FX Loop Co-Host** (`USB_MODE_FX_LOOP = 3`, `CAT_USB_FX_LOOP = 13`, `0xE40D_0001`, `CustomFwInfo::USB_FX_LOOP = 1 << 1`):
+  * Routes stereo insert send/return between any two DSP slots at `48 kHz` High-Speed UAC2 (`Ch 1–2` send / `Ch 3–4` dry DI / `Ch 5–6` post-FX wet capture; `Out 1–2` return) with 8-block settling, smooth mute/crossfade transitions, underrun/drop counters, and single-slot capability guards across Firmware, Desktop Suite, Android Suite, LCD, and Emulator.
+  * Adds USB-MIDI SysEx external DSP host protocol (`opengp150_core::ext_host`, `OGH` v1 `STATUS`/`ENTRY`/`LOAD`/`SET`) with dedicated on-pedal LCD browsing/parameter panel, headless Linux/Pi `mod-host` bridge (`scripts/opengp150_ext_host.py`), unit tests, and [docs/EXTERNAL_HOST.md](docs/EXTERNAL_HOST.md).
+* **trrs,dsp,fw,ui,android,lcd:** implement **TRRS Headset Mic Input** (`SAI1_RX_DATA02` stereo/dual-mono mic digitized by JieLi `U12` via `RMT_SYS 0x001D = 1`, hardware-verified bit-for-bit against stock `V1.1.1`):
+  * Adds backward-compatible `GlobalSettings` trailing bytes `77..79` (`WIRE_LEN = 80` unchanged): `trrs_mic_enabled`, `trrs_mic_vol` (`0..=100%`, default `80%`, `vol + 1` encoding preserving legacy flash `0 -> 80%`), and `trrs_mic_route` (`0 = Phone / Camera`, `1 = Monitor Live`, `2 = USB Ch 3–4 Only`).
+  * Adds `no_std`, ITCM-resident `TrrsMicProcessor` (1-pole ~80 Hz DC-blocking HPF, click-free 8 ms per-sample volume ramp, C1 soft-clip ceiling `< 0.98`, zero bleed when disabled) and `trrs_mic_routing` guaranteeing `USB_MODE_FX_LOOP` Ch 1–2 loop send is never polluted.
+  * Wires `TRRS Mic`, `Mic Vol`, and `Mic Out` across the GP-150 2×3 LCD Global Menu (`AUDIO` block, `32` items total), Emulator, Desktop Suite (`Audio` card), and Android Suite (`AudioSettingsBlock`) with automatic `HP Mode = TRRS` sync.
+* **web,wasm:** replace the static JS preview on the OpenGP150 website (`docs/index.html`) with a **Live Interactive Rust-to-WASM Firmware Simulator** (`crates/opengp150-wasm` -> `docs/wasm/opengp150_fw_sim.wasm`, `< 500 KiB`, zero npm/wasm-bindgen) running the real `opengp150-core` `FwNode`, `DspEngine`, and `lcd_ui::render_ui_frame` pixel-for-pixel in the browser with 11 real screens and live guitar strum DSP metering.
+
 ## [0.5.3-hotfix.5](https://github.com/GalangKangin/OpenGP150/compare/v0.5.3-hotfix.4...v0.5.3-hotfix.5) (2026-12-25)
 
 ### Fixes & Improvements

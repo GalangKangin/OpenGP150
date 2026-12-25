@@ -84,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import org.opengp150.suite.GlobalSync
 import org.opengp150.suite.MainViewModel
 import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.DrumState
@@ -557,8 +558,10 @@ fun RigScreen(vm: MainViewModel) {
         if (mod != null) {
             val isEmpty = BlockCatalog.isEmptyEffect(mod.effectId)
             val cat = if (isEmpty) mod.slot else BlockCatalog.categoryFromId(mod.slot, mod.effectId)
+            val isUsbFxLoop = cat == BlockCatalog.CAT_USB_FX_LOOP
+            val menuCat = if (isUsbFxLoop) mod.slot else cat
             val modelIdx = BlockCatalog.modelFromId(mod.slot, mod.effectId)
-            val catModels = BlockCatalog.categoryModels(cat)
+            val catModels = BlockCatalog.categoryModels(menuCat)
             var modelMenuExpanded by remember(mod.slot, mod.effectId) { mutableStateOf(false) }
 
             Card(
@@ -633,17 +636,18 @@ fun RigScreen(vm: MainViewModel) {
                                 onDismissRequest = { modelMenuExpanded = false },
                             ) {
                                 catModels.forEachIndexed { idx, title ->
+                                    val selected = !isEmpty && cat == menuCat && idx == modelIdx
                                     DropdownMenuItem(
                                         text = {
                                             Text(
                                                 title,
-                                                fontWeight = if (!isEmpty && idx == modelIdx) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (!isEmpty && idx == modelIdx) StudioColors.Amber else StudioColors.Text,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) StudioColors.Amber else StudioColors.Text,
                                             )
                                         },
                                         onClick = {
                                             modelMenuExpanded = false
-                                            vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(cat, idx))
+                                            vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(menuCat, idx))
                                         },
                                     )
                                 }
@@ -653,6 +657,22 @@ fun RigScreen(vm: MainViewModel) {
                                         onClick = {
                                             modelMenuExpanded = false
                                             vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(BlockCatalog.CAT_AMP_MIX, 0))
+                                        },
+                                    )
+                                }
+                                if (!isUsbFxLoop && vm.canAddUsbFxLoop(mod.slot)) {
+                                    val usbLoopId = BlockCatalog.effectIdForModel(BlockCatalog.CAT_USB_FX_LOOP, 0)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "Load USB FX Loop",
+                                                color = BlockCatalog.slotColor(mod.slot, usbLoopId),
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        },
+                                        onClick = {
+                                            modelMenuExpanded = false
+                                            vm.setBlockEffect(mod.slot, usbLoopId)
                                         },
                                     )
                                 }
@@ -674,6 +694,17 @@ fun RigScreen(vm: MainViewModel) {
                         )
                     }
                     Spacer(Modifier.height(8.dp))
+                    if (isUsbFxLoop) {
+                        val loopHint = when {
+                            !vm.supportsUsbFxLoop -> "USB FX Loop requires compatible firmware."
+                            vm.globalSync == GlobalSync.UNAVAILABLE -> "Retry global settings in Setup to check USB audio mode."
+                            vm.globalSync != GlobalSync.READY -> "Checking USB audio mode..."
+                            vm.global.usbMode != org.opengp150.suite.protocol.GlobalSettings.USB_MODE_FX_LOOP ->
+                                "Select FX Loop under Setup > Audio > USB Mode."
+                            else -> "Route USB inputs 1-2 through your host DSP and back to outputs 1-2 at 48 kHz."
+                        }
+                        Text(loopHint, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
+                    }
                     if (BlockCatalog.isDynamicsEffect(mod.slot, mod.effectId)) {
                         val grMag = (-vm.grDb).coerceIn(0f, 30f)
                         val grFrac = (grMag / 30f).coerceIn(0f, 1f)
@@ -2448,8 +2479,8 @@ fun SettingsTunerScreen(
 ) {
     val context = LocalContext.current
     val pal = LocalStudioColors.current
-    var showGlobalEq by remember { mutableStateOf(false) }
-    if (showGlobalEq) {
+    var showGlobalEq by remember(vm.connectionGeneration) { mutableStateOf(false) }
+    if (showGlobalEq && vm.globalSync == GlobalSync.READY) {
         GlobalEqSubmenu(vm = vm, onBack = { showGlobalEq = false })
         return
     }
@@ -2590,7 +2621,53 @@ fun SettingsTunerScreen(
             )
         }
 
-        if (filterIdx == 0 && isWide) {
+        if (vm.globalSync != GlobalSync.READY) {
+            item(key = "global_sync_status") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = pal.cardDark),
+                    border = BorderStroke(1.dp, if (vm.globalSync == GlobalSync.UNAVAILABLE) pal.amber else pal.border),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = when (vm.globalSync) {
+                                GlobalSync.LOADING -> if (vm.isBootloaderConnected) "Bootloader connected." else "Reading global settings..."
+                                GlobalSync.CHANGING_MODE -> "Confirming USB audio mode..."
+                                GlobalSync.UNAVAILABLE -> "Could not confirm global settings."
+                                GlobalSync.READY -> ""
+                            },
+                            color = if (vm.globalSync == GlobalSync.UNAVAILABLE) pal.amber else pal.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (vm.globalSync == GlobalSync.UNAVAILABLE) {
+                            OutlinedButton(
+                                onClick = vm::retryGlobalSettings,
+                                modifier = Modifier.heightIn(min = 44.dp),
+                            ) {
+                                Text("Retry", color = pal.amber, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (vm.globalSync == GlobalSync.LOADING || vm.globalSync == GlobalSync.UNAVAILABLE) {
+            // Keep Device & Firmware reachable when waiting/unavailable so bootloader OTA still works cleanly.
+            item(key = "blk_device_sync_fallback") {
+                DeviceFirmwareBlock(
+                    vm = vm,
+                    expanded = true,
+                    onToggleExpand = { vm.toggleSettingsBlock(5) },
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+        } else if (filterIdx == 0 && isWide) {
             item(key = "row_audio_control") {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),

@@ -1,5 +1,6 @@
 # Build outputs & firmware images
 /target/
+/crates/opengp150-wasm/target/
 /dist/
 /release-dist/
 *.bin

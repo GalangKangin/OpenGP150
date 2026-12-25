@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "opengp150-wasm"
+version = "0.6.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "WebAssembly 1:1 firmware UI and DSP simulator for OpenGP150"
+
+[lib]
+name = "opengp150_fw_sim"
+crate-type = ["cdylib"]
+
+[dependencies]
+opengp150-core = { path = "../opengp150-core" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

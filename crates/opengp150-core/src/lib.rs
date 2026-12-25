@@ -13,6 +13,7 @@ pub mod dataxfer;
 pub mod drum_kit_data;
 pub mod drums;
 pub mod dsp;
+pub mod ext_host;
 pub mod fcb;
 pub mod fs_ctrl;
 pub mod fw_node;
@@ -57,9 +58,17 @@ pub use cab_sim::{CabMicModel, CabRoomType, WhiteboxCabId};
 pub const DEVICE_ID_GP150: u16 = 0x1500;
 pub const PRESET_LEN: usize = 0x468; // 1128 bytes
 pub const BLOCK_COUNT: usize = 12;
-pub const CATEGORY_COUNT: usize = 13;
+pub const CATEGORY_COUNT: usize = 14;
 pub const CAT_EQ: usize = 7;
 pub const CAT_AMP_MIX: usize = 12;
+pub const CAT_USB_FX_LOOP: usize = 13;
+pub const USB_MODE_FX_LOOP: u8 = 3;
+/// TRRS headset mic route: Phone / Camera stock default (USB Ch 1–2 & Ch 5–6; in FX Loop, Ch 5–6 only; no live DAC monitor).
+pub const TRRS_MIC_ROUTE_PHONE_CAM: u8 = 0;
+/// TRRS headset mic route: Monitor Live (DAC Main/Phones + USB Ch 1–2 & Ch 5–6; in FX Loop, DAC + Ch 5–6 without polluting loop send).
+pub const TRRS_MIC_ROUTE_MONITOR_LIVE: u8 = 1;
+/// TRRS headset mic route: USB Ch 3–4 Only (isolated onto USB Capture Ch 3–4; zero live feedback or Ch 1–2 / Ch 5–6 bleed).
+pub const TRRS_MIC_ROUTE_USB_34: u8 = 2;
 pub const MAX_SLOT_PARAMS: usize = 18;
 pub const MODEL_SELECT_PARAM_IDX: usize = 18;
 pub const PRESET_EXT_PARAMS_OFFSET: usize = 0x3B4;
@@ -180,6 +189,7 @@ pub fn crc8(data: &[u8]) -> u8 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomFwInfo {
     pub version: [u8; 3],
+    pub capabilities: u8,
     pub sample_rate: u32,
     pub block_samples: u16,
     pub banner: [u8; 16],
@@ -397,6 +407,7 @@ impl CustomFwInfo {
     pub const LEGACY_WIRE_LEN: usize = 44;
     pub const V2_WIRE_LEN: usize = 64;
     pub const WIRE_LEN: usize = 76;
+    pub const USB_FX_LOOP: u8 = 1 << 1;
 
     pub fn open_default() -> Self {
         let mut banner = [0u8; 16];
@@ -414,6 +425,7 @@ impl CustomFwInfo {
 
         Self {
             version: FW_VERSION,
+            capabilities: 1, // clean-room custom firmware
             sample_rate: SAMPLE_RATE,
             block_samples: AUDIO_BLOCK_SAMPLES as u16,
             banner,
@@ -448,7 +460,7 @@ impl CustomFwInfo {
         out.fill(0);
         out[0..4].copy_from_slice(b"OGPF");
         out[4..7].copy_from_slice(&self.version);
-        out[7] = 1; // clean-room custom firmware capability flag
+        out[7] = self.capabilities;
         out[8..12].copy_from_slice(&self.sample_rate.to_le_bytes());
         out[12..14].copy_from_slice(&self.block_samples.to_le_bytes());
         out[14..30].copy_from_slice(&self.banner);
@@ -482,6 +494,7 @@ impl CustomFwInfo {
         };
         Some(Self {
             version: [bytes[4], bytes[5], bytes[6]],
+            capabilities: bytes[7],
             sample_rate: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
             block_samples: u16::from_le_bytes([bytes[12], bytes[13]]),
             banner,
@@ -1345,7 +1358,7 @@ pub struct GlobalSettings {
     pub no_cab_right: bool,
     pub usb_audio_vol: u8,
     pub usb_rec_vol: u8,
-    pub usb_mode: u8, // 0=Normal, 1=Dry, 2=Reamp
+    pub usb_mode: u8, // 0=Normal, 1=Dry, 2=Reamp, 3=FX Loop
     pub bt_vol: u8,
     pub midi_channel: u8,   // 0=Omni, 1..=16
     pub midi_in_source: u8, // 0=TRS, 1=USB, 2=BLE, 3=All (USB+BLE+TRS)
@@ -1397,6 +1410,9 @@ pub struct GlobalSettings {
     pub drum_phones_only: bool,  // Mute drums on main output when headphones are unplugged
     pub looper_bar_sync: bool,   // Bar-quantize looper Rec/Stop to Drum Machine downbeat
     pub drum_tone: u8,           // 0..=100 Drum EQ tilt (50=flat)
+    pub trrs_mic_enabled: bool,  // Enable TRRS headset mic input (SAI1 RX DATA02)
+    pub trrs_mic_vol: u8,        // 0..=100 TRRS headset mic volume (default 80)
+    pub trrs_mic_route: u8,      // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
 }
 
 impl Default for GlobalSettings {
@@ -1542,6 +1558,9 @@ impl GlobalSettings {
             drum_phones_only: false,
             looper_bar_sync: false,
             drum_tone: 50,
+            trrs_mic_enabled: false,
+            trrs_mic_vol: 0,
+            trrs_mic_route: TRRS_MIC_ROUTE_PHONE_CAM,
         }
     }
 
@@ -1605,6 +1624,9 @@ impl GlobalSettings {
             drum_phones_only: false,
             looper_bar_sync: false,
             drum_tone: 50,
+            trrs_mic_enabled: false,
+            trrs_mic_vol: 80,
+            trrs_mic_route: TRRS_MIC_ROUTE_PHONE_CAM,
         }
     }
 
@@ -1616,7 +1638,7 @@ impl GlobalSettings {
         out[3] = u8::from(self.no_cab_right);
         out[4] = self.usb_audio_vol.min(100);
         out[5] = self.usb_rec_vol.min(100);
-        out[6] = self.usb_mode.min(2);
+        out[6] = self.usb_mode.min(USB_MODE_FX_LOOP);
         out[7] = self.bt_vol.min(100);
         out[8] = self.midi_channel.min(16);
         out[9] = self.midi_in_source.min(3);
@@ -1688,6 +1710,9 @@ impl GlobalSettings {
         out[74] = self.active_song_idx.min((SETLIST_MAX_SONGS - 1) as u8);
         out[75] = u8::from(self.setlist_in_cycle);
         out[76] = self.drum_tone.min(100);
+        out[77] = u8::from(self.trrs_mic_enabled);
+        out[78] = self.trrs_mic_vol.min(100) + 1;
+        out[79] = self.trrs_mic_route.min(TRRS_MIC_ROUTE_USB_34);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1754,7 +1779,7 @@ impl GlobalSettings {
             no_cab_right: bytes[3] != 0,
             usb_audio_vol: bytes[4].min(100),
             usb_rec_vol: bytes[5].min(100),
-            usb_mode: bytes[6].min(2),
+            usb_mode: bytes[6].min(USB_MODE_FX_LOOP),
             bt_vol: bytes[7].min(100),
             midi_channel: bytes[8].min(16),
             midi_in_source: if bytes.len() < 35 {
@@ -1841,6 +1866,16 @@ impl GlobalSettings {
             } else {
                 50
             },
+            trrs_mic_enabled: bytes.get(77).copied().unwrap_or(0) != 0,
+            trrs_mic_vol: match bytes.get(78).copied() {
+                None | Some(0) => 80,
+                Some(v) => v.saturating_sub(1).min(100),
+            },
+            trrs_mic_route: bytes
+                .get(79)
+                .copied()
+                .unwrap_or(TRRS_MIC_ROUTE_PHONE_CAM)
+                .min(TRRS_MIC_ROUTE_USB_34),
         })
     }
 }
@@ -2391,6 +2426,7 @@ pub fn slot_display_label(effect_ids: &[u32; BLOCK_COUNT], slot_idx: usize) -> (
         10 => b"RVB",
         11 => b"VOL",
         CAT_AMP_MIX => b"AMIX",
+        CAT_USB_FX_LOOP => b"USB",
         _ => b"BLK",
     };
     let mut total = 0usize;
@@ -2515,6 +2551,7 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
     &[("VOLUME", "Volume")],
     &[("AMPMIX", "Amp Mix (Dual Amp / Dual NAM)")],
+    &[("USB FX", "USB FX Loop")],
 ];
 
 pub const fn model_count(cat: usize) -> usize {
@@ -3476,6 +3513,7 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (10, 4) => &PARAMS_RVB_SHIMMER,
         (10, _) => &PARAMS_RVB_STD,
         (12, _) => &PARAMS_AMP_MIX,
+        (CAT_USB_FX_LOOP, _) => &[],
         _ => &PARAMS_VOL,
     }
 }

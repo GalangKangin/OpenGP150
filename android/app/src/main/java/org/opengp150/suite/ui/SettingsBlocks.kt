@@ -430,17 +430,37 @@ internal fun AudioSettingsBlock(
         SettingsSegmented(
             options = listOf("TRS", "TRRS"),
             selectedIndex = g.hpMode.coerceIn(0, 1),
-            onSelect = { vm.updateGlobal(g.copy(hpMode = it)) },
+            onSelect = { mode ->
+                vm.updateGlobal(
+                    g.copy(
+                        hpMode = mode,
+                        trrsMicEnabled = if (mode == 0) false else g.trrsMicEnabled,
+                    ),
+                )
+            },
             accentColor = pal.amber,
         )
 
         Text("USB Mode", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        val usbModeOpts = if (vm.supportsUsbFxLoop) {
+            listOf("Normal", "Dry Out", "Re-Amp", "FX Loop")
+        } else {
+            listOf("Normal", "Dry Out", "Re-Amp")
+        }
+        val usbModeIdx = g.usbMode.coerceIn(0, usbModeOpts.lastIndex)
         SettingsSegmented(
-            options = listOf("Normal", "Dry Out", "Re-Amp"),
-            selectedIndex = g.usbMode.coerceIn(0, 2),
+            options = usbModeOpts,
+            selectedIndex = usbModeIdx,
             onSelect = { vm.updateGlobal(g.copy(usbMode = it)) },
             accentColor = pal.amber,
         )
+        if (vm.supportsUsbFxLoop && g.usbMode == org.opengp150.suite.protocol.GlobalSettings.USB_MODE_FX_LOOP) {
+            Text(
+                "External USB FX Loop active: route host DSP on USB 1-2 at 48 kHz.",
+                style = MaterialTheme.typography.labelSmall,
+                color = pal.teal,
+            )
+        }
 
         Text(
             "USB Play: ${g.usbAudioVol}%  |  USB Rec: ${g.usbRecVol}%",
@@ -502,6 +522,58 @@ internal fun AudioSettingsBlock(
             checked = g.presetSpillover,
             onCheckedChange = { vm.updateGlobal(g.copy(presetSpillover = it)) },
             accentColor = pal.amber,
+        )
+
+        SettingsSubHeader("TRRS MIC INPUT", pal.amber)
+
+        SettingsSwitchRow(
+            label = "TRRS Mic",
+            subtitle = if (g.hpMode == 1) "Headset mic active via TRRS jack" else "Auto-switches HP Out Mode to TRRS when enabled",
+            checked = g.trrsMicEnabled,
+            onCheckedChange = { enabled ->
+                vm.updateGlobal(
+                    g.copy(
+                        trrsMicEnabled = enabled,
+                        hpMode = if (enabled) 1 else g.hpMode,
+                    ),
+                )
+            },
+            accentColor = pal.amber,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Mic Volume", style = MaterialTheme.typography.bodyMedium, color = pal.text)
+            Text("${g.trrsMicVol}%", style = MaterialTheme.typography.labelMedium, color = pal.amber, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = g.trrsMicVol.coerceIn(0, 100).toFloat(),
+            onValueChange = { vm.updateGlobal(g.copy(trrsMicVol = it.roundToInt().coerceIn(0, 100))) },
+            valueRange = 0f..100f,
+        )
+
+        Text("Mic Output", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        val micRoute = g.trrsMicRoute.coerceIn(0, 2)
+        SettingsSegmented(
+            options = listOf("Phone / Cam", "Monitor Live", "USB 3-4"),
+            selectedIndex = micRoute,
+            onSelect = { vm.updateGlobal(g.copy(trrsMicRoute = it)) },
+            accentColor = pal.amber,
+        )
+        Text(
+            text = when (micRoute) {
+                org.opengp150.suite.protocol.GlobalSettings.TRRS_MIC_ROUTE_MONITOR_LIVE ->
+                    "Mixes mic into live Headphones/Main Out + USB capture."
+                org.opengp150.suite.protocol.GlobalSettings.TRRS_MIC_ROUTE_USB_34 ->
+                    "Isolates mic onto USB Capture Ch 3-4 only; zero live feedback and Ch 1-2 untouched."
+                else ->
+                    "Stock default: mixes mic + guitar into USB Ch 1-2 & 5-6 for phone/camera OTG apps, zero live feedback."
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = pal.muted,
         )
 
         SettingsSubHeader("INPUT CALIBRATION", pal.amber)

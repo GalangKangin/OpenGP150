@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.BulkTarget
+import org.opengp150.suite.protocol.CustomFwInfoSnapshot
 import org.opengp150.suite.protocol.DrumState
 import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.HtfwValidator
@@ -50,6 +51,63 @@ import org.opengp150.suite.ui.SuiteTheme
 
 enum class FlashTransportMode { USB_OTG, BLE_OTA }
 
+internal enum class GlobalSync { LOADING, READY, CHANGING_MODE, UNAVAILABLE }
+
+internal class GlobalSettingsSession {
+    var settings by mutableStateOf(GlobalSettings())
+        private set
+    var state by mutableStateOf(GlobalSync.LOADING)
+        private set
+    private var revision = 0
+
+    fun reset() {
+        revision++
+        settings = GlobalSettings()
+        state = GlobalSync.LOADING
+    }
+
+    fun setFootswitchMode(mode: Int) {
+        settings = settings.copy(footswitchMode = mode.coerceIn(0, 4))
+    }
+
+    fun patchLocal(transform: (GlobalSettings) -> GlobalSettings) {
+        settings = transform(settings)
+    }
+
+    suspend fun read(device: Gp150Transport): GlobalSettings? {
+        val request = ++revision
+        state = GlobalSync.LOADING
+        val reply = device.getGlobal()
+        if (request != revision) return null
+        settings = reply ?: GlobalSettings()
+        state = if (reply == null) GlobalSync.UNAVAILABLE else GlobalSync.READY
+        return reply
+    }
+
+    suspend fun write(device: Gp150Transport, next: GlobalSettings): String? {
+        if (state != GlobalSync.READY) return "Wait for global settings to sync."
+        val request = ++revision
+        val changingMode = settings.usbMode != next.usbMode
+        if (changingMode) state = GlobalSync.CHANGING_MODE else settings = next
+        val reply = device.setGlobal(next)
+        if (request != revision) return null
+        // A lost acknowledgement doesn't tell us whether the pedal applied the change.
+        val actual = reply ?: device.getGlobal()
+        if (request != revision) return null
+        if (actual == null) {
+            state = GlobalSync.UNAVAILABLE
+            return "Could not confirm global settings. Retry in Setup."
+        }
+        settings = actual
+        state = GlobalSync.READY
+        return when {
+            actual.usbMode != next.usbMode -> "USB audio mode was not applied. Showing the pedal's mode."
+            reply == null && !changingMode -> "No write acknowledgement. Reloaded global settings."
+            else -> null
+        }
+    }
+}
+
 class MainViewModel : ViewModel() {
     var transport: Gp150Transport = DemoTransport()
         private set
@@ -58,12 +116,15 @@ class MainViewModel : ViewModel() {
         private set
     var connectionLabel by mutableStateOf(transport.label)
         private set
-    var installedFwVersion by mutableStateOf<String?>(null)
-        private set
-    var installedFwBuildId by mutableStateOf(0L)
-        private set
-    var installedFwGitHash by mutableStateOf<String?>(null)
-        private set
+    private var firmwareInfo by mutableStateOf<CustomFwInfoSnapshot?>(null)
+    val installedFwVersion: String?
+        get() = firmwareInfo?.displayVersion
+    val installedFwBuildId: Long
+        get() = firmwareInfo?.buildId ?: 0L
+    val installedFwGitHash: String?
+        get() = firmwareInfo?.gitHash
+    val supportsUsbFxLoop: Boolean
+        get() = firmwareInfo?.supportsUsbFxLoop == true
     var batteryPct by mutableIntStateOf(255)
         private set
     var batteryCharging by mutableStateOf(false)
@@ -182,8 +243,9 @@ class MainViewModel : ViewModel() {
     private val paramLastTxMs = mutableMapOf<Pair<Int, Int>, Long>()
     private val paramPending = mutableMapOf<Pair<Int, Int>, Triple<Long, Float, Job?>>()
 
-    var global by mutableStateOf(GlobalSettings())
-        private set
+    private val globalSession = GlobalSettingsSession()
+    val global: GlobalSettings get() = globalSession.settings
+    internal val globalSync: GlobalSync get() = globalSession.state
     var tuner by mutableStateOf(TunerState())
         private set
     var drum by mutableStateOf(DrumState())
@@ -264,12 +326,8 @@ class MainViewModel : ViewModel() {
                     isUserDragging = false
                 }
                 if (presetScanActive || draggingNow || isSaving || uploadProgress != null || otaFlashing || isBootloaderConnected) continue
-                if (connectionKind != TransportKind.DEMO && installedFwVersion == null) {
-                    transport.getCustomInfo()?.let { info ->
-                        installedFwVersion = info.displayVersion
-                        installedFwBuildId = info.buildId
-                        installedFwGitHash = info.gitHash
-                    }
+                if (connectionKind != TransportKind.DEMO && firmwareInfo == null) {
+                    refreshFirmwareInfo()
                 }
                 if (connectionKind != TransportKind.DEMO || editGrSlot != null) {
                     transport.getTelemetry(editGrSlot)?.let { t ->
@@ -358,12 +416,9 @@ class MainViewModel : ViewModel() {
         transport = DemoTransport()
         connectionKind = TransportKind.DEMO
         connectionLabel = transport.label
-        installedFwVersion = null
-        installedFwBuildId = 0L
-        installedFwGitHash = null
         batteryPct = 255
         batteryCharging = false
-        connectionGeneration += 1
+        advanceConnectionGeneration()
         statusText = "Connected to Offline GP-150 Simulator"
         viewModelScope.launch { refreshAll() }
     }
@@ -381,30 +436,24 @@ class MainViewModel : ViewModel() {
         if (usb.isBootloaderMode) {
             transport = usb
             lastObservedBlocksMask = -1
-            installedFwVersion = null
-            installedFwBuildId = 0L
-            installedFwGitHash = null
             batteryPct = 255
             batteryCharging = false
             connectionKind = TransportKind.USB_OTG
             connectionLabel = usb.label
             flashTransportMode = FlashTransportMode.USB_OTG
-            connectionGeneration += 1
+            advanceConnectionGeneration()
             statusText = "GP-150 USB Bootloader (Ready to Flash)"
             return true
         }
         usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
         transport = usb
         lastObservedBlocksMask = -1
-        installedFwVersion = null
-        installedFwBuildId = 0L
-        installedFwGitHash = null
         batteryPct = 255
         batteryCharging = false
         connectionKind = TransportKind.USB_OTG
         connectionLabel = usb.label
         flashTransportMode = FlashTransportMode.USB_OTG
-        connectionGeneration += 1
+        advanceConnectionGeneration()
         statusText = "Connected: ${usb.label}"
         viewModelScope.launch {
             transport.openSession()
@@ -480,20 +529,47 @@ class MainViewModel : ViewModel() {
             lastObservedBlocksMask = -1
             lastBleDevice = device
             lastBleDisplayName = displayName
-            installedFwVersion = null
-            installedFwBuildId = 0L
-            installedFwGitHash = null
             batteryPct = 255
             batteryCharging = false
             connectionKind = TransportKind.BLE_MIDI
             connectionLabel = ble.label
             flashTransportMode = FlashTransportMode.BLE_OTA
-            connectionGeneration += 1
+            advanceConnectionGeneration()
             statusText = "Connected wirelessly: ${ble.label}"
             isBleConnecting = false
             showBleDialog = false
             refreshAll()
         }
+    }
+
+    private fun advanceConnectionGeneration() {
+        firmwareInfo = null
+        globalSession.reset()
+        connectionGeneration += 1
+    }
+
+    private suspend fun refreshFirmwareInfo(): CustomFwInfoSnapshot? {
+        if (connectionKind == TransportKind.DEMO || isBootloaderConnected) return null
+        val generation = connectionGeneration
+        val info = transport.getCustomInfo()
+        if (generation != connectionGeneration) return null
+        if (info != null) firmwareInfo = info
+        return info
+    }
+
+    private suspend fun refreshGlobalSettings() {
+        globalSession.read(transport)?.let {
+            irTaps = when (it.irTapsPref) {
+                2 -> 2048
+                1 -> 1024
+                else -> 512
+            }
+        }
+    }
+
+    fun retryGlobalSettings() {
+        if (globalSync != GlobalSync.UNAVAILABLE || otaFlashing || isBootloaderConnected) return
+        viewModelScope.launch { refreshGlobalSettings() }
     }
 
     fun initPrefs(context: Context) {
@@ -543,14 +619,20 @@ class MainViewModel : ViewModel() {
         }
         irTaps = norm
         val nextGlobal = global.copy(irTapsPref = pref)
-        global = nextGlobal
+        val generation = connectionGeneration
         val cabSlot = preset.modules.indexOfFirst {
             !BlockCatalog.isEmptyEffect(it.effectId) && BlockCatalog.categoryFromId(it.slot, it.effectId) == 6
         }.let { if (it >= 0) it else 6 }
         updateBlockParam(cabSlot, BlockCatalog.CAB_IR_RES_PARAM_IDX, pref.toFloat(), commit = true, step = 1f)
         viewModelScope.launch {
-            transport.setGlobal(nextGlobal)?.let { global = it }
+            if (globalSync == GlobalSync.READY) {
+                globalSession.write(transport, nextGlobal)?.let { statusText = it }
+            } else {
+                globalSession.patchLocal { it.copy(irTapsPref = pref) }
+            }
+            if (generation != connectionGeneration) return@launch
             transport.setAudioCfg(irSampleRate, norm)?.let { (rSr, rTaps) ->
+                if (generation != connectionGeneration) return@launch
                 irSampleRate = rSr
                 irTaps = rTaps
             }
@@ -585,25 +667,13 @@ class MainViewModel : ViewModel() {
 
     fun refreshAll() {
         viewModelScope.launch {
-            if (connectionKind != TransportKind.DEMO) {
-                val info = transport.getCustomInfo()
-                installedFwVersion = info?.displayVersion
-                installedFwBuildId = info?.buildId ?: 0L
-                installedFwGitHash = info?.gitHash
-            } else {
-                installedFwVersion = null
-                installedFwBuildId = 0L
-                installedFwGitHash = null
-            }
+            val generation = connectionGeneration
+            refreshFirmwareInfo()
+            if (generation != connectionGeneration) return@launch
             refreshPresetAndMidi()
-            transport.getGlobal()?.let {
-                global = it
-                irTaps = when (it.irTapsPref) {
-                    2 -> 2048
-                    1 -> 1024
-                    else -> 512
-                }
-            }
+            if (generation != connectionGeneration) return@launch
+            refreshGlobalSettings()
+            if (generation != connectionGeneration) return@launch
             transport.getTuner()?.let { tuner = it }
             transport.getDrum()?.let { drum = it }
             transport.getActiveScene()?.let { activeScene = it }
@@ -640,15 +710,18 @@ class MainViewModel : ViewModel() {
     }
 
     private suspend fun refreshPresetAndMidi(fetchPreset: Boolean = true) {
+        val generation = connectionGeneration
         if (fetchPreset) {
             transport.readPreset(null)?.let {
+                if (generation != connectionGeneration) return
                 preset = it
                 presetDirty = false
                 presetNames = presetNames + (it.slot to it.name)
             }
         }
         transport.getStompConfig()?.let { (fm, list) ->
-            global = global.copy(footswitchMode = fm)
+            if (generation != connectionGeneration) return
+            globalSession.setFootswitchMode(fm)
             stomps = list
         }
         transport.getCcMaps()?.let { (lrn, maps) ->
@@ -797,8 +870,16 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun canAddUsbFxLoop(slot: Int): Boolean = supportsUsbFxLoop && preset.modules.none {
+        it.slot != slot && BlockCatalog.categoryFromId(it.slot, it.effectId) == BlockCatalog.CAT_USB_FX_LOOP
+    }
+
     fun setBlockEffect(slot: Int, effectId: Long) {
         if (preset.modules.getOrNull(slot) == null) return
+        if (BlockCatalog.categoryFromId(slot, effectId) == BlockCatalog.CAT_USB_FX_LOOP && !canAddUsbFxLoop(slot)) {
+            statusText = "USB FX Loop requires compatible firmware and one loop block per preset."
+            return
+        }
         val enabled = !BlockCatalog.isEmptyEffect(effectId)
         val updatedRaw = preset.modules.map {
             if (it.slot == slot) it.copy(effectId = effectId, enabled = enabled) else it
@@ -914,8 +995,13 @@ class MainViewModel : ViewModel() {
     }
 
     fun updateGlobal(next: GlobalSettings) {
-        global = next
-        viewModelScope.launch { transport.setGlobal(next)?.let { global = it } }
+        if (next.usbMode == GlobalSettings.USB_MODE_FX_LOOP && !supportsUsbFxLoop) {
+            statusText = "USB FX Loop requires compatible firmware."
+            return
+        }
+        viewModelScope.launch {
+            globalSession.write(transport, next)?.let { statusText = it }
+        }
     }
 
     /** Moves chain slot from [fromPos] to [toPos] (shifting intervening slots), marking preset dirty and sending CMD_CHAIN_ORDER. */
@@ -973,7 +1059,7 @@ class MainViewModel : ViewModel() {
         val li = activeSetlistIdx.coerceIn(0, 7)
         viewModelScope.launch {
             if (transport.selectSetlistSong(li, songIdx)) {
-                global = global.copy(activeSetlistIdx = li, activeSongIdx = songIdx)
+                globalSession.patchLocal { it.copy(activeSetlistIdx = li, activeSongIdx = songIdx) }
                 refreshPresetAndMidi()
             }
         }
@@ -1066,7 +1152,7 @@ class MainViewModel : ViewModel() {
         ctrlMap = payload.ctrlMap
         stomps = payload.midiCfg.stomps
         ccMaps = payload.midiCfg.ccMaps
-        global = global.copy(sceneLedColors = payload.sceneLedColors)
+        globalSession.patchLocal { it.copy(sceneLedColors = payload.sceneLedColors) }
         presetDirty = true
         viewModelScope.launch {
             transport.setChainOrder(decodedPreset.order)
@@ -1105,10 +1191,12 @@ class MainViewModel : ViewModel() {
     }
 
     fun setFootswitchMode(mode: Int) {
-        global = global.copy(footswitchMode = mode.coerceIn(0, 4))
+        val generation = connectionGeneration
+        globalSession.setFootswitchMode(mode.coerceIn(0, 4))
         viewModelScope.launch {
             transport.setFootswitchMode(mode)?.let { (fm, list) ->
-                global = global.copy(footswitchMode = fm)
+                if (generation != connectionGeneration) return@launch
+                globalSession.setFootswitchMode(fm)
                 stomps = list
             }
         }
@@ -1162,9 +1250,11 @@ class MainViewModel : ViewModel() {
     }
 
     fun triggerStomp(idx: Int) {
+        val generation = connectionGeneration
         viewModelScope.launch {
             transport.triggerStomp(idx, true)?.let { (fm, list) ->
-                global = global.copy(footswitchMode = fm)
+                if (generation != connectionGeneration) return@launch
+                globalSession.setFootswitchMode(fm)
                 stomps = list
             }
             refreshPresetAndMidi()
@@ -1172,24 +1262,28 @@ class MainViewModel : ViewModel() {
     }
 
     fun saveStompSlot(idx: Int, assign: StompAssign) {
+        val generation = connectionGeneration
         val next = stomps.toMutableList()
         next[idx.coerceIn(0, 11)] = assign
         stomps = next
         viewModelScope.launch {
             transport.setStompSlot(idx, assign)?.let { (fm, list) ->
-                global = global.copy(footswitchMode = fm)
+                if (generation != connectionGeneration) return@launch
+                globalSession.setFootswitchMode(fm)
                 stomps = list
             }
         }
     }
 
     fun applyFourSwitchTemplate() {
+        val generation = connectionGeneration
         val next = PresetMidiConfig.fourSwitchTemplate(stomps)
         stomps = next
         viewModelScope.launch {
             for (idx in 2..5) {
                 transport.setStompSlot(idx, next[idx])?.let { (fm, list) ->
-                    global = global.copy(footswitchMode = fm)
+                    if (generation != connectionGeneration) return@launch
+                    globalSession.setFootswitchMode(fm)
                     stomps = list
                 }
             }
@@ -1580,8 +1674,7 @@ class MainViewModel : ViewModel() {
                 otaFlashMessage = "Flashing verified firmware & rebooting GP-150..."
                 statusText = otaFlashMessage
                 transport.close()
-                installedFwVersion = null
-                connectionGeneration += 1
+                advanceConnectionGeneration()
 
                 delay(3500L)
                 val deadline = System.currentTimeMillis() + 30_000L
@@ -1620,8 +1713,12 @@ class MainViewModel : ViewModel() {
 
                 if (reconnected) {
                     lastObservedBlocksMask = -1
-                    connectionGeneration += 1
-                    val info = transport.getCustomInfo()
+                    advanceConnectionGeneration()
+                    val generation = connectionGeneration
+                    val info = refreshFirmwareInfo()
+                    if (generation != connectionGeneration) return@launch
+                    refreshGlobalSettings()
+                    if (generation != connectionGeneration) return@launch
                     if (info == null) {
                         otaCompleteVersion = null
                         val errMsg = "Device did not boot into new firmware — recover via USB-C --flash-fw"
@@ -1636,10 +1733,8 @@ class MainViewModel : ViewModel() {
                             expectedVersion != null -> OtaUpdater.compareSemver(liveVer, expectedVersion) >= 0
                             else -> true
                         }
-                        installedFwVersion = liveVer
-                        installedFwBuildId = info.buildId
-                        installedFwGitHash = info.gitHash
                         refreshPresetAndMidi()
+                        if (generation != connectionGeneration) return@launch
                         if (verOk) {
                             otaFlashError = null
                             otaCompleteVersion = liveVer
@@ -1657,6 +1752,8 @@ class MainViewModel : ViewModel() {
                     connectionKind = TransportKind.DEMO
                     transport = DemoTransport()
                     connectionLabel = transport.label
+                    advanceConnectionGeneration()
+                    refreshGlobalSettings()
                     otaCompleteVersion = null
                     val errMsg = "Device did not boot into new firmware — recover via USB-C --flash-fw"
                     otaFlashError = errMsg

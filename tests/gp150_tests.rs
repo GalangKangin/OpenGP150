@@ -10845,7 +10845,7 @@ fn amp_mix_dedicated_category_dual_nam_and_phase_coherence() {
         fw_node::FwNode, migrate_legacy_preset_bytes, nam::{NamA2LiteEngine, OPNM_WIRE_LEN},
     };
 
-    assert_eq!(CATEGORY_COUNT, 13);
+    assert_eq!(CATEGORY_COUNT, 14);
     assert_eq!(MODELS[7].len(), 5, "AMPMIX must be removed from EQ category");
     let mix_eid = effect_id_for_model(CAT_AMP_MIX, 0);
     assert_eq!(effect_category_from_id(mix_eid, 2), CAT_AMP_MIX);
@@ -17230,4 +17230,261 @@ fn gain_calibration_incremental_lcd_matches_full_redraw_and_limits_dirty_area() 
     render_auto_trim_wizard_incremental(&mut full_done, true, 0, 0.45, 0.0, -6, -2);
     assert_eq!(inc_done.fb, full_done.fb);
     assert!(inc_done.written_px * 100 < total_px * 35);
+}
+
+#[test]
+fn trrs_mic_global_settings_wire_roundtrip_and_legacy_compat() {
+    use opengp150_core::{
+        GlobalSettings, TRRS_MIC_ROUTE_MONITOR_LIVE, TRRS_MIC_ROUTE_PHONE_CAM,
+        TRRS_MIC_ROUTE_USB_34,
+    };
+
+    assert_eq!(GlobalSettings::WIRE_LEN, 80);
+
+    // 1. Defaults match specification.
+    let def = GlobalSettings::defaults();
+    assert!(!def.trrs_mic_enabled);
+    assert_eq!(def.trrs_mic_vol, 80);
+    assert_eq!(def.trrs_mic_route, TRRS_MIC_ROUTE_PHONE_CAM);
+
+    // 2. Round-trip every combination including explicit 0% volume (encoded as byte 1).
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    for enabled in [false, true] {
+        for vol in [0u8, 1, 50, 80, 100] {
+            for route in [
+                TRRS_MIC_ROUTE_PHONE_CAM,
+                TRRS_MIC_ROUTE_MONITOR_LIVE,
+                TRRS_MIC_ROUTE_USB_34,
+            ] {
+                let g = GlobalSettings {
+                    trrs_mic_enabled: enabled,
+                    trrs_mic_vol: vol,
+                    trrs_mic_route: route,
+                    ..GlobalSettings::defaults()
+                };
+                g.encode(&mut wire);
+                assert_eq!(wire[77], u8::from(enabled));
+                assert_eq!(wire[78], vol + 1);
+                assert_eq!(wire[79], route);
+
+                let dec = GlobalSettings::decode(&wire).expect("decode 80-byte settings");
+                assert_eq!(dec.trrs_mic_enabled, enabled);
+                assert_eq!(dec.trrs_mic_vol, vol);
+                assert_eq!(dec.trrs_mic_route, route);
+            }
+        }
+    }
+
+    // 3. Legacy flash compatibility: byte 78 == 0 or truncated < 79-byte payload decodes to 80%.
+    def.encode(&mut wire);
+    wire[77] = 0;
+    wire[78] = 0;
+    wire[79] = 0;
+    let legacy = GlobalSettings::decode(&wire).expect("decode legacy zero trailing bytes");
+    assert!(!legacy.trrs_mic_enabled);
+    assert_eq!(legacy.trrs_mic_vol, 80);
+    assert_eq!(legacy.trrs_mic_route, TRRS_MIC_ROUTE_PHONE_CAM);
+
+    let legacy_short = GlobalSettings::decode(&wire[..77]).expect("decode 77-byte legacy payload");
+    assert!(!legacy_short.trrs_mic_enabled);
+    assert_eq!(legacy_short.trrs_mic_vol, 80);
+    assert_eq!(legacy_short.trrs_mic_route, TRRS_MIC_ROUTE_PHONE_CAM);
+
+    // 4. Out-of-range wire values clamp cleanly.
+    wire[77] = 7;
+    wire[78] = 250;
+    wire[79] = 99;
+    let clamped = GlobalSettings::decode(&wire).expect("decode clamped");
+    assert!(clamped.trrs_mic_enabled);
+    assert_eq!(clamped.trrs_mic_vol, 100);
+    assert_eq!(clamped.trrs_mic_route, TRRS_MIC_ROUTE_USB_34);
+}
+
+#[test]
+fn trrs_mic_processor_dc_block_smooth_gain_soft_clip_and_routing() {
+    use opengp150_core::dsp::{
+        FULL_SCALE_24_IN_32, TrrsMicProcessor, apply_trrs_mic_routing, trrs_mic_routing,
+    };
+    use opengp150_core::{
+        AUDIO_BLOCK_SAMPLES, TRRS_MIC_ROUTE_MONITOR_LIVE, TRRS_MIC_ROUTE_PHONE_CAM,
+        TRRS_MIC_ROUTE_USB_34, USB_MODE_FX_LOOP,
+    };
+
+    // 1. Disabled processor produces strictly zero bleed and reports idle.
+    let mut mic = TrrsMicProcessor::new();
+    let hot = [0.5f32; AUDIO_BLOCK_SAMPLES];
+    let mut out_l = [1.0f32; AUDIO_BLOCK_SAMPLES];
+    let mut out_r = [1.0f32; AUDIO_BLOCK_SAMPLES];
+    assert!(!mic.process_block(&hot, &hot, &mut out_l, &mut out_r, false, 100));
+    assert!(out_l.iter().all(|&x| x == 0.0));
+    assert!(out_r.iter().all(|&x| x == 0.0));
+
+    // 2. Smooth gain ramp on enable (zero click) and 1-pole ~80 Hz DC rejection.
+    let dc_in = [0.4f32; AUDIO_BLOCK_SAMPLES];
+    assert!(mic.process_block(&dc_in, &dc_in, &mut out_l, &mut out_r, true, 100));
+    assert!(out_l[0].abs() < 0.01, "initial ramp sample must be click-free: {}", out_l[0]);
+    // After 1024 samples (~21 ms), gain reaches 1.0 and DC decays near 0.
+    for _ in 0..32 {
+        assert!(mic.process_block(&dc_in, &dc_in, &mut out_l, &mut out_r, true, 100));
+    }
+    assert!((mic.current_gain() - 1.0).abs() < 1e-5);
+    assert!(
+        out_l[AUDIO_BLOCK_SAMPLES - 1].abs() < 1e-3,
+        "DC offset must be blocked: {}",
+        out_l[AUDIO_BLOCK_SAMPLES - 1]
+    );
+
+    // 3. 1 kHz AC voice tone passes cleanly at ~unity gain.
+    let mut phase = 0.0f32;
+    let dphi = core::f32::consts::TAU * 1000.0 / 48_000.0;
+    let mut tone_peak = 0.0f32;
+    for blk in 0..16 {
+        let mut in_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
+        let mut in_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+        for i in 0..AUDIO_BLOCK_SAMPLES {
+            let s = 0.4 * phase.sin();
+            in_l[i] = s;
+            in_r[i] = -s;
+            phase += dphi;
+        }
+        assert!(mic.process_block(&in_l, &in_r, &mut out_l, &mut out_r, true, 100));
+        if blk >= 12 {
+            for &v in &out_l {
+                tone_peak = tone_peak.max(v.abs());
+            }
+        }
+    }
+    assert!(
+        (tone_peak - 0.4).abs() < 0.02,
+        "1 kHz passband peak should be ~0.40, got {tone_peak}"
+    );
+
+    // 4. Soft-clip protection keeps huge transients strictly bounded below 1.0.
+    let mut slam_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
+    let mut slam_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+    for i in 0..AUDIO_BLOCK_SAMPLES {
+        slam_l[i] = if (i & 1) == 0 { 3.5 } else { -3.5 };
+        slam_r[i] = if (i & 1) == 0 { -2.5 } else { 2.5 };
+    }
+    assert!(mic.process_block(&slam_l, &slam_r, &mut out_l, &mut out_r, true, 100));
+    assert!(out_l.iter().chain(&out_r).all(|&x| x.is_finite() && x.abs() < 0.99));
+    assert!(mic.block_peak > 0.75 && mic.block_peak < 0.99);
+
+    // 5. Disabling ramps smoothly to exact zero and returns idle afterwards.
+    let mut prev = out_l[AUDIO_BLOCK_SAMPLES - 1];
+    for _ in 0..8 {
+        let _ = mic.process_block(&slam_l, &slam_r, &mut out_l, &mut out_r, false, 100);
+        prev = out_l[AUDIO_BLOCK_SAMPLES - 1];
+    }
+    assert_eq!(prev, 0.0);
+    assert_eq!(mic.current_gain(), 0.0);
+    assert!(!mic.process_block(&slam_l, &slam_r, &mut out_l, &mut out_r, false, 100));
+
+    // 6. SAI1 6-word FCOMB=2 direct extractor reads DATA02 (+2/+5) and ignores Guitar/BT (+0/+1/+3/+4).
+    let mut rx6 = [0i32; AUDIO_BLOCK_SAMPLES * 6];
+    for i in 0..AUDIO_BLOCK_SAMPLES {
+        let base = i * 6;
+        rx6[base] = (0.9 * FULL_SCALE_24_IN_32) as i32; // Guitar L
+        rx6[base + 1] = (-0.9 * FULL_SCALE_24_IN_32) as i32; // BT L
+        rx6[base + 3] = (0.9 * FULL_SCALE_24_IN_32) as i32; // Guitar R
+        rx6[base + 4] = (-0.9 * FULL_SCALE_24_IN_32) as i32; // BT R
+        // DATA02 L/R = alternating +/-0.25 (zero DC, high-freq passes HPF at ~unity)
+        let s = if (i & 1) == 0 { 0.25 } else { -0.25 };
+        rx6[base + 2] = (s * FULL_SCALE_24_IN_32) as i32;
+        rx6[base + 5] = (-s * FULL_SCALE_24_IN_32) as i32;
+    }
+    for _ in 0..10 {
+        assert!(mic.process_block_sai6(&rx6, &mut out_l, &mut out_r, true, 80));
+    }
+    assert!(
+        (out_l[AUDIO_BLOCK_SAMPLES - 2].abs() - 0.20).abs() < 0.02,
+        "SAI6 DATA02 L at vol=80% should be ~0.20, got {}",
+        out_l[AUDIO_BLOCK_SAMPLES - 2]
+    );
+    assert!(
+        (out_r[AUDIO_BLOCK_SAMPLES - 2] + out_l[AUDIO_BLOCK_SAMPLES - 2]).abs() < 1e-4,
+        "SAI6 DATA02 R should preserve opposite phase"
+    );
+
+    // 7. Routing matrix across all 3 modes in Normal (usb_mode=0) and FX Loop (usb_mode=3).
+    let mic_l = [0.2f32; 4];
+    let mic_r = [-0.2f32; 4];
+
+    // 7a. Phone / Camera (Normal): no DAC feedback, mixes into USB 1-2 & 5-6, leaves 3-4 DI untouched.
+    let (mut dac_l, mut dac_r) = ([0.1; 4], [0.1; 4]);
+    let (mut c12_l, mut c12_r) = ([0.1; 4], [0.1; 4]);
+    let (mut c34_l, mut c34_r) = ([0.05; 4], [0.05; 4]);
+    let (mut c56_l, mut c56_r) = ([0.1; 4], [0.1; 4]);
+    apply_trrs_mic_routing(
+        &mut dac_l, &mut dac_r, &mut c12_l, &mut c12_r, &mut c34_l, &mut c34_r,
+        &mut c56_l, &mut c56_r, &mic_l, &mic_r, 0.5, TRRS_MIC_ROUTE_PHONE_CAM, 0, true,
+    );
+    assert_eq!(dac_l, [0.1; 4]);
+    assert_eq!(dac_r, [0.1; 4]);
+    assert!((c12_l[0] - 0.3).abs() < 1e-5 && (c12_r[0] + 0.1).abs() < 1e-5);
+    assert_eq!(c34_l, [0.05; 4]);
+    assert!((c56_l[0] - 0.3).abs() < 1e-5 && (c56_r[0] + 0.1).abs() < 1e-5);
+
+    // 7b. Phone / Camera (FX Loop): NEVER pollutes Ch 1-2 loop send, mixes into Ch 5-6 wet, no DAC.
+    let (mut dac_l, mut dac_r) = ([0.1; 4], [0.1; 4]);
+    let (mut send_l, mut send_r) = ([0.4; 4], [0.4; 4]);
+    let (mut c34_l, mut c34_r) = ([0.05; 4], [0.05; 4]);
+    let (mut wet_l, mut wet_r) = ([0.1; 4], [0.1; 4]);
+    apply_trrs_mic_routing(
+        &mut dac_l, &mut dac_r, &mut send_l, &mut send_r, &mut c34_l, &mut c34_r,
+        &mut wet_l, &mut wet_r, &mic_l, &mic_r, 0.5, TRRS_MIC_ROUTE_PHONE_CAM, USB_MODE_FX_LOOP, false,
+    );
+    assert_eq!(dac_l, [0.1; 4]);
+    assert_eq!(send_l, [0.4; 4], "FX Loop send must NEVER be polluted by TRRS mic");
+    assert_eq!(send_r, [0.4; 4]);
+    assert_eq!(c34_l, [0.05; 4]);
+    assert!((wet_l[0] - 0.3).abs() < 1e-5 && (wet_r[0] + 0.1).abs() < 1e-5);
+
+    // 7c. Monitor Live (Normal): mixes into DAC (scaled by out_trim=0.5) + Ch 1-2; Ch 5-6 not double-added when ch56_is_dac_mix=true.
+    let (mut dac_l, mut dac_r) = ([0.1; 4], [0.1; 4]);
+    let (mut c12_l, mut c12_r) = ([0.1; 4], [0.1; 4]);
+    let (mut c34_l, mut c34_r) = ([0.05; 4], [0.05; 4]);
+    let (mut c56_l, mut c56_r) = ([0.1; 4], [0.1; 4]);
+    let r = apply_trrs_mic_routing(
+        &mut dac_l, &mut dac_r, &mut c12_l, &mut c12_r, &mut c34_l, &mut c34_r,
+        &mut c56_l, &mut c56_r, &mic_l, &mic_r, 0.5, TRRS_MIC_ROUTE_MONITOR_LIVE, 0, true,
+    );
+    assert!(r.mix_to_dac && !r.usb_ch56_needs_separate_mix(true));
+    assert!((dac_l[0] - 0.2).abs() < 1e-5 && (dac_r[0] - 0.0).abs() < 1e-5);
+    assert!((c12_l[0] - 0.3).abs() < 1e-5 && (c12_r[0] + 0.1).abs() < 1e-5);
+    assert_eq!(c34_l, [0.05; 4]);
+    assert_eq!(c56_l, [0.1; 4], "separate c56 mix skipped when caller uses DAC mix as Ch 5-6");
+
+    // 7d. Monitor Live (FX Loop): DAC + Ch 5-6 wet, Ch 1-2 loop send untouched.
+    let (mut dac_l, mut dac_r) = ([0.1; 4], [0.1; 4]);
+    let (mut send_l, mut send_r) = ([0.4; 4], [0.4; 4]);
+    let (mut c34_l, mut c34_r) = ([0.05; 4], [0.05; 4]);
+    let (mut wet_l, mut wet_r) = ([0.1; 4], [0.1; 4]);
+    apply_trrs_mic_routing(
+        &mut dac_l, &mut dac_r, &mut send_l, &mut send_r, &mut c34_l, &mut c34_r,
+        &mut wet_l, &mut wet_r, &mic_l, &mic_r, 0.5, TRRS_MIC_ROUTE_MONITOR_LIVE, USB_MODE_FX_LOOP, false,
+    );
+    assert!((dac_l[0] - 0.2).abs() < 1e-5 && (dac_r[0] - 0.0).abs() < 1e-5);
+    assert_eq!(send_l, [0.4; 4]);
+    assert_eq!(send_r, [0.4; 4]);
+    assert!((wet_l[0] - 0.3).abs() < 1e-5 && (wet_r[0] + 0.1).abs() < 1e-5);
+
+    // 7e. USB Ch 3-4 Only (both Normal and FX Loop): isolated onto Ch 3-4 ONLY.
+    for usb_mode in [0u8, 1, 2, USB_MODE_FX_LOOP] {
+        let r = trrs_mic_routing(TRRS_MIC_ROUTE_USB_34, usb_mode);
+        assert!(!r.mix_to_dac && !r.mix_to_usb_ch12 && r.replace_usb_ch34 && !r.mix_to_usb_ch56);
+        let (mut dac_l, mut dac_r) = ([0.1; 4], [0.1; 4]);
+        let (mut c12_l, mut c12_r) = ([0.4; 4], [0.4; 4]);
+        let (mut c34_l, mut c34_r) = ([0.05; 4], [0.05; 4]);
+        let (mut c56_l, mut c56_r) = ([0.2; 4], [0.2; 4]);
+        apply_trrs_mic_routing(
+            &mut dac_l, &mut dac_r, &mut c12_l, &mut c12_r, &mut c34_l, &mut c34_r,
+            &mut c56_l, &mut c56_r, &mic_l, &mic_r, 0.5, TRRS_MIC_ROUTE_USB_34, usb_mode, usb_mode != USB_MODE_FX_LOOP,
+        );
+        assert_eq!(dac_l, [0.1; 4]);
+        assert_eq!(c12_l, [0.4; 4]);
+        assert_eq!(c34_l, mic_l);
+        assert_eq!(c34_r, mic_r);
+        assert_eq!(c56_l, [0.2; 4]);
+    }
 }

@@ -37,7 +37,7 @@
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Linux (Qt6), Android",
-    "softwareVersion": "v0.5.3-hotfix.5",
+    "softwareVersion": "v0.6.0",
     "author": {
       "@type": "Person",
       "name": "GalangKangin",
@@ -321,7 +321,7 @@
 
       <!-- Desktop Navigation -->
       <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-5 lg:gap-6 ui-text font-medium text-silver">
-        <a href="#workbench" class="hover:text-alabaster hw-transition">Workbench</a>
+        <a href="#workbench" class="hover:text-alabaster hw-transition whitespace-nowrap">Live Simulator</a>
         <a href="#install-guide" class="hover:text-alabaster hw-transition whitespace-nowrap">Install &amp; Hardware</a>
         <a href="#lcd-guide" class="hover:text-alabaster hw-transition whitespace-nowrap">LCD Guide</a>
         <a href="#custom-fx" class="hover:text-alabaster hw-transition whitespace-nowrap">Custom FX</a>
@@ -349,7 +349,7 @@
     <!-- Mobile Navigation Panel -->
     <nav id="mobile-nav" aria-label="Mobile navigation" class="hidden md:hidden bg-graphite border-b border-hairline px-4 py-4">
       <div class="flex flex-col gap-3 ui-text font-medium text-silver">
-        <a href="#workbench" class="py-1.5 hover:text-alabaster hw-transition">Workbench</a>
+        <a href="#workbench" class="py-1.5 hover:text-alabaster hw-transition">Live Simulator</a>
         <a href="#install-guide" class="py-1.5 hover:text-alabaster hw-transition">Install &amp; Hardware</a>
         <a href="#lcd-guide" class="py-1.5 hover:text-alabaster hw-transition">LCD Guide</a>
         <a href="#custom-fx" class="py-1.5 hover:text-alabaster hw-transition">Custom FX</a>
@@ -368,7 +368,7 @@
         <div class="max-w-4xl mx-auto text-center">
           <h1 class="hero-title text-alabaster">Open firmware for GP-150 hardware</h1>
           <p class="mt-6 mx-auto text-base sm:text-lg text-silver max-w-2xl leading-relaxed">
-            Bare-metal Rust DSP, NAM A2-Lite modeling, studio cabinet physics, full MIDI control, and cross-platform editing under GPLv3.
+            Bare-metal Rust DSP, NAM A2-Lite modeling, External USB FX Loop Co-Host, TRRS Headset Mic routing, rebalanced Whitebox amps &amp; cab physics, and cross-platform suites under GPLv3.
           </p>
           <div class="mt-8 flex flex-col items-center gap-3">
             <a href="https://github.com/GalangKangin/OpenGP150/releases" target="_blank" rel="noopener noreferrer" class="inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-xl bg-vermilion hover:bg-vermilionHover text-white font-medium text-base hw-transition">
@@ -378,75 +378,132 @@
               <span>Download latest release</span>
             </a>
             <p id="release-status-text" class="ui-text text-silver tabular">
-              Latest release: v0.5.3-hotfix.5 (Build #2026122506), open-source GPLv3
+              Latest release: v0.6.0 (Build #2026122508), open-source GPLv3
             </p>
           </div>
         </div>
 
-        <!-- Wide Interactive OpenGP150 Signal-Chain Workbench -->
-        <div id="workbench" class="mt-14 sm:mt-16 max-w-[1120px] mx-auto rounded-2xl border border-hairline bg-graphite overflow-hidden scroll-mt-24">
+        <!-- Live Interactive OpenGP150 Rust-to-WASM Firmware Simulator -->
+        <div id="workbench" class="mt-14 sm:mt-16 max-w-[1140px] mx-auto rounded-2xl border border-hairline bg-graphite overflow-hidden scroll-mt-24 shadow-2xl">
           <!-- Machined Top Status Rail -->
-          <div class="px-4 sm:px-6 py-3.5 border-b border-hairline bg-obsidian/70 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-center gap-4 min-w-0">
-              <span id="preset-title" class="font-display font-semibold text-base text-alabaster tabular truncate">P001 Studio Rig</span>
-              <button id="wb-reset-btn" type="button" class="ui-text text-silver hover:text-alabaster hw-transition hidden">Reset edits</button>
+          <div class="px-4 sm:px-6 py-3.5 border-b border-hairline bg-obsidian/80 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <span id="sim-live-dot" class="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true"></span>
+              <span class="font-display font-semibold text-base text-alabaster truncate">Live OpenGP150 Firmware Simulator</span>
+              <span id="sim-engine-badge" class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md border border-hairline bg-chassis text-xs font-medium text-emerald-300 tabular">Rust · WebAssembly</span>
             </div>
             <div class="flex flex-wrap items-center gap-x-5 gap-y-1 ui-text text-silver tabular">
-              <span>48 kHz / 64-sample block</span>
-              <span id="wb-cpu-readout">DSP load: 42.4%</span>
-              <span id="wb-out-readout">Output: -14.2 dBFS</span>
+              <span>320×240 RGB565 (2× crisp)</span>
+              <span id="sim-cpu-readout">DSP load: 56%</span>
+              <span id="sim-meter-readout">Signal: 34%</span>
             </div>
           </div>
 
-          <!-- Horizontal Interactive Signal Rail -->
-          <div class="px-4 sm:px-6 py-5 border-b border-hairline overflow-x-auto">
-            <div id="signal-rail" role="tablist" aria-label="Signal chain blocks" class="flex items-center min-w-[680px] gap-0">
-              <!-- Populated by JavaScript -->
+          <!-- 1-Click Firmware Screen Jump Tabs -->
+          <div class="px-4 sm:px-6 py-3 border-b border-hairline bg-obsidian/45 overflow-x-auto">
+            <div id="sim-screen-tabs" role="tablist" aria-label="Jump to firmware LCD screen" class="flex items-center gap-1.5 min-w-max">
+              <button type="button" role="tab" data-screen-id="0" aria-selected="true" class="segmented-btn">Home (Punky)</button>
+              <button type="button" role="tab" data-screen-id="1" aria-selected="false" class="segmented-btn">Stomp Deck</button>
+              <button type="button" role="tab" data-screen-id="2" aria-selected="false" class="segmented-btn">Block Params</button>
+              <button type="button" role="tab" data-screen-id="3" aria-selected="false" class="segmented-btn">Chain Editor</button>
+              <button type="button" role="tab" data-screen-id="4" aria-selected="false" class="segmented-btn">Global 2×3 Grid</button>
+              <button type="button" role="tab" data-screen-id="5" aria-selected="false" class="segmented-btn">Setlist</button>
+              <button type="button" role="tab" data-screen-id="6" aria-selected="false" class="segmented-btn">Drums</button>
+              <button type="button" role="tab" data-screen-id="7" aria-selected="false" class="segmented-btn">Looper</button>
+              <button type="button" role="tab" data-screen-id="8" aria-selected="false" class="segmented-btn">Tuner</button>
+              <button type="button" role="tab" data-screen-id="9" aria-selected="false" class="segmented-btn">Gain Calib</button>
+              <button type="button" role="tab" data-screen-id="10" aria-selected="false" class="segmented-btn">USB FX Loop</button>
             </div>
           </div>
 
-          <!-- Inspector + Live Harmonic Waveform Monitor (Split by Hairline, No Nested Boxes) -->
+          <!-- Bezel + Interactive GP-150 Hardware Controls -->
           <div class="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
-            <!-- Left: Parameter Deck -->
-            <div class="lg:col-span-7 p-5 sm:p-6">
-              <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-hairline">
-                <div>
-                  <h3 id="inspector-block-name" class="font-display font-semibold text-lg text-alabaster">NAM A2-Lite</h3>
-                  <p id="inspector-block-desc" class="ui-text text-silver mt-0.5">Real-time neural amp capture with audio-taper gain</p>
+            <!-- Left: Machined GP-150 TFT Bezel -->
+            <div class="lg:col-span-7 p-4 sm:p-6 bg-obsidian/65 flex flex-col items-center justify-center gap-4">
+              <div class="w-full max-w-[640px] rounded-2xl border-2 border-[#2D3542] bg-[#06080B] p-2.5 sm:p-3.5 shadow-2xl">
+                <div class="relative w-full aspect-[4/3] bg-black rounded-lg overflow-hidden">
+                  <canvas id="fw-sim-canvas" width="640" height="480" tabindex="0" class="w-full h-full block lcd-pixelated focus:outline-none" aria-label="Live interactive OpenGP150 320x240 firmware LCD rendered by compiled Rust WebAssembly"></canvas>
+                  <img id="fw-sim-fallback-img" src="images/lcd_home.png" alt="GP-150 LCD fallback preview" width="640" height="480" class="hidden w-full h-full object-contain lcd-pixelated">
                 </div>
-                <button id="inspector-bypass-btn" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-hairline bg-obsidian hover:border-silver/40 ui-text font-medium text-alabaster hw-transition">
-                  <span id="inspector-bypass-led" class="w-2.5 h-2.5 rounded-full bg-vermilion hw-transition"></span>
-                  <span id="inspector-bypass-label">Active</span>
-                </button>
+                <!-- Under-Screen K1 / K2 / K3 Quick-Adjust Knobs Strip -->
+                <div class="mt-3 pt-2.5 border-t border-[#1D222B] grid grid-cols-3 gap-2 sm:gap-3">
+                  <div class="flex items-center justify-between gap-1 rounded-lg border border-hairline bg-chassis/90 px-2 py-1.5">
+                    <button type="button" data-sim-knob="0" data-sim-delta="-1" aria-label="Turn K1 left" class="w-7 h-7 rounded-md bg-obsidian border border-hairline hover:border-vermilion text-alabaster font-semibold ui-text hw-transition">−</button>
+                    <span class="font-display font-semibold text-xs text-silver tracking-wide">K1</span>
+                    <button type="button" data-sim-knob="0" data-sim-delta="1" aria-label="Turn K1 right" class="w-7 h-7 rounded-md bg-obsidian border border-hairline hover:border-vermilion text-alabaster font-semibold ui-text hw-transition">+</button>
+                  </div>
+                  <div class="flex items-center justify-between gap-1 rounded-lg border border-hairline bg-chassis/90 px-2 py-1.5">
+                    <button type="button" data-sim-knob="1" data-sim-delta="-1" aria-label="Turn K2 left" class="w-7 h-7 rounded-md bg-obsidian border border-hairline hover:border-vermilion text-alabaster font-semibold ui-text hw-transition">−</button>
+                    <span class="font-display font-semibold text-xs text-silver tracking-wide">K2</span>
+                    <button type="button" data-sim-knob="1" data-sim-delta="1" aria-label="Turn K2 right" class="w-7 h-7 rounded-md bg-obsidian border border-hairline hover:border-vermilion text-alabaster font-semibold ui-text hw-transition">+</button>
+                  </div>
+                  <div class="flex items-center justify-between gap-1 rounded-lg border border-hairline bg-chassis/90 px-2 py-1.5">
+                    <button type="button" data-sim-knob="2" data-sim-delta="-1" aria-label="Turn K3 left" class="w-7 h-7 rounded-md bg-obsidian border border-hairline hover:border-vermilion text-alabaster font-semibold ui-text hw-transition">−</button>
+                    <span class="font-display font-semibold text-xs text-silver tracking-wide">K3</span>
+                    <button type="button" data-sim-knob="2" data-sim-delta="1" aria-label="Turn K3 right" class="w-7 h-7 rounded-md bg-obsidian border border-hairline hover:border-vermilion text-alabaster font-semibold ui-text hw-transition">+</button>
+                  </div>
+                </div>
               </div>
-
-              <!-- Dynamic Controls Container -->
-              <div id="inspector-controls" class="mt-5 space-y-4">
-                <!-- Populated by JavaScript -->
-              </div>
+              <p id="sim-status-hint" class="ui-text text-silver text-center">
+                Running the real <span class="text-alabaster">opengp150_core::lcd_ui</span> renderer &amp; <span class="text-alabaster">DspEngine</span> compiled to WebAssembly. Click buttons or use <span class="text-alabaster">← / → / Enter / Esc / S</span>.
+              </p>
             </div>
 
-            <!-- Right: Live Harmonic Waveform & Saturation Monitor -->
-            <div class="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between bg-obsidian/40">
-              <div class="flex items-center justify-between gap-2 pb-3 border-b border-hairline">
-                <span class="font-display font-medium text-base text-alabaster">Harmonic waveform monitor</span>
-                <span id="wave-stage-label" class="ui-text text-silver tabular">Post-chain stereo</span>
-              </div>
-              <div class="relative w-full h-52 sm:h-56 my-4">
-                <canvas id="waveform-canvas" class="hw-canvas" aria-label="Real-time harmonic waveform display reacting to signal chain settings"></canvas>
-              </div>
-              <div class="pt-3 border-t border-hairline grid grid-cols-3 gap-3 ui-text tabular">
+            <!-- Right: Interactive GP-150 Hardware Controls -->
+            <div class="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-5 bg-graphite">
+              <!-- PARA Encoder + Navigation Keys -->
+              <div class="space-y-4">
                 <div>
-                  <div class="text-silver">Harmonic drive</div>
-                  <div id="wave-thd-val" class="text-alabaster font-medium mt-0.5">18.4%</div>
+                  <div class="flex items-center justify-between ui-text mb-2">
+                    <span class="font-display font-semibold text-alabaster">PARA Push-Encoder</span>
+                    <span class="text-silver text-xs">Turn / Push to edit</span>
+                  </div>
+                  <div class="grid grid-cols-3 gap-2">
+                    <button id="sim-para-dec" type="button" class="py-3 rounded-xl border border-hairline bg-obsidian hover:border-vermilion text-alabaster font-display font-semibold text-sm hw-transition">PARA −</button>
+                    <button id="sim-para-push" type="button" class="py-3 rounded-xl border border-vermilion/70 bg-chassis hover:bg-vermilion/20 text-alabaster font-display font-semibold text-sm hw-transition">PUSH</button>
+                    <button id="sim-para-inc" type="button" class="py-3 rounded-xl border border-hairline bg-obsidian hover:border-vermilion text-alabaster font-display font-semibold text-sm hw-transition">PARA +</button>
+                  </div>
                 </div>
-                <div>
-                  <div class="text-silver">Headroom peak</div>
-                  <div id="wave-peak-val" class="text-alabaster font-medium mt-0.5">-6.1 dB</div>
+
+                <!-- System Buttons -->
+                <div class="grid grid-cols-2 gap-2">
+                  <button id="sim-btn-back" type="button" class="py-2.5 px-3 rounded-xl border border-hairline bg-obsidian hover:border-silver/50 text-alabaster font-medium ui-text hw-transition">HOME / BACK</button>
+                  <button id="sim-btn-global" type="button" class="py-2.5 px-3 rounded-xl border border-hairline bg-obsidian hover:border-silver/50 text-alabaster font-medium ui-text hw-transition">GLOBAL (2×3)</button>
                 </div>
-                <div>
-                  <div class="text-silver">Gain reduction</div>
-                  <div id="wave-gr-val" class="text-alabaster font-medium mt-0.5">-2.8 dB</div>
+
+                <!-- Footswitch Deck -->
+                <div class="pt-3 border-t border-hairline">
+                  <div class="flex items-center justify-between ui-text mb-2">
+                    <span class="font-display font-semibold text-alabaster">Footswitches (FS A / FS B)</span>
+                    <span class="text-silver text-xs">Tap or Hold gestures</span>
+                  </div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <button id="sim-fs-a" type="button" class="py-2.5 px-3 rounded-xl border border-emerald-500/40 bg-obsidian hover:border-emerald-400 text-alabaster font-display font-semibold ui-text hw-transition">FS A <span class="text-xs font-normal text-silver">(Tap)</span></button>
+                    <button id="sim-fs-b" type="button" class="py-2.5 px-3 rounded-xl border border-cyan-500/40 bg-obsidian hover:border-cyan-400 text-alabaster font-display font-semibold ui-text hw-transition">FS B <span class="text-xs font-normal text-silver">(Tap)</span></button>
+                    <button id="sim-fs-a-hold" type="button" class="py-2 px-3 rounded-lg border border-hairline bg-obsidian/70 hover:border-silver/50 text-silver hover:text-alabaster text-xs font-medium hw-transition">Hold FS A · Tap Tempo</button>
+                    <button id="sim-fs-b-hold" type="button" class="py-2 px-3 rounded-lg border border-hairline bg-obsidian/70 hover:border-silver/50 text-silver hover:text-alabaster text-xs font-medium hw-transition">Hold FS B · Cycle Mode</button>
+                    <button id="sim-fs-ab" type="button" class="py-2 px-3 rounded-lg border border-hairline bg-obsidian/70 hover:border-silver/50 text-silver hover:text-alabaster text-xs font-medium hw-transition">Tap A+B · Tuner</button>
+                    <button id="sim-fs-ab-hold" type="button" class="py-2 px-3 rounded-lg border border-hairline bg-obsidian/70 hover:border-silver/50 text-silver hover:text-alabaster text-xs font-medium hw-transition">Hold A+B · Looper</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Real DSP Guitar Strum Trigger -->
+              <div class="pt-4 border-t border-hairline space-y-3">
+                <button id="sim-strum-btn" type="button" class="w-full py-3.5 px-5 rounded-xl bg-vermilion hover:bg-vermilionHover text-white font-display font-semibold text-base flex items-center justify-center gap-2.5 hw-transition">
+                  <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M2 13h4l2.5-7 3.5 14 3.5-10 2 3H22" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span>STRUM GUITAR (Real Rust DSP)</span>
+                </button>
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between text-xs text-silver tabular">
+                    <span>Live DspEngine output meter</span>
+                    <span id="sim-meter-bar-pct">34%</span>
+                  </div>
+                  <div class="w-full h-2 rounded-full bg-obsidian border border-hairline overflow-hidden">
+                    <div id="sim-meter-bar-fill" class="h-full bg-gradient-to-r from-emerald-400 via-amber-400 to-vermilion rounded-full" style="width: 34%"></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -747,7 +804,7 @@
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 01</div>
                 <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Download &amp; verify SHA-256</h4>
                 <p id="inst-step1-text" class="ui-text text-silver mt-2">
-                  Grab <span class="text-alabaster">OpenGP150-FW-0.5.3-hotfix.5.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
+                  Grab <span class="text-alabaster">OpenGP150-FW-0.6.0.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
                 </p>
               </div>
               <pre id="inst-step1-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">shasum -a 256 -c SHA256SUMS.txt</pre>
@@ -762,7 +819,7 @@
                   Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.
                 </p>
               </div>
-              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.5.bin
+              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.6.0.bin
 # SAFE FOR PHYSICAL GP-150 HARDWARE</pre>
             </div>
 
@@ -775,7 +832,7 @@
                   Plug into the rear USB-C port (callout 1). Works from App Mode (<span class="tabular">0x0186</span>) or Mode 2 Bootloader (<span class="tabular">0x0187</span>).
                 </p>
               </div>
-              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.5.bin</pre>
+              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.6.0.bin</pre>
             </div>
 
             <!-- Step 4 -->
@@ -784,7 +841,7 @@
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 04</div>
                 <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Boot check &amp; Gain Calibration</h4>
                 <p id="inst-step4-text" class="ui-text text-silver mt-2">
-                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122506</span>, then run the 5s "Strum Hard" Gain Calibration (<span class="tabular">-6 dBFS</span> target).
+                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122508</span>, then run the 5s "Strum Hard" Gain Calibration (<span class="tabular">-6 dBFS</span> target).
                 </p>
               </div>
               <div class="grid grid-cols-3 gap-1.5 pt-1">
@@ -805,11 +862,11 @@
           <div class="max-w-3xl">
             <h2 class="section-heading">1:1 hardware emulator &amp; LCD screen guide</h2>
             <p class="body-text mt-4">
-              Every screenshot below is captured straight from the exact <span class="text-alabaster">320×240</span> firmware renderer running inside <span class="text-alabaster">opengp150 --emulator</span>—test screens, presets, and MIDI gestures with zero pedal attached.
+              Rendered through the composited <span class="text-alabaster">320×240</span> SDRAM framebuffer (<span class="text-alabaster">LCD_FB</span>) with TE VSync, smooth boot splash, flicker-free 5s Gain Calibration, <span class="text-alabaster">2×3</span> Global Category Grid, TRRS Headset Mic routing, and External USB FX Loop Co-Host control.
             </p>
           </div>
           <pre class="text-xs bg-graphite border border-hairline rounded-lg px-3.5 py-2.5 text-silver overflow-x-auto">opengp150 --emulator
-opengp150 --emu-snapshot stomp ./lcd_stomp.png</pre>
+opengp150 --emu-snapshot global ./lcd_global.png</pre>
         </div>
 
         <div class="mt-10 rounded-2xl border border-hairline bg-graphite overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
@@ -827,17 +884,20 @@ opengp150 --emu-snapshot stomp ./lcd_stomp.png</pre>
                 <img id="lcd-preview-img" src="images/lcd_home.png" alt="GP-150 Home Rig View LCD screenshot" width="640" height="480" class="w-full h-auto rounded lcd-pixelated block">
               </div>
               <div class="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 ui-text text-silver tabular">
-                <span>320×240 RGB565 (2× crisp scale)</span>
+                <span>320×240 RGB565 · TE VSync SDRAM LCD_FB</span>
                 <span id="lcd-preview-file">docs/images/lcd_home.png</span>
               </div>
             </div>
 
             <div class="grid grid-cols-1 sm:grid-cols-12 gap-5 items-start">
-              <div class="sm:col-span-8">
+              <div class="sm:col-span-8 space-y-3">
                 <h3 id="lcd-preview-title" class="font-display font-semibold text-2xl text-alabaster">Home Rig View</h3>
-                <p id="lcd-preview-desc" class="ui-text text-silver mt-2 leading-relaxed">
-                  Displays active preset, scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.
+                <p id="lcd-preview-desc" class="ui-text text-silver leading-relaxed">
+                  Displays active preset (P001 Punky for new users), scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.
                 </p>
+                <button id="lcd-open-live-btn" type="button" class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-vermilion/60 bg-obsidian hover:bg-vermilion/15 text-alabaster ui-text font-medium hw-transition">
+                  <span>Try this screen live in WASM Simulator ↑</span>
+                </button>
               </div>
               <div class="sm:col-span-4 rounded-xl border border-hairline bg-obsidian/60 p-4">
                 <div class="ui-text font-medium text-alabaster mb-2">On-pedal controls</div>
@@ -1075,31 +1135,47 @@ opengp150 --classify-fx 0 mod</pre>
           <!-- Row 1: Asymmetric 5 / 7 Editorial Split -->
           <div class="grid grid-cols-1 md:grid-cols-12 border-b border-hairline divide-y md:divide-y-0 md:divide-x divide-hairline">
             <div class="md:col-span-5 py-8 md:pr-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">DTCM-mirrored NAM, 1:1 FX &amp; .ogfx Plugins</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">External USB FX Loop Co-Host (6-in / 4-out UAC2)</h3>
               <p class="body-text mt-3">
-                Lossless DTCM-accelerated NAM A2-Lite &amp; A2-Nano captures, Dual NAM Series/Parallel, Poly Drop, Micro-Pitch, Acoustic Sim, Delay/Reverb Spillover, 3-Min SDRAM Looper, CC0/CC-BY Acoustic Drums (including 5/4 &amp; 7/8), and 8 persistent C/C++ .ogfx custom FX slots.
+                Insert any DAW plugin chain or Raspberry Pi / Linux <span class="text-alabaster">mod-host</span> NAM LV2 graph directly inside your pedal signal chain over High-Speed 6-in/4-out UAC2 audio. Browse host <span class="text-alabaster">.nam</span> catalogs and tweak up to 5 live controls right from the GP-150 LCD via the open <span class="text-alabaster">OGH</span> USB-MIDI protocol.
               </p>
             </div>
             <div class="md:col-span-7 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Setlists, EXP Morph &amp; Unified TRS/USB/BLE MIDI</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">TRRS Headset Mic Input &amp; 3-Mode Studio Routing</h3>
               <p class="body-text mt-3">
-                8×32 Setlist &amp; Song Mode, 4 Gapless Scenes (S1–S4) with SDRAM NAM pre-staging and per-scene LED colors, 4-target EXP 1-A/1-B Morph + Auto-Engage, portable .ogp preset bundles, Factory CC Map, Visual 2×6 Stomp/MIDI GUI, BT MIDI Bridge, and 2-step Factory Reset.
+                Full support for the 3.5 mm TRRS headset microphone with dedicated On/Off toggle, smooth Mic Volume (<span class="tabular">0–100%</span>), DC-blocking HPF, and 3 routing profiles: <span class="text-alabaster">Phone / Camera</span> (stock OTG voice/video default with zero live feedback), <span class="text-alabaster">Monitor Live</span> (DAC + USB), and <span class="text-alabaster">USB Ch 3–4 Only</span> (isolated capture track with zero guitar bleed).
               </p>
             </div>
           </div>
 
           <!-- Row 2: Asymmetric 7 / 5 Editorial Split -->
-          <div class="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-hairline">
+          <div class="grid grid-cols-1 md:grid-cols-12 border-b border-hairline divide-y md:divide-y-0 md:divide-x divide-hairline">
             <div class="md:col-span-7 py-8 md:pr-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">USB Re-Amp, Gain Calibration &amp; Main Out Modes</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">6-Block Canonical Global Settings &amp; TE VSync SDRAM LCD</h3>
               <p class="body-text mt-3">
-                Route DAW DI tracks straight through OpenGP150 via USB Re-Amp mode with 0 dB unity 24-bit scaling. Calibrate single-coils or hot humbuckers in 5 seconds with the "Strum Hard" Gain Calibration (-6 dBFS target), and run clean Stereo, Mono Sum (0.5×(L+R)), or Left Only Main Out.
+                Every global setting is cleanly organized into 6 canonical blocks (<span class="text-alabaster">AUDIO</span>, <span class="text-alabaster">CALIB</span>, <span class="text-alabaster">MIDI/EXP</span>, <span class="text-alabaster">ENGINE</span>, <span class="text-alabaster">LOOPER</span>, <span class="text-alabaster">SYSTEM</span>) mirrored identically across Desktop, Android, and the GP-150 <span class="text-alabaster">2×3</span> LCD Tile Grid. Driven by a composited <span class="tabular">320×240</span> SDRAM framebuffer (<span class="text-alabaster">LCD_FB</span>) with ST7789V TE VSync, smooth boot splash, and flicker-free 5s Gain Calibration.
               </p>
             </div>
             <div class="md:col-span-5 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">864 MHz EXTREME DVFS &amp; Cross-Platform Suites</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">Rebalanced Whitebox Amps, Cab Physics &amp; Punky Opening Preset</h3>
               <p class="body-text mt-3">
-                no_std Rust on NXP i.MX RT1062 Cortex-M7F with 528–792 MHz AUTO DVFS, 864 MHz EXTREME mode, TEMPMON protection, strict DTCM/DMA &lt; 16 KiB ceilings, and matching suites on macOS, Windows, Linux Qt6, and Android (USB-C OTG Flasher + BLE OTA).
+                Recalibrated Whitebox amp gain staging, speaker cone physics, and dual-mic blending ship alongside the new parallel dual-amp <span class="text-alabaster">Punky</span> opening preset on <span class="tabular">P001</span> (seeded for fresh installs and factory resets only—existing users' saved <span class="tabular">P001</span> presets are always preserved).
+              </p>
+            </div>
+          </div>
+
+          <!-- Row 3: Asymmetric 5 / 7 Editorial Split -->
+          <div class="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-hairline">
+            <div class="md:col-span-5 py-8 md:pr-10">
+              <h3 class="font-display font-semibold text-xl text-alabaster">DTCM-Mirrored NAM, .ogfx Plugins &amp; 3-Min Looper</h3>
+              <p class="body-text mt-3">
+                Lossless DTCM-accelerated NAM A2-Lite &amp; A2-Nano captures, Dual NAM Series/Parallel, Poly Drop, Micro-Pitch, Acoustic Sim, Delay/Reverb Spillover, 3-Min SDRAM Looper, CC0/CC-BY Acoustic Drums (including 5/4 &amp; 7/8), and 8 persistent C/C++ <span class="text-alabaster">.ogfx</span> custom FX slots.
+              </p>
+            </div>
+            <div class="md:col-span-7 py-8 md:pl-10">
+              <h3 class="font-display font-semibold text-xl text-alabaster">Setlists, EXP Morph, Unified MIDI &amp; 864 MHz DVFS</h3>
+              <p class="body-text mt-3">
+                8×32 Setlist &amp; Song Mode, 4 Gapless Scenes (S1–S4) with SDRAM NAM pre-staging, 4-target EXP 1-A/1-B Morph + Auto-Engage, portable <span class="text-alabaster">.ogp</span> bundles, unified TRS/USB/BLE MIDI, 528–864 MHz DVFS with TEMPMON guard, and matching suites for macOS, Windows, Linux Qt6, and Android.
               </p>
             </div>
           </div>
@@ -1146,7 +1222,7 @@ opengp150 --classify-fx 0 mod</pre>
               </div>
               <div class="pb-4 border-b border-hairline">
                 <div class="ui-text text-silver">Release artifact</div>
-                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.5.3-hotfix.5.bin</div>
+                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.6.0.bin</div>
               </div>
               <div>
                 <div class="ui-text text-silver">Verification and install</div>
@@ -1197,6 +1273,7 @@ opengp150 --classify-fx 0 mod</pre>
     </div>
   </footer>
 
+  <script src="wasm/fw-sim.js"></script>
   <script>
     (function () {
       'use strict';
@@ -1243,7 +1320,7 @@ opengp150 --classify-fx 0 mod</pre>
          2. Dynamic GitHub Releases Version Fetch (Includes Pre-Releases)
       --------------------------------------------------------------- */
       const releaseStatusText = document.getElementById('release-status-text');
-      let latestTag = 'v0.5.3-hotfix.5';
+      let latestTag = 'v0.6.0';
 
       async function fetchLatestRelease() {
         try {
@@ -1263,569 +1340,83 @@ opengp150 --classify-fx 0 mod</pre>
             updatePlatformPanel(activePlatform);
           }
         } catch (_err) {
-          /* Keep clean default v0.5.1 text when offline or rate-limited */
+          /* Keep default release badge text when offline or rate-limited */
         }
       }
       fetchLatestRelease();
 
       /* ---------------------------------------------------------------
-         3. Interactive Signal-Chain Workbench
+         3. Live Compiled Rust-to-WASM Firmware Simulator
       --------------------------------------------------------------- */
-      function cloneDefaults() {
-        return {
-          comp: {
-            id: 'comp',
-            name: 'Comp',
-            title: 'Studio FET Compressor',
-            desc: 'Fast optical and FET dynamics with edit-screen gain reduction metering',
-            active: true,
-            cpu: 4.1,
-            threshold: -18.0,
-            ratio: 4.0,
-            attack: 6.5,
-            release: 120.0
-          },
-          drive: {
-            id: 'drive',
-            name: 'Drive',
-            title: 'Obsidian Overdrive',
-            desc: 'Asymmetric clipping front-end boost with crisp harmonic articulation',
-            active: false,
-            cpu: 3.6,
-            gain: 4.2,
-            tone: 6.4,
-            level: 5.5,
-            mode: 'HP'
-          },
-          nam: {
-            id: 'nam',
-            name: 'NAM A2-Lite',
-            title: 'NAM A2-Lite Amp Capture',
-            desc: 'Calibrated neural amp engine with authentic real-amp audio-taper gain',
-            active: true,
-            cpu: 21.8,
-            slot: 'Slot 1: High-Gain Lead A2',
-            gain: 5.0,
-            output: 0.0,
-            inputCal: 12.2,
-            powerAmp: 'Off'
-          },
-          cab: {
-            id: 'cab',
-            name: 'Cab Sim',
-            title: 'Studio Cabinet and IR Loader',
-            desc: 'Per-instance procedural speaker physics or 10 user WAV IR slots',
-            active: true,
-            cpu: 6.4,
-            mode: 'Built-in Cab',
-            irSlot: 'IR 1: Studio 4x12 Balanced.wav',
-            position: 28.0,
-            distance: 15.0,
-            lowCut: 80.0,
-            highCut: 11.5
-          },
-          eq: {
-            id: 'eq',
-            name: '7-Band EQ',
-            title: 'Sculpt 7G Graphic EQ',
-            desc: 'Seven dedicated guitar frequency bands with 0.1 dB resolution',
-            active: true,
-            cpu: 2.3,
-            b100: -1.5,
-            b200: 0.0,
-            b400: -2.0,
-            b800: 1.5,
-            b1600: 2.2,
-            b3200: 1.0,
-            b6400: -0.8
-          },
-          pitch: {
-            id: 'pitch',
-            name: 'Pitch Bend',
-            title: 'Modulation Pitch Bender',
-            desc: 'Real-time expression-controllable pitch shifting from -3 Oct to +2 Oct',
-            active: false,
-            cpu: 5.8,
-            interval: '+2 Oct',
-            pedal: 0.0,
-            mix: 100.0
-          },
-          reverb: {
-            id: 'reverb',
-            name: 'FDN Reverb',
-            title: 'Modulated FDN Reverb',
-            desc: 'Isolated feedback delay network with physical time and damping units',
-            active: true,
-            cpu: 7.8,
-            decay: 2.4,
-            predelay: 24.0,
-            damping: 5.8,
-            mix: 26.0
-          }
-        };
-      }
+      const simCanvas = document.getElementById('fw-sim-canvas');
+      const simFallbackImg = document.getElementById('fw-sim-fallback-img');
+      const simLiveDot = document.getElementById('sim-live-dot');
+      const simEngineBadge = document.getElementById('sim-engine-badge');
+      const simCpuReadout = document.getElementById('sim-cpu-readout');
+      const simMeterReadout = document.getElementById('sim-meter-readout');
+      const simMeterBarPct = document.getElementById('sim-meter-bar-pct');
+      const simMeterBarFill = document.getElementById('sim-meter-bar-fill');
+      const simStatusHint = document.getElementById('sim-status-hint');
 
-      let wbState = cloneDefaults();
-      let wbSelected = 'nam';
-      let wbDirty = false;
+      const fallbackScreenImages = {
+        0: 'images/lcd_home.png',
+        1: 'images/lcd_stomp.png',
+        2: 'images/lcd_params.png',
+        3: 'images/lcd_chain.png',
+        4: 'images/lcd_global.png',
+        5: 'images/lcd_setlist.png',
+        6: 'images/lcd_rhythm.png',
+        7: 'images/lcd_looper.png',
+        8: 'images/lcd_tuner.png',
+        9: 'images/lcd_autotrim.png',
+        10: 'images/lcd_params.png'
+      };
 
-      const blockOrder = ['comp', 'drive', 'nam', 'cab', 'eq', 'pitch', 'reverb'];
-      const signalRailEl = document.getElementById('signal-rail');
-      const presetTitleEl = document.getElementById('preset-title');
-      const wbResetBtn = document.getElementById('wb-reset-btn');
-      const wbCpuReadout = document.getElementById('wb-cpu-readout');
-      const wbOutReadout = document.getElementById('wb-out-readout');
-      const inspectorName = document.getElementById('inspector-block-name');
-      const inspectorDesc = document.getElementById('inspector-block-desc');
-      const inspectorBypassBtn = document.getElementById('inspector-bypass-btn');
-      const inspectorBypassLed = document.getElementById('inspector-bypass-led');
-      const inspectorBypassLabel = document.getElementById('inspector-bypass-label');
-      const inspectorControls = document.getElementById('inspector-controls');
-      const waveThdVal = document.getElementById('wave-thd-val');
-      const wavePeakVal = document.getElementById('wave-peak-val');
-      const waveGrVal = document.getElementById('wave-gr-val');
-      const waveCanvas = document.getElementById('waveform-canvas');
+      let wasmSim = null;
+      let simFallbackActive = false;
 
-      function namGainToLinear(gainKnob) {
-        const g = Math.max(0, Math.min(10, gainKnob));
-        if (g <= 0.001) return 0;
-        if (g <= 5.0) {
-          const u = g * 0.2;
-          return u * u;
-        }
-        const boostDb = (g - 5.0) * 3.0;
-        return Math.pow(10, boostDb * 0.05);
-      }
-
-      function namGainToDbLabel(gainKnob) {
-        const g = Math.max(0, Math.min(10, gainKnob));
-        if (g <= 0.001) return 'Mute (-inf dB)';
-        if (Math.abs(g - 5.0) < 0.05) return '0.0 dB (Unity)';
-        const lin = namGainToLinear(g);
-        const db = 20 * Math.log10(lin);
-        return (db > 0 ? '+' : '') + db.toFixed(1) + ' dB';
-      }
-
-      function markDirty() {
-        wbDirty = true;
-        presetTitleEl.textContent = 'P001* Studio Rig';
-        wbResetBtn.classList.remove('hidden');
-      }
-
-      wbResetBtn.addEventListener('click', function () {
-        wbState = cloneDefaults();
-        wbDirty = false;
-        presetTitleEl.textContent = 'P001 Studio Rig';
-        wbResetBtn.classList.add('hidden');
-        renderSignalRail();
-        renderInspector();
-        updateWorkbenchStats();
-        if (prefersReducedMotion) drawWaveform(0);
-      });
-
-      function renderSignalRail() {
-        signalRailEl.innerHTML = '';
-        blockOrder.forEach(function (id, idx) {
-          const blk = wbState[id];
-          const isSelected = id === wbSelected;
-
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.setAttribute('role', 'tab');
-          btn.setAttribute('aria-selected', String(isSelected));
-          btn.className =
-            'relative flex-1 min-w-[88px] px-3 py-3 rounded-xl border text-left hw-transition ' +
-            (isSelected
-              ? 'bg-chassis border-vermilion text-alabaster'
-              : 'bg-obsidian/80 border-hairline text-silver hover:border-silver/40 hover:text-alabaster');
-
-          const topRow = document.createElement('div');
-          topRow.className = 'flex items-center justify-between gap-2';
-
-          const led = document.createElement('span');
-          led.className =
-            'w-2.5 h-2.5 rounded-full hw-transition ' +
-            (blk.active ? 'bg-vermilion' : 'bg-hairline');
-          led.setAttribute('title', blk.active ? 'Active' : 'Bypassed');
-
-          const stateLabel = document.createElement('span');
-          stateLabel.className = 'ui-text text-silver';
-          stateLabel.textContent = blk.active ? 'On' : 'Off';
-
-          topRow.appendChild(led);
-          topRow.appendChild(stateLabel);
-
-          const nameEl = document.createElement('div');
-          nameEl.className = 'font-display font-semibold text-sm mt-2 truncate ' + (blk.active ? 'text-alabaster' : 'text-silver');
-          nameEl.textContent = blk.name;
-
-          btn.appendChild(topRow);
-          btn.appendChild(nameEl);
-
-          btn.addEventListener('click', function () {
-            wbSelected = id;
-            renderSignalRail();
-            renderInspector();
-          });
-
-          signalRailEl.appendChild(btn);
-
-          if (idx < blockOrder.length - 1) {
-            const wire = document.createElement('div');
-            wire.className = 'w-4 sm:w-5 h-px bg-hairline shrink-0';
-            wire.setAttribute('aria-hidden', 'true');
-            signalRailEl.appendChild(wire);
-          }
+      function syncScreenTabs(screenId) {
+        document.querySelectorAll('#sim-screen-tabs [role="tab"]').forEach(function (tab) {
+          const isMatch = parseInt(tab.getAttribute('data-screen-id'), 10) === screenId;
+          tab.setAttribute('aria-selected', String(isMatch));
         });
       }
 
-      function createSliderControl(opts) {
-        const wrap = document.createElement('div');
-        if (opts.disabled) {
-          wrap.className = 'opacity-45';
-        }
-
-        const top = document.createElement('div');
-        top.className = 'flex items-center justify-between ui-text mb-1.5 gap-2';
-
-        const label = document.createElement('label');
-        label.htmlFor = opts.id;
-        label.className = 'text-silver';
-        label.textContent = opts.label;
-
-        const valSpan = document.createElement('span');
-        valSpan.className = 'text-alabaster font-medium tabular';
-        valSpan.textContent = opts.format(opts.value);
-
-        top.appendChild(label);
-        top.appendChild(valSpan);
-
-        const input = document.createElement('input');
-        input.type = 'range';
-        input.id = opts.id;
-        input.min = String(opts.min);
-        input.max = String(opts.max);
-        input.step = String(opts.step);
-        input.value = String(opts.value);
-        input.disabled = Boolean(opts.disabled);
-        input.className = 'hw-slider';
-
-        input.addEventListener('input', function () {
-          const v = parseFloat(input.value);
-          valSpan.textContent = opts.format(v);
-          opts.onChange(v);
-          markDirty();
-          updateWorkbenchStats();
-          if (prefersReducedMotion) drawWaveform(0);
-        });
-
-        wrap.appendChild(top);
-        wrap.appendChild(input);
-        return wrap;
+      function updateSimTelemetry() {
+        if (!wasmSim) return;
+        const cpu = wasmSim.getCpuPct();
+        const meter = wasmSim.getMeterPct();
+        simCpuReadout.textContent = 'DSP load: ' + cpu + '%';
+        simMeterReadout.textContent = 'Signal: ' + meter + '%';
+        simMeterBarPct.textContent = meter + '%';
+        simMeterBarFill.style.width = meter + '%';
+        syncScreenTabs(wasmSim.getScreenId());
       }
 
-      function createSegmentedRow(labelText, options, current, onSelect) {
-        const wrap = document.createElement('div');
-        const label = document.createElement('div');
-        label.className = 'ui-text text-silver mb-2';
-        label.textContent = labelText;
-
-        const group = document.createElement('div');
-        group.className = 'segmented-group flex-wrap';
-        group.setAttribute('role', 'group');
-        group.setAttribute('aria-label', labelText);
-
-        options.forEach(function (opt) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'segmented-btn';
-          b.textContent = opt;
-          b.setAttribute('aria-pressed', String(opt === current));
-          b.addEventListener('click', function () {
-            onSelect(opt);
-            markDirty();
-            renderInspector();
-            updateWorkbenchStats();
-            if (prefersReducedMotion) drawWaveform(0);
-          });
-          group.appendChild(b);
-        });
-
-        wrap.appendChild(label);
-        wrap.appendChild(group);
-        return wrap;
-      }
-
-      let liveGrBarFill = null;
-      let liveGrReadoutEl = null;
-
-      function renderInspector() {
-        const blk = wbState[wbSelected];
-        inspectorName.textContent = blk.title;
-        inspectorDesc.textContent = blk.desc;
-        inspectorBypassLed.className =
-          'w-2.5 h-2.5 rounded-full hw-transition ' +
-          (blk.active ? 'bg-vermilion' : 'bg-hairline');
-        inspectorBypassLabel.textContent = blk.active ? 'Active' : 'Bypassed';
-
-        inspectorControls.innerHTML = '';
-        liveGrBarFill = null;
-        liveGrReadoutEl = null;
-
-        if (wbSelected === 'comp') {
-          /* Live Gain Reduction Meter Bar (Active only on Comp edit screen) */
-          const grWrap = document.createElement('div');
-          grWrap.className = 'pb-4 border-b border-hairline';
-          const grHeader = document.createElement('div');
-          grHeader.className = 'flex items-center justify-between ui-text mb-2';
-          const grTitle = document.createElement('span');
-          grTitle.className = 'text-alabaster font-medium';
-          grTitle.textContent = 'Live gain reduction';
-          liveGrReadoutEl = document.createElement('span');
-          liveGrReadoutEl.className = 'text-vermilion font-medium tabular';
-          liveGrReadoutEl.textContent = '-2.8 dB';
-          grHeader.appendChild(grTitle);
-          grHeader.appendChild(liveGrReadoutEl);
-
-          const track = document.createElement('div');
-          track.className = 'w-full h-2.5 rounded-full bg-obsidian border border-hairline overflow-hidden flex justify-end';
-          liveGrBarFill = document.createElement('div');
-          liveGrBarFill.className = 'h-full bg-vermilion rounded-full';
-          liveGrBarFill.style.width = '18%';
-          track.appendChild(liveGrBarFill);
-
-          grWrap.appendChild(grHeader);
-          grWrap.appendChild(track);
-          inspectorControls.appendChild(grWrap);
-
-          inspectorControls.appendChild(createSliderControl({
-            id: 'comp-thresh', label: 'Threshold', min: -40, max: 0, step: 0.1, value: blk.threshold,
-            format: function (v) { return v.toFixed(1) + ' dB'; },
-            onChange: function (v) { blk.threshold = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'comp-ratio', label: 'Ratio', min: 1, max: 20, step: 0.1, value: blk.ratio,
-            format: function (v) { return v.toFixed(1) + ':1'; },
-            onChange: function (v) { blk.ratio = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'comp-attack', label: 'Attack', min: 0.5, max: 50, step: 0.1, value: blk.attack,
-            format: function (v) { return v.toFixed(1) + ' ms'; },
-            onChange: function (v) { blk.attack = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'comp-release', label: 'Release', min: 20, max: 500, step: 1, value: blk.release,
-            format: function (v) { return v.toFixed(0) + ' ms'; },
-            onChange: function (v) { blk.release = v; }
-          }));
-        } else if (wbSelected === 'drive') {
-          inspectorControls.appendChild(createSegmentedRow(
-            'Clipping voice',
-            ['LP', 'HP'],
-            blk.mode,
-            function (val) { blk.mode = val; }
-          ));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'drv-gain', label: 'Drive', min: 0, max: 10, step: 0.1, value: blk.gain,
-            format: function (v) { return v.toFixed(1); },
-            onChange: function (v) { blk.gain = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'drv-tone', label: 'Tone', min: 0, max: 10, step: 0.1, value: blk.tone,
-            format: function (v) { return v.toFixed(1); },
-            onChange: function (v) { blk.tone = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'drv-level', label: 'Level', min: 0, max: 10, step: 0.1, value: blk.level,
-            format: function (v) { return v.toFixed(1); },
-            onChange: function (v) { blk.level = v; }
-          }));
-        } else if (wbSelected === 'nam') {
-          inspectorControls.appendChild(createSliderControl({
-            id: 'nam-gain', label: 'Gain (real-amp audio taper)', min: 0, max: 10, step: 0.1, value: blk.gain,
-            format: function (v) { return v.toFixed(1) + '  (' + namGainToDbLabel(v) + ')'; },
-            onChange: function (v) { blk.gain = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'nam-out', label: 'Output level', min: -24, max: 12, step: 0.1, value: blk.output,
-            format: function (v) { return (v <= -23.95 ? 'Mute (-inf dB)' : (v > 0 ? '+' : '') + v.toFixed(1) + ' dB'); },
-            onChange: function (v) { blk.output = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'nam-cal', label: 'Input calibration', min: 0, max: 20, step: 0.1, value: blk.inputCal,
-            format: function (v) { return '+' + v.toFixed(1) + ' dBu'; },
-            onChange: function (v) { blk.inputCal = v; }
-          }));
-          inspectorControls.appendChild(createSegmentedRow(
-            'Optional power amp and transformer',
-            ['Off', '6L6', 'EL34', 'EL84'],
-            blk.powerAmp,
-            function (val) { blk.powerAmp = val; }
-          ));
-        } else if (wbSelected === 'cab') {
-          const isIrMode = blk.mode === 'User IR';
-          inspectorControls.appendChild(createSegmentedRow(
-            'Cabinet engine mode (per-instance IR grey-out)',
-            ['Built-in Cab', 'User IR'],
-            blk.mode,
-            function (val) { blk.mode = val; }
-          ));
-
-          if (isIrMode) {
-            const irNote = document.createElement('div');
-            irNote.className = 'ui-text text-silver py-2 border-b border-hairline';
-            irNote.textContent = 'Loaded IR: ' + blk.irSlot + '. Built-in mic controls are disabled on this slot.';
-            inspectorControls.appendChild(irNote);
-          }
-
-          inspectorControls.appendChild(createSliderControl({
-            id: 'wb-cab-pos', label: 'Mic position (built-in cab)', min: 0, max: 100, step: 0.1, value: blk.position,
-            disabled: isIrMode,
-            format: function (v) { return v.toFixed(1) + '%'; },
-            onChange: function (v) { blk.position = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'wb-cab-dist', label: 'Mic distance (built-in cab)', min: 0, max: 100, step: 0.1, value: blk.distance,
-            disabled: isIrMode,
-            format: function (v) { return v.toFixed(1) + '%'; },
-            onChange: function (v) { blk.distance = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'wb-cab-lcut', label: 'Low cut', min: 20, max: 300, step: 1, value: blk.lowCut,
-            format: function (v) { return v.toFixed(0) + ' Hz'; },
-            onChange: function (v) { blk.lowCut = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'wb-cab-hcut', label: 'High cut', min: 3.0, max: 16.0, step: 0.1, value: blk.highCut,
-            format: function (v) { return v.toFixed(1) + ' kHz'; },
-            onChange: function (v) { blk.highCut = v; }
-          }));
-        } else if (wbSelected === 'eq') {
-          const bands = [
-            { key: 'b100', label: '100 Hz' },
-            { key: 'b200', label: '200 Hz' },
-            { key: 'b400', label: '400 Hz' },
-            { key: 'b800', label: '800 Hz' },
-            { key: 'b1600', label: '1.6 kHz' },
-            { key: 'b3200', label: '3.2 kHz' },
-            { key: 'b6400', label: '6.4 kHz shelf' }
-          ];
-          const grid = document.createElement('div');
-          grid.className = 'grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-3';
-          bands.forEach(function (band) {
-            grid.appendChild(createSliderControl({
-              id: 'eq-' + band.key,
-              label: band.label,
-              min: -15,
-              max: 15,
-              step: 0.1,
-              value: blk[band.key],
-              format: function (v) { return (v > 0 ? '+' : '') + v.toFixed(1) + ' dB'; },
-              onChange: function (v) { blk[band.key] = v; }
-            }));
-          });
-          inspectorControls.appendChild(grid);
-        } else if (wbSelected === 'pitch') {
-          inspectorControls.appendChild(createSegmentedRow(
-            'Bend interval',
-            ['+2 Oct', '+1 Oct', '+5th', '-1 Oct', 'Dive -3 Oct'],
-            blk.interval,
-            function (val) { blk.interval = val; }
-          ));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'pitch-pedal', label: 'Expression pedal position', min: 0, max: 100, step: 0.1, value: blk.pedal,
-            format: function (v) { return v.toFixed(1) + '%'; },
-            onChange: function (v) { blk.pedal = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'pitch-mix', label: 'Wet mix', min: 0, max: 100, step: 0.1, value: blk.mix,
-            format: function (v) { return v.toFixed(1) + '%'; },
-            onChange: function (v) { blk.mix = v; }
-          }));
-        } else if (wbSelected === 'reverb') {
-          inspectorControls.appendChild(createSliderControl({
-            id: 'rev-decay', label: 'Decay time', min: 0.4, max: 12.0, step: 0.1, value: blk.decay,
-            format: function (v) { return v.toFixed(1) + ' s'; },
-            onChange: function (v) { blk.decay = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'rev-pre', label: 'Pre-delay', min: 0, max: 120, step: 0.5, value: blk.predelay,
-            format: function (v) { return v.toFixed(1) + ' ms'; },
-            onChange: function (v) { blk.predelay = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'rev-damp', label: 'High damping', min: 1.0, max: 14.0, step: 0.1, value: blk.damping,
-            format: function (v) { return v.toFixed(1) + ' kHz'; },
-            onChange: function (v) { blk.damping = v; }
-          }));
-          inspectorControls.appendChild(createSliderControl({
-            id: 'rev-mix', label: 'Wet mix', min: 0, max: 100, step: 0.1, value: blk.mix,
-            format: function (v) { return v.toFixed(1) + '%'; },
-            onChange: function (v) { blk.mix = v; }
-          }));
+      function jumpSimulatorScreen(screenId) {
+        syncScreenTabs(screenId);
+        if (wasmSim) {
+          wasmSim.jumpScreen(screenId, simCanvas);
+          updateSimTelemetry();
+        } else if (simFallbackActive) {
+          simFallbackImg.src = fallbackScreenImages[screenId] || 'images/lcd_home.png';
         }
       }
 
-      inspectorBypassBtn.addEventListener('click', function () {
-        wbState[wbSelected].active = !wbState[wbSelected].active;
-        markDirty();
-        renderSignalRail();
-        renderInspector();
-        updateWorkbenchStats();
-        if (prefersReducedMotion) drawWaveform(0);
-      });
-
-      function computeChainMetrics(timeSec) {
-        let cpu = 6.2; /* Base system + SAI1/DMA overhead */
-        blockOrder.forEach(function (id) {
-          if (wbState[id].active) cpu += wbState[id].cpu;
-        });
-
-        /* Calculate Gain Reduction */
-        let grDb = 0.0;
-        if (wbState.comp.active) {
-          const envMod = 0.72 + 0.28 * Math.sin(timeSec * 3.4);
-          const overDb = Math.max(0, (-10.0 * envMod) - wbState.comp.threshold);
-          grDb = -overDb * (1 - 1 / Math.max(1.01, wbState.comp.ratio));
-          grDb = Math.max(-24.0, Math.min(0.0, grDb));
+      function enableSimFallback(reason) {
+        simFallbackActive = true;
+        simCanvas.classList.add('hidden');
+        simFallbackImg.classList.remove('hidden');
+        simLiveDot.classList.remove('bg-emerald-400');
+        simLiveDot.classList.add('bg-amber-400');
+        if (simEngineBadge) {
+          simEngineBadge.textContent = 'Static LCD Preview';
+          simEngineBadge.classList.remove('text-emerald-300');
+          simEngineBadge.classList.add('text-amber-300');
         }
-
-        /* NAM linear drive and output */
-        let totalDrive = 1.0;
-        let outScale = 1.0;
-        let muted = false;
-
-        if (wbState.drive.active) {
-          totalDrive *= (1.0 + wbState.drive.gain * (wbState.drive.mode === 'HP' ? 0.42 : 0.25));
-        }
-        if (wbState.nam.active) {
-          const namLin = namGainToLinear(wbState.nam.gain);
-          if (namLin <= 0.0001 || wbState.nam.output <= -23.95) {
-            muted = true;
-          } else {
-            totalDrive *= (namLin * 1.45);
-            outScale *= Math.pow(10, wbState.nam.output * 0.05);
-          }
-        }
-
-        const thdPct = muted ? 0.0 : Math.min(68.0, (1 - 1 / (1 + Math.pow(totalDrive * 0.42, 1.45))) * 74.0);
-        const peakDb = muted ? -96.0 : Math.min(-0.3, -14.5 + Math.log10(Math.max(0.05, totalDrive * outScale)) * 9.5 + (wbState.eq.active ? (wbState.eq.b1600 * 0.25) : 0));
-
-        return { cpu: cpu, grDb: grDb, totalDrive: totalDrive, outScale: outScale, muted: muted, thdPct: thdPct, peakDb: peakDb };
+        simStatusHint.textContent =
+          'Static PNG fallback active (' + reason + '). Serve over HTTP/HTTPS or view on GitHub Pages to run the live WebAssembly firmware.';
       }
-
-      function updateWorkbenchStats() {
-        const m = computeChainMetrics(0.4);
-        wbCpuReadout.textContent = 'DSP load: ' + m.cpu.toFixed(1) + '%';
-        wbOutReadout.textContent = 'Output: ' + (m.muted ? '-inf dBFS' : (m.peakDb - 5.2).toFixed(1) + ' dBFS');
-        waveThdVal.textContent = m.thdPct.toFixed(1) + '%';
-        wavePeakVal.textContent = m.muted ? '-inf dB' : m.peakDb.toFixed(1) + ' dB';
-        waveGrVal.textContent = m.grDb.toFixed(1) + ' dB';
-      }
-
-      /* Waveform Canvas Sizing & Rendering */
-      let waveW = 400;
-      let waveH = 220;
 
       function resizeCanvas(canvas) {
         const rect = canvas.getBoundingClientRect();
@@ -1839,129 +1430,134 @@ opengp150 --classify-fx 0 mod</pre>
         return { ctx: ctx, w: w, h: h };
       }
 
-      function drawWaveform(timeSec) {
-        const rect = waveCanvas.getBoundingClientRect();
-        if (rect.width < 10 || rect.height < 10) return;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        if (Math.abs(waveW - rect.width) > 1 || Math.abs(waveH - rect.height) > 1) {
-          waveW = rect.width;
-          waveH = rect.height;
-          waveCanvas.width = Math.round(waveW * dpr);
-          waveCanvas.height = Math.round(waveH * dpr);
+      document.querySelectorAll('#sim-screen-tabs [role="tab"]').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const id = parseInt(tab.getAttribute('data-screen-id'), 10);
+          jumpSimulatorScreen(id);
+        });
+      });
+
+      document.getElementById('sim-para-dec').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.turnPara(-1, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-para-inc').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.turnPara(1, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-para-push').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressPara(simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-btn-back').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressBack(simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-btn-global').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressGlobal(simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-fs-a').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressFs(0, false, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-fs-b').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressFs(1, false, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-fs-a-hold').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressFs(0, true, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-fs-b-hold').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressFs(1, true, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-fs-ab').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressFs(2, false, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-fs-ab-hold').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.pressFs(2, true, simCanvas);
+        updateSimTelemetry();
+      });
+      document.getElementById('sim-strum-btn').addEventListener('click', function () {
+        if (!wasmSim) return;
+        wasmSim.strum(simCanvas);
+        updateSimTelemetry();
+      });
+      document.querySelectorAll('[data-sim-knob]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (!wasmSim) return;
+          const idx = parseInt(btn.getAttribute('data-sim-knob'), 10);
+          const delta = parseInt(btn.getAttribute('data-sim-delta'), 10);
+          wasmSim.turnKnob(idx, delta, simCanvas);
+          updateSimTelemetry();
+        });
+      });
+
+      simCanvas.addEventListener('keydown', function (evt) {
+        if (!wasmSim) return;
+        if (evt.key === 'ArrowLeft') {
+          evt.preventDefault();
+          wasmSim.turnPara(-1, simCanvas);
+        } else if (evt.key === 'ArrowRight') {
+          evt.preventDefault();
+          wasmSim.turnPara(1, simCanvas);
+        } else if (evt.key === 'Enter') {
+          evt.preventDefault();
+          wasmSim.pressPara(simCanvas);
+        } else if (evt.key === 'Escape') {
+          evt.preventDefault();
+          wasmSim.pressBack(simCanvas);
+        } else if (evt.key === 's' || evt.key === 'S' || evt.key === ' ') {
+          evt.preventDefault();
+          wasmSim.strum(simCanvas);
+        } else {
+          return;
         }
-        const ctx = waveCanvas.getContext('2d');
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        updateSimTelemetry();
+      });
 
-        const m = computeChainMetrics(timeSec);
-
-        /* Update live GR bar when Comp block is open */
-        if (liveGrBarFill && liveGrReadoutEl) {
-          const pct = Math.min(100, Math.abs(m.grDb) / 24 * 100);
-          liveGrBarFill.style.width = pct.toFixed(1) + '%';
-          liveGrReadoutEl.textContent = m.grDb.toFixed(1) + ' dB';
+      (async function initWasmSimulator() {
+        if (!window.OpenGP150WasmSim || typeof WebAssembly !== 'object') {
+          enableSimFallback('WebAssembly unavailable');
+          return;
         }
-        waveGrVal.textContent = m.grDb.toFixed(1) + ' dB';
+        try {
+          wasmSim = await window.OpenGP150WasmSim.load('wasm/opengp150_fw_sim.wasm');
+          wasmSim.render(simCanvas);
+          updateSimTelemetry();
 
-        /* Background grid */
-        ctx.clearRect(0, 0, waveW, waveH);
-        ctx.strokeStyle = '#1E232C';
-        ctx.lineWidth = 1;
-        for (let i = 1; i < 4; i++) {
-          const y = (waveH / 4) * i;
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(waveW, y);
-          ctx.stroke();
-        }
-        for (let i = 1; i < 6; i++) {
-          const x = (waveW / 6) * i;
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, waveH);
-          ctx.stroke();
-        }
-
-        /* Center zero axis */
-        const midY = waveH * 0.5;
-        ctx.strokeStyle = '#2B3240';
-        ctx.beginPath();
-        ctx.moveTo(0, midY);
-        ctx.lineTo(waveW, midY);
-        ctx.stroke();
-
-        /* Pitch multiplier */
-        let pitchMult = 1.0;
-        if (wbState.pitch.active) {
-          const pFrac = wbState.pitch.pedal / 100.0;
-          const map = { '+2 Oct': 3.0, '+1 Oct': 1.0, '+5th': 0.5, '-1 Oct': -0.5, 'Dive -3 Oct': -0.78 };
-          pitchMult = 1.0 + (map[wbState.pitch.interval] || 0) * pFrac;
-        }
-
-        /* Brightness factor from Cab + EQ */
-        let bright = 1.0;
-        if (wbState.cab.active) {
-          bright *= wbState.cab.mode === 'User IR' ? 0.72 : (0.95 - (wbState.cab.position / 100) * 0.42);
-        }
-        if (wbState.eq.active) {
-          bright *= (1.0 + (wbState.eq.b3200 + wbState.eq.b6400) * 0.015);
-        }
-
-        const revGlow = wbState.reverb.active ? (wbState.reverb.mix / 100) * 0.45 : 0;
-
-        /* Subtle Reverb Tail Ghost Trace */
-        if (revGlow > 0.02 && !m.muted) {
-          ctx.beginPath();
-          for (let px = 0; px <= waveW; px += 2) {
-            const normX = px / waveW;
-            const phase = (normX * 4.5 * Math.PI * pitchMult) - timeSec * 4.2 - 0.65;
-            let raw = Math.sin(phase) * 0.7 + Math.sin(phase * 2.02) * 0.25 * bright;
-            const amp = Math.tanh(raw * m.totalDrive * 0.65) * Math.min(1.15, m.outScale);
-            const env = Math.sin(normX * Math.PI);
-            const y = midY - amp * env * (waveH * 0.34);
-            if (px === 0) ctx.moveTo(px, y); else ctx.lineTo(px, y);
-          }
-          ctx.strokeStyle = 'rgba(240, 90, 40, ' + (revGlow * 0.42).toFixed(2) + ')';
-          ctx.lineWidth = 3.5;
-          ctx.stroke();
-        }
-
-        /* Main Active Signal Trace */
-        ctx.beginPath();
-        for (let px = 0; px <= waveW; px += 2) {
-          const normX = px / waveW;
-          let y = midY;
-          if (!m.muted) {
-            const phase = (normX * 4.5 * Math.PI * pitchMult) - timeSec * 5.0;
-            let sig =
-              Math.sin(phase) * 0.72 +
-              Math.sin(phase * 2.0) * 0.24 * bright +
-              Math.sin(phase * 3.0) * 0.14 * bright +
-              Math.sin(phase * 5.0) * 0.06 * bright;
-
-            /* Comp tightening */
-            if (wbState.comp.active) {
-              const compGain = Math.pow(10, m.grDb * 0.025);
-              sig *= (0.75 + 0.25 * compGain);
+          if (!prefersReducedMotion) {
+            let lastTs = null;
+            function simLoop(ts) {
+              if (lastTs === null) lastTs = ts;
+              const dt = Math.min(80, Math.max(16, Math.round(ts - lastTs)));
+              if (dt >= 32) {
+                lastTs = ts;
+                wasmSim.tick(dt, simCanvas);
+                updateSimTelemetry();
+              }
+              window.requestAnimationFrame(simLoop);
             }
-
-            /* Tube/NAM nonlinear shaping */
-            let shaped = Math.tanh(sig * m.totalDrive * 0.78);
-            if (wbState.nam.active && wbState.nam.powerAmp !== 'Off') {
-              shaped = Math.tanh(shaped * 1.18 + 0.08 * shaped * shaped);
-            }
-
-            /* Soft ceiling clamp */
-            shaped = Math.max(-0.96, Math.min(0.96, shaped * Math.min(1.2, m.outScale)));
-            const env = Math.pow(Math.sin(normX * Math.PI), 0.75);
-            y = midY - shaped * env * (waveH * 0.40);
+            window.requestAnimationFrame(simLoop);
           }
-          if (px === 0) ctx.moveTo(px, y); else ctx.lineTo(px, y);
+        } catch (_err) {
+          enableSimFallback('local file:// CORS or offline fetch');
         }
-
-        ctx.strokeStyle = m.muted ? '#4B5563' : '#F05A28';
-        ctx.lineWidth = 2.2;
-        ctx.stroke();
-      }
+      })();
 
       /* ---------------------------------------------------------------
          4. Interactive Studio Cabinet & Microphone Visualizer
@@ -2468,25 +2064,25 @@ opengp150 --classify-fx 0 mod</pre>
         return {
           firmware: {
             title: 'GP-150 Bare-Metal Firmware',
-            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Runs 48 kHz audio at 58.5% measured CPU on P001 with DTCM-mirrored NAM A2-Lite, 8 persistent C/C++ .ogfx plugin slots, Setlists, Gain Calibration, Spillover, 3-Min Looper, and 864 MHz EXTREME mode.',
+            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Adds External USB FX Loop Co-Host (6-in/4-out UAC2 + OGH USB-MIDI), TRRS Headset Mic routing, 6-Block Canonical 2×3 Global Grid, TE VSync SDRAM framebuffer (LCD_FB), and rebalanced Whitebox amps with the Punky opening preset.',
             bullets: [
-              'DTCM-mirrored NAM A2-Lite (-18.3%, <= 1e-5 parity), Dual NAM Series/Parallel & Poly Drop',
-              '8 persistent C/C++ .ogfx Custom FX slots with live 12-category classification & watchdog',
-              'Setlist & Song Mode (8×32), 4-target EXP Morph + Auto-Engage, Spillover & USB Re-Amp',
-              'Factory CC Map across TRS/USB/BLE MIDI, 5s Gain Calibration & 2-step Factory Reset'
+              'External USB FX Loop Co-Host: 6-in/4-out UAC2 + OGH host control for DAWs & Linux/Pi mod-host',
+              'TRRS Headset Mic Input: On/Off, Volume & Phone/Camera, Monitor Live, or USB Ch 3–4 Only routing',
+              'Composited 320×240 SDRAM LCD_FB with TE VSync, smooth boot splash & 2×3 Canonical Global Grid',
+              'Rebalanced Whitebox amps & cab physics, Punky P001 preset (new users), NAM A2-Lite & .ogfx FX'
             ],
-            transport: 'USB-C flashing, USB-MIDI, Bluetooth BLE, 6.35 mm TRS MIDI',
+            transport: 'USB-C 6-in/4-out UAC2 + OGH MIDI, flashing, Bluetooth BLE, 6.35 mm TRS MIDI',
             artifact: 'OpenGP150-FW-' + cleanVer + '.bin',
             install: 'Check SHA256SUMS.txt and verify SAFE FOR PHYSICAL GP-150 HARDWARE via opengp150 --verify-fw before flashing.'
           },
           macos: {
             title: 'OpenGP150 Suite for macOS',
-            summary: 'Native Apple Silicon desktop editor built in Rust with instant USB-C and BLE MIDI editing, 1:1 Hardware Emulator (--emulator), .ogfx Custom FX uploader/classifier, Setlists, Visual 2×6 MIDI/Stomp GUI, and integrated OTA firmware checks.',
+            summary: 'Native Apple Silicon desktop editor built in Rust with unified 6-Block Canonical Global Settings, TRRS Headset Mic controls, External USB FX Loop Co-Host support, 1:1 Hardware Emulator, and .ogfx Custom FX management.',
             bullets: [
-              'Custom C/C++ .ogfx FX Library: upload, inspect, assign & live-reclassify all 12 categories',
-              '1:1 Hardware Emulator (--emulator) with Strum Input, virtual FS A/B, PNG & frame capture',
-              'Gapless Scenes (S1–S4), 3-Min Looper, Setlist Editor, .ogp bundles & Factory Reset',
-              'BT MIDI Controller Bridge & build-ID-aware GitHub Releases OTA updater'
+              '6-Block Canonical Global Settings & TRRS Headset Mic controls synced 1:1 with pedal LCD',
+              'External USB FX Loop mode, Custom C/C++ .ogfx FX Library & live 12-category classification',
+              '1:1 Hardware Emulator (--emulator) with Strum Input, virtual FS A/B & PNG capture',
+              'Gapless Scenes (S1–S4), 3-Min Looper, Setlists, .ogp bundles & GitHub Releases OTA updater'
             ],
             transport: 'USB-C native control and Bluetooth BLE',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-macos-arm64.zip',
@@ -2494,12 +2090,12 @@ opengp150 --classify-fx 0 mod</pre>
           },
           windows: {
             title: 'OpenGP150 Suite for Windows',
-            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, DirectX 12 + OpenGL fallback, zero external DLLs, 1:1 Hardware Emulator, .ogfx Custom FX manager, Setlists, and full MIDI mapping.',
+            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, DirectX 12 + OpenGL fallback, unified 6-Block Global Settings, TRRS Mic routing, External USB FX Loop support, 1:1 Emulator, and .ogfx Custom FX manager.',
             bullets: [
-              'Plug-and-play inbox Windows USB-MIDI + BLE MIDI (do not install Zadig/WinUSB)',
+              'Plug-and-play inbox Windows USB-MIDI + 6-in/4-out UAC2 (do not install Zadig/WinUSB)',
+              '6-Block Canonical Global Settings, TRRS Mic routing & External USB FX Loop configuration',
               'Custom C/C++ .ogfx FX upload/classification, 1:1 Emulator & Visual 2×6 MIDI/Stomp GUI',
-              'Setlists, 4-target EXP Morph, .ogp preset bundles, Factory Reset & live Themes',
-              'Includes debug log launcher and crash diagnostics in LocalAppData'
+              'Setlists, 4-target EXP Morph, .ogp preset bundles, Factory Reset & live Themes'
             ],
             transport: 'USB-C class-compliant USB-MIDI (winmm.dll) and Windows Bluetooth BLE',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-windows-x64.zip',
@@ -2507,25 +2103,25 @@ opengp150 --classify-fx 0 mod</pre>
           },
           linux: {
             title: 'OpenGP150 Suite for Linux (Qt6)',
-            summary: 'Native C++17 + Qt6 Widgets GUI wrapper styled in dark Studio Graphite alongside the opengp150 CLI and gp150-suite editor, with udev rules for non-root USB-C access across App Mode, Bootloader, and SDP recovery.',
+            summary: 'Native C++17 + Qt6 Widgets GUI wrapper styled in dark Studio Graphite alongside the opengp150 CLI, gp150-suite editor, Linux/Pi External USB FX Loop mod-host bridge, and non-root udev rules.',
             bullets: [
-              'Diagnostics, Scenes/Looper/MIDI, verify-gated Firmware Updater & Factory Reset tabs',
+              'External USB FX Loop Co-Host bridge for JACK + mod-host NAM LV2 on Linux & Raspberry Pi',
+              '6-Block Global Settings, TRRS Mic controls, verify-gated Firmware Updater & Factory Reset',
               'Dedicated Custom C/C++ FX (.ogfx) panel: Browse, Upload, List, Re-Classify, Assign, Delete',
-              '10-screen 1:1 Emulator & Guide Capture preview launcher right inside the Qt6 window',
               'Bundles install-linux.sh, .desktop launcher, and 99-opengp150.rules (84ef:0186/0187, 1fc9:0135)'
             ],
-            transport: 'USB-C native control, USB-C flashing (udev), and ALSA/BlueZ BLE MIDI',
+            transport: 'USB-C native control, 6-in/4-out UAC2 + OGH MIDI, flashing (udev), ALSA/BlueZ BLE',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-linux-x64-qt.tar.gz',
             install: 'Extract the tarball and run sudo ./install-linux.sh to install opengp150-qt, CLI binaries, desktop entry, and udev rules.'
           },
           android: {
             title: 'OpenGP150 Suite for Android',
-            summary: 'Touch-first Jetpack Compose mobile controller with USB-C OTG Firmware Updater, serialized high-MTU Bluetooth BLE transport, BT MIDI Controller Bridge, .ogfx Custom FX management, and Factory Reset.',
+            summary: 'Touch-first Jetpack Compose mobile controller with 6-Block Canonical Global Settings, TRRS Headset Mic controls, USB-C OTG Firmware Updater, high-MTU Bluetooth BLE transport, and .ogfx Custom FX management.',
             bullets: [
+              '6-Block Canonical Global Settings & TRRS Headset Mic routing (Phone/Camera, Monitor Live, USB 3–4)',
               'USB-C OTG Firmware Updater (GitHub Releases + local .bin picker) & BLE OTA flashing',
               'Custom C/C++ .ogfx FX Vault card: import, re-classify live across 12 categories, assign & delete',
-              'Visual 2×6 Stomp/MIDI GUI, BT MIDI Controller Bridge, Setlists & 3-Min Looper',
-              'Demo simulator, adaptive phone/tablet layouts & dynamic Studio Graphite Themes'
+              'Visual 2×6 Stomp/MIDI GUI, BT MIDI Controller Bridge, Setlists & 3-Min Looper'
             ],
             transport: 'Bluetooth BLE (high-MTU serialized GATT) and USB-C OTG (Bulk EP3)',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-android.apk',
@@ -2540,31 +2136,31 @@ opengp150 --classify-fx 0 mod</pre>
       const hwCallouts = {
         '1': {
           badge: 'Callout 1 · Top Rear Edge',
-          title: 'USB-C (Flash, Audio & MIDI)',
-          body: 'Connect a data-capable USB-C cable directly to your computer or Android phone (OTG). Powers 48 kHz UAC2 stereo audio/Re-Amp, USB-MIDI editing, .ogfx plugin uploads, and safe Mode 2 firmware flashing (PID 0x0186 App Mode / 0x0187 Bootloader).',
+          title: 'USB-C (6-in/4-out Audio, FX Loop & Flash)',
+          body: 'Connect a data-capable USB-C cable directly to your computer, Raspberry Pi, or Android phone (OTG). Powers 48 kHz 6-in/4-out High-Speed UAC2 audio, External USB FX Loop Co-Host (OGH USB-MIDI), .ogfx plugin uploads, and safe Mode 2 flashing (0x0186 / 0x0187).',
           bullets: [
-            'No Zadig driver needed on Windows (inbox winmm.dll + usbaudio2.sys)',
-            'Linux non-root access via included 99-opengp150.rules',
-            'Always keep a data cable (not charge-only) connected during flashing'
+            'Ch 1–2 FX Loop send/return, Ch 3–4 Dry DI / TRRS Mic, Ch 5–6 Wet Stereo recording',
+            'OGH USB-MIDI host bridge lets the GP-150 browse & control DAW or Linux/Pi mod-host NAM models',
+            'No Zadig driver needed on Windows (inbox winmm.dll + usbaudio2.sys); udev rules on Linux'
           ]
         },
         '2': {
           badge: 'Callout 2 · Center Console',
-          title: '2.4" TFT LCD & K1–K3 Knobs',
-          body: 'Crisp 320×240 RGB565 display rendering all 13 firmware screens including the Home Rig View, full-screen 2×4 Stomp Deck, Setlist Deck, and 5-second Gain Calibration. K1–K3 directly adjust the three active quick parameters.',
+          title: '2.4" TFT LCD (TE VSync SDRAM) & K1–K3',
+          body: 'Composited 320×240 RGB565 SDRAM framebuffer (LCD_FB) with ST7789V TE VSync, smooth animated boot splash, flicker-free 5s Gain Calibration, 2×3 Global Category Grid, and External USB FX Loop host panel. K1–K3 directly adjust active quick parameters.',
           bullets: [
-            'Live CPU% telemetry, scene pill (S1–S4), BPM & battery gauge',
-            'On-pedal CAB -> IR Res (512 | 1024 | 2048) selector',
-            'Exact 1:1 software twin available via opengp150 --emulator'
+            'Live CPU% telemetry, scene pill (S1–S4), BPM & battery gauge with zero screen tearing',
+            'On-pedal CAB -> IR Res (512 | 1024 | 2048) & Dual Studio Mic controls',
+            'Try every screen live right above in the compiled Rust-to-WASM simulator'
           ]
         },
         '3': {
           badge: 'Callout 3 · Right Navigation Deck',
           title: 'PARA Encoder & 6 Hardware Buttons',
-          body: 'Push-turn PARA encoder navigates menus, grabs blocks to reorder the 12-slot chain, and steps parameters in Norm (1.0) or Fine (0.1) mode. Back/Global/BT and Edit/Save/Drum provide instant direct access.',
+          body: 'Push-turn PARA encoder navigates menus, grabs blocks to reorder the 12-slot chain, browses external host NAM catalogs, and steps parameters in Norm (1.0) or Fine (0.1) mode.',
           bullets: [
             'BACK: toggle between Home Rig View and full-screen Stomp Deck',
-            'GLOBAL: open 29-item setup incl. Gain Calibration, Main Out & Factory Reset',
+            'GLOBAL: open the 6-Block Canonical 2×3 Tile Grid (AUDIO, CALIB, MIDI/EXP, ENGINE, LOOPER, SYSTEM)',
             'DRUM: acoustic drum kit styles including Odd 5/4 & Prog 7/8'
           ]
         },
@@ -2590,11 +2186,11 @@ opengp150 --classify-fx 0 mod</pre>
         },
         '6': {
           badge: 'Callout 6 · Top Rear Jacks',
-          title: 'Audio I/O & EXP / TRS MIDI Jack',
-          body: 'Full stage and studio connectivity: 1/4" Instrument IN, EXP/FS jack (supports external EXP or TRS MIDI input), balanced-friendly Main Out L/Mono & R, stereo Phones, and 9V DC power input.',
+          title: 'Audio I/O, TRRS Headset Mic & TRS MIDI',
+          body: 'Full stage and studio connectivity: 1/4" Instrument IN, EXP/FS jack (external EXP or TRS MIDI), Main Out L/Mono & R, 3.5 mm TRRS Phones/Headset Mic jack, and 9V DC power.',
           bullets: [
+            'TRRS Headset Mic: On/Off, Volume (0–100%) & Phone/Camera, Monitor Live, or USB Ch 3–4 Only',
             'Main Out Mode: Stereo | Mono Sum (0.5×(L+R), zero +6 dB clip) | Left Only',
-            'Stock-matched ADC headroom & -75 dBFS sustain with zero phantom gate',
             'Unified MIDI router accepts TRS, USB-MIDI & MMA BLE MIDI together'
           ]
         }
@@ -2648,31 +2244,31 @@ opengp150 --classify-fx 0 mod</pre>
       --------------------------------------------------------------- */
       const installOsData = {
         desktop: {
-          s1t: 'Grab OpenGP150-FW-0.5.3-hotfix.5.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
+          s1t: 'Grab OpenGP150-FW-0.6.0.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
           s1c: 'shasum -a 256 -c SHA256SUMS.txt\n# Windows: Get-FileHash OpenGP150-* -Algorithm SHA256',
           s2t: 'Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.',
-          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.5.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
+          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.6.0.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
           s3t: 'Plug into the rear USB-C port (callout 1). Works from App Mode (0x0186) or Mode 2 Bootloader (0x0187).',
-          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.5.bin',
-          s4t: 'Wait ~4 s for reboot, confirm Build #2026122506, then run the 5s "Strum Hard" Gain Calibration (-6 dBFS target).'
+          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.6.0.bin',
+          s4t: 'Wait ~4 s for reboot, confirm Build #2026122508, then run the 5s "Strum Hard" Gain Calibration (-6 dBFS target).'
         },
         linux: {
-          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.5-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
+          s1t: 'Download OpenGP150-Suite-0.6.0-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
           s1c: 'sha256sum -c SHA256SUMS.txt\ntar -xzf OpenGP150-Suite-*-linux-x64-qt.tar.gz',
           s2t: 'Install Qt6 wrapper, CLI binaries, desktop entry, and non-root udev rules (84ef:0186, 84ef:0187, 1fc9:0135).',
           s2c: 'cd OpenGP150-Suite-*-linux-x64-qt\nsudo ./install-linux.sh',
           s3t: 'Open opengp150-qt -> Firmware Updater tab (runs --verify-fw automatically before flashing over USB-C).',
           s3c: 'opengp150-qt   # or: opengp150 --flash-fw <fw.bin>',
-          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122506, and run Gain Calibration.'
+          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122508, and run Gain Calibration.'
         },
         android: {
-          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.5-android.apk and install it on Android 8.0+ (API 26+).',
+          s1t: 'Download OpenGP150-Suite-0.6.0-android.apk and install it on Android 8.0+ (API 26+).',
           s1c: 'Setup -> Firmware Update\nChoose: GitHub Release OR Local .bin Picker',
           s2t: 'The Android updater runs full pre-flash safety verification inside UsbFirmwareUpdater before erasing any region.',
           s2c: 'Transport: USB-C OTG (Fast)\nFallback:  BLE OTA (Wireless)',
           s3t: 'Connect phone to the GP-150 rear USB-C port with an OTG adapter, grant USB permission, and tap Flash Firmware.',
           s3c: 'Mode 2 Bootloader (0x0187) & App Mode\n(0x0186) both supported over USB-C OTG',
-          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122506, upload .ogfx FX, and run Gain Calibration.'
+          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122508, upload .ogfx FX, and run Gain Calibration.'
         }
       };
 
@@ -2703,58 +2299,63 @@ opengp150 --classify-fx 0 mod</pre>
       });
 
       /* ---------------------------------------------------------------
-         5d. Interactive 1:1 Emulator LCD Screen Guide (10 Captures)
+         5d. Interactive 1:1 Emulator LCD Screen Guide (11 Screens)
       --------------------------------------------------------------- */
       const lcdScreens = [
         {
-          id: 'home', label: 'Home Rig View', file: 'images/lcd_home.png',
-          desc: 'Displays active preset, scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.',
+          id: 'home', simId: 0, label: 'Home Rig View (Punky)', file: 'images/lcd_home.png',
+          desc: 'Displays active preset (new users open on P001 Punky, parallel dual-amp tone), scene (S1–S4), 12-block chain strip, CPU/battery bar, live input meter, and K1–K3 quick knobs via TE VSync SDRAM LCD_FB.',
           controls: ['Push PARA: edit block params', 'BACK: open Stomp Deck', 'K1–K3: quick-adjust knobs']
         },
         {
-          id: 'stomp', label: 'Stomp Deck (2×4)', file: 'images/lcd_stomp.png',
+          id: 'stomp', simId: 1, label: 'Stomp Deck (2×4)', file: 'images/lcd_stomp.png',
           desc: 'High-contrast full-screen 2×4 pedalboard grid built for standing stage visibility. Bright category borders and glowing LED dots mark active stomps (FS A, FS B, M3–M8).',
-          controls: ['FS A / FS B: toggle assigned slots', 'Push PARA: quick help overlay', 'Hold FS A+B: cycle FS modes']
+          controls: ['FS A / FS B: toggle assigned slots', 'Push PARA: quick help overlay', 'Hold FS B: cycle FS modes']
         },
         {
-          id: 'params', label: 'Block Params & IR Res', file: 'images/lcd_params.png',
-          desc: 'Per-block parameter editor showcasing CAB controls: live UPOLS FFT IR Res toggle (512 | 1024 | 2048), Mono/Stereo mode, and Dual Studio Mics with debounced Norm 1.0 / Fine 0.1 stepping.',
+          id: 'params', simId: 2, label: 'Block Params & Cab Physics', file: 'images/lcd_params.png',
+          desc: 'Per-block parameter editor featuring rebalanced Whitebox amps, Dual Studio Mic cab physics, and live UPOLS FFT IR Res toggle (512 | 1024 | 2048) with Norm 1.0 / Fine 0.1 stepping.',
           controls: ['Turn PARA: scroll parameters', 'Push PARA: edit / confirm value', 'BACK: return to Home']
         },
         {
-          id: 'chain', label: 'Signal Chain Editor', file: 'images/lcd_chain.png',
-          desc: 'Interactive 12-slot signal chain router. Move any block—including duplicate MOD/DLY/DST or custom .ogfx plugin slots—anywhere in the series chain live.',
+          id: 'chain', simId: 3, label: 'Signal Chain Editor', file: 'images/lcd_chain.png',
+          desc: 'Interactive 12-slot signal chain router. Move any block—including duplicate MOD/DLY/DST, USB FX Loop, or custom .ogfx plugin slots—anywhere in the chain live.',
           controls: ['Turn PARA: select block', 'Push PARA: grab highlighted block', 'Turn left/right: reorder live']
         },
         {
-          id: 'global', label: 'Global & Factory Reset', file: 'images/lcd_global.png',
-          desc: 'Scroll through all 29 global settings: I/O trim, Main Out (Stereo | Mono Sum | Left Only), USB Re-Amp, BT volume, MIDI CC Profile, CPU Mode, Gain Calibration, and 2-step armed FactoryRst.',
-          controls: ['Turn PARA: browse 29 settings', 'Push PARA: enter sub-menu / arm', 'FactoryRst: 2-step confirm, no downgrade']
+          id: 'global', simId: 4, label: 'Global 2×3 Category Grid', file: 'images/lcd_global.png',
+          desc: '6-Block Canonical Global Settings mirrored across Desktop, Android, and the 2×3 GP-150 LCD Tile Grid: AUDIO (incl. TRRS Headset Mic & USB Mode), CALIB, MIDI/EXP, ENGINE, LOOPER, and SYSTEM.',
+          controls: ['Turn PARA: select 2×3 category tile', 'Push PARA: enter sub-page', 'BACK: return to tile grid']
         },
         {
-          id: 'setlist', label: 'Setlist & Song Mode', file: 'images/lcd_setlist.png',
+          id: 'setlist', simId: 5, label: 'Setlist & Song Mode', file: 'images/lcd_setlist.png',
           desc: 'Shows active setlist (up to 8×32 songs), song position, BPM, target preset/scene pills, and next-song preview for seamless gig navigation.',
           controls: ['FS A / FS B: Prev / Next song', 'Auto-loads preset, scene & BPM', 'Hold FS B: switch FS mode']
         },
         {
-          id: 'rhythm', label: 'Acoustic Drums', file: 'images/lcd_rhythm.png',
+          id: 'rhythm', simId: 6, label: 'Acoustic Drums', file: 'images/lcd_rhythm.png',
           desc: 'CC0/CC-BY synthesized/sample drum machine featuring standard grooves plus Odd 5/4 and Prog 7/8 time signatures with BPM and division sync.',
           controls: ['K1: Style selector', 'K2: Tempo (BPM)', 'K3: Drum output level']
         },
         {
-          id: 'looper', label: '3-Min SDRAM Looper', file: 'images/lcd_looper.png',
+          id: 'looper', simId: 7, label: '3-Min SDRAM Looper', file: 'images/lcd_looper.png',
           desc: 'Dedicated 180-second (8.64M-sample) SEMC SDRAM hardware looper with Pre-FX / Post-FX routing and click-free 5 ms loop-seam crossfading.',
           controls: ['FS A: Rec / Play / Overdub', 'FS B: Stop (hold to Clear)', 'Push PARA: Undo last layer']
         },
         {
-          id: 'tuner', label: 'Chromatic Tuner', file: 'images/lcd_tuner.png',
+          id: 'tuner', simId: 8, label: 'Chromatic Tuner', file: 'images/lcd_tuner.png',
           desc: 'High-visibility note, octave, and cents needle with bold MUTED / BYPASS badge so you can tune silently or with clean dry passthrough.',
           controls: ['Tap A+B: open Tuner anytime', 'FS A: toggle MUTED / BYPASS', 'FS B: exit Tuner']
         },
         {
-          id: 'autotrim', label: '5s Gain Calibration', file: 'images/lcd_autotrim.png',
-          desc: 'Guided "Strum Hard" 5-second calibration that measures raw guitar ADC peak on a dB-scaled meter against the -6 dBFS target marker and recommends optimal input gain.',
+          id: 'autotrim', simId: 9, label: 'Flicker-Free 5s Gain Calib', file: 'images/lcd_autotrim.png',
+          desc: 'Flicker-free TE VSync guided "Strum Hard" 5-second calibration measuring raw guitar ADC peak on a dB-scaled meter against the -6 dBFS target marker.',
           controls: ['Strum hard for 5 seconds', 'Push PARA: apply recommended trim', 'BACK: cancel without changes']
+        },
+        {
+          id: 'usbloop', simId: 10, label: 'USB FX Loop Co-Host', file: 'images/lcd_params.png',
+          desc: 'High-Speed 6-in/4-out UAC2 external FX loop + OGH USB-MIDI host panel. Browse host .nam files, check JACK/mod-host DSP load, and tweak up to 5 live host parameters from the GP-150 LCD.',
+          controls: ['Turn PARA: select Model / Control', 'Turn K1: browse models or adjust %', 'Push PARA: load selected model']
         }
       ];
 
@@ -2764,10 +2365,13 @@ opengp150 --classify-fx 0 mod</pre>
       const lcdPreviewTitle = document.getElementById('lcd-preview-title');
       const lcdPreviewDesc = document.getElementById('lcd-preview-desc');
       const lcdPreviewControls = document.getElementById('lcd-preview-controls');
+      const lcdOpenLiveBtn = document.getElementById('lcd-open-live-btn');
+      let currentLcdSimId = 0;
 
       function selectLcdScreen(id) {
         const s = lcdScreens.find(function (x) { return x.id === id; });
         if (!s) return;
+        currentLcdSimId = s.simId;
         lcdPreviewImg.src = s.file;
         lcdPreviewImg.alt = 'GP-150 ' + s.label + ' LCD screenshot';
         lcdPreviewFile.textContent = 'docs/' + s.file;
@@ -2786,6 +2390,14 @@ opengp150 --classify-fx 0 mod</pre>
             (active
               ? 'bg-chassis border-vermilion text-alabaster'
               : 'bg-obsidian/60 border-hairline text-silver hover:border-silver/40 hover:text-alabaster');
+        });
+      }
+
+      if (lcdOpenLiveBtn) {
+        lcdOpenLiveBtn.addEventListener('click', function () {
+          jumpSimulatorScreen(currentLcdSimId);
+          const wbEl = document.getElementById('workbench');
+          if (wbEl) wbEl.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
         });
       }
 
@@ -2828,11 +2440,8 @@ opengp150 --classify-fx 0 mod</pre>
       });
 
       /* ---------------------------------------------------------------
-         6. Initialize All Views, Resize Handling & Animation Loop
+         6. Initialize All Views & Resize Handling
       --------------------------------------------------------------- */
-      renderSignalRail();
-      renderInspector();
-      updateWorkbenchStats();
       syncCabUI();
       updatePlatformPanel('firmware');
 
@@ -2841,22 +2450,8 @@ opengp150 --classify-fx 0 mod</pre>
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(function () {
           syncCabUI();
-          drawWaveform(0);
         }, 60);
       });
-
-      if (prefersReducedMotion) {
-        drawWaveform(0.5);
-      } else {
-        let startTs = null;
-        function animateLoop(ts) {
-          if (startTs === null) startTs = ts;
-          const elapsed = (ts - startTs) * 0.001;
-          drawWaveform(elapsed);
-          window.requestAnimationFrame(animateLoop);
-        }
-        window.requestAnimationFrame(animateLoop);
-      }
     })();
   </script>
 </body>

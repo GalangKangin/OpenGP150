@@ -1342,8 +1342,17 @@ impl FwNode {
     }
 
     /// Processes a stereo audio block (`left`/`right` up to 64 samples each) and drains SPI frames.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn service_stereo_audio_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.service_stereo_audio_block_with_usb_loop(left, right, None);
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub fn service_stereo_audio_block_with_usb_loop(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        usb_loop: Option<&mut crate::dsp::UsbFxLoopBlock<'_>>,
+    ) {
         self.drain_spi_bridge();
         self.dsp.spillover_enabled = self.global.preset_spillover;
         if self.exp1_disengage_blocks != 0 || self.exp2_disengage_blocks != 0 {
@@ -1381,7 +1390,7 @@ impl FwNode {
         if self.tuner.enabled && (self.tuner.mode == 0 || self.tuner.mode == 2) {
             self.dsp.global_bypass = true;
         }
-        self.dsp.process_stereo_block(left, right);
+        self.dsp.process_stereo_block_with_usb_loop(left, right, usb_loop);
         self.dsp.global_bypass = prev_bypass;
         if self.looper.post_fx && !matches!(self.looper.state, LooperState::Empty | LooperState::Stopped) {
             self.looper_process_audio_block(left, right);
@@ -2765,6 +2774,16 @@ impl FwNode {
         let r = route.min(2);
         self.dsp.routes[s] = r;
         self.active_preset[0x6c + s] = r;
+    }
+
+    pub fn can_set_slot_effect(&self, slot_idx: usize, effect_id: u32) -> bool {
+        crate::is_effect_empty(effect_id)
+            || effect_category_from_id(effect_id, slot_idx) != crate::CAT_USB_FX_LOOP
+            || !self.dsp.slots.iter().enumerate().any(|(slot, fx)| {
+                slot != slot_idx
+                    && !crate::is_effect_empty(fx.effect_id)
+                    && effect_category_from_id(fx.effect_id, slot) == crate::CAT_USB_FX_LOOP
+            })
     }
 
     pub fn set_slot_effect_id(&mut self, slot_idx: usize, effect_id: u32) {
@@ -4504,6 +4523,10 @@ impl FwNode {
             CMD_FX_SELECT if body.len() >= 9 => {
                 let s = (body[8] as usize).min(BLOCK_COUNT - 1);
                 let fx_id = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                if !self.can_set_slot_effect(s, fx_id) {
+                    emit_ack(tag, false, &mut emit_sysex);
+                    return;
+                }
                 self.set_slot_effect_id(s, fx_id);
                 self.save_active_to_bank_if_auto();
                 let mut pkt = [0u8; 5];
@@ -4753,6 +4776,7 @@ impl FwNode {
             }
             CMD_CUSTOM_INFO => {
                 let mut info = CustomFwInfo::open_default();
+                info.capabilities |= CustomFwInfo::USB_FX_LOOP;
                 info.sample_rate = self.dsp.sample_rate.max(44_100);
                 let mut reply = [0u8; CustomFwInfo::WIRE_LEN];
                 info.encode(&mut reply);
