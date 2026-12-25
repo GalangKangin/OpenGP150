@@ -283,13 +283,31 @@ pub unsafe fn system_init(vtor_addr: u32) {
         RTWDOG_TOVAL.write(0xFFFF);
         RTWDOG_CS.modify(|cs| (cs & !(1 << 7)) | (1 << 5));
 
-        // Mask SysTick before cache/MPU/peripheral bringup.
+        // Mask SysTick and clear stale bootloader PendSV/SysTick/fault flags before bringup.
         SYST_CSR.modify(|csr| csr & !1);
+        mmio_write32(0xE000_ED04, (1 << 27) | (1 << 25)); // ICSR: PENDSVCLR | PENDSTCLR
+        mmio_write32(0xE000_ED28, 0xFFFF_FFFF); // CFSR W1C
+        mmio_write32(0xE000_ED2C, 0xFFFF_FFFF); // HFSR W1C
 
         // Ensure warm jump from stock USB bootloader never leaves UNALIGN_TRP (bit 3) or DIV_0_TRP (bit 4) active.
         SCB_CCR.modify(|ccr| ccr & !((1 << 3) | (1 << 4)));
         dsb();
         isb();
+
+        // Quiesce bootloader PIT channels if CCM_CCGR1[CG6] is enabled.
+        if ((mmio_read32(CCM_BASE + 0x6C) >> 12) & 0x3) != 0 {
+            for ch in 0..4usize {
+                mmio_write32(0x4008_4108 + ch * 0x10, 0); // PIT TCTRL = 0
+                mmio_write32(0x4008_410C + ch * 0x10, 1); // PIT TFLG = 1 (W1C)
+            }
+            dsb();
+        }
+
+        // Quiesce bootloader GPT1 if CCM_CCGR1[CG10] is enabled.
+        if ((mmio_read32(CCM_BASE + 0x6C) >> 20) & 0x3) != 0 {
+            mmio_write32(0x401E_C000, 0); // GPT1 CR = 0
+            dsb();
+        }
 
         // Quiesce bootloader eDMA if CCM_CCGR5[CG0] is enabled before touching caches/SDRAM.
         if (mmio_read32(CCM_BASE + 0x7C) & 0x3) != 0 {
@@ -320,6 +338,7 @@ pub unsafe fn system_init(vtor_addr: u32) {
         if (SCB_CCR.read() & (1 << 16)) != 0 {
             SCB_CSSELR.write(0);
             dsb();
+            isb();
             let ccsidr = SCB_CCSIDR.read();
             let sets_m1 = (ccsidr >> 13) & 0x7FFF;
             let ways_m1 = (ccsidr >> 3) & 0x3FF;
@@ -340,6 +359,31 @@ pub unsafe fn system_init(vtor_addr: u32) {
             }
             dsb();
             SCB_CCR.modify(|ccr| ccr & !(1 << 16));
+            dsb();
+            isb();
+        } else {
+            // D-Cache starts disabled: invalidate (never clean!) so uninitialized tags are cleared.
+            SCB_CSSELR.write(0);
+            dsb();
+            isb();
+            let ccsidr = SCB_CCSIDR.read();
+            let sets_m1 = (ccsidr >> 13) & 0x7FFF;
+            let ways_m1 = (ccsidr >> 3) & 0x3FF;
+            let mut set = sets_m1;
+            loop {
+                let mut way = ways_m1;
+                loop {
+                    SCB_DCISW.write(((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
+                    if way == 0 {
+                        break;
+                    }
+                    way -= 1;
+                }
+                if set == 0 {
+                    break;
+                }
+                set -= 1;
+            }
             dsb();
             isb();
         }
@@ -435,6 +479,7 @@ pub unsafe fn enable_l1_caches() {
         // Invalidate all L1 DCache sets/ways and enable DCache.
         SCB_CSSELR.write(0);
         dsb();
+        isb();
         let ccsidr = SCB_CCSIDR.read();
         let sets_m1 = (ccsidr >> 13) & 0x7FFF;
         let ways_m1 = (ccsidr >> 3) & 0x3FF;

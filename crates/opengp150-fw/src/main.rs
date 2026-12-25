@@ -290,6 +290,12 @@ mod bare_metal {
         unsafe {
             hal::system_init(&raw const VECTOR_TABLE as u32);
             clocks::configure_clocks();
+
+            // Reload Region 0x62 SDRAM segment (`s2` -> `0x8000_0000`) directly from SPI NOR in ITCM
+            // while L1 caches are still OFF so physical SDRAM matches flash byte-for-byte with zero
+            // cache write-back or speculative I-Cache prefetch hazards on warm bootloader jumps.
+            let qe_code = flexspi::reload_sdram_app_from_nor();
+
             hal::enable_l1_caches();
 
             // Zero .bss in DTCM and .ocram_bss in 512 KiB OCRAM2.
@@ -320,10 +326,6 @@ mod bare_metal {
                 write_volatile(sbss, 0);
                 sbss = sbss.add(1);
             }
-
-            // Reload Region 0x62 SDRAM segment (`s2` -> `0x8000_0000`) directly from SPI NOR in ITCM
-            // before copying `.data` (`__sidata`) or jumping into `firmware_main()` in SDRAM.
-            let qe_code = flexspi::reload_sdram_app_from_nor();
 
             // Copy .data from SDRAM/XIP to DTCM.
             let mut data = &raw mut __sdata;

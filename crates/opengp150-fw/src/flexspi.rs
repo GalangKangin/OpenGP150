@@ -4,7 +4,7 @@
 
 use crate::hal::{
     dsb, isb, mmio_modify32, mmio_read32, mmio_write32, spin_wait_mask32, CCM_BASE, FLEXSPI1_BASE,
-    SCB_CCSIDR, SCB_CSSELR, SCB_DCCISW, SCB_ICIALLU,
+    SCB_CCR, SCB_CCSIDR, SCB_CSSELR, SCB_DCCISW, SCB_ICIALLU,
 };
 
 const CCM_CSCMR1: usize = CCM_BASE + 0x1C;
@@ -278,49 +278,91 @@ pub unsafe fn reload_sdram_app_from_nor() -> u8 {
                 while off < s2_len {
                     let rem = (s2_len - off) as usize;
                     let chunk_len = if rem < 128 { rem } else { 128 };
-                    if !read_fast_verified(s2_off + off, &mut buf[..chunk_len], &mut stepped_down) {
-                        break;
+                    let mut chunk_ok = false;
+                    let mut attempt = 0u8;
+                    while attempt < 4 {
+                        if read_fast_verified(s2_off + off, &mut buf[..chunk_len], &mut stepped_down)
+                        {
+                            let mut w = 0usize;
+                            while w * 4 < chunk_len {
+                                let base = w * 4;
+                                let word = u32::from_le_bytes([
+                                    buf[base],
+                                    buf[base + 1],
+                                    buf[base + 2],
+                                    buf[base + 3],
+                                ]);
+                                core::ptr::write_volatile(
+                                    (0x8000_0000usize + off as usize + base) as *mut u32,
+                                    word,
+                                );
+                                w += 1;
+                            }
+                            dsb();
+                            let mut rb_ok = true;
+                            let mut rw = 0usize;
+                            while rw * 4 < chunk_len {
+                                let base = rw * 4;
+                                let expected = u32::from_le_bytes([
+                                    buf[base],
+                                    buf[base + 1],
+                                    buf[base + 2],
+                                    buf[base + 3],
+                                ]);
+                                let got = core::ptr::read_volatile(
+                                    (0x8000_0000usize + off as usize + base) as *const u32,
+                                );
+                                if got != expected {
+                                    rb_ok = false;
+                                    break;
+                                }
+                                rw += 1;
+                            }
+                            if rb_ok {
+                                chunk_ok = true;
+                                break;
+                            }
+                        }
+                        if !stepped_down {
+                            set_rxclksrc_div(0, 7);
+                            stepped_down = true;
+                        }
+                        attempt += 1;
                     }
-                    let mut w = 0usize;
-                    while w * 4 < chunk_len {
-                        let base = w * 4;
-                        let word = u32::from_le_bytes([
-                            buf[base],
-                            buf[base + 1],
-                            buf[base + 2],
-                            buf[base + 3],
-                        ]);
-                        core::ptr::write_volatile(
-                            (0x8000_0000usize + off as usize + base) as *mut u32,
-                            word,
-                        );
-                        w += 1;
+                    if !chunk_ok {
+                        break;
                     }
                     off += chunk_len as u32;
                 }
 
-                // Clean & invalidate all L1 D-Cache sets/ways so reloaded code/data reach SDRAM PoU.
-                SCB_CSSELR.write(0);
-                dsb();
-                let ccsidr = SCB_CCSIDR.read();
-                let sets_m1 = (ccsidr >> 13) & 0x7FFF;
-                let ways_m1 = (ccsidr >> 3) & 0x3FF;
-                let mut set = sets_m1;
-                loop {
-                    let mut way = ways_m1;
+                // Clean & invalidate all L1 D-Cache sets/ways only when D-Cache is enabled;
+                // issuing DCCISW while D-Cache is disabled/uninitialized evicts garbage into SDRAM.
+                if (SCB_CCR.read() & (1 << 16)) != 0 {
+                    SCB_CSSELR.write(0);
+                    dsb();
+                    isb();
+                    let ccsidr = SCB_CCSIDR.read();
+                    let sets_m1 = (ccsidr >> 13) & 0x7FFF;
+                    let ways_m1 = (ccsidr >> 3) & 0x3FF;
+                    let mut set = sets_m1;
                     loop {
-                        SCB_DCCISW.write(((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
-                        if way == 0 {
+                        let mut way = ways_m1;
+                        loop {
+                            SCB_DCCISW.write(((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
+                            if way == 0 {
+                                break;
+                            }
+                            way -= 1;
+                        }
+                        if set == 0 {
                             break;
                         }
-                        way -= 1;
+                        set -= 1;
                     }
-                    if set == 0 {
-                        break;
-                    }
-                    set -= 1;
+                    dsb();
+                } else {
+                    dsb();
                 }
-                dsb();
 
                 // Invalidate all L1 I-Cache lines so instruction fetch sees the freshly loaded SDRAM image.
                 SCB_ICIALLU.write(0);

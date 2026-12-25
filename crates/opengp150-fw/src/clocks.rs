@@ -193,8 +193,24 @@ unsafe fn ccm_set_field(encoded: u32, val: u32) {
 #[unsafe(link_section = ".text.itcm")]
 unsafe fn set_pfd(reg: usize, pfd: u32, frac: u32) {
     let shift = (pfd << 3) & 0xFF;
+    let target = frac & 0x3F;
     unsafe {
-        mmio_modify32(reg, |v| (v & !(0xBF << shift)) | ((frac & 0x3F) << shift));
+        let cur = mmio_read32(reg);
+        if ((cur >> shift) & 0xBF) == target {
+            return;
+        }
+        let clkgate = 1u32 << (shift + 7);
+        mmio_write32(reg, cur | clkgate);
+        dsb();
+        let updated = (mmio_read32(reg) & !(0xBF << shift)) | clkgate | (target << shift);
+        mmio_write32(reg, updated);
+        dsb();
+        mmio_write32(reg, updated & !clkgate);
+        dsb();
+        isb();
+        for _ in 0..512u32 {
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -729,30 +745,33 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
             let _ = set_arm_clock_core(600, true);
         }
 
-        // Clean & invalidate all D-cache ways/sets (`0xE000_EF74`) and disable D-cache.
-        SCB_CSSELR.write(0);
-        dsb();
-        SCB_CCR.modify(|v| v & !(1 << 16));
-        dsb();
-        let ccsidr = SCB_CCSIDR.read();
-        let sets_m1 = (ccsidr >> 13) & 0x7FFF;
-        let ways_m1 = (ccsidr >> 3) & 0x3FF;
-        let mut set = sets_m1;
-        loop {
-            let mut way = ways_m1;
+        // Clean & invalidate all D-cache ways/sets (`0xE000_EF74`) and disable D-cache when enabled.
+        if (SCB_CCR.read() & (1 << 16)) != 0 {
+            SCB_CSSELR.write(0);
+            dsb();
+            isb();
+            SCB_CCR.modify(|v| v & !(1 << 16));
+            dsb();
+            let ccsidr = SCB_CCSIDR.read();
+            let sets_m1 = (ccsidr >> 13) & 0x7FFF;
+            let ways_m1 = (ccsidr >> 3) & 0x3FF;
+            let mut set = sets_m1;
             loop {
-                mmio_write32(SCB_DCCISW, ((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
-                if way == 0 {
+                let mut way = ways_m1;
+                loop {
+                    mmio_write32(SCB_DCCISW, ((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
+                    if way == 0 {
+                        break;
+                    }
+                    way -= 1;
+                }
+                if set == 0 {
                     break;
                 }
-                way -= 1;
+                set -= 1;
             }
-            if set == 0 {
-                break;
-            }
-            set -= 1;
+            dsb();
         }
-        dsb();
 
         // Disable I-cache and invalidate I-cache (`0xE000_EF50`).
         SCB_CCR.modify(|v| v & !(1 << 17));
