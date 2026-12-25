@@ -456,6 +456,7 @@ mod bare_metal {
                 hal::mmio_write32(hal::GPIO1_BASE + 0x18, isr);
             }
             TE_FRAMES.fetch_add(1, Ordering::Relaxed);
+            lpspi::notify_te_irq();
             hal::dsb();
         }
     }

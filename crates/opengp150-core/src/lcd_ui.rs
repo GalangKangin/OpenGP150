@@ -3645,8 +3645,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || (state.auto_trim_live_peak - prev.auto_trim_live_peak).abs() > 0.002
                     || state.auto_trim_rec_db != prev.auto_trim_rec_db
                 {
-                    render_auto_trim_wizard(
+                    render_auto_trim_wizard_incremental(
                         sink,
+                        redraw_all,
                         state.auto_trim_rem_ms,
                         state.auto_trim_peak,
                         state.auto_trim_live_peak,
@@ -3897,6 +3898,28 @@ pub fn render_auto_trim_wizard<S: LcdSink>(
     current_trim_db: i8,
     recommended_trim_db: i8,
 ) {
+    render_auto_trim_wizard_incremental(
+        sink,
+        true,
+        remaining_ms,
+        peak_linear,
+        live_linear,
+        current_trim_db,
+        recommended_trim_db,
+    );
+}
+
+/// Incremental Gain Calibration renderer: draws static chrome only when `redraw_all == true`,
+/// updating strictly dynamic meter/countdown/readout regions on subsequent frames.
+pub fn render_auto_trim_wizard_incremental<S: LcdSink>(
+    sink: &mut S,
+    redraw_all: bool,
+    remaining_ms: u16,
+    peak_linear: f32,
+    live_linear: f32,
+    current_trim_db: i8,
+    recommended_trim_db: i8,
+) {
     const BG: u16 = rgb565(8, 8, 10);
     const TOP_BG: u16 = rgb565(20, 21, 24);
     const CARD_BG: u16 = rgb565(28, 30, 34);
@@ -3923,24 +3946,34 @@ pub fn render_auto_trim_wizard<S: LcdSink>(
         log2_v * 6.020_6
     }
 
-    lcd_draw_rect(sink, 0, 0, 320, 240, BG);
-    lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
-    lcd_draw_rect(sink, 0, 26, 320, 1, CYAN);
-    lcd_draw_bytes(sink, 10, 6, b"GAIN CALIBRATION", CYAN, TOP_BG, 2);
+    if redraw_all {
+        lcd_draw_rect(sink, 0, 0, 320, 240, BG);
+        lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
+        lcd_draw_rect(sink, 0, 26, 320, 1, CYAN);
+        lcd_draw_bytes(sink, 10, 6, b"GAIN CALIBRATION", CYAN, TOP_BG, 2);
 
-    lcd_draw_rect(sink, 10, 38, 300, 162, CARD_BG);
-    draw_box_outline(sink, 10, 38, 300, 162, 1, BORDER);
+        lcd_draw_rect(sink, 10, 38, 300, 162, CARD_BG);
+        draw_box_outline(sink, 10, 38, 300, 162, 1, BORDER);
+        lcd_draw_bytes(sink, 24, 108, b"RAW GUITAR (TARGET -6 dBFS)", MUTED, CARD_BG, 1);
+        lcd_draw_bytes(sink, 242, 146, b"-6dB", TEXT, CARD_BG, 1);
+        lcd_draw_bytes(sink, 24, 169, b"CURRENT:", MUTED, CARD_BG, 1);
+        lcd_draw_bytes(sink, 166, 169, b"APPLY:", MUTED, CARD_BG, 1);
+        lcd_draw_bytes(sink, 16, 214, b"[PARA PUSH] APPLY GAIN   [BACK] CANCEL", CYAN, BG, 1);
+    }
 
     let done = remaining_ms == 0;
     let headline: &[u8] = if done { b"CALIBRATION READY" } else { b"STRUM HARD NOW!" };
+    lcd_draw_rect(sink, 24, 50, 210, 16, CARD_BG);
     lcd_draw_bytes(sink, 24, 50, headline, if done { GREEN } else { AMBER }, CARD_BG, 2);
 
     // Countdown progress bar (5000 ms total)
     let elapsed_frac = (1.0 - (remaining_ms.min(5000) as f32) / 5000.0).clamp(0.0, 1.0);
-    lcd_draw_rect(sink, 24, 78, 272, 10, ROW_SEL_BG);
     let fill_w = (272.0 * elapsed_frac) as u16;
     if fill_w > 0 {
         lcd_draw_rect(sink, 24, 78, fill_w, 10, if done { GREEN } else { CYAN });
+    }
+    if fill_w < 272 {
+        lcd_draw_rect(sink, 24 + fill_w, 78, 272 - fill_w, 10, ROW_SEL_BG);
     }
     let mut t_buf = *b"0.0s left";
     let secs = remaining_ms / 1000;
@@ -3954,8 +3987,8 @@ pub fn render_auto_trim_wizard<S: LcdSink>(
     let pk_db = lin_to_db(peak_linear);
     let live_frac = ((live_db + 60.0) / 60.0).clamp(0.0, 1.0);
     let pk_frac = ((pk_db + 60.0) / 60.0).clamp(0.0, 1.0);
-    lcd_draw_bytes(sink, 24, 108, b"RAW GUITAR (TARGET -6 dBFS)", MUTED, CARD_BG, 1);
-    lcd_draw_rect(sink, 24, 122, 272, 20, ROW_SEL_BG);
+    lcd_draw_rect(sink, 24, 119, 272, 3, CARD_BG);
+    lcd_draw_rect(sink, 24, 142, 272, 3, CARD_BG);
     let live_w = (272.0 * live_frac) as u16;
     let bar_col = if pk_db >= -1.5 {
         RED
@@ -3966,6 +3999,9 @@ pub fn render_auto_trim_wizard<S: LcdSink>(
     };
     if live_w > 0 {
         lcd_draw_rect(sink, 24, 122, live_w, 20, bar_col);
+    }
+    if live_w < 272 {
+        lcd_draw_rect(sink, 24 + live_w, 122, 272 - live_w, 20, ROW_SEL_BG);
     }
     let pk_x = 24 + (270.0 * pk_frac) as u16;
     if pk_frac > 0.01 {
@@ -3989,20 +4025,15 @@ pub fn render_auto_trim_wizard<S: LcdSink>(
         pk_buf[3..8].copy_from_slice(&d_buf);
     }
     lcd_draw_bytes(sink, 24, 146, &pk_buf, AMBER, CARD_BG, 1);
-    lcd_draw_bytes(sink, 242, 146, b"-6dB", TEXT, CARD_BG, 1);
 
     // Current vs recommended gain readout
-    lcd_draw_bytes(sink, 24, 169, b"CURRENT:", MUTED, CARD_BG, 1);
     let mut cur_buf = *b"+00dB";
     format_signed_db(current_trim_db, &mut cur_buf);
     lcd_draw_bytes(sink, 80, 166, &cur_buf, TEXT, CARD_BG, 2);
 
-    lcd_draw_bytes(sink, 166, 169, b"APPLY:", MUTED, CARD_BG, 1);
     let mut rec_buf = *b"+00dB";
     format_signed_db(recommended_trim_db, &mut rec_buf);
     lcd_draw_bytes(sink, 212, 166, &rec_buf, GREEN, CARD_BG, 2);
-
-    lcd_draw_bytes(sink, 16, 214, b"[PARA PUSH] APPLY GAIN   [BACK] CANCEL", CYAN, BG, 1);
 }
 
 fn format_signed_db(db: i8, out: &mut [u8; 5]) {

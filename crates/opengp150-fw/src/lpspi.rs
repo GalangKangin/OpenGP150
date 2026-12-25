@@ -30,6 +30,7 @@ const LPSPI_CFGR1: usize = 0x24;
 const LPSPI_CCR: usize = 0x40;
 const LPSPI_FCR: usize = 0x58;
 const LPSPI_TCR: usize = 0x60;
+const LPSPI_TCR_RXMSK: u32 = 1 << 19; // bit 19 = RXMSK (bit 20 is CONTC, bit 21 is CONT, bit 18 is TXMSK)
 const LPSPI_TDR: usize = 0x64;
 const LPSPI_RSR: usize = 0x70;
 const LPSPI_RDR: usize = 0x74;
@@ -544,6 +545,7 @@ pub unsafe fn init_st7789v_display() {
         lcd_cmd_data(0x44, &[0x00, 0x00]); // TESCAN
 
         lcd_fill_solid(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, rgb565(11, 13, 16));
+        LCD_FB.get_mut().fill(rgb565(11, 13, 16).swap_bytes());
         delay_ms(50);
         lcd_cmd(0x29); // DISPON
     }
@@ -559,7 +561,8 @@ pub unsafe fn lcd_set_window(x0: u16, y0: u16, x1: u16, y1: u16) {
     }
 }
 
-/// Fills rectangle `[x0..=x1, y0..=y1]` with solid RGB565 pixel `color`.
+/// Fills rectangle `[x0..=x1, y0..=y1]` with solid RGB565 pixel `color` using fast
+/// 16-bit TX-only FIFO bursting (`RXMSK=1`, `TXWATER=8`).
 pub unsafe fn lcd_fill_solid(x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
     let w = (x1.saturating_sub(x0) as u32) + 1;
     let h = (y1.saturating_sub(y0) as u32) + 1;
@@ -568,13 +571,34 @@ pub unsafe fn lcd_fill_solid(x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
         lcd_set_window(x0, y0, x1, y1);
         lcd_cmd(0x2C);
         gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, true);
-        lpspi_set_frame_bits(LPSPI4_BASE, 16);
+        lpspi_wait_idle(LPSPI4_BASE);
+        let old_tcr = mmio_read32(LPSPI4_BASE + LPSPI_TCR);
+        mmio_write32(LPSPI4_BASE + LPSPI_FCR, 8);
+        mmio_write32(
+            LPSPI4_BASE + LPSPI_TCR,
+            (old_tcr & !(0xFFF | (7 << 18) | (1 << 21))) | 15 | LPSPI_TCR_RXMSK,
+        );
         let wire_color = color.swap_bytes() as u32;
         for _ in 0..count {
-            let _ = lpspi_transfer_word(LPSPI4_BASE, wire_color);
+            let mut ok = false;
+            for _ in 0..200_000u32 {
+                if (mmio_read32(LPSPI4_BASE + LPSPI_SR) & 1) != 0 {
+                    ok = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !ok {
+                break;
+            }
+            mmio_write32(LPSPI4_BASE + LPSPI_TDR, wire_color);
         }
         lpspi_wait_idle(LPSPI4_BASE);
-        lpspi_set_frame_bits(LPSPI4_BASE, 8);
+        mmio_write32(LPSPI4_BASE + LPSPI_FCR, 0);
+        mmio_write32(LPSPI4_BASE + LPSPI_TCR, old_tcr & !LPSPI_TCR_RXMSK);
+        mmio_modify32(LPSPI4_BASE + LPSPI_CR, |cr| cr | (1 << 9)); // RRF
+        mmio_write32(LPSPI4_BASE + LPSPI_SR, 0x3F00);
+        lpspi_wait_idle(LPSPI4_BASE);
     }
 }
 
@@ -892,40 +916,223 @@ pub use opengp150_core::lcd_ui::{
     LcdSink, LcdUiState, UiPage, UiRenderCache, render_ui_frame,
 };
 
-struct St7789Sink;
+static LCD_TE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-impl LcdSink for St7789Sink {
-    #[inline]
+/// Called from `GPIO1_0_15_IRQHandler` on ST7789V TE rising edge.
+#[inline(always)]
+pub fn notify_te_irq() {
+    LCD_TE_COUNT.fetch_add(1, Ordering::Release);
+}
+
+#[unsafe(link_section = ".sdram_bss")]
+static LCD_FB: SpiSyncCell<[u16; (LCD_WIDTH as usize) * (LCD_HEIGHT as usize)]> =
+    SpiSyncCell::new([0; (LCD_WIDTH as usize) * (LCD_HEIGHT as usize)]);
+
+/// Bounded wait for next ST7789V TE rising edge to prevent mid-scan tearing.
+unsafe fn wait_te_vsync_bounded(max_ms: u32) {
+    let start_te = LCD_TE_COUNT.load(Ordering::Acquire);
+    if start_te == 0 {
+        return;
+    }
+    let cpu_hz = crate::clocks::current_cpu_hz().max(24_000_000);
+    let max_cyc = (cpu_hz / 1_000).saturating_mul(max_ms);
+    let dwt_on = unsafe { (mmio_read32(0xE000_1000) & 1) != 0 };
+    if dwt_on {
+        let t0 = unsafe { crate::hal::dwt_cyccnt() };
+        while LCD_TE_COUNT.load(Ordering::Acquire) == start_te
+            && unsafe { crate::hal::dwt_cyccnt() }.wrapping_sub(t0) < max_cyc
+        {
+            core::hint::spin_loop();
+        }
+    } else {
+        let max_iter = (cpu_hz / 4_000).saturating_mul(max_ms);
+        let mut i = 0u32;
+        while LCD_TE_COUNT.load(Ordering::Acquire) == start_te && i < max_iter {
+            core::hint::spin_loop();
+            i += 1;
+        }
+    }
+}
+
+/// Streams a pre-swapped RGB565 rectangle from `LCD_FB` to ST7789V GRAM using fast
+/// 16-bit TX-only FIFO bursting (`RXMSK=1`, `TXWATER=8`).
+unsafe fn lcd_stream_fb_rect(x0: u16, y0: u16, x1: u16, y1: u16) {
+    if x0 > x1 || y0 > y1 || x1 >= LCD_WIDTH || y1 >= LCD_HEIGHT {
+        return;
+    }
+    let fb = unsafe { LCD_FB.get_mut() };
+    let stride = LCD_WIDTH as usize;
+    unsafe {
+        lcd_set_window(x0, y0, x1, y1);
+        lcd_cmd(0x2C);
+        gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, true);
+        lpspi_wait_idle(LPSPI4_BASE);
+        let old_tcr = mmio_read32(LPSPI4_BASE + LPSPI_TCR);
+        mmio_write32(LPSPI4_BASE + LPSPI_FCR, 8);
+        mmio_write32(
+            LPSPI4_BASE + LPSPI_TCR,
+            (old_tcr & !(0xFFF | (7 << 18) | (1 << 21))) | 15 | LPSPI_TCR_RXMSK,
+        );
+        let mut y = y0 as usize;
+        let y_end = y1 as usize;
+        let x_start = x0 as usize;
+        let x_end = x1 as usize;
+        let mut stalled = false;
+        while y <= y_end && !stalled {
+            let row_off = y * stride;
+            let mut x = x_start;
+            while x <= x_end {
+                let pix = fb[row_off + x];
+                let mut ok = false;
+                for _ in 0..200_000u32 {
+                    if (mmio_read32(LPSPI4_BASE + LPSPI_SR) & 1) != 0 {
+                        ok = true;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if !ok {
+                    stalled = true;
+                    break;
+                }
+                mmio_write32(LPSPI4_BASE + LPSPI_TDR, pix as u32);
+                x += 1;
+            }
+            y += 1;
+        }
+        lpspi_wait_idle(LPSPI4_BASE);
+        mmio_write32(LPSPI4_BASE + LPSPI_FCR, 0);
+        mmio_write32(LPSPI4_BASE + LPSPI_TCR, old_tcr & !LPSPI_TCR_RXMSK);
+        mmio_modify32(LPSPI4_BASE + LPSPI_CR, |cr| cr | (1 << 9)); // RRF
+        mmio_write32(LPSPI4_BASE + LPSPI_SR, 0x3F00);
+        lpspi_wait_idle(LPSPI4_BASE);
+    }
+}
+
+const FB_BANDS: usize = 8;
+const FB_BAND_H: u16 = 30; // 8 * 30 = 240 px
+
+struct FbSink<'a> {
+    fb: &'a mut [u16; (LCD_WIDTH as usize) * (LCD_HEIGHT as usize)],
+    band_dirty: [bool; FB_BANDS],
+    bx0: [u16; FB_BANDS],
+    by0: [u16; FB_BANDS],
+    bx1: [u16; FB_BANDS],
+    by1: [u16; FB_BANDS],
+}
+
+impl<'a> FbSink<'a> {
+    fn new(fb: &'a mut [u16; (LCD_WIDTH as usize) * (LCD_HEIGHT as usize)]) -> Self {
+        Self {
+            fb,
+            band_dirty: [false; FB_BANDS],
+            bx0: [LCD_WIDTH; FB_BANDS],
+            by0: [LCD_HEIGHT; FB_BANDS],
+            bx1: [0; FB_BANDS],
+            by1: [0; FB_BANDS],
+        }
+    }
+
+    #[inline(never)]
+    fn mark_dirty(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+        if x0 > x1 || y0 > y1 || x0 >= LCD_WIDTH || y0 >= LCD_HEIGHT {
+            return;
+        }
+        let cx1 = x1.min(LCD_WIDTH - 1);
+        let cy1 = y1.min(LCD_HEIGHT - 1);
+        let b0 = (y0 / FB_BAND_H) as usize;
+        let b1 = ((cy1 / FB_BAND_H) as usize).min(FB_BANDS - 1);
+        for b in b0..=b1 {
+            let band_top = (b as u16) * FB_BAND_H;
+            let band_bot = band_top + FB_BAND_H - 1;
+            let ry0 = y0.max(band_top);
+            let ry1 = cy1.min(band_bot);
+            if !self.band_dirty[b] {
+                self.band_dirty[b] = true;
+                self.bx0[b] = x0;
+                self.by0[b] = ry0;
+                self.bx1[b] = cx1;
+                self.by1[b] = ry1;
+            } else {
+                self.bx0[b] = self.bx0[b].min(x0);
+                self.by0[b] = self.by0[b].min(ry0);
+                self.bx1[b] = self.bx1[b].max(cx1);
+                self.by1[b] = self.by1[b].max(ry1);
+            }
+        }
+    }
+}
+
+impl LcdSink for FbSink<'_> {
+    #[inline(never)]
     fn fill_solid(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
-        unsafe { lcd_fill_solid(x0, y0, x1, y1, color) };
+        if x0 > x1 || y0 > y1 || x0 >= LCD_WIDTH || y0 >= LCD_HEIGHT {
+            return;
+        }
+        let cx1 = x1.min(LCD_WIDTH - 1);
+        let cy1 = y1.min(LCD_HEIGHT - 1);
+        let pix = color.swap_bytes();
+        let stride = LCD_WIDTH as usize;
+        let mut y = y0 as usize;
+        let y_end = cy1 as usize;
+        let x_start = x0 as usize;
+        let x_end = cx1 as usize;
+        while y <= y_end {
+            let row_off = y * stride;
+            self.fb[row_off + x_start..=row_off + x_end].fill(pix);
+            y += 1;
+        }
+        self.mark_dirty(x0, y0, cx1, cy1);
     }
 
-    #[inline]
+    #[inline(never)]
     fn draw_char(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16, scale: u8) {
-        unsafe { lcd_draw_char(x, y, ch, fg, bg, scale) };
+        let s = scale.max(1) as u16;
+        let cell_w = 6 * s;
+        let cell_h = 7 * s;
+        if x + cell_w > LCD_WIDTH || y + cell_h > LCD_HEIGHT {
+            return;
+        }
+        let idx = if (0x20..=0x7E).contains(&ch) {
+            (ch - 0x20) as usize
+        } else {
+            0
+        };
+        let glyph = &FONT_5X7[idx];
+        let fg_sw = fg.swap_bytes();
+        let bg_sw = bg.swap_bytes();
+        let stride = LCD_WIDTH as usize;
+        for row in 0..7u16 {
+            let py_base = (y + row * s) as usize;
+            for col in 0..6u16 {
+                let on = col < 5 && ((glyph[col as usize] >> row) & 1) != 0;
+                let pix = if on { fg_sw } else { bg_sw };
+                let px_base = (x + col * s) as usize;
+                for sy in 0..s as usize {
+                    let row_off = (py_base + sy) * stride;
+                    self.fb[row_off + px_base..row_off + px_base + s as usize].fill(pix);
+                }
+            }
+        }
+        self.mark_dirty(x, y, x + cell_w - 1, y + cell_h - 1);
     }
 
-    #[inline]
+    #[inline(never)]
     fn draw_icon_16x12(&mut self, x: u16, y: u16, icon: &[u16; 12], fg: u16, bg: u16) {
         if x + 16 > LCD_WIDTH || y + 12 > LCD_HEIGHT {
             return;
         }
-        let fg_w = fg.swap_bytes() as u32;
-        let bg_w = bg.swap_bytes() as u32;
-        unsafe {
-            lcd_set_window(x, y, x + 15, y + 11);
-            lcd_cmd(0x2C);
-            gpio_write_pin(GPIO2_BASE, LCD_DC_PIN, true);
-            lpspi_set_frame_bits(LPSPI4_BASE, 16);
-            for &row in icon {
-                for col in 0..16u16 {
-                    let on = ((row >> (15 - col)) & 1) != 0;
-                    let _ = lpspi_transfer_word(LPSPI4_BASE, if on { fg_w } else { bg_w });
-                }
+        let fg_sw = fg.swap_bytes();
+        let bg_sw = bg.swap_bytes();
+        let stride = LCD_WIDTH as usize;
+        for (ry, &row) in icon.iter().enumerate() {
+            let row_off = (y as usize + ry) * stride + x as usize;
+            for col in 0..16usize {
+                let on = ((row >> (15 - col)) & 1) != 0;
+                self.fb[row_off + col] = if on { fg_sw } else { bg_sw };
             }
-            lpspi_wait_idle(LPSPI4_BASE);
-            lpspi_set_frame_bits(LPSPI4_BASE, 8);
         }
+        self.mark_dirty(x, y, x + 15, y + 11);
     }
 }
 
@@ -937,9 +1144,50 @@ pub unsafe fn reset_ui_cache() {
     unsafe { UI_RENDER_CACHE.get_mut().invalidate() };
 }
 
-/// Renders the shared `opengp150_core::lcd_ui` frame directly over LPSPI4 onto the ST7789V LCD.
+/// Renders the shared `opengp150_core::lcd_ui` frame into the SDRAM shadow framebuffer,
+/// waits for ST7789V TE VSync on large updates, and bursts only dirty bands over LPSPI4.
 pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
-    let mut sink = St7789Sink;
+    let fb = unsafe { LCD_FB.get_mut() };
+    let mut sink = FbSink::new(fb);
     let cache = unsafe { UI_RENDER_CACHE.get_mut() };
     render_ui_frame(&mut sink, cache, state, full_clear);
+
+    let mut total_dirty_px = 0u32;
+    for b in 0..FB_BANDS {
+        if sink.band_dirty[b] {
+            let w = (sink.bx1[b].saturating_sub(sink.bx0[b]) as u32) + 1;
+            let h = (sink.by1[b].saturating_sub(sink.by0[b]) as u32) + 1;
+            total_dirty_px = total_dirty_px.saturating_add(w * h);
+        }
+    }
+    if total_dirty_px == 0 {
+        return;
+    }
+    if total_dirty_px >= 2048 {
+        unsafe { wait_te_vsync_bounded(18) };
+    }
+    // Coalesce consecutive dirty bands sharing the exact same horizontal span.
+    let mut b = 0usize;
+    while b < FB_BANDS {
+        if !sink.band_dirty[b] {
+            b += 1;
+            continue;
+        }
+        let x0 = sink.bx0[b];
+        let x1 = sink.bx1[b];
+        let y0 = sink.by0[b];
+        let mut y1 = sink.by1[b];
+        let mut next = b + 1;
+        while next < FB_BANDS
+            && sink.band_dirty[next]
+            && sink.bx0[next] == x0
+            && sink.bx1[next] == x1
+            && sink.by0[next] <= y1.saturating_add(1)
+        {
+            y1 = sink.by1[next];
+            next += 1;
+        }
+        unsafe { lcd_stream_fb_rect(x0, y0, x1, y1) };
+        b = next;
+    }
 }

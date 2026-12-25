@@ -17143,3 +17143,91 @@ fn gain_calibration_raw_adc_peak_hold_and_idempotent_trim() {
     adc.process_block_sai6(&rx, &mut dry);
     assert!(adc.raw_adc_block_peak < 0.01);
 }
+
+#[test]
+fn gain_calibration_incremental_lcd_matches_full_redraw_and_limits_dirty_area() {
+    use opengp150_core::lcd_ui::{
+        LCD_HEIGHT, LCD_WIDTH, LcdSink, render_auto_trim_wizard_incremental,
+    };
+
+    struct CountingFbSink {
+        fb: Vec<u16>,
+        written_px: usize,
+    }
+    impl CountingFbSink {
+        fn new() -> Self {
+            Self {
+                fb: vec![0u16; (LCD_WIDTH as usize) * (LCD_HEIGHT as usize)],
+                written_px: 0,
+            }
+        }
+    }
+    impl LcdSink for CountingFbSink {
+        fn fill_solid(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
+            let cx1 = x1.min(LCD_WIDTH - 1);
+            let cy1 = y1.min(LCD_HEIGHT - 1);
+            for y in y0..=cy1 {
+                let row = (y as usize) * (LCD_WIDTH as usize);
+                for x in x0..=cx1 {
+                    self.fb[row + x as usize] = color;
+                    self.written_px += 1;
+                }
+            }
+        }
+        fn draw_char(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16, scale: u8) {
+            let s = scale.max(1) as u16;
+            let w = 6 * s;
+            let h = 7 * s;
+            for dy in 0..h {
+                let py = y + dy;
+                if py >= LCD_HEIGHT {
+                    continue;
+                }
+                let row = (py as usize) * (LCD_WIDTH as usize);
+                for dx in 0..w {
+                    let px = x + dx;
+                    if px >= LCD_WIDTH {
+                        continue;
+                    }
+                    // Deterministic synthetic glyph bit so fg/bg/char mismatches are caught.
+                    let on = (((ch as u16) ^ dx ^ dy) & 1) != 0;
+                    self.fb[row + px as usize] = if on { fg } else { bg };
+                    self.written_px += 1;
+                }
+            }
+        }
+        fn draw_icon_16x12(&mut self, _x: u16, _y: u16, _icon: &[u16; 12], _fg: u16, _bg: u16) {}
+    }
+
+    let total_px = (LCD_WIDTH as usize) * (LCD_HEIGHT as usize);
+
+    // 1. Full draw at initial frame, then incremental update to target frame.
+    let mut inc = CountingFbSink::new();
+    render_auto_trim_wizard_incremental(&mut inc, true, 4200, 0.30, 0.12, -6, 0);
+    inc.written_px = 0;
+    render_auto_trim_wizard_incremental(&mut inc, false, 1800, 0.50, 0.25, -6, -3);
+    let inc_dirty_px = inc.written_px;
+
+    // 2. Full draw directly at target frame.
+    let mut full = CountingFbSink::new();
+    render_auto_trim_wizard_incremental(&mut full, true, 1800, 0.50, 0.25, -6, -3);
+
+    assert_eq!(
+        inc.fb, full.fb,
+        "incremental Gain Calibration redraw must match full redraw pixel-for-pixel"
+    );
+    assert!(
+        inc_dirty_px * 100 < total_px * 35,
+        "incremental redraw touched {inc_dirty_px}/{total_px} px (>= 35%)"
+    );
+
+    // 3. Transition from active countdown to done (remaining_ms == 0) must also match full.
+    let mut inc_done = CountingFbSink::new();
+    render_auto_trim_wizard_incremental(&mut inc_done, true, 500, 0.45, 0.10, -6, -2);
+    inc_done.written_px = 0;
+    render_auto_trim_wizard_incremental(&mut inc_done, false, 0, 0.45, 0.0, -6, -2);
+    let mut full_done = CountingFbSink::new();
+    render_auto_trim_wizard_incremental(&mut full_done, true, 0, 0.45, 0.0, -6, -2);
+    assert_eq!(inc_done.fb, full_done.fb);
+    assert!(inc_done.written_px * 100 < total_px * 35);
+}
