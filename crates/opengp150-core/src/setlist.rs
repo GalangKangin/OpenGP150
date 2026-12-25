@@ -224,20 +224,35 @@ impl SetlistBank {
         }
     }
 
-    pub fn defaults() -> Self {
-        let mut bank = Self::empty();
-        bank.lists[0].set_name("Live Set 1");
-        bank.lists[0].song_count = 4;
-        bank.lists[0].songs[0] = SongEntry::from_parts("Opening Riff", 1, 0, 1240);
-        bank.lists[0].songs[1] = SongEntry::from_parts("Clean Verse", 2, 0, 960);
-        bank.lists[0].songs[2] = SongEntry::from_parts("Big Chorus", 1, 2, 1320);
-        bank.lists[0].songs[3] = SongEntry::from_parts("Outro Solo", 3, 3, 1400);
+    pub fn reset_defaults(&mut self) {
+        for i in 0..SETLIST_COUNT {
+            let list = &mut self.lists[i];
+            list.name.fill(0);
+            list.song_count = 0;
+            for song in list.songs.iter_mut() {
+                song.name.fill(0);
+                song.preset_idx = PRESET_SLOT_MIN as u8;
+                song.default_scene = 0;
+                song.bpm_tenths = 0;
+            }
+        }
+        self.lists[0].set_name("Live Set 1");
+        self.lists[0].song_count = 4;
+        self.lists[0].songs[0] = SongEntry::from_parts("Opening Riff", 1, 0, 1240);
+        self.lists[0].songs[1] = SongEntry::from_parts("Clean Verse", 2, 0, 960);
+        self.lists[0].songs[2] = SongEntry::from_parts("Big Chorus", 1, 2, 1320);
+        self.lists[0].songs[3] = SongEntry::from_parts("Outro Solo", 3, 3, 1400);
         for i in 1..SETLIST_COUNT {
             let mut nm = [0u8; SETLIST_NAME_LEN];
             nm[..8].copy_from_slice(b"Setlist ");
             nm[8] = b'1' + (i as u8);
-            bank.lists[i].name = nm;
+            self.lists[i].name = nm;
         }
+    }
+
+    pub fn defaults() -> Self {
+        let mut bank = Self::empty();
+        bank.reset_defaults();
         bank
     }
 }

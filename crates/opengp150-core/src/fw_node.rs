@@ -1696,7 +1696,7 @@ impl FwNode {
                     *cfg = PresetMidiConfig::defaults();
                 }
                 if let Some(sb) = self.setlist_bank_mut_opt() {
-                    *sb = crate::SetlistBank::defaults();
+                    sb.reset_defaults();
                 }
                 self.invalidate_scene_nam_cache();
                 self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
@@ -1723,7 +1723,7 @@ impl FwNode {
             _ => {
                 self.init_defaults();
                 if let Some(sb) = self.setlist_bank_mut_opt() {
-                    *sb = crate::SetlistBank::defaults();
+                    sb.reset_defaults();
                 }
                 self.dsp.whitebox.spec = crate::whitebox::WhiteboxSpec::default();
                 self.dsp.clear_fx_states();
@@ -4552,25 +4552,7 @@ impl FwNode {
                         if check_res.is_ok() {
                             match target {
                                 BulkTarget::CabIr | BulkTarget::Nam => {
-                                    let rec_cmd = if target == BulkTarget::CabIr {
-                                        CMD_UPLOAD_CAB
-                                    } else {
-                                        CMD_UPLOAD_NAM
-                                    };
-                                    let mut rec_copy = [0u8; BULK_ASSET_MAX_LEN];
-                                    let take = total.min(BULK_ASSET_MAX_LEN);
-                                    #[cfg(target_os = "none")]
-                                    let asset_buf = unsafe { &*SDRAM_BULK_ASSET_BUF.0.get() };
-                                    #[cfg(not(target_os = "none"))]
-                                    let asset_buf = &self.bulk_asset_buf;
-                                    rec_copy[..take].copy_from_slice(&asset_buf[..take]);
-                                    if !self.apply_import_record_body(rec_cmd, &rec_copy[..take]) {
-                                        self.bulk.fail_flash(BulkError::InvalidArgs);
-                                    } else if self.hw_deferred_bulk_flash {
-                                        self.bulk_commit_pending = true;
-                                    } else {
-                                        self.bulk.finish_flash();
-                                    }
+                                    self.commit_bulk_asset(target, total);
                                 }
                                 BulkTarget::OtaApp => {
                                     if self.hw_deferred_bulk_flash {
@@ -5235,6 +5217,37 @@ impl FwNode {
         }
         self.dsp.ensure_ir_partitions_ready();
         self.mark_preset_saved();
+    }
+
+    #[inline(never)]
+    fn commit_bulk_asset(&mut self, target: BulkTarget, total: usize) {
+        let rec_cmd = if target == BulkTarget::CabIr {
+            CMD_UPLOAD_CAB
+        } else {
+            CMD_UPLOAD_NAM
+        };
+        let take = total.min(BULK_ASSET_MAX_LEN);
+        #[cfg(target_os = "none")]
+        let ok = {
+            // Safety: `apply_import_record_body` never reads or writes `SDRAM_BULK_ASSET_BUF`.
+            let asset_slice = unsafe {
+                core::slice::from_raw_parts(SDRAM_BULK_ASSET_BUF.0.get().cast::<u8>(), take)
+            };
+            self.apply_import_record_body(rec_cmd, asset_slice)
+        };
+        #[cfg(not(target_os = "none"))]
+        let ok = {
+            let mut rec_copy = [0u8; BULK_ASSET_MAX_LEN];
+            rec_copy[..take].copy_from_slice(&self.bulk_asset_buf[..take]);
+            self.apply_import_record_body(rec_cmd, &rec_copy[..take])
+        };
+        if !ok {
+            self.bulk.fail_flash(BulkError::InvalidArgs);
+        } else if self.hw_deferred_bulk_flash {
+            self.bulk_commit_pending = true;
+        } else {
+            self.bulk.finish_flash();
+        }
     }
 
     pub fn emit_bulk_status<F>(&mut self, mut emit_sysex: F)
