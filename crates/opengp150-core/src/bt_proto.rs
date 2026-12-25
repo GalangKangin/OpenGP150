@@ -1336,6 +1336,7 @@ pub enum BulkTarget {
     CabIr = 0,
     Nam = 1,
     OtaApp = 2,
+    UserFx = 3,
 }
 
 impl BulkTarget {
@@ -1344,6 +1345,7 @@ impl BulkTarget {
             0 => Some(Self::CabIr),
             1 => Some(Self::Nam),
             2 => Some(Self::OtaApp),
+            3 => Some(Self::UserFx),
             _ => None,
         }
     }

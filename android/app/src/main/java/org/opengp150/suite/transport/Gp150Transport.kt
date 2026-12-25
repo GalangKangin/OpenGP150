@@ -27,6 +27,66 @@ enum class TransportKind(val label: String) {
     BLE_MIDI("BLE MIDI"),
 }
 
+data class UserFxSlot(
+    val slot: Int,
+    val occupied: Boolean = false,
+    val category: Int = 13,
+    val paramCount: Int = 0,
+    val flags: Long = 0L,
+    val codeLen: Long = 0L,
+    val stateBytes: Long = 0L,
+    val name: String = "",
+    val author: String = "",
+) {
+    val categoryLabel: String get() = BlockCatalog.userFxCatShortName(category)
+    val isStereo: Boolean get() = (flags and BlockCatalog.OGFX_FLAG_STEREO) != 0L
+    val isFaulted: Boolean get() = (flags and BlockCatalog.OGFX_STATUS_FLAG_FAULTED) != 0L
+
+    companion object {
+        const val WIRE_LEN = 56
+
+        fun empty(slot: Int): UserFxSlot = UserFxSlot(slot = slot)
+
+        fun decode(bytes: ByteArray, offset: Int = 0): UserFxSlot? {
+            if (bytes.size - offset < WIRE_LEN) return null
+            fun u32le(p: Int): Long =
+                (bytes[p].toLong() and 0xFFL) or
+                    ((bytes[p + 1].toLong() and 0xFFL) shl 8) or
+                    ((bytes[p + 2].toLong() and 0xFFL) shl 16) or
+                    ((bytes[p + 3].toLong() and 0xFFL) shl 24)
+            val name = String(bytes, offset + 16, 24, Charsets.UTF_8).substringBefore('\u0000').trim()
+            val author = String(bytes, offset + 40, 16, Charsets.UTF_8).substringBefore('\u0000').trim()
+            return UserFxSlot(
+                slot = bytes[offset].toInt() and 0xFF,
+                occupied = bytes[offset + 1].toInt() != 0,
+                category = BlockCatalog.userFxCatNormalize(bytes[offset + 2].toInt() and 0xFF),
+                paramCount = (bytes[offset + 3].toInt() and 0xFF).coerceIn(0, 8),
+                flags = u32le(offset + 4),
+                codeLen = u32le(offset + 8),
+                stateBytes = u32le(offset + 12),
+                name = name,
+                author = author,
+            )
+        }
+
+        /** Updates category byte (offset 6) inside an `.ogfx` package and recomputes IEEE CRC-32 header checksum (offset 36..40). */
+        fun reclassifyOgfxBytes(pkg: ByteArray, newCat: Int): ByteArray? {
+            if (pkg.size < 256) return null
+            if (pkg[0] != 'O'.code.toByte() || pkg[1] != 'G'.code.toByte() ||
+                pkg[2] != 'F'.code.toByte() || pkg[3] != 'X'.code.toByte()
+            ) {
+                return null
+            }
+            val copy = pkg.copyOf()
+            copy[6] = BlockCatalog.userFxCatNormalize(newCat).toByte()
+            copy[36] = 0; copy[37] = 0; copy[38] = 0; copy[39] = 0
+            val crc = org.opengp150.suite.protocol.crc32Ieee(copy.copyOfRange(0, 256))
+            org.opengp150.suite.protocol.putLeU32(copy, 36, crc)
+            return copy
+        }
+    }
+}
+
 interface Gp150Transport {
     val kind: TransportKind
     val label: String
@@ -75,6 +135,15 @@ interface Gp150Transport {
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
+    suspend fun listUserFx(): List<UserFxSlot> = List(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) }
+    suspend fun uploadUserFx(
+        slot: Int,
+        ogfxBytes: ByteArray,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): Result<BulkStatus> = bulkTransfer(BulkTarget.USER_FX, slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1), ogfxBytes, onProgress)
+    suspend fun classifyUserFx(slot: Int, newCat: Int): UserFxSlot? = null
+    suspend fun assignUserFx(slot: Int, chainSlot0Based: Int): UserFxSlot? = null
+    suspend fun deleteUserFx(slot: Int): UserFxSlot? = null
     suspend fun setAudioCfg(sampleRate: Int, irTaps: Int): Pair<Int, Int>? = null
     /** [onProgress] receives 0..1 and a short stage message while frames stream to the pedal. */
     suspend fun uploadLibraryAsset(
@@ -136,6 +205,7 @@ class DemoTransport : Gp150Transport {
 
     private val namBank = MutableList(BlockCatalog.NAM_BANK) { i -> if (i == 0) "DblCal Edge A2" else "(Empty)" }
     private val cabBank = MutableList(10) { i -> if (i == 0) "Brit V-Cone 4x12" else "(Empty)" }
+    private val userFxBank = MutableList(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) }
 
     override suspend fun openSession(): Boolean = true
 
@@ -325,6 +395,49 @@ class DemoTransport : Gp150Transport {
     override suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>> {
         val list = if (isNam) namBank else cabBank
         return list.mapIndexed { idx, nm -> idx to nm }
+    }
+
+    override suspend fun listUserFx(): List<UserFxSlot> = userFxBank.toList()
+
+    override suspend fun uploadUserFx(
+        slot: Int,
+        ogfxBytes: ByteArray,
+        onProgress: (Float, String) -> Unit,
+    ): Result<BulkStatus> {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        if (ogfxBytes.size < 256 || ogfxBytes[0] != 'O'.code.toByte() || ogfxBytes[1] != 'G'.code.toByte()) {
+            return Result.failure(IllegalArgumentException("Invalid .ogfx package"))
+        }
+        val cat = BlockCatalog.userFxCatNormalize(ogfxBytes[6].toInt() and 0xFF)
+        val pcnt = (ogfxBytes[7].toInt() and 0xFF).coerceIn(0, 8)
+        val name = String(ogfxBytes, 40, 24, Charsets.UTF_8).substringBefore('\u0000').trim().ifEmpty { "Custom FX #${s + 1}" }
+        val author = String(ogfxBytes, 64, 16, Charsets.UTF_8).substringBefore('\u0000').trim()
+        userFxBank[s] = UserFxSlot(slot = s, occupied = true, category = cat, paramCount = pcnt, name = name, author = author)
+        return bulkTransfer(BulkTarget.USER_FX, s, ogfxBytes, onProgress)
+    }
+
+    override suspend fun classifyUserFx(slot: Int, newCat: Int): UserFxSlot? {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        val cur = userFxBank[s]
+        if (!cur.occupied) return null
+        val upd = cur.copy(category = BlockCatalog.userFxCatNormalize(newCat))
+        userFxBank[s] = upd
+        return upd
+    }
+
+    override suspend fun assignUserFx(slot: Int, chainSlot0Based: Int): UserFxSlot? {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        val cur = userFxBank[s]
+        if (!cur.occupied) return null
+        val ch = chainSlot0Based.coerceIn(0, 11)
+        modules[ch] = modules[ch].copy(enabled = true, effectId = BlockCatalog.userFxEffectId(cur.category, s))
+        return cur
+    }
+
+    override suspend fun deleteUserFx(slot: Int): UserFxSlot? {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        userFxBank[s] = UserFxSlot.empty(s)
+        return userFxBank[s]
     }
 
     override suspend fun uploadLibraryAsset(

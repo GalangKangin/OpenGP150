@@ -45,6 +45,7 @@ import org.opengp150.suite.transport.DiscoveredBleDevice
 import org.opengp150.suite.transport.Gp150Transport
 import org.opengp150.suite.transport.TransportKind
 import org.opengp150.suite.transport.UsbMidiTransport
+import org.opengp150.suite.transport.UserFxSlot
 import org.opengp150.suite.ui.SuiteTheme
 
 enum class FlashTransportMode { USB_OTG, BLE_OTA }
@@ -200,6 +201,8 @@ class MainViewModel : ViewModel() {
     var namSlots by mutableStateOf(List(BlockCatalog.NAM_BANK) { it to "(Empty)" })
         private set
     var cabSlots by mutableStateOf(List(10) { it to "(Empty)" })
+        private set
+    var userFxSlots by mutableStateOf(List(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) })
         private set
     var selectedTheme by mutableStateOf(SuiteTheme.STUDIO_GRAPHITE)
         private set
@@ -573,6 +576,7 @@ class MainViewModel : ViewModel() {
             transport.getLooperStatus()?.let { looper = it }
             namSlots = transport.getLibrarySlots(isNam = true)
             cabSlots = transport.getLibrarySlots(isNam = false)
+            userFxSlots = transport.listUserFx()
             startPresetNameScan()
         }
     }
@@ -1337,6 +1341,95 @@ class MainViewModel : ViewModel() {
             } finally {
                 uploadProgress = null
                 uploadStage = ""
+            }
+        }
+    }
+
+    fun refreshUserFx() {
+        viewModelScope.launch {
+            userFxSlots = transport.listUserFx()
+        }
+    }
+
+    fun importUserFxFile(context: Context, uri: Uri, slot: Int, catOverride: Int? = null) {
+        if (uploadProgress != null) return
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        viewModelScope.launch {
+            uploadProgress = 0.05f
+            uploadStage = "Reading .ogfx plugin..."
+            try {
+                val rawBytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }
+                if (rawBytes == null || rawBytes.size < 256) {
+                    statusText = "Invalid .ogfx file (empty or too small)."
+                    return@launch
+                }
+                val payload = if (catOverride != null) {
+                    UserFxSlot.reclassifyOgfxBytes(rawBytes, catOverride) ?: run {
+                        statusText = "Invalid .ogfx header magic."
+                        return@launch
+                    }
+                } else {
+                    rawBytes
+                }
+                val res = transport.uploadUserFx(s, payload) { pct, msg ->
+                    uploadProgress = pct.coerceIn(0f, 1f)
+                    uploadStage = msg
+                }
+                res.onSuccess {
+                    userFxSlots = transport.listUserFx()
+                    val catName = userFxSlots.getOrNull(s)?.categoryLabel ?: "OTHR"
+                    statusText = "Uploaded Custom FX #${s + 1} [$catName]"
+                }.onFailure { err ->
+                    statusText = "Custom FX upload failed: ${err.message ?: "unknown error"}"
+                }
+            } finally {
+                uploadProgress = null
+                uploadStage = ""
+            }
+        }
+    }
+
+    fun classifyUserFx(slot: Int, newCat: Int) {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        viewModelScope.launch {
+            val upd = transport.classifyUserFx(s, newCat)
+            if (upd != null) {
+                userFxSlots = userFxSlots.map { if (it.slot == s) upd else it }
+                statusText = "FX #${s + 1} classified as ${upd.categoryLabel}"
+            } else {
+                statusText = "Failed to classify FX #${s + 1}"
+            }
+        }
+    }
+
+    fun assignUserFx(slot: Int, chainSlot0Based: Int) {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        val ch = chainSlot0Based.coerceIn(0, 11)
+        viewModelScope.launch {
+            val upd = transport.assignUserFx(s, ch)
+            if (upd != null) {
+                transport.readPreset(null)?.let {
+                    preset = it
+                    presetDirty = false
+                }
+                statusText = "Assigned FX #${s + 1} to chain slot ${ch + 1}"
+            } else {
+                statusText = "Failed to assign FX #${s + 1}"
+            }
+        }
+    }
+
+    fun deleteUserFx(slot: Int) {
+        val s = slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1)
+        viewModelScope.launch {
+            val upd = transport.deleteUserFx(s)
+            if (upd != null) {
+                userFxSlots = userFxSlots.map { if (it.slot == s) upd else it }
+                statusText = "Cleared Custom FX #${s + 1}"
+            } else {
+                statusText = "Failed to clear Custom FX #${s + 1}"
             }
         }
     }

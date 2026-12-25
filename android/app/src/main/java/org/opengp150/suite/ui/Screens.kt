@@ -2343,6 +2343,97 @@ fun VaultScreen(vm: MainViewModel) {
                 }
             }
         }
+        item {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("CUSTOM C/C++ FX (.OGFX · 8 SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+                TextButton(onClick = { vm.refreshUserFx() }) { Text("Refresh") }
+            }
+        }
+        items(vm.userFxSlots) { fx ->
+            var pendingFxSlot by remember { mutableIntStateOf(fx.slot) }
+            var showCatMenu by remember { mutableStateOf(false) }
+            var showAssignMenu by remember { mutableStateOf(false) }
+            val fxPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+                if (uri != null) {
+                    vm.importUserFxFile(context, uri, pendingFxSlot, null)
+                }
+            }
+            Card(
+                colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                border = BorderStroke(1.dp, if (fx.isFaulted) StudioColors.Red else StudioColors.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val title = if (fx.occupied) {
+                            "FX #${fx.slot + 1}: ${fx.name} [${fx.categoryLabel}]${if (fx.isFaulted) " !" else ""}"
+                        } else {
+                            "FX #${fx.slot + 1}: (Empty)"
+                        }
+                        Text(title, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        OutlinedButton(
+                            enabled = vm.uploadProgress == null,
+                            onClick = {
+                                pendingFxSlot = fx.slot
+                                fxPicker.launch(arrayOf("*/*"))
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("Load .ogfx", style = MaterialTheme.typography.labelSmall) }
+                    }
+                    if (fx.occupied) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box {
+                                OutlinedButton(
+                                    onClick = { showCatMenu = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text("Class: ${fx.categoryLabel}", style = MaterialTheme.typography.labelSmall) }
+                                DropdownMenu(expanded = showCatMenu, onDismissRequest = { showCatMenu = false }) {
+                                    BlockCatalog.USER_FX_CATEGORIES.forEach { (code, label) ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            onClick = {
+                                                showCatMenu = false
+                                                vm.classifyUserFx(fx.slot, code)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            Box {
+                                OutlinedButton(
+                                    onClick = { showAssignMenu = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text("Assign", style = MaterialTheme.typography.labelSmall) }
+                                DropdownMenu(expanded = showAssignMenu, onDismissRequest = { showAssignMenu = false }) {
+                                    for (ch in 0 until 12) {
+                                        DropdownMenuItem(
+                                            text = { Text("Slot ${ch + 1} (${BlockCatalog.SLOT_NAMES[ch]})") },
+                                            onClick = {
+                                                showAssignMenu = false
+                                                vm.assignUserFx(fx.slot, ch)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { vm.deleteUserFx(fx.slot) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) { Text("Del", color = StudioColors.Red, style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

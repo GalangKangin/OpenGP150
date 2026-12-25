@@ -1299,6 +1299,10 @@ pub struct DspEngine {
     scene_ramp_delta_l: f32,
     scene_ramp_delta_r: f32,
     poly_drop: PolyDropState,
+    #[cfg(target_os = "none")]
+    user_fx_ptr: usize,
+    #[cfg(not(target_os = "none"))]
+    user_fx_host: Option<alloc::boxed::Box<crate::user_fx::UserFxBank>>,
 }
 
 pub const POLY_DROP_BUF_LEN: usize = 4096;
@@ -1682,7 +1686,60 @@ impl DspEngine {
             scene_ramp_delta_l: 0.0,
             scene_ramp_delta_r: 0.0,
             poly_drop: PolyDropState::zeroed(),
+            #[cfg(target_os = "none")]
+            user_fx_ptr: 0,
+            #[cfg(not(target_os = "none"))]
+            user_fx_host: None,
         }
+    }
+
+    /// Attaches the `.sdram_bss` `UserFxBank` storage on bare-metal firmware (`0 B` DTCM/OCRAM).
+    #[cfg(target_os = "none")]
+    pub unsafe fn attach_user_fx_bank(&mut self, bank: &mut crate::user_fx::UserFxBank) {
+        self.user_fx_ptr = (bank as *mut crate::user_fx::UserFxBank) as usize;
+    }
+
+    /// Returns a read-only reference to the attached/allocated `UserFxBank` if present.
+    pub fn user_fx_bank_ref(&self) -> Option<&crate::user_fx::UserFxBank> {
+        #[cfg(target_os = "none")]
+        {
+            if self.user_fx_ptr == 0 {
+                None
+            } else {
+                Some(unsafe { &*(self.user_fx_ptr as *const crate::user_fx::UserFxBank) })
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.user_fx_host.as_deref()
+        }
+    }
+
+    /// Returns a mutable reference to the attached/allocated `UserFxBank` if present.
+    pub fn user_fx_bank_mut(&mut self) -> Option<&mut crate::user_fx::UserFxBank> {
+        #[cfg(target_os = "none")]
+        {
+            if self.user_fx_ptr == 0 {
+                None
+            } else {
+                Some(unsafe { &mut *(self.user_fx_ptr as *mut crate::user_fx::UserFxBank) })
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.user_fx_host.as_deref_mut()
+        }
+    }
+
+    /// Ensures the host-side `UserFxBank` is heap-allocated (no-op on bare metal).
+    pub fn ensure_user_fx_bank(&mut self) -> Option<&mut crate::user_fx::UserFxBank> {
+        #[cfg(not(target_os = "none"))]
+        {
+            if self.user_fx_host.is_none() {
+                self.user_fx_host = Some(alloc::boxed::Box::new(crate::user_fx::UserFxBank::zeroed()));
+            }
+        }
+        self.user_fx_bank_mut()
     }
 
     pub fn new() -> Self {
@@ -3005,6 +3062,25 @@ impl DspEngine {
                 }
                 let eff_route = if !is_stereo && route == 0 { 1 } else { route };
                 let slot = self.slots[slot_idx];
+                if let Some(ufx_slot) = crate::user_fx_slot_from_id(slot.effect_id) {
+                    let t0 = dwt_cyccnt_inline();
+                    let sr = self.sample_rate.max(44_100) as f32;
+                    let bpm = self.tempo_bpm.clamp(40, 300) as f32;
+                    if let Some(bank) = self.user_fx_bank_mut() {
+                        bank.process_slot(
+                            ufx_slot,
+                            &mut left[..n],
+                            &mut right[..n],
+                            &slot.params,
+                            eff_route,
+                            sr,
+                            bpm,
+                            dwt_cyccnt_inline,
+                        );
+                    }
+                    blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                    continue;
+                }
                 match cat {
                     0 if model == 0 => {
                         let t0 = dwt_cyccnt_inline();
@@ -9436,7 +9512,7 @@ fn soft_sat_fdn(x: f32) -> f32 {
 }
 
 #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
-fn fast_tanh(x: f32) -> f32 {
+pub(crate) fn fast_tanh(x: f32) -> f32 {
     let x = x.clamp(-3.0, 3.0);
     let x2 = x * x;
     x * (27.0 + x2) / (27.0 + 9.0 * x2)
@@ -9466,7 +9542,7 @@ fn fast_sin(phase: f32) -> f32 {
     sign * (num / den.max(1.0))
 }
 
-fn sqrt_f32(x: f32) -> f32 {
+pub(crate) fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }

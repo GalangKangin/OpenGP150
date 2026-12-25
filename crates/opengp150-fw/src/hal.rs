@@ -76,6 +76,7 @@ pub const MPU_RBAR: Reg32<0xE000_ED9C> = Reg32;
 pub const MPU_RASR: Reg32<0xE000_EDA0> = Reg32;
 pub const SCB_ICIALLU: Reg32<0xE000_EF50> = Reg32;
 pub const SCB_DCISW: Reg32<0xE000_EF60> = Reg32;
+pub const SCB_DCCMVAC: Reg32<0xE000_EF68> = Reg32;
 pub const SCB_DCCISW: Reg32<0xE000_EF74> = Reg32;
 
 // Watchdog controllers
@@ -380,6 +381,27 @@ pub unsafe fn system_init(vtor_addr: u32) {
         core::arch::asm!("dmb sy", options(nostack, preserves_flags));
         MPU_CTRL.write(0x5); // PRIVDEFENA | ENABLE
         SCB_SHCSR.modify(|v| v | (1 << 16));
+        dsb();
+        isb();
+    }
+}
+
+/// Cleans D-Cache by MVA and invalidates I-Cache across `[addr, addr + len)` before jumping
+/// into dynamically loaded `.ogfx` Cortex-M7F Thumb-2 code in SEMC SDRAM.
+pub unsafe fn flush_code_region(addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = addr & !31usize;
+    let end = addr.saturating_add(len).saturating_add(31) & !31usize;
+    let mut cur = start;
+    unsafe {
+        while cur < end {
+            SCB_DCCMVAC.write(cur as u32);
+            cur += 32;
+        }
+        dsb();
+        SCB_ICIALLU.write(0);
         dsb();
         isb();
     }

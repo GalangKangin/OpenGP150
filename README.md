@@ -1,9 +1,9 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/badge/Release-v0.5.3--hotfix.3-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.3--hotfix.4-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Release `0.5.3-hotfix.3` (`Build #2026122502`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.5.3-hotfix.4` (`Build #2026122504`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ `528–792 MHz` `AUTO` DVFS & `864 MHz` `EXTREME` mode).
 
@@ -21,7 +21,8 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
 | **`crates/opengp150-recover`** | `thumbv7em-none-eabihf` | OCRAM recovery & RAM flash-loader payloads loaded via NXP ROM Serial Downloader Protocol (`SDP`, VID `0x1FC9` / PID `0x0135`) for Sector 0 FCB recovery and SPI NOR status diagnostics. |
 | **`opengp150`** (`src/`) | Host (`macOS` / `Linux` / `Windows`) | Desktop controller GUI (`gp150-suite`, `eframe`/`egui`), console CLI (`opengp150`), LZO1X-1 compressor, `HTFW` v1 `.bin` builder/verifier (`--pack-fw` / `--verify-fw`), Mode 2 firmware flasher (`--flash-fw`), SDP recovery tools, `.wav` IR & `.nam` A2-Lite preparer, and `OpenGP150-FW (Virtual)` host testbed. |
 | **`android/`** | Android (`minSdk 26`, `targetSdk 35`) | Native Kotlin + Jetpack Compose companion app (`OpenGP150 Companion`) supporting USB-C OTG Bulk EP3, **USB-C OTG Firmware Updater**, Bluetooth LE MIDI, **BT MIDI Controller Bridge**, Demo simulator, Rig Editor, **Visual MIDI & Stomp Deck**, MIDI CC Mapper & Learn, NAM/IR Vault, Factory Reset, and Tuner/Global Settings. |
-| **`linux-qt/`** | Linux (`x64`, `Qt6 Widgets`) | Native C++17 + Qt6 GUI wrapper (`opengp150-qt`) styled in dark Studio Graphite, exposing Diagnostics, Scenes/Looper/MIDI, verify-gated Firmware Updater, 10-screen Emulator & Guide Capture previews, Factory Reset, and XDG/udev packaging (`84ef:0186`, `84ef:0187`, `1fc9:0135`). |
+| **`linux-qt/`** | Linux (`x64`, `Qt6 Widgets`) | Native C++17 + Qt6 GUI wrapper (`opengp150-qt`) styled in dark Studio Graphite, exposing Diagnostics, Scenes/Looper/MIDI, **Custom C/C++ FX (`.ogfx`)**, verify-gated Firmware Updater, 10-screen Emulator & Guide Capture previews, Factory Reset, and XDG/udev packaging (`84ef:0186`, `84ef:0187`, `1fc9:0135`). |
+| **`sdk/` & `examples/custom_fx/`** | C / C++ (`thumbv7em-none-eabihf`) | OpenGP150 **`.ogfx` Custom Effect Plugin SDK** (`opengp150_fx.h`, `opengp150_fx.ld`, `Makefile`, `CMakeLists.txt`) + compilable C/C++ examples (`warm_fuzz_dst.cpp` as `DST`, `stereo_tremolo_mod.c` as `MOD`). |
 
 ---
 
@@ -32,6 +33,7 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
   - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`), and stock-matched `Main Out` (`Stereo | Mono Sum (L+R) | Left Only`) headroom.
   - **Lossless DTCM-Accelerated `NAM A2-Lite`:** ARMv7E-M tap-outer single-stream kernel (`a2lite_conv_lrelu_head_tap_outer`) with zero-wait `792 MHz` DTCM weight mirror (`7,488 B`) cutting NAM compute by **`-18.3%`** (`283,964 cyc`) at exact **`<= 1e-5` `f32` parity**.
   - **Live Stage Suite (Phase 2A–2D):** **Setlist & Song Mode** (8 setlists × 32 songs in QSPI tail + SDRAM), **5-second "Strum Hard" Auto Input Trim Wizard**, **USB Re-Amp routing**, **4-target EXP Morph + Auto-Engage**, **portable `.ogp` preset bundles**, **Delay/Reverb Spillover**, **Micro-Pitch & Acoustic Sim**, **CC0/CC-BY Acoustic Drum Machine** (including `5/4` & `7/8` grooves), and **Full Factory Reset** (`global | patches | all`, 2-step LCD arm/confirm, zero downgrade).
+  - **Custom C/C++ Effect Plugin Hook (`.ogfx`):** Load up to **8 persistent user-authored C/C++ DSP plugins** (`32 KiB` PIC Thumb-2 code/rodata + `32 KiB` zero-init SDRAM state each, QSPI `0x00FA_C000..0x00FE_C000`) with Cortex-M7F D/I-cache flush, `550k`-cycle × `3` watchdog auto-bypass, `NaN`/Inf output clamp, and **live user category classification** (`PRE | WAH | DST | AMP | NR | CAB | EQ | MOD | DLY | RVB | VOL | OTHER`). See [docs/CUSTOM_FX_SDK.md](docs/CUSTOM_FX_SDK.md).
 - **On-Pedal Ergonomics, Tuner Mute/Bypass, Stomp Deck & 1:1 Hardware Emulator:**
   - `Hold FS B >= 500 ms` cycles **`PRESET -> STOMP -> SCENE`** (plus **`SETLIST`** when enabled in cycle), `Hold FS A >= 500 ms` enters **`Tap Tempo`** (`2.5 s` timeout, BPM-flashing LED), `Tap A+B` opens Tuner (**`[A] MUTE/BYP  [B] EXIT`** with bold `MUTED`/`BYPASS` badge), and `Hold A+B >= 600 ms` opens the 3-Min Looper (Home) or cycles all FS modes (Stomp Deck).
   - Full-screen high-contrast **2×4 Stomp Deck LCD View**, **Setlist Deck**, **Auto Trim Wizard**, and on-pedal **`CAB -> IR Res (512 | 1024 | 2048)`** selector.
@@ -146,6 +148,25 @@ opengp150 --emu-snapshot setlist ./lcd_setlist.png
 ### 8. Firmware Flashing (Desktop & Android USB-C OTG / BLE OTA)
 - **Desktop CLI:** `opengp150 --verify-fw OpenGP150-FW-<ver>.bin` (confirm `SAFE FOR PHYSICAL GP-150 HARDWARE`), then `opengp150 --flash-fw OpenGP150-FW-<ver>.bin`.
 - **Android Companion:** Open **`Setup → Firmware Update`**, pick **`USB-C OTG (Fast)`** (supports App Mode and Mode 2 Bootloader) or **`BLE OTA`**, then download the latest GitHub Release or pick a local `.bin` file.
+
+### 9. Custom C/C++ Effect Plugins (`.ogfx` SDK & Live Classification)
+Write your own DSP effects in C or C++ using `sdk/opengp150_fx.h`, pack them into CRC-protected `.ogfx` plugins, **classify them** as `pre | wah | dst | amp | nr | cab | eq | mod | dly | rvb | vol | other`, and upload over USB-C or BLE-MIDI across CLI, Desktop Suite, Linux Qt6, and Android:
+```bash
+cd opengp150
+# Compile both reference plugins (C++ Warm Fuzz [DST] & C Stereo Tremolo [MOD])
+./examples/custom_fx/build_examples.sh
+
+# Inspect header, CRCs & parameters
+./target/release/opengp150 --inspect-fx examples/custom_fx/warm_fuzz_dst.ogfx
+
+# Upload to slot 0, classify as DST, and assign to rig chain slot 3
+./target/release/opengp150 --upload-fx examples/custom_fx/warm_fuzz_dst.ogfx --slot 0 --category dst --assign 3
+
+# List installed plugins or re-classify live without re-uploading
+./target/release/opengp150 --list-fx
+./target/release/opengp150 --classify-fx 0 mod
+```
+Full ABI reference, compiler flags (`clang`/`rust-lld` or `arm-none-eabi-gcc`), UI walkthroughs, and watchdog troubleshooting: **[docs/CUSTOM_FX_SDK.md](docs/CUSTOM_FX_SDK.md)**.
 
 ---
 
@@ -269,17 +290,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.3-hotfix.3.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.5.3-hotfix.4.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.3-hotfix.3.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.5.3-hotfix.4.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.3-hotfix.3.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.3-hotfix.3.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.5.3-hotfix.4.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.3-hotfix.4.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.3-hotfix.3.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.5.3-hotfix.4.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite
@@ -305,6 +326,13 @@ cd opengp150/android
 | `opengp150 --scene <1..4>` | Switch active preset scene (`S1..S4`) |
 | `opengp150 --looper <op>` | Control 3-min SDRAM looper (`status\|rec\|stop\|undo\|clear\|pre\|post`) |
 | `opengp150 --factory-reset <scope>` | Full factory reset (`global\|patches\|all`, zero downgrade) |
+| `opengp150 --pack-fx <elf> <out.ogfx> ...` | Pack ARM Thumb-2 PIC ELF into CRC-protected `.ogfx` plugin (`--name`, `--category`, `--param`, `--stereo`, `--state-bytes`) |
+| `opengp150 --inspect-fx <file.ogfx>` | Validate & inspect `.ogfx` header, CRC-32, offsets, and parameters |
+| `opengp150 --upload-fx <file.ogfx> [...]` | Upload `.ogfx` plugin to GP-150 (`--slot 0..7`, `--category <cat>`, `--assign 1..12`, `--virtual`) |
+| `opengp150 --list-fx [--virtual]` | List all 8 Custom C/C++ FX slots, categories, sizes & fault flags |
+| `opengp150 --classify-fx <0..7> <cat>` | Re-classify installed FX (`pre\|wah\|dst\|amp\|nr\|cab\|eq\|mod\|dly\|rvb\|vol\|other`) |
+| `opengp150 --assign-fx <0..7> <1..12>` | Assign an installed Custom FX slot to a rig chain slot (`1..12`) |
+| `opengp150 --delete-fx <0..7>` | Clear a Custom C/C++ FX slot from GP-150 |
 | `opengp150 --emulator` | Launch interactive 1:1 GP-150 hardware emulator |
 | `opengp150 --emu-snapshot <scr> <png>` | Render LCD screen (`home\|stomp\|params\|chain\|global\|setlist\|rhythm\|looper\|tuner\|autotrim`) to PNG |
 | `opengp150 --switch-stress [N]` | Stress-test `N` rapid NAM <-> non-NAM preset switches |

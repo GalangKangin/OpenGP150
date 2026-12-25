@@ -1551,6 +1551,114 @@ impl TargetLink {
         Ok(())
     }
 
+    pub fn list_user_fx(&mut self) -> Result<Vec<opengp150_core::UserFxSlotSummary>, String> {
+        let pkt = self
+            .command(3, opengp150_core::CMD_CUSTOM_USER_FX, &[0], true)?
+            .ok_or_else(|| "Missing User FX list reply".to_string())?;
+        let mut out = Vec::with_capacity(opengp150_core::USER_FX_SLOTS);
+        for i in 0..opengp150_core::USER_FX_SLOTS {
+            let off = i * opengp150_core::UserFxSlotSummary::WIRE_LEN;
+            if let Some(sum) = pkt
+                .body
+                .get(off..off + opengp150_core::UserFxSlotSummary::WIRE_LEN)
+                .and_then(opengp150_core::UserFxSlotSummary::decode)
+            {
+                out.push(sum);
+            } else {
+                out.push(opengp150_core::UserFxSlotSummary::empty(i as u8));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_user_fx_params(
+        &mut self,
+        slot: u8,
+    ) -> Result<(bool, u8, String, Vec<opengp150_core::UserFxParamDesc>), String> {
+        let pkt = self
+            .command(3, opengp150_core::CMD_CUSTOM_USER_FX, &[1, slot.min(7)], true)?
+            .ok_or_else(|| "Missing User FX params reply".to_string())?;
+        if pkt.body.len() < 28 {
+            return Err("Truncated User FX params reply".to_string());
+        }
+        let occ = pkt.body[1] != 0;
+        let cat = pkt.body[2];
+        let pcnt = (pkt.body[3] as usize).min(opengp150_core::USER_FX_MAX_PARAMS);
+        let name_end = pkt.body[4..28].iter().position(|&b| b == 0).unwrap_or(24);
+        let name = String::from_utf8_lossy(&pkt.body[4..4 + name_end]).to_string();
+        let mut params = Vec::with_capacity(pcnt);
+        for i in 0..pcnt {
+            let off = 28 + i * opengp150_core::UserFxParamDesc::WIRE_LEN;
+            if let Some(p) = pkt
+                .body
+                .get(off..off + opengp150_core::UserFxParamDesc::WIRE_LEN)
+                .and_then(opengp150_core::UserFxParamDesc::decode)
+            {
+                params.push(p);
+            }
+        }
+        Ok((occ, cat, name, params))
+    }
+
+    pub fn upload_user_fx(
+        &mut self,
+        slot: u16,
+        ogfx_bytes: &[u8],
+        mut on_progress: impl FnMut(f32, &str),
+    ) -> Result<(), String> {
+        opengp150_core::UserFxHeader::validate_package(ogfx_bytes)
+            .map_err(|e| format!("Invalid .ogfx package: {e}"))?;
+        let s = slot.min((opengp150_core::USER_FX_SLOTS - 1) as u16);
+        self.bulk_transfer_with_progress(BulkTarget::UserFx, s, ogfx_bytes, &mut on_progress)?;
+        Ok(())
+    }
+
+    pub fn classify_user_fx(
+        &mut self,
+        slot: u8,
+        new_cat: u8,
+    ) -> Result<opengp150_core::UserFxSlotSummary, String> {
+        let cat = opengp150_core::user_fx_cat_normalize(new_cat);
+        let pkt = self
+            .command(
+                3,
+                opengp150_core::CMD_CUSTOM_USER_FX,
+                &[2, slot.min(7), cat],
+                true,
+            )?
+            .ok_or_else(|| "Missing User FX classify reply".to_string())?;
+        opengp150_core::UserFxSlotSummary::decode(&pkt.body)
+            .ok_or_else(|| "Invalid User FX classify reply".to_string())
+    }
+
+    pub fn delete_user_fx(
+        &mut self,
+        slot: u8,
+    ) -> Result<opengp150_core::UserFxSlotSummary, String> {
+        let pkt = self
+            .command(3, opengp150_core::CMD_CUSTOM_USER_FX, &[3, slot.min(7)], true)?
+            .ok_or_else(|| "Missing User FX delete reply".to_string())?;
+        opengp150_core::UserFxSlotSummary::decode(&pkt.body)
+            .ok_or_else(|| "Invalid User FX delete reply".to_string())
+    }
+
+    pub fn assign_user_fx(
+        &mut self,
+        slot: u8,
+        chain_slot_0based: u8,
+    ) -> Result<opengp150_core::UserFxSlotSummary, String> {
+        let pkt = self
+            .command(
+                3,
+                opengp150_core::CMD_CUSTOM_USER_FX,
+                &[4, slot.min(7), chain_slot_0based.min(11)],
+                true,
+            )?
+            .ok_or_else(|| "Missing User FX assign reply".to_string())?;
+        opengp150_core::UserFxSlotSummary::decode(&pkt.body)
+            .ok_or_else(|| "Invalid User FX assign reply".to_string())
+    }
+
     pub fn fw_status(&mut self) -> Result<FwUpdateStatus, String> {
         self.custom_exchange(CMD_CUSTOM_FW_STATUS, &[], FwUpdateStatus::decode)
     }

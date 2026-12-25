@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OpenGP150: Open-Source Rust Firmware and Suite for GP-150 Hardware</title>
-  <meta name="description" content="Open-source GPLv3 no_std Rust custom firmware, NAM A2-Lite amp modeling, Cab IR, MIDI and stomp control, and macOS, Windows, and Android editing suites for GP-150 i.MX RT1062 hardware.">
+  <meta name="description" content="Open-source GPLv3 no_std Rust custom firmware, NAM A2-Lite amp modeling, Custom C/C++ .ogfx FX plugins, Cab IR, unified TRS/USB/BLE MIDI, and macOS, Windows, Linux Qt6, and Android suites for GP-150 i.MX RT1062 hardware.">
   <link rel="canonical" href="https://galangkangin.github.io/OpenGP150/">
 
   <!-- Paste your Google Search Console verification meta tag below: -->
@@ -12,14 +12,14 @@
 
   <!-- Open Graph Metadata -->
   <meta property="og:title" content="OpenGP150: Open-Source Rust Firmware and Suite for GP-150 Hardware">
-  <meta property="og:description" content="Bare-metal Rust DSP, NAM A2-Lite modeling, studio cabinet physics, full MIDI control, and cross-platform editing suites under GPLv3.">
+  <meta property="og:description" content="Bare-metal Rust DSP, NAM A2-Lite modeling, Custom C/C++ .ogfx plugins, 1:1 hardware emulator, visual install guide, and cross-platform suites under GPLv3.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://galangkangin.github.io/OpenGP150/">
 
   <!-- Twitter Card Metadata -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="OpenGP150: Open-Source Rust Firmware and Suite for GP-150 Hardware">
-  <meta name="twitter:description" content="Bare-metal Rust DSP, NAM A2-Lite modeling, studio cabinet physics, full MIDI control, and cross-platform editing suites under GPLv3.">
+  <meta name="twitter:description" content="Bare-metal Rust DSP, NAM A2-Lite modeling, Custom C/C++ .ogfx plugins, 1:1 hardware emulator, visual install guide, and cross-platform suites under GPLv3.">
 
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
@@ -30,14 +30,14 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "OpenGP150",
-    "description": "Open-source GPLv3 no_std Rust custom firmware, NAM A2-Lite amp modeling, Cab IR, MIDI and stomp control, and macOS, Windows, and Android editing suites for GP-150 NXP i.MX RT1062 hardware.",
+    "description": "Open-source GPLv3 no_std Rust custom firmware, NAM A2-Lite amp modeling, Custom C/C++ .ogfx FX plugins, Cab IR, MIDI and stomp control, and macOS, Windows, Linux (Qt6), and Android editing suites for GP-150 NXP i.MX RT1062 hardware.",
     "url": "https://galangkangin.github.io/OpenGP150/",
     "codeRepository": "https://github.com/GalangKangin/OpenGP150",
     "downloadUrl": "https://github.com/GalangKangin/OpenGP150/releases",
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "applicationCategory": "MultimediaApplication",
-    "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Android",
-    "softwareVersion": "v0.5.2",
+    "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Linux (Qt6), Android",
+    "softwareVersion": "v0.5.3-hotfix.4",
     "author": {
       "@type": "Person",
       "name": "GalangKangin",
@@ -266,7 +266,37 @@
       outline-offset: 2px;
     }
 
-    /* Respect Reduced Motion */
+      /* Crisp pixel scaling for 320x240 emulator LCD captures */
+      .lcd-pixelated {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+
+      /* Interactive GP-150 SVG callout pins */
+      .hw-pin {
+        cursor: pointer;
+        outline: none;
+      }
+      .hw-pin .hw-pin-ring {
+        transition: opacity 180ms var(--ease-hw), transform 180ms var(--ease-hw);
+        transform-box: fill-box;
+        transform-origin: center;
+      }
+      .hw-pin .hw-pin-core {
+        transition: fill 180ms var(--ease-hw), stroke 180ms var(--ease-hw);
+      }
+      .hw-pin:hover .hw-pin-ring,
+      .hw-pin:focus-visible .hw-pin-ring,
+      .hw-pin[aria-pressed="true"] .hw-pin-ring {
+        opacity: 1;
+        transform: scale(1.22);
+      }
+      .hw-pin[aria-pressed="true"] .hw-pin-core {
+        fill: #F05A28;
+        stroke: #FFFFFF;
+      }
+
+      /* Respect Reduced Motion */
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation-duration: 0.01ms !important;
@@ -290,10 +320,12 @@
       </a>
 
       <!-- Desktop Navigation -->
-      <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-7 ui-text font-medium text-silver">
+      <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-5 lg:gap-6 ui-text font-medium text-silver">
         <a href="#workbench" class="hover:text-alabaster hw-transition">Workbench</a>
-        <a href="#cab-visualizer" class="hover:text-alabaster hw-transition">Cab visualizer</a>
-        <a href="#capabilities" class="hover:text-alabaster hw-transition">Capabilities</a>
+        <a href="#install-guide" class="hover:text-alabaster hw-transition whitespace-nowrap">Install &amp; Hardware</a>
+        <a href="#lcd-guide" class="hover:text-alabaster hw-transition whitespace-nowrap">LCD Guide</a>
+        <a href="#custom-fx" class="hover:text-alabaster hw-transition whitespace-nowrap">Custom FX</a>
+        <a href="#cab-visualizer" class="hover:text-alabaster hw-transition whitespace-nowrap">Cab Visualizer</a>
         <a href="#downloads" class="hover:text-alabaster hw-transition">Downloads</a>
         <a href="https://github.com/GalangKangin/OpenGP150" target="_blank" rel="noopener noreferrer" class="text-alabaster hover:text-vermilionHover hw-transition flex items-center gap-1.5 pl-3 border-l border-hairline">
           <span>GitHub</span>
@@ -318,8 +350,10 @@
     <nav id="mobile-nav" aria-label="Mobile navigation" class="hidden md:hidden bg-graphite border-b border-hairline px-4 py-4">
       <div class="flex flex-col gap-3 ui-text font-medium text-silver">
         <a href="#workbench" class="py-1.5 hover:text-alabaster hw-transition">Workbench</a>
-        <a href="#cab-visualizer" class="py-1.5 hover:text-alabaster hw-transition">Cab visualizer</a>
-        <a href="#capabilities" class="py-1.5 hover:text-alabaster hw-transition">Capabilities</a>
+        <a href="#install-guide" class="py-1.5 hover:text-alabaster hw-transition">Install &amp; Hardware</a>
+        <a href="#lcd-guide" class="py-1.5 hover:text-alabaster hw-transition">LCD Guide</a>
+        <a href="#custom-fx" class="py-1.5 hover:text-alabaster hw-transition">Custom FX</a>
+        <a href="#cab-visualizer" class="py-1.5 hover:text-alabaster hw-transition">Cab Visualizer</a>
         <a href="#downloads" class="py-1.5 hover:text-alabaster hw-transition">Downloads</a>
         <a href="https://github.com/GalangKangin/OpenGP150" target="_blank" rel="noopener noreferrer" class="pt-3 mt-1 border-t border-hairline text-alabaster hover:text-vermilionHover hw-transition">GitHub repository</a>
       </div>
@@ -344,7 +378,7 @@
               <span>Download latest release</span>
             </a>
             <p id="release-status-text" class="ui-text text-silver tabular">
-              Latest release: v0.5.2, open-source GPLv3
+              Latest release: v0.5.3-hotfix.4 (Build #2026122504), open-source GPLv3
             </p>
           </div>
         </div>
@@ -414,6 +448,484 @@
                   <div class="text-silver">Gain reduction</div>
                   <div id="wave-gr-val" class="text-alabaster font-medium mt-0.5">-2.8 dB</div>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Physical Hardware Diagram & Visual Install Guide -->
+    <section id="install-guide" class="py-20 sm:py-28 px-4 sm:px-6 lg:px-8 border-b border-hairline scroll-mt-20">
+      <div class="max-w-6xl mx-auto">
+        <div class="max-w-3xl">
+          <h2 class="section-heading">Physical GP-150 map &amp; visual install guide</h2>
+          <p class="body-text mt-4">
+            Click any numbered callout on the GP-150 diagram to inspect ports, knobs, footswitch gestures, and the exact USB-C flashing path—zero brand logos, 100% matched to the real unit layout.
+          </p>
+        </div>
+
+        <!-- Hardware SVG + Callout Inspector -->
+        <div class="mt-10 rounded-2xl border border-hairline bg-graphite overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
+          <div class="lg:col-span-8 p-4 sm:p-6 bg-obsidian/55 flex items-center justify-center">
+            <svg id="gp150-hw-svg" viewBox="0 0 880 500" class="w-full h-auto max-w-[780px] select-none" role="img" aria-label="Interactive diagram of the physical GP-150 multi-effects unit with numbered callout pins for USB-C, LCD and K1-K3 knobs, PARA encoder and 6 buttons, FS A and FS B footswitches, EXP pedal, and rear audio/MIDI jacks">
+              <defs>
+                <linearGradient id="chassisGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#2D333C"/>
+                  <stop offset="100%" stop-color="#191D24"/>
+                </linearGradient>
+                <linearGradient id="bezelGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#151920"/>
+                  <stop offset="100%" stop-color="#0D1015"/>
+                </linearGradient>
+                <linearGradient id="treadleGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#292F38"/>
+                  <stop offset="100%" stop-color="#12161B"/>
+                </linearGradient>
+                <radialGradient id="ledGreen" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#5BFF9E" stop-opacity="0.95"/>
+                  <stop offset="60%" stop-color="#10B981" stop-opacity="0.55"/>
+                  <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+                </radialGradient>
+                <radialGradient id="ledCyan" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.95"/>
+                  <stop offset="60%" stop-color="#06B6D4" stop-opacity="0.55"/>
+                  <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+                </radialGradient>
+                <pattern id="gripDots" width="8" height="8" patternUnits="userSpaceOnUse">
+                  <circle cx="2" cy="2" r="1" fill="#323945"/>
+                  <circle cx="6" cy="6" r="1" fill="#232933"/>
+                </pattern>
+              </defs>
+
+              <!-- Rear I/O Panel Strip -->
+              <rect x="40" y="54" width="600" height="36" rx="8" fill="#101318" stroke="#282F3A" stroke-width="1.5"/>
+              <text x="50" y="34" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="11" font-weight="600" letter-spacing="0.06em">REAR I/O PANEL (TOP EDGE)</text>
+
+              <!-- Individual Rear Ports -->
+              <g font-family="Inter, sans-serif" font-size="10" font-weight="600" text-anchor="middle">
+                <rect x="64" y="60" width="44" height="24" rx="5" fill="#1A2029" stroke="#4B5563" stroke-width="1.4"/>
+                <circle cx="86" cy="72" r="5" fill="#0B0D10" stroke="#9CA3AF" stroke-width="1.2"/>
+                <text x="86" y="48" fill="#D1D5DB">IN</text>
+
+                <rect x="130" y="60" width="76" height="24" rx="5" fill="#1A2029" stroke="#4B5563" stroke-width="1.4"/>
+                <circle cx="168" cy="72" r="5" fill="#0B0D10" stroke="#9CA3AF" stroke-width="1.2"/>
+                <text x="168" y="48" fill="#D1D5DB">EXP / TRS MIDI</text>
+
+                <rect x="228" y="60" width="58" height="24" rx="5" fill="#1A2029" stroke="#4B5563" stroke-width="1.4"/>
+                <circle cx="257" cy="72" r="5" fill="#0B0D10" stroke="#9CA3AF" stroke-width="1.2"/>
+                <text x="257" y="48" fill="#D1D5DB">OUT L/M</text>
+
+                <rect x="304" y="60" width="48" height="24" rx="5" fill="#1A2029" stroke="#4B5563" stroke-width="1.4"/>
+                <circle cx="328" cy="72" r="5" fill="#0B0D10" stroke="#9CA3AF" stroke-width="1.2"/>
+                <text x="328" y="48" fill="#D1D5DB">OUT R</text>
+
+                <rect x="370" y="60" width="54" height="24" rx="5" fill="#1A2029" stroke="#4B5563" stroke-width="1.4"/>
+                <circle cx="397" cy="72" r="4" fill="#0B0D10" stroke="#9CA3AF" stroke-width="1.2"/>
+                <text x="397" y="48" fill="#D1D5DB">PHONES</text>
+
+                <!-- Highlighted USB-C Port -->
+                <rect x="448" y="59" width="76" height="26" rx="7" fill="#2A1610" stroke="#F05A28" stroke-width="2"/>
+                <rect x="466" y="68" width="40" height="8" rx="4" fill="#0B0D10" stroke="#F05A28" stroke-width="1.4"/>
+                <text x="486" y="47" fill="#F05A28" font-size="11" font-weight="700">USB-C</text>
+
+                <rect x="548" y="60" width="60" height="24" rx="5" fill="#1A2029" stroke="#4B5563" stroke-width="1.4"/>
+                <circle cx="578" cy="72" r="4.5" fill="#0B0D10" stroke="#9CA3AF" stroke-width="1.2"/>
+                <text x="578" y="48" fill="#D1D5DB">DC 9V</text>
+              </g>
+
+              <!-- Main Gunmetal Chassis -->
+              <rect x="36" y="90" width="612" height="360" rx="22" fill="url(#chassisGrad)" stroke="#3A424F" stroke-width="2"/>
+
+              <!-- Glossy Upper Display/Control Bezel -->
+              <rect x="58" y="110" width="568" height="206" rx="16" fill="url(#bezelGrad)" stroke="#2A313D" stroke-width="1.5"/>
+
+              <!-- MASTER Knob (Top-Left of Bezel) -->
+              <g>
+                <circle cx="116" cy="176" r="28" fill="#232831" stroke="#4B5563" stroke-width="1.8"/>
+                <circle cx="116" cy="176" r="20" fill="#14181F" stroke="#374151" stroke-width="1.2"/>
+                <line x1="116" y1="176" x2="104" y2="160" stroke="#F3F4F6" stroke-width="2.6" stroke-linecap="round"/>
+                <text x="116" y="220" text-anchor="middle" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="11" font-weight="600" letter-spacing="0.08em">MASTER</text>
+              </g>
+
+              <!-- 2.4" TFT LCD Screen -->
+              <g>
+                <rect x="172" y="126" width="232" height="132" rx="8" fill="#090B0E" stroke="#374151" stroke-width="2"/>
+                <!-- Live Mini LCD Preview Content -->
+                <rect x="180" y="134" width="216" height="18" rx="3" fill="#0F2634"/>
+                <text x="187" y="146" fill="#38BDF8" font-family="Space Grotesk, sans-serif" font-size="10" font-weight="700">OPENGP150</text>
+                <text x="389" y="146" text-anchor="end" fill="#4ADE80" font-family="Inter, sans-serif" font-size="9" font-weight="600">58.5% · 48k</text>
+                <text x="187" y="168" fill="#F3F4F6" font-family="Space Grotesk, sans-serif" font-size="14" font-weight="700">P001 Studio Rig</text>
+                <rect x="364" y="156" width="32" height="16" rx="4" fill="#F05A28"/>
+                <text x="380" y="167" text-anchor="middle" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="9" font-weight="700">S1</text>
+                <!-- Mini 2x6 Block Grid -->
+                <g font-family="Inter, sans-serif" font-size="7.5" font-weight="700" text-anchor="middle">
+                  <rect x="184" y="180" width="31" height="20" rx="3" fill="#1E3A5F" stroke="#38BDF8" stroke-width="1"/><text x="199.5" y="193" fill="#E0F2FE">PRE</text>
+                  <rect x="219" y="180" width="31" height="20" rx="3" fill="#1F242C" stroke="#374151" stroke-width="1"/><text x="234.5" y="193" fill="#6B7280">WAH</text>
+                  <rect x="254" y="180" width="31" height="20" rx="3" fill="#451A03" stroke="#F59E0B" stroke-width="1"/><text x="269.5" y="193" fill="#FEF3C7">DST</text>
+                  <rect x="289" y="180" width="31" height="20" rx="3" fill="#431407" stroke="#F05A28" stroke-width="1"/><text x="304.5" y="193" fill="#FFEDD5">NAM</text>
+                  <rect x="324" y="180" width="31" height="20" rx="3" fill="#1F242C" stroke="#374151" stroke-width="1"/><text x="339.5" y="193" fill="#6B7280">AMP</text>
+                  <rect x="359" y="180" width="31" height="20" rx="3" fill="#1F242C" stroke="#374151" stroke-width="1"/><text x="374.5" y="193" fill="#6B7280">NR</text>
+
+                  <rect x="184" y="205" width="31" height="20" rx="3" fill="#134E4A" stroke="#2DD4BF" stroke-width="1"/><text x="199.5" y="218" fill="#CCFBF1">CAB</text>
+                  <rect x="219" y="205" width="31" height="20" rx="3" fill="#14532D" stroke="#4ADE80" stroke-width="1"/><text x="234.5" y="218" fill="#DCFCE7">EQ</text>
+                  <rect x="254" y="205" width="31" height="20" rx="3" fill="#1E1B4B" stroke="#818CF8" stroke-width="1"/><text x="269.5" y="218" fill="#E0E7FF">MOD</text>
+                  <rect x="289" y="205" width="31" height="20" rx="3" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/><text x="304.5" y="218" fill="#E0F2FE">DLY</text>
+                  <rect x="324" y="205" width="31" height="20" rx="3" fill="#3B0764" stroke="#C084FC" stroke-width="1"/><text x="339.5" y="218" fill="#F3E8FF">RVB</text>
+                  <rect x="359" y="205" width="31" height="20" rx="3" fill="#1F242C" stroke="#374151" stroke-width="1"/><text x="374.5" y="218" fill="#6B7280">VOL</text>
+                </g>
+                <text x="186" y="246" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="8.5">PARA: Edit  ·  BACK: Stomp Deck  ·  FS A/B</text>
+              </g>
+
+              <!-- K1, K2, K3 Quick-Adjust Knobs Directly Below LCD -->
+              <g font-family="Inter, sans-serif" font-size="10" font-weight="600" text-anchor="middle">
+                <circle cx="212" cy="285" r="17" fill="#232831" stroke="#4B5563" stroke-width="1.6"/>
+                <line x1="212" y1="285" x2="212" y2="271" stroke="#F3F4F6" stroke-width="2" stroke-linecap="round"/>
+                <text x="212" y="311" fill="#9CA3AF">K1</text>
+
+                <circle cx="288" cy="285" r="17" fill="#232831" stroke="#4B5563" stroke-width="1.6"/>
+                <line x1="288" y1="285" x2="298" y2="276" stroke="#F3F4F6" stroke-width="2" stroke-linecap="round"/>
+                <text x="288" y="311" fill="#9CA3AF">K2</text>
+
+                <circle cx="364" cy="285" r="17" fill="#232831" stroke="#4B5563" stroke-width="1.6"/>
+                <line x1="364" y1="285" x2="354" y2="275" stroke="#F3F4F6" stroke-width="2" stroke-linecap="round"/>
+                <text x="364" y="311" fill="#9CA3AF">K3</text>
+              </g>
+
+              <!-- PARA Push-Encoder + BT Status LED -->
+              <g>
+                <circle cx="492" cy="176" r="30" fill="#232831" stroke="#6B7280" stroke-width="2"/>
+                <circle cx="492" cy="176" r="21" fill="#14181F" stroke="#374151" stroke-width="1.3"/>
+                <text x="492" y="138" text-anchor="middle" fill="#D1D5DB" font-family="Inter, sans-serif" font-size="11" font-weight="700" letter-spacing="0.08em">PARA</text>
+                <!-- Glowing Blue Bluetooth Status Indicator -->
+                <circle cx="566" cy="176" r="14" fill="#0B1B2E" stroke="#1D4ED8" stroke-width="1"/>
+                <text x="566" y="180" text-anchor="middle" fill="#60A5FA" font-family="Space Grotesk, sans-serif" font-size="11" font-weight="700">BT</text>
+              </g>
+
+              <!-- 2x3 Button Matrix Below PARA -->
+              <g font-family="Inter, sans-serif" font-size="9.5" font-weight="600" text-anchor="middle">
+                <!-- Row 1: BACK / GLOBAL / BT -->
+                <circle cx="456" cy="242" r="11" fill="#1F242D" stroke="#4B5563" stroke-width="1.4"/>
+                <text x="456" y="263" fill="#9CA3AF">BACK</text>
+                <circle cx="514" cy="242" r="11" fill="#1F242D" stroke="#4B5563" stroke-width="1.4"/>
+                <text x="514" y="263" fill="#9CA3AF">GLOBAL</text>
+                <circle cx="572" cy="242" r="11" fill="#1F242D" stroke="#4B5563" stroke-width="1.4"/>
+                <text x="572" y="263" fill="#9CA3AF">BT</text>
+
+                <!-- Row 2: EDIT / SAVE / DRUM -->
+                <circle cx="456" cy="285" r="11" fill="#1F242D" stroke="#4B5563" stroke-width="1.4"/>
+                <text x="456" y="306" fill="#9CA3AF">EDIT</text>
+                <circle cx="514" cy="285" r="11" fill="#1F242D" stroke="#4B5563" stroke-width="1.4"/>
+                <text x="514" y="306" fill="#9CA3AF">SAVE</text>
+                <circle cx="572" cy="285" r="11" fill="#1F242D" stroke="#4B5563" stroke-width="1.4"/>
+                <text x="572" y="306" fill="#9CA3AF">DRUM</text>
+              </g>
+
+              <!-- Lower Stepped Footswitch Deck -->
+              <line x1="56" y1="336" x2="628" y2="336" stroke="#374151" stroke-width="1.5"/>
+
+              <!-- FS A -->
+              <g>
+                <circle cx="148" cy="392" r="44" fill="url(#ledGreen)"/>
+                <circle cx="148" cy="392" r="28" fill="#0B0D10" stroke="#34D399" stroke-width="4.5"/>
+                <circle cx="148" cy="392" r="16" fill="#9CA3AF" stroke="#E5E7EB" stroke-width="1.6"/>
+                <circle cx="148" cy="392" r="10" fill="#6B7280"/>
+                <text x="206" y="397" fill="#F3F4F6" font-family="Space Grotesk, sans-serif" font-size="18" font-weight="700">FS A</text>
+                <text x="148" y="438" text-anchor="middle" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="9.5" font-weight="600">HOLD: TAP TEMPO</text>
+              </g>
+
+              <!-- Center GP-150 Wordmark -->
+              <g text-anchor="middle">
+                <text x="342" y="388" fill="#F3F4F6" font-family="Space Grotesk, sans-serif" font-size="28" font-weight="700" letter-spacing="0.06em">GP-150</text>
+                <text x="342" y="408" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="10" font-weight="600" letter-spacing="0.08em">TAP A+B: TUNER  ·  HOLD: LOOPER</text>
+                <text x="342" y="424" fill="#F05A28" font-family="Inter, sans-serif" font-size="9.5" font-weight="600" letter-spacing="0.06em">OPENGP150 FIRMWARE</text>
+              </g>
+
+              <!-- FS B -->
+              <g>
+                <circle cx="536" cy="392" r="44" fill="url(#ledCyan)"/>
+                <circle cx="536" cy="392" r="28" fill="#0B0D10" stroke="#22D3EE" stroke-width="4.5"/>
+                <circle cx="536" cy="392" r="16" fill="#9CA3AF" stroke="#E5E7EB" stroke-width="1.6"/>
+                <circle cx="536" cy="392" r="10" fill="#6B7280"/>
+                <text x="458" y="397" fill="#F3F4F6" font-family="Space Grotesk, sans-serif" font-size="18" font-weight="700">FS B</text>
+                <text x="536" y="438" text-anchor="middle" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="9.5" font-weight="600">HOLD: CYCLE MODE</text>
+              </g>
+
+              <!-- Right Built-in Expression Treadle (EXP 1-A / 1-B) -->
+              <g>
+                <rect x="670" y="76" width="166" height="390" rx="22" fill="#171B22" stroke="#3A424F" stroke-width="2"/>
+                <rect x="684" y="92" width="138" height="358" rx="16" fill="url(#treadleGrad)" stroke="#4B5563" stroke-width="1.5"/>
+                <rect x="696" y="106" width="114" height="330" rx="12" fill="url(#gripDots)" opacity="0.9"/>
+                <text x="753" y="254" text-anchor="middle" fill="#F3F4F6" font-family="Space Grotesk, sans-serif" font-size="18" font-weight="700" letter-spacing="0.08em">EXP</text>
+                <text x="753" y="276" text-anchor="middle" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="10.5" font-weight="600">1-A / 1-B</text>
+                <text x="753" y="294" text-anchor="middle" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="9.5">TOE SWITCH</text>
+                <text x="753" y="486" text-anchor="middle" fill="#9CA3AF" font-family="Inter, sans-serif" font-size="10" font-weight="600">4-TARGET MORPH + AUTO-ENGAGE</text>
+              </g>
+
+              <!-- 6 Interactive Numbered Callout Pins -->
+              <g font-family="Space Grotesk, sans-serif" font-size="12" font-weight="700" text-anchor="middle">
+                <g class="hw-pin" data-hw="1" role="button" tabindex="0" aria-pressed="true" aria-label="Callout 1: USB-C Flash, Audio and MIDI">
+                  <circle class="hw-pin-ring" cx="486" cy="96" r="17" fill="#F05A28" fill-opacity="0.25" opacity="1"/>
+                  <circle class="hw-pin-core" cx="486" cy="96" r="11" fill="#F05A28" stroke="#FFFFFF" stroke-width="2"/>
+                  <text x="486" y="100" fill="#FFFFFF">1</text>
+                </g>
+                <g class="hw-pin" data-hw="2" role="button" tabindex="0" aria-pressed="false" aria-label="Callout 2: TFT LCD and K1-K3 Knobs">
+                  <circle class="hw-pin-ring" cx="288" cy="126" r="17" fill="#F05A28" fill-opacity="0.25" opacity="0"/>
+                  <circle class="hw-pin-core" cx="288" cy="126" r="11" fill="#171B22" stroke="#F05A28" stroke-width="2"/>
+                  <text x="288" y="130" fill="#FFFFFF">2</text>
+                </g>
+                <g class="hw-pin" data-hw="3" role="button" tabindex="0" aria-pressed="false" aria-label="Callout 3: PARA Encoder and 6 Buttons">
+                  <circle class="hw-pin-ring" cx="536" cy="216" r="17" fill="#F05A28" fill-opacity="0.25" opacity="0"/>
+                  <circle class="hw-pin-core" cx="536" cy="216" r="11" fill="#171B22" stroke="#F05A28" stroke-width="2"/>
+                  <text x="536" y="220" fill="#FFFFFF">3</text>
+                </g>
+                <g class="hw-pin" data-hw="4" role="button" tabindex="0" aria-pressed="false" aria-label="Callout 4: FS A and FS B Footswitches">
+                  <circle class="hw-pin-ring" cx="238" cy="378" r="17" fill="#F05A28" fill-opacity="0.25" opacity="0"/>
+                  <circle class="hw-pin-core" cx="238" cy="378" r="11" fill="#171B22" stroke="#F05A28" stroke-width="2"/>
+                  <text x="238" y="382" fill="#FFFFFF">4</text>
+                </g>
+                <g class="hw-pin" data-hw="5" role="button" tabindex="0" aria-pressed="false" aria-label="Callout 5: Expression Pedal 1-A / 1-B">
+                  <circle class="hw-pin-ring" cx="753" cy="146" r="17" fill="#F05A28" fill-opacity="0.25" opacity="0"/>
+                  <circle class="hw-pin-core" cx="753" cy="146" r="11" fill="#171B22" stroke="#F05A28" stroke-width="2"/>
+                  <text x="753" y="150" fill="#FFFFFF">5</text>
+                </g>
+                <g class="hw-pin" data-hw="6" role="button" tabindex="0" aria-pressed="false" aria-label="Callout 6: Rear Audio I/O and TRS MIDI">
+                  <circle class="hw-pin-ring" cx="206" cy="96" r="17" fill="#F05A28" fill-opacity="0.25" opacity="0"/>
+                  <circle class="hw-pin-core" cx="206" cy="96" r="11" fill="#171B22" stroke="#F05A28" stroke-width="2"/>
+                  <text x="206" y="100" fill="#FFFFFF">6</text>
+                </g>
+              </g>
+            </svg>
+          </div>
+
+          <!-- Selected Hardware Callout Details -->
+          <div class="lg:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-5">
+            <div>
+              <div class="ui-text text-silver font-medium mb-3">Select a hardware zone</div>
+              <div id="hw-pin-buttons" class="grid grid-cols-3 gap-2">
+                <button type="button" data-hw-btn="1" aria-pressed="true" class="segmented-btn text-center border-hairline border">1 · USB-C</button>
+                <button type="button" data-hw-btn="2" aria-pressed="false" class="segmented-btn text-center border-hairline border">2 · LCD</button>
+                <button type="button" data-hw-btn="3" aria-pressed="false" class="segmented-btn text-center border-hairline border">3 · PARA</button>
+                <button type="button" data-hw-btn="4" aria-pressed="false" class="segmented-btn text-center border-hairline border">4 · FS A/B</button>
+                <button type="button" data-hw-btn="5" aria-pressed="false" class="segmented-btn text-center border-hairline border">5 · EXP</button>
+                <button type="button" data-hw-btn="6" aria-pressed="false" class="segmented-btn text-center border-hairline border">6 · Rear I/O</button>
+              </div>
+              <div class="mt-6 pt-5 border-t border-hairline">
+                <div id="hw-detail-badge" class="inline-flex items-center gap-2 ui-text font-medium text-vermilion">Callout 1 · Top Rear Edge</div>
+                <h3 id="hw-detail-title" class="font-display font-semibold text-xl text-alabaster mt-2">USB-C (Flash, Audio &amp; MIDI)</h3>
+                <p id="hw-detail-body" class="ui-text text-silver mt-2.5 leading-relaxed">
+                  Connect a data-capable USB-C cable directly to your computer or Android phone (OTG). Powers 48 kHz UAC2 stereo audio/Re-Amp, USB-MIDI editing, .ogfx plugin uploads, and safe Mode 2 firmware flashing (PID 0x0186 App Mode / 0x0187 Bootloader).
+                </p>
+                <ul id="hw-detail-list" class="mt-4 space-y-1.5 ui-text text-silver list-disc pl-4">
+                  <li>No Zadig driver needed on Windows (inbox winmm.dll + usbaudio2.sys)</li>
+                  <li>Linux non-root access via included 99-opengp150.rules</li>
+                  <li>Always keep a data cable (not charge-only) connected during flashing</li>
+                </ul>
+              </div>
+            </div>
+            <div class="pt-4 border-t border-hairline ui-text text-silver">
+              Sector 0 FCB and the factory recovery bootloader are never overwritten by OpenGP150.
+            </div>
+          </div>
+        </div>
+
+        <!-- 4-Step Visual Installation Guide -->
+        <div class="mt-14">
+          <div class="flex flex-wrap items-center justify-between gap-4">
+            <h3 class="font-display font-semibold text-2xl text-alabaster">4-step firmware installation</h3>
+            <div id="install-os-tabs" role="tablist" aria-label="Install instructions platform" class="segmented-group flex-wrap">
+              <button type="button" role="tab" data-install-os="desktop" aria-selected="true" class="segmented-btn">Desktop CLI / Suite</button>
+              <button type="button" role="tab" data-install-os="linux" aria-selected="false" class="segmented-btn">Linux Qt6</button>
+              <button type="button" role="tab" data-install-os="android" aria-selected="false" class="segmented-btn">Android OTG / BLE</button>
+            </div>
+          </div>
+
+          <div class="mt-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+            <!-- Step 1 -->
+            <div class="rounded-2xl border border-hairline bg-graphite p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div class="ui-text font-semibold text-vermilion tabular">STEP 01</div>
+                <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Download &amp; verify SHA-256</h4>
+                <p id="inst-step1-text" class="ui-text text-silver mt-2">
+                  Grab <span class="text-alabaster">OpenGP150-FW-0.5.3-hotfix.4.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
+                </p>
+              </div>
+              <pre id="inst-step1-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">shasum -a 256 -c SHA256SUMS.txt</pre>
+            </div>
+
+            <!-- Step 2 -->
+            <div class="rounded-2xl border border-hairline bg-graphite p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div class="ui-text font-semibold text-vermilion tabular">STEP 02</div>
+                <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Run safety gate</h4>
+                <p id="inst-step2-text" class="ui-text text-silver mt-2">
+                  Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.
+                </p>
+              </div>
+              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.4.bin
+# SAFE FOR PHYSICAL GP-150 HARDWARE</pre>
+            </div>
+
+            <!-- Step 3 -->
+            <div class="rounded-2xl border border-hairline bg-graphite p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div class="ui-text font-semibold text-vermilion tabular">STEP 03</div>
+                <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Connect USB-C &amp; flash</h4>
+                <p id="inst-step3-text" class="ui-text text-silver mt-2">
+                  Plug into the rear USB-C port (callout 1). Works from App Mode (<span class="tabular">0x0186</span>) or Mode 2 Bootloader (<span class="tabular">0x0187</span>).
+                </p>
+              </div>
+              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.4.bin</pre>
+            </div>
+
+            <!-- Step 4 -->
+            <div class="rounded-2xl border border-hairline bg-graphite p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div class="ui-text font-semibold text-vermilion tabular">STEP 04</div>
+                <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Boot check &amp; Auto Trim</h4>
+                <p id="inst-step4-text" class="ui-text text-silver mt-2">
+                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122504</span>, then run the 5s "Strum Hard" Auto Input Trim Wizard (<span class="tabular">-6 dBFS</span> target).
+                </p>
+              </div>
+              <div class="grid grid-cols-3 gap-1.5 pt-1">
+                <img src="images/lcd_home.png" alt="GP-150 Home LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_autotrim.png" alt="GP-150 5-second Auto Input Trim Wizard LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_global.png" alt="GP-150 Global Settings LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive 1:1 Hardware Emulator LCD Screen Guide -->
+    <section id="lcd-guide" class="py-20 sm:py-28 px-4 sm:px-6 lg:px-8 border-b border-hairline scroll-mt-20">
+      <div class="max-w-6xl mx-auto">
+        <div class="flex flex-wrap items-end justify-between gap-4">
+          <div class="max-w-3xl">
+            <h2 class="section-heading">1:1 hardware emulator &amp; LCD screen guide</h2>
+            <p class="body-text mt-4">
+              Every screenshot below is captured straight from the exact <span class="text-alabaster">320×240</span> firmware renderer running inside <span class="text-alabaster">opengp150 --emulator</span>—test screens, presets, and MIDI gestures with zero pedal attached.
+            </p>
+          </div>
+          <pre class="text-xs bg-graphite border border-hairline rounded-lg px-3.5 py-2.5 text-silver overflow-x-auto">opengp150 --emulator
+opengp150 --emu-snapshot stomp ./lcd_stomp.png</pre>
+        </div>
+
+        <div class="mt-10 rounded-2xl border border-hairline bg-graphite overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
+          <!-- Screen Selector Rail -->
+          <div class="lg:col-span-4 p-4 sm:p-5 bg-obsidian/45">
+            <div id="lcd-tab-list" role="tablist" aria-label="Emulator LCD screens" class="grid grid-cols-2 lg:grid-cols-1 gap-1.5">
+              <!-- Populated by JS -->
+            </div>
+          </div>
+
+          <!-- Machined TFT Bezel Viewer -->
+          <div class="lg:col-span-8 p-5 sm:p-7 flex flex-col justify-between gap-6">
+            <div class="rounded-2xl border border-hairline bg-obsidian p-4 sm:p-6 flex flex-col items-center">
+              <div class="w-full max-w-[640px] rounded-xl border-2 border-[#2E3642] bg-[#06080A] p-2.5 sm:p-3 shadow-2xl">
+                <img id="lcd-preview-img" src="images/lcd_home.png" alt="GP-150 Home Rig View LCD screenshot" width="640" height="480" class="w-full h-auto rounded lcd-pixelated block">
+              </div>
+              <div class="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 ui-text text-silver tabular">
+                <span>320×240 RGB565 (2× crisp scale)</span>
+                <span id="lcd-preview-file">docs/images/lcd_home.png</span>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-12 gap-5 items-start">
+              <div class="sm:col-span-8">
+                <h3 id="lcd-preview-title" class="font-display font-semibold text-2xl text-alabaster">Home Rig View</h3>
+                <p id="lcd-preview-desc" class="ui-text text-silver mt-2 leading-relaxed">
+                  Displays active preset, scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.
+                </p>
+              </div>
+              <div class="sm:col-span-4 rounded-xl border border-hairline bg-obsidian/60 p-4">
+                <div class="ui-text font-medium text-alabaster mb-2">On-pedal controls</div>
+                <ul id="lcd-preview-controls" class="space-y-1.5 ui-text text-silver list-disc pl-4">
+                  <li>Push PARA: edit block params</li>
+                  <li>BACK: open Stomp Deck</li>
+                  <li>K1–K3: quick-adjust knobs</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Custom C/C++ Effect Plugins (.ogfx SDK) Section -->
+    <section id="custom-fx" class="py-20 sm:py-28 px-4 sm:px-6 lg:px-8 border-b border-hairline scroll-mt-20">
+      <div class="max-w-6xl mx-auto">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+          <div class="lg:col-span-6">
+            <h2 class="section-heading">Write custom C/C++ FX plugins (.ogfx)</h2>
+            <p class="body-text mt-4">
+              Ship your own real-time DSP straight to the GP-150 using the bare-metal <span class="text-alabaster">sdk/opengp150_fx.h</span> C ABI. Up to <span class="text-alabaster tabular">8</span> persistent plugins fit in QSPI flash (<span class="tabular">0x00FA_C000..0x00FE_C000</span>), each with <span class="tabular">32 KiB</span> PIC Thumb-2 code and <span class="tabular">32 KiB</span> zero-init SDRAM state.
+            </p>
+            <ul class="mt-5 space-y-2 ui-text text-silver list-disc pl-5">
+              <li>Cortex-M7F D-cache clean &amp; I-cache invalidate on load for rock-solid execution</li>
+              <li>550k-cycle × 3 audio watchdog with automatic bypass + NaN/Inf ±16.0 output clamp</li>
+              <li>Upload and re-classify live across CLI, Desktop Suite, Linux Qt6, and Android</li>
+            </ul>
+
+            <div class="mt-6">
+              <div class="ui-text font-medium text-alabaster mb-2.5">12 user-assignable FX categories (re-classify live anytime)</div>
+              <div class="flex flex-wrap gap-2 ui-text font-medium">
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-sky-300">PRE</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-amber-300">WAH</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-orange-300">DST</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-red-300">AMP</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-emerald-300">NR</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-teal-300">CAB</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-lime-300">EQ</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-indigo-300">MOD</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-cyan-300">DLY</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-purple-300">RVB</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-zinc-200">VOL</span>
+                <span class="px-2.5 py-1 rounded-lg border border-hairline bg-graphite text-vermilion">OTHER</span>
+              </div>
+            </div>
+
+            <div class="mt-7">
+              <a href="https://github.com/GalangKangin/OpenGP150/blob/main/docs/CUSTOM_FX_SDK.md" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-5 py-3 rounded-xl border border-hairline bg-graphite hover:border-vermilion text-alabaster font-medium ui-text hw-transition">
+                <span>Read Custom FX SDK Guide</span>
+                <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M5 11L11 5M11 5H6M11 5V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </a>
+            </div>
+          </div>
+
+          <div class="lg:col-span-6 rounded-2xl border border-hairline bg-graphite p-5 sm:p-6 space-y-4">
+            <div class="flex items-center justify-between border-b border-hairline pb-3">
+              <span class="font-display font-semibold text-base text-alabaster">Quickstart: compile, upload &amp; classify</span>
+              <span class="ui-text text-silver">clang / arm-none-eabi-gcc</span>
+            </div>
+            <pre class="text-xs sm:text-[13px] leading-relaxed bg-obsidian border border-hairline rounded-xl p-4 text-silver overflow-x-auto"># 1. Compile reference C++ Warm Fuzz [DST] &amp; C Tremolo [MOD]
+./examples/custom_fx/build_examples.sh
+
+# 2. Inspect header, CRC32 &amp; parameter descriptors
+opengp150 --inspect-fx examples/custom_fx/warm_fuzz_dst.ogfx
+
+# 3. Upload to slot 0, classify as DST &amp; assign to chain slot 3
+opengp150 --upload-fx examples/custom_fx/warm_fuzz_dst.ogfx \
+  --slot 0 --category dst --assign 3
+
+# 4. List installed plugins or re-classify live without re-upload
+opengp150 --list-fx
+opengp150 --classify-fx 0 mod</pre>
+            <div class="grid grid-cols-3 gap-3 pt-1 ui-text tabular">
+              <div class="rounded-xl border border-hairline bg-obsidian/60 p-3">
+                <div class="text-silver">Plugin Slots</div>
+                <div class="text-alabaster font-semibold mt-0.5">8 × 32 KiB</div>
+              </div>
+              <div class="rounded-xl border border-hairline bg-obsidian/60 p-3">
+                <div class="text-silver">Per-Plugin RAM</div>
+                <div class="text-alabaster font-semibold mt-0.5">32 KiB SDRAM</div>
+              </div>
+              <div class="rounded-xl border border-hairline bg-obsidian/60 p-3">
+                <div class="text-silver">Watchdog Limit</div>
+                <div class="text-alabaster font-semibold mt-0.5">550k cyc × 3</div>
               </div>
             </div>
           </div>
@@ -535,19 +1047,43 @@
       <div class="max-w-6xl mx-auto">
         <h2 class="section-heading">Built for real rigs and studio desks</h2>
 
-        <div class="mt-12 border-t border-hairline">
+        <!-- Measured Hardware Benchmark Strip -->
+        <div class="mt-8 grid grid-cols-2 lg:grid-cols-4 gap-4 tabular">
+          <div class="rounded-2xl border border-hairline bg-graphite p-5">
+            <div class="ui-text text-silver">Live P001 CPU (792 MHz)</div>
+            <div class="font-display font-bold text-2xl sm:text-3xl text-emerald-400 mt-1">58.5%</div>
+            <div class="ui-text text-silver mt-1">Down from 74.0% baseline</div>
+          </div>
+          <div class="rounded-2xl border border-hairline bg-graphite p-5">
+            <div class="ui-text text-silver">NAM A2-Lite Kernel</div>
+            <div class="font-display font-bold text-2xl sm:text-3xl text-alabaster mt-1">-18.3%</div>
+            <div class="ui-text text-silver mt-1">283,964 cyc · ≤ 1e-5 parity</div>
+          </div>
+          <div class="rounded-2xl border border-hairline bg-graphite p-5">
+            <div class="ui-text text-silver">Analog Round-Trip</div>
+            <div class="font-display font-bold text-2xl sm:text-3xl text-alabaster mt-1">~3.5–4.0 ms</div>
+            <div class="ui-text text-silver mt-1">0 / 0 DMA overruns (rec=0)</div>
+          </div>
+          <div class="rounded-2xl border border-hairline bg-graphite p-5">
+            <div class="ui-text text-silver">USB-MIDI Control RTT</div>
+            <div class="font-display font-bold text-2xl sm:text-3xl text-alabaster mt-1">2.66 ms</div>
+            <div class="ui-text text-silver mt-1">Median (1.73 min · 3.11 p95)</div>
+          </div>
+        </div>
+
+        <div class="mt-10 border-t border-hairline">
           <!-- Row 1: Asymmetric 5 / 7 Editorial Split -->
           <div class="grid grid-cols-1 md:grid-cols-12 border-b border-hairline divide-y md:divide-y-0 md:divide-x divide-hairline">
             <div class="md:col-span-5 py-8 md:pr-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Gateway v1.1 NAM, 1:1 circuit FX &amp; 3-Min Looper</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">DTCM-mirrored NAM, 1:1 FX &amp; .ogfx Plugins</h3>
               <p class="body-text mt-3">
-                Load Gateway v1.1 (v0.6.1) NAM A2-Lite &amp; A2-Nano captures, Sequential full rigs, Linear/Stereo .nam captures, or 10 user WAV IRs alongside 1:1 analog/studio circuit FX, Gapless Gigging Scenes (S1–S4), and a 3-minute SEMC SDRAM hardware looper.
+                Lossless DTCM-accelerated NAM A2-Lite &amp; A2-Nano captures, Dual NAM Series/Parallel, Poly Drop, Micro-Pitch, Acoustic Sim, Delay/Reverb Spillover, 3-Min SDRAM Looper, CC0/CC-BY Acoustic Drums (including 5/4 &amp; 7/8), and 8 persistent C/C++ .ogfx custom FX slots.
               </p>
             </div>
             <div class="md:col-span-7 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Complete MIDI, Stomp Deck &amp; Scene control</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">Setlists, EXP Morph &amp; Unified TRS/USB/BLE MIDI</h3>
               <p class="body-text mt-3">
-                Map Scenes (S1–S4, Scene+, Scene-), Looper controls, Global parameters, and all 18 block parameters over USB-MIDI, BLE MIDI, and TRS MIDI with 1-click MIDI Learn. Hold FS A+B on Main for Looper, hold FS A+B on Stomp Deck to switch modes, or open the Stomp EDIT popup and 4-page Global Help Guide right on the LCD.
+                8×32 Setlist &amp; Song Mode, 4 Gapless Scenes (S1–S4) with SDRAM NAM pre-staging and per-scene LED colors, 4-target EXP 1-A/1-B Morph + Auto-Engage, portable .ogp preset bundles, Factory CC Map, Visual 2×6 Stomp/MIDI GUI, BT MIDI Bridge, and 2-step Factory Reset.
               </p>
             </div>
           </div>
@@ -555,15 +1091,15 @@
           <!-- Row 2: Asymmetric 7 / 5 Editorial Split -->
           <div class="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-hairline">
             <div class="md:col-span-7 py-8 md:pr-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Clean DAW recording and monitoring</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">USB Re-Amp, Auto Input Trim &amp; Main Out Modes</h3>
               <p class="body-text mt-3">
-                Stream 48 kHz stereo audio over USB-C UAC2 with a dedicated direct monitor mute toggle so DAW monitoring never creates phased double sound. Adjust USB playback and USB record levels independently, and shape your room response with a global 4-band parametric EQ.
+                Route DAW DI tracks straight through OpenGP150 via USB Re-Amp mode with 0 dB unity 24-bit scaling. Calibrate single-coils or hot humbuckers in 5 seconds with the "Strum Hard" Auto Input Trim Wizard (-6 dBFS target), and run clean Stereo, Mono Sum (0.5×(L+R)), or Left Only Main Out.
               </p>
             </div>
             <div class="md:col-span-5 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">864 MHz EXTREME DVFS &amp; Bluetooth clarity</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">864 MHz EXTREME DVFS &amp; Cross-Platform Suites</h3>
               <p class="body-text mt-3">
-                Compiled in no_std Rust for NXP i.MX RT1062 Cortex-M7F with 528–792 MHz AUTO DVFS, session-safe 864 MHz EXTREME mode, TEMPMON thermal/battery protection, hysteresis-locked Bluetooth A2DP stereo slip alignment, and strict DTCM/DMA limits under 16 KiB.
+                no_std Rust on NXP i.MX RT1062 Cortex-M7F with 528–792 MHz AUTO DVFS, 864 MHz EXTREME mode, TEMPMON protection, strict DTCM/DMA &lt; 16 KiB ceilings, and matching suites on macOS, Windows, Linux Qt6, and Android (USB-C OTG Flasher + BLE OTA).
               </p>
             </div>
           </div>
@@ -576,7 +1112,7 @@
       <div class="max-w-6xl mx-auto">
         <h2 class="section-heading">Edit from any desk or pedalboard</h2>
         <p class="body-text mt-4">
-          One synchronized release pipeline builds the bare-metal firmware image alongside native companion suites for macOS, Windows, and Android.
+          One synchronized release pipeline builds the bare-metal firmware image alongside native companion suites for macOS, Windows, Linux (Qt6), and Android.
         </p>
 
         <!-- Connected Segmented Target Selector -->
@@ -585,6 +1121,7 @@
             <button type="button" role="tab" data-platform="firmware" aria-selected="true" class="segmented-btn flex-1 sm:flex-none">GP-150 Firmware</button>
             <button type="button" role="tab" data-platform="macos" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">macOS Suite</button>
             <button type="button" role="tab" data-platform="windows" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">Windows Suite</button>
+            <button type="button" role="tab" data-platform="linux" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">Linux Qt6 Suite</button>
             <button type="button" role="tab" data-platform="android" aria-selected="false" class="segmented-btn flex-1 sm:flex-none">Android Suite</button>
           </div>
         </div>
@@ -609,7 +1146,7 @@
               </div>
               <div class="pb-4 border-b border-hairline">
                 <div class="ui-text text-silver">Release artifact</div>
-                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.5.2.bin</div>
+                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.5.3-hotfix.4.bin</div>
               </div>
               <div>
                 <div class="ui-text text-silver">Verification and install</div>
@@ -706,7 +1243,7 @@
          2. Dynamic GitHub Releases Version Fetch (Includes Pre-Releases)
       --------------------------------------------------------------- */
       const releaseStatusText = document.getElementById('release-status-text');
-      let latestTag = 'v0.5.2';
+      let latestTag = 'v0.5.3-hotfix.4';
 
       async function fetchLatestRelease() {
         try {
@@ -1931,12 +2468,12 @@
         return {
           firmware: {
             title: 'GP-150 Bare-Metal Firmware',
-            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Runs 48 kHz audio with 1:1 analog FX, Gateway v1.1 NAM A2-Lite/A2-Nano captures, Gapless Scenes (S1–S4), 3-Min SDRAM Looper, 864 MHz EXTREME mode, and BT stereo alignment.',
+            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Runs 48 kHz audio at 58.5% measured CPU on P001 with DTCM-mirrored NAM A2-Lite, 8 persistent C/C++ .ogfx plugin slots, Setlists, Auto Trim, Spillover, 3-Min Looper, and 864 MHz EXTREME mode.',
             bullets: [
-              'Gateway v1.1 (0.5–0.7) NAM A2-Lite/A2-Nano, Sequential rigs, Linear/Stereo .nam & WAV IRs',
-              'Gapless Gigging Scenes (S1–S4) + 3-Minute SEMC SDRAM Looper (Pre-FX | Post-FX)',
-              'Full MIDI assignment for Scenes, Looper, Global & all 18 block params + 4-page Help Guide',
-              'Debounced Norm 1.0 / Fine 0.1 stepping, BtStereoAligner A2DP fix & TEMPMON thermal guard'
+              'DTCM-mirrored NAM A2-Lite (-18.3%, <= 1e-5 parity), Dual NAM Series/Parallel & Poly Drop',
+              '8 persistent C/C++ .ogfx Custom FX slots with live 12-category classification & watchdog',
+              'Setlist & Song Mode (8×32), 4-target EXP Morph + Auto-Engage, Spillover & USB Re-Amp',
+              'Factory CC Map across TRS/USB/BLE MIDI, 5s Auto Trim Wizard & 2-step Factory Reset'
             ],
             transport: 'USB-C flashing, USB-MIDI, Bluetooth BLE, 6.35 mm TRS MIDI',
             artifact: 'OpenGP150-FW-' + cleanVer + '.bin',
@@ -1944,45 +2481,324 @@
           },
           macos: {
             title: 'OpenGP150 Suite for macOS',
-            summary: 'Native Apple Silicon desktop editor built in Rust with instant USB-C and low-latency Bluetooth BLE editing, Gapless Scene & Looper decks, Gateway v1.1 NAM/IR Vault, and integrated OTA firmware checks.',
+            summary: 'Native Apple Silicon desktop editor built in Rust with instant USB-C and BLE MIDI editing, 1:1 Hardware Emulator (--emulator), .ogfx Custom FX uploader/classifier, Setlists, Visual 2×6 MIDI/Stomp GUI, and integrated OTA firmware checks.',
             bullets: [
-              'Gapless Scene strip (S1–S4) with 1-click MIDI Learn Scene & live 3-Minute Looper controls',
-              'Full Stomp Deck & MIDI CC Mapper supporting Scenes, Looper, Global & all 18 block params',
-              'Sequential NAM full-rig unpacking, Linear/Stereo .nam CAB import, and dual-mic speaker cone',
-              'Built-in OTA checker comparing installed firmware against GitHub Releases'
+              'Custom C/C++ .ogfx FX Library: upload, inspect, assign & live-reclassify all 12 categories',
+              '1:1 Hardware Emulator (--emulator) with Strum Input, virtual FS A/B, PNG & frame capture',
+              'Gapless Scenes (S1–S4), 3-Min Looper, Setlist Editor, .ogp bundles & Factory Reset',
+              'BT MIDI Controller Bridge & build-ID-aware GitHub Releases OTA updater'
             ],
             transport: 'USB-C native control and Bluetooth BLE',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-macos-arm64.zip',
-            install: 'Unzip GP-150 Custom Suite.app, verify checksums, and connect your GP-150 over USB-C or Bluetooth BLE.'
+            install: 'Unzip GP-150 Custom Suite.app (run xattr -dr com.apple.quarantine if Gatekeeper prompts), and connect over USB-C or BLE.'
           },
           windows: {
             title: 'OpenGP150 Suite for Windows',
-            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, DirectX 12 + OpenGL fallback, zero external DLL dependencies, Gapless Scenes, Looper control, and full MIDI mapping.',
+            summary: 'Self-contained x64 Windows desktop suite with PerMonitorV2 HiDPI scaling, DirectX 12 + OpenGL fallback, zero external DLLs, 1:1 Hardware Emulator, .ogfx Custom FX manager, Setlists, and full MIDI mapping.',
             bullets: [
-              'Plug-and-play inbox Windows USB-MIDI + Bluetooth BLE editing with zero Zadig drivers',
-              'Gapless Scenes (S1–S4), 3-Min Looper bar, MIDI Learn Scene & 18-param CC Mapper',
-              'Staged OTA firmware updater with automatic pre-flight safety verification',
+              'Plug-and-play inbox Windows USB-MIDI + BLE MIDI (do not install Zadig/WinUSB)',
+              'Custom C/C++ .ogfx FX upload/classification, 1:1 Emulator & Visual 2×6 MIDI/Stomp GUI',
+              'Setlists, 4-target EXP Morph, .ogp preset bundles, Factory Reset & live Themes',
               'Includes debug log launcher and crash diagnostics in LocalAppData'
             ],
             transport: 'USB-C class-compliant USB-MIDI (winmm.dll) and Windows Bluetooth BLE',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-windows-x64.zip',
             install: 'Extract the release archive, run gp150-suite.exe, and connect your GP-150 via USB-C or BLE.'
           },
+          linux: {
+            title: 'OpenGP150 Suite for Linux (Qt6)',
+            summary: 'Native C++17 + Qt6 Widgets GUI wrapper styled in dark Studio Graphite alongside the opengp150 CLI and gp150-suite editor, with udev rules for non-root USB-C access across App Mode, Bootloader, and SDP recovery.',
+            bullets: [
+              'Diagnostics, Scenes/Looper/MIDI, verify-gated Firmware Updater & Factory Reset tabs',
+              'Dedicated Custom C/C++ FX (.ogfx) panel: Browse, Upload, List, Re-Classify, Assign, Delete',
+              '10-screen 1:1 Emulator & Guide Capture preview launcher right inside the Qt6 window',
+              'Bundles install-linux.sh, .desktop launcher, and 99-opengp150.rules (84ef:0186/0187, 1fc9:0135)'
+            ],
+            transport: 'USB-C native control, USB-C flashing (udev), and ALSA/BlueZ BLE MIDI',
+            artifact: 'OpenGP150-Suite-' + cleanVer + '-linux-x64-qt.tar.gz',
+            install: 'Extract the tarball and run sudo ./install-linux.sh to install opengp150-qt, CLI binaries, desktop entry, and udev rules.'
+          },
           android: {
             title: 'OpenGP150 Suite for Android',
-            summary: 'Touch-first Jetpack Compose mobile controller with serialized high-MTU Bluetooth BLE transport and USB-C OTG Bulk support for pedalboard editing, Scenes, Looper, and MIDI mapping without a laptop.',
+            summary: 'Touch-first Jetpack Compose mobile controller with USB-C OTG Firmware Updater, serialized high-MTU Bluetooth BLE transport, BT MIDI Controller Bridge, .ogfx Custom FX management, and Factory Reset.',
             bullets: [
-              'Gapless Scene strip (S1–S4) with Learn Scn, 3-Min Looper screen & Mono/Stereo FX toggles',
-              'Interactive Stomp Deck & MIDI CC Mapper for Scenes, Looper, Global & all 18 block params',
-              'Gateway v1.1 NAM A2-Lite/A2-Nano & Sequential/Linear .nam import over windowed BLE/USB',
-              'Adaptive phone and tablet layouts with full system-bar inset handling'
+              'USB-C OTG Firmware Updater (GitHub Releases + local .bin picker) & BLE OTA flashing',
+              'Custom C/C++ .ogfx FX Vault card: import, re-classify live across 12 categories, assign & delete',
+              'Visual 2×6 Stomp/MIDI GUI, BT MIDI Controller Bridge, Setlists & 3-Min Looper',
+              'Demo simulator, adaptive phone/tablet layouts & dynamic Studio Graphite Themes'
             ],
-            transport: 'Bluetooth BLE (high-MTU serialized GATT) and USB-C OTG',
+            transport: 'Bluetooth BLE (high-MTU serialized GATT) and USB-C OTG (Bulk EP3)',
             artifact: 'OpenGP150-Suite-' + cleanVer + '-android.apk',
-            install: 'Download the signed APK from GitHub Releases, grant Bluetooth or USB-OTG permission, and pair with GP-150.'
+            install: 'Download the APK from GitHub Releases, grant Bluetooth or USB-OTG permission, and connect via USB-C OTG or BLE.'
           }
         };
       }
+
+      /* ---------------------------------------------------------------
+         5b. Interactive Physical GP-150 SVG Callouts
+      --------------------------------------------------------------- */
+      const hwCallouts = {
+        '1': {
+          badge: 'Callout 1 · Top Rear Edge',
+          title: 'USB-C (Flash, Audio & MIDI)',
+          body: 'Connect a data-capable USB-C cable directly to your computer or Android phone (OTG). Powers 48 kHz UAC2 stereo audio/Re-Amp, USB-MIDI editing, .ogfx plugin uploads, and safe Mode 2 firmware flashing (PID 0x0186 App Mode / 0x0187 Bootloader).',
+          bullets: [
+            'No Zadig driver needed on Windows (inbox winmm.dll + usbaudio2.sys)',
+            'Linux non-root access via included 99-opengp150.rules',
+            'Always keep a data cable (not charge-only) connected during flashing'
+          ]
+        },
+        '2': {
+          badge: 'Callout 2 · Center Console',
+          title: '2.4" TFT LCD & K1–K3 Knobs',
+          body: 'Crisp 320×240 RGB565 display rendering all 13 firmware screens including the Home Rig View, full-screen 2×4 Stomp Deck, Setlist Deck, and 5-second Auto Input Trim Wizard. K1–K3 directly adjust the three active quick parameters.',
+          bullets: [
+            'Live CPU% telemetry, scene pill (S1–S4), BPM & battery gauge',
+            'On-pedal CAB -> IR Res (512 | 1024 | 2048) selector',
+            'Exact 1:1 software twin available via opengp150 --emulator'
+          ]
+        },
+        '3': {
+          badge: 'Callout 3 · Right Navigation Deck',
+          title: 'PARA Encoder & 6 Hardware Buttons',
+          body: 'Push-turn PARA encoder navigates menus, grabs blocks to reorder the 12-slot chain, and steps parameters in Norm (1.0) or Fine (0.1) mode. Back/Global/BT and Edit/Save/Drum provide instant direct access.',
+          bullets: [
+            'BACK: toggle between Home Rig View and full-screen Stomp Deck',
+            'GLOBAL: open 29-item setup incl. Auto Trim, Main Out & Factory Reset',
+            'DRUM: acoustic drum kit styles including Odd 5/4 & Prog 7/8'
+          ]
+        },
+        '4': {
+          badge: 'Callout 4 · Lower Stomp Deck',
+          title: 'FS A & FS B Footswitches (RGB Rings)',
+          body: 'Dual tactile metal footswitches with programmable per-mode and per-scene RGB LED rings. Support instant short taps, >= 500 ms holds, and A+B combos with zero menu diving on stage.',
+          bullets: [
+            'Hold FS B >= 500 ms: cycle PRESET -> STOMP -> SCENE (plus SETLIST)',
+            'Hold FS A >= 500 ms: Tap Tempo (LED flashes BPM, 2.5 s timeout)',
+            'Tap A+B: Tuner ([A] MUTE/BYP, [B] EXIT) · Hold A+B: 3-Min Looper'
+          ]
+        },
+        '5': {
+          badge: 'Callout 5 · Right Side Treadle',
+          title: 'EXP Pedal (1-A / 1-B Toe Switch)',
+          body: 'Built-in expression pedal supporting up to 4 simultaneous morph targets per virtual pedal (EXP 1-A and EXP 1-B) with Linear/Log/Exp curves, heavy toe-press toggling, and optional Position Auto-Engage.',
+          bullets: [
+            'Run Volume on EXP 1-A, heavy toe-press locks VOL & sweeps WAH on 1-B',
+            'Assign any exact chain slot index (WAH, MOD, DLY, RVB, Poly Drop)',
+            'Optional Heel-Off / Toe-Off Auto-Engage with 250–600 ms timeout'
+          ]
+        },
+        '6': {
+          badge: 'Callout 6 · Top Rear Jacks',
+          title: 'Audio I/O & EXP / TRS MIDI Jack',
+          body: 'Full stage and studio connectivity: 1/4" Instrument IN, EXP/FS jack (supports external EXP or TRS MIDI input), balanced-friendly Main Out L/Mono & R, stereo Phones, and 9V DC power input.',
+          bullets: [
+            'Main Out Mode: Stereo | Mono Sum (0.5×(L+R), zero +6 dB clip) | Left Only',
+            'Stock-matched ADC headroom & -75 dBFS sustain with zero phantom gate',
+            'Unified MIDI router accepts TRS, USB-MIDI & MMA BLE MIDI together'
+          ]
+        }
+      };
+
+      const hwDetailBadge = document.getElementById('hw-detail-badge');
+      const hwDetailTitle = document.getElementById('hw-detail-title');
+      const hwDetailBody = document.getElementById('hw-detail-body');
+      const hwDetailList = document.getElementById('hw-detail-list');
+
+      function selectHwPin(id) {
+        const info = hwCallouts[id];
+        if (!info) return;
+        document.querySelectorAll('#gp150-hw-svg .hw-pin').forEach(function (el) {
+          el.setAttribute('aria-pressed', String(el.getAttribute('data-hw') === id));
+        });
+        document.querySelectorAll('#hw-pin-buttons [data-hw-btn]').forEach(function (btn) {
+          btn.setAttribute('aria-pressed', String(btn.getAttribute('data-hw-btn') === id));
+        });
+        hwDetailBadge.textContent = info.badge;
+        hwDetailTitle.textContent = info.title;
+        hwDetailBody.textContent = info.body;
+        hwDetailList.innerHTML = '';
+        info.bullets.forEach(function (b) {
+          const li = document.createElement('li');
+          li.textContent = b;
+          hwDetailList.appendChild(li);
+        });
+      }
+
+      document.querySelectorAll('#gp150-hw-svg .hw-pin').forEach(function (el) {
+        el.addEventListener('click', function () {
+          selectHwPin(el.getAttribute('data-hw'));
+        });
+        el.addEventListener('keydown', function (evt) {
+          if (evt.key === 'Enter' || evt.key === ' ') {
+            evt.preventDefault();
+            selectHwPin(el.getAttribute('data-hw'));
+          }
+        });
+      });
+
+      document.querySelectorAll('#hw-pin-buttons [data-hw-btn]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          selectHwPin(btn.getAttribute('data-hw-btn'));
+        });
+      });
+
+      /* ---------------------------------------------------------------
+         5c. 4-Step Install Guide OS Switcher
+      --------------------------------------------------------------- */
+      const installOsData = {
+        desktop: {
+          s1t: 'Grab OpenGP150-FW-0.5.3-hotfix.4.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
+          s1c: 'shasum -a 256 -c SHA256SUMS.txt\n# Windows: Get-FileHash OpenGP150-* -Algorithm SHA256',
+          s2t: 'Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.',
+          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.4.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
+          s3t: 'Plug into the rear USB-C port (callout 1). Works from App Mode (0x0186) or Mode 2 Bootloader (0x0187).',
+          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.4.bin',
+          s4t: 'Wait ~4 s for reboot, confirm Build #2026122504, then run the 5s "Strum Hard" Auto Input Trim Wizard (-6 dBFS target).'
+        },
+        linux: {
+          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.4-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
+          s1c: 'sha256sum -c SHA256SUMS.txt\ntar -xzf OpenGP150-Suite-*-linux-x64-qt.tar.gz',
+          s2t: 'Install Qt6 wrapper, CLI binaries, desktop entry, and non-root udev rules (84ef:0186, 84ef:0187, 1fc9:0135).',
+          s2c: 'cd OpenGP150-Suite-*-linux-x64-qt\nsudo ./install-linux.sh',
+          s3t: 'Open opengp150-qt -> Firmware Updater tab (runs --verify-fw automatically before flashing over USB-C).',
+          s3c: 'opengp150-qt   # or: opengp150 --flash-fw <fw.bin>',
+          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122504, and run Auto Trim.'
+        },
+        android: {
+          s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.4-android.apk and install it on Android 8.0+ (API 26+).',
+          s1c: 'Setup -> Firmware Update\nChoose: GitHub Release OR Local .bin Picker',
+          s2t: 'The Android updater runs full pre-flash safety verification inside UsbFirmwareUpdater before erasing any region.',
+          s2c: 'Transport: USB-C OTG (Fast)\nFallback:  BLE OTA (Wireless)',
+          s3t: 'Connect phone to the GP-150 rear USB-C port with an OTG adapter, grant USB permission, and tap Flash Firmware.',
+          s3c: 'Mode 2 Bootloader (0x0187) & App Mode\n(0x0186) both supported over USB-C OTG',
+          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122504, upload .ogfx FX, and run Auto Trim.'
+        }
+      };
+
+      const instS1T = document.getElementById('inst-step1-text');
+      const instS1C = document.getElementById('inst-step1-cmd');
+      const instS2T = document.getElementById('inst-step2-text');
+      const instS2C = document.getElementById('inst-step2-cmd');
+      const instS3T = document.getElementById('inst-step3-text');
+      const instS3C = document.getElementById('inst-step3-cmd');
+      const instS4T = document.getElementById('inst-step4-text');
+
+      document.querySelectorAll('#install-os-tabs [role="tab"]').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const os = tab.getAttribute('data-install-os');
+          const d = installOsData[os];
+          if (!d) return;
+          document.querySelectorAll('#install-os-tabs [role="tab"]').forEach(function (t) {
+            t.setAttribute('aria-selected', String(t === tab));
+          });
+          instS1T.textContent = d.s1t;
+          instS1C.textContent = d.s1c;
+          instS2T.textContent = d.s2t;
+          instS2C.textContent = d.s2c;
+          instS3T.textContent = d.s3t;
+          instS3C.textContent = d.s3c;
+          instS4T.textContent = d.s4t;
+        });
+      });
+
+      /* ---------------------------------------------------------------
+         5d. Interactive 1:1 Emulator LCD Screen Guide (10 Captures)
+      --------------------------------------------------------------- */
+      const lcdScreens = [
+        {
+          id: 'home', label: 'Home Rig View', file: 'images/lcd_home.png',
+          desc: 'Displays active preset, scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.',
+          controls: ['Push PARA: edit block params', 'BACK: open Stomp Deck', 'K1–K3: quick-adjust knobs']
+        },
+        {
+          id: 'stomp', label: 'Stomp Deck (2×4)', file: 'images/lcd_stomp.png',
+          desc: 'High-contrast full-screen 2×4 pedalboard grid built for standing stage visibility. Bright category borders and glowing LED dots mark active stomps (FS A, FS B, M3–M8).',
+          controls: ['FS A / FS B: toggle assigned slots', 'Push PARA: quick help overlay', 'Hold FS A+B: cycle FS modes']
+        },
+        {
+          id: 'params', label: 'Block Params & IR Res', file: 'images/lcd_params.png',
+          desc: 'Per-block parameter editor showcasing CAB controls: live UPOLS FFT IR Res toggle (512 | 1024 | 2048), Mono/Stereo mode, and Dual Studio Mics with debounced Norm 1.0 / Fine 0.1 stepping.',
+          controls: ['Turn PARA: scroll parameters', 'Push PARA: edit / confirm value', 'BACK: return to Home']
+        },
+        {
+          id: 'chain', label: 'Signal Chain Editor', file: 'images/lcd_chain.png',
+          desc: 'Interactive 12-slot signal chain router. Move any block—including duplicate MOD/DLY/DST or custom .ogfx plugin slots—anywhere in the series chain live.',
+          controls: ['Turn PARA: select block', 'Push PARA: grab highlighted block', 'Turn left/right: reorder live']
+        },
+        {
+          id: 'global', label: 'Global & Factory Reset', file: 'images/lcd_global.png',
+          desc: 'Scroll through all 29 global settings: I/O trim, Main Out (Stereo | Mono Sum | Left Only), USB Re-Amp, BT volume, MIDI CC Profile, CPU Mode, Auto Trim, and 2-step armed FactoryRst.',
+          controls: ['Turn PARA: browse 29 settings', 'Push PARA: enter sub-menu / arm', 'FactoryRst: 2-step confirm, no downgrade']
+        },
+        {
+          id: 'setlist', label: 'Setlist & Song Mode', file: 'images/lcd_setlist.png',
+          desc: 'Shows active setlist (up to 8×32 songs), song position, BPM, target preset/scene pills, and next-song preview for seamless gig navigation.',
+          controls: ['FS A / FS B: Prev / Next song', 'Auto-loads preset, scene & BPM', 'Hold FS B: switch FS mode']
+        },
+        {
+          id: 'rhythm', label: 'Acoustic Drums', file: 'images/lcd_rhythm.png',
+          desc: 'CC0/CC-BY synthesized/sample drum machine featuring standard grooves plus Odd 5/4 and Prog 7/8 time signatures with BPM and division sync.',
+          controls: ['K1: Style selector', 'K2: Tempo (BPM)', 'K3: Drum output level']
+        },
+        {
+          id: 'looper', label: '3-Min SDRAM Looper', file: 'images/lcd_looper.png',
+          desc: 'Dedicated 180-second (8.64M-sample) SEMC SDRAM hardware looper with Pre-FX / Post-FX routing and click-free 5 ms loop-seam crossfading.',
+          controls: ['FS A: Rec / Play / Overdub', 'FS B: Stop (hold to Clear)', 'Push PARA: Undo last layer']
+        },
+        {
+          id: 'tuner', label: 'Chromatic Tuner', file: 'images/lcd_tuner.png',
+          desc: 'High-visibility note, octave, and cents needle with bold MUTED / BYPASS badge so you can tune silently or with clean dry passthrough.',
+          controls: ['Tap A+B: open Tuner anytime', 'FS A: toggle MUTED / BYPASS', 'FS B: exit Tuner']
+        },
+        {
+          id: 'autotrim', label: '5s Auto Input Trim', file: 'images/lcd_autotrim.png',
+          desc: 'Guided "Strum Hard" 5-second calibration that measures raw ADC peak against the -6 dBFS target marker and recommends optimal hardware PGA gain.',
+          controls: ['Strum hard for 5 seconds', 'Push PARA: apply recommended trim', 'BACK: cancel without changes']
+        }
+      ];
+
+      const lcdTabList = document.getElementById('lcd-tab-list');
+      const lcdPreviewImg = document.getElementById('lcd-preview-img');
+      const lcdPreviewFile = document.getElementById('lcd-preview-file');
+      const lcdPreviewTitle = document.getElementById('lcd-preview-title');
+      const lcdPreviewDesc = document.getElementById('lcd-preview-desc');
+      const lcdPreviewControls = document.getElementById('lcd-preview-controls');
+
+      function selectLcdScreen(id) {
+        const s = lcdScreens.find(function (x) { return x.id === id; });
+        if (!s) return;
+        lcdPreviewImg.src = s.file;
+        lcdPreviewImg.alt = 'GP-150 ' + s.label + ' LCD screenshot';
+        lcdPreviewFile.textContent = 'docs/' + s.file;
+        lcdPreviewTitle.textContent = s.label;
+        lcdPreviewDesc.textContent = s.desc;
+        lcdPreviewControls.innerHTML = '';
+        s.controls.forEach(function (c) {
+          const li = document.createElement('li');
+          li.textContent = c;
+          lcdPreviewControls.appendChild(li);
+        });
+        document.querySelectorAll('#lcd-tab-list [role="tab"]').forEach(function (btn) {
+          const active = btn.getAttribute('data-lcd-id') === id;
+          btn.setAttribute('aria-selected', String(active));
+          btn.className = 'w-full text-left px-3.5 py-2.5 rounded-lg border ui-text font-medium hw-transition ' +
+            (active
+              ? 'bg-chassis border-vermilion text-alabaster'
+              : 'bg-obsidian/60 border-hairline text-silver hover:border-silver/40 hover:text-alabaster');
+        });
+      }
+
+      lcdScreens.forEach(function (s) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('data-lcd-id', s.id);
+        btn.textContent = s.label;
+        btn.addEventListener('click', function () { selectLcdScreen(s.id); });
+        lcdTabList.appendChild(btn);
+      });
+      selectLcdScreen('home');
 
       function updatePlatformPanel(key) {
         activePlatform = key;

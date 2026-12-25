@@ -924,4 +924,50 @@ class ProtocolTest {
         """.trimIndent().toByteArray()
         assertTrue(AssetPrep.prepareNamA2Lite(badCond).isFailure)
     }
+
+    @Test
+    fun userFxProtocolConstantsCatalogAndReclassifyCrc() {
+        assertEquals(0x330E2, ProtocolConst.CMD_CUSTOM_USER_FX)
+        assertEquals(3, BulkTarget.USER_FX.wire)
+        assertEquals(BulkTarget.USER_FX, BulkTarget.fromWire(3))
+
+        val dstId = BlockCatalog.userFxEffectId(2, 5)
+        assertTrue(BlockCatalog.isUserFxId(dstId))
+        assertEquals(5, BlockCatalog.userFxSlotFromId(dstId))
+        assertEquals("DST", BlockCatalog.userFxCatShortName(2))
+        assertEquals("MOD", BlockCatalog.userFxCatShortName(8))
+        assertEquals("OTHR", BlockCatalog.userFxCatShortName(13))
+        assertEquals("Custom FX #6", BlockCatalog.effectTitle(2, dstId))
+
+        val wire = ByteArray(org.opengp150.suite.transport.UserFxSlot.WIRE_LEN)
+        wire[0] = 3
+        wire[1] = 1
+        wire[2] = 8
+        wire[3] = 4
+        "Tremolo".toByteArray().copyInto(wire, 16)
+        "Tester".toByteArray().copyInto(wire, 40)
+        val dec = org.opengp150.suite.transport.UserFxSlot.decode(wire)
+        assertNotNull(dec)
+        assertEquals(3, dec!!.slot)
+        assertTrue(dec.occupied)
+        assertEquals(8, dec.category)
+        assertEquals("MOD", dec.categoryLabel)
+        assertEquals(4, dec.paramCount)
+        assertEquals("Tremolo", dec.name)
+        assertEquals("Tester", dec.author)
+
+        val pkg = ByteArray(256)
+        "OGFX".toByteArray().copyInto(pkg, 0)
+        pkg[6] = 2
+        val re = org.opengp150.suite.transport.UserFxSlot.reclassifyOgfxBytes(pkg, 8)
+        assertNotNull(re)
+        assertEquals(8, re!![6].toInt() and 0xFF)
+        val savedCrc = (re[36].toLong() and 0xFFL) or
+            ((re[37].toLong() and 0xFFL) shl 8) or
+            ((re[38].toLong() and 0xFFL) shl 16) or
+            ((re[39].toLong() and 0xFFL) shl 24)
+        val check = re.copyOf()
+        check[36] = 0; check[37] = 0; check[38] = 0; check[39] = 0
+        assertEquals(crc32Ieee(check), savedCrc)
+    }
 }

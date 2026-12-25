@@ -469,6 +469,10 @@ pub struct OpenGp150App {
     upload_payload: Option<Vec<u8>>,
     pending_sequential: Option<SequentialRig>,
     pending_seq_cab: Option<(u16, String, Vec<u8>, bool)>,
+    user_fx_slots: Vec<opengp150_core::UserFxSlotSummary>,
+    user_fx_upload_slot: u8,
+    user_fx_upload_cat: u8,
+    user_fx_assign_chain: u8,
 
     custom_info: Option<CustomFwInfo>,
     custom_telemetry: Option<CustomTelemetry>,
@@ -632,6 +636,12 @@ impl Default for OpenGp150App {
             upload_payload: None,
             pending_sequential: None,
             pending_seq_cab: None,
+            user_fx_slots: (0..opengp150_core::USER_FX_SLOTS)
+                .map(|i| opengp150_core::UserFxSlotSummary::empty(i as u8))
+                .collect(),
+            user_fx_upload_slot: 0,
+            user_fx_upload_cat: opengp150_core::USER_FX_CAT_DST,
+            user_fx_assign_chain: 2,
             custom_info: None,
             custom_telemetry: None,
             custom_nam_diag: None,
@@ -4123,7 +4133,28 @@ impl OpenGp150App {
                     }
 
                     if !is_empty {
-                        if cat == 3 {
+                        if let Some(ufx_slot) = opengp150_core::user_fx_slot_from_id(mod_state.effect_id) {
+                            let info = self.user_fx_slots.get(ufx_slot);
+                            let ufx_nm = info
+                                .filter(|s| s.occupied)
+                                .map(|s| s.name_str().to_string())
+                                .unwrap_or_else(|| format!("Custom FX #{}", ufx_slot + 1));
+                            let ufx_badge = info
+                                .filter(|s| s.occupied)
+                                .map(|s| format!("[OGFX #{} · {}]", ufx_slot + 1, opengp150_core::user_fx_cat_short_name(s.category)))
+                                .unwrap_or_else(|| format!("[OGFX #{}]", ufx_slot + 1));
+                            Frame::new()
+                                .fill(pal.card)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .stroke(Stroke::new(1.0_f32, slot_col.gamma_multiply(0.65)))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(ufx_badge).small().strong().color(slot_col));
+                                        ui.label(RichText::new(ufx_nm).strong().color(pal.text));
+                                    });
+                                });
+                        } else if cat == 3 {
                             // Show real loaded `.nam` display name + [NAM #N] badge instead of generic "NAM A2 Lite Loader"
                             let ns = (mod_state.params[opengp150_core::NAM_SLOT_PARAM_IDX]
                                 .clamp(0.0, NAM_BANK as f32)
@@ -7154,7 +7185,197 @@ impl OpenGp150App {
                 }
                 ui.add_space(3.0);
             }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            self.render_user_fx_section(ui, pal);
         });
+    }
+
+    fn render_user_fx_section(&mut self, ui: &mut Ui, pal: Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("CUSTOM C/C++ FX PLUGINS (.ogfx)").strong().color(pal.accent));
+            if ui.button("Refresh FX").clicked()
+                && let Some(link) = self.link.as_mut()
+            {
+                match link.list_user_fx() {
+                    Ok(list) => {
+                        self.user_fx_slots = list;
+                        self.status_msg = "Refreshed 8 User FX slots.".to_string();
+                    }
+                    Err(e) => self.status_msg = format!("User FX list failed: {e}"),
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Slot:");
+            egui::ComboBox::from_id_salt("ufx_up_slot")
+                .selected_text(format!("FX #{}", self.user_fx_upload_slot + 1))
+                .show_ui(ui, |ui| {
+                    for s in 0..opengp150_core::USER_FX_SLOTS as u8 {
+                        ui.selectable_value(&mut self.user_fx_upload_slot, s, format!("FX #{}", s + 1));
+                    }
+                });
+            ui.label("Classify:");
+            egui::ComboBox::from_id_salt("ufx_up_cat")
+                .selected_text(opengp150_core::user_fx_cat_short_name(self.user_fx_upload_cat))
+                .show_ui(ui, |ui| {
+                    for &c in &opengp150_core::USER_FX_VALID_CATS {
+                        ui.selectable_value(
+                            &mut self.user_fx_upload_cat,
+                            c,
+                            opengp150_core::user_fx_cat_short_name(c),
+                        );
+                    }
+                });
+            ui.label("Chain:");
+            egui::ComboBox::from_id_salt("ufx_assign_chain")
+                .selected_text(format!("Slot {}", self.user_fx_assign_chain + 1))
+                .show_ui(ui, |ui| {
+                    for ch in 0..12u8 {
+                        ui.selectable_value(&mut self.user_fx_assign_chain, ch, format!("Slot {}", ch + 1));
+                    }
+                });
+            if ui.button("Upload .ogfx...").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("OpenGP150 Custom FX", &["ogfx"])
+                    .pick_file()
+            {
+                match std::fs::read(&path) {
+                    Ok(mut bytes) => {
+                        let _ = crate::user_fx_pack::reclassify_ogfx_bytes(&mut bytes, self.user_fx_upload_cat);
+                        if let Some(link) = self.link.as_mut() {
+                            let s = self.user_fx_upload_slot;
+                            match link.upload_user_fx(s as u16, &bytes, |_, _| {}) {
+                                Ok(()) => {
+                                    if let Ok(list) = link.list_user_fx() {
+                                        self.user_fx_slots = list;
+                                    }
+                                    self.status_msg = format!(
+                                        "Uploaded {} to User FX #{} [{}].",
+                                        path.file_name().unwrap_or_default().to_string_lossy(),
+                                        s + 1,
+                                        opengp150_core::user_fx_cat_short_name(self.user_fx_upload_cat)
+                                    );
+                                }
+                                Err(e) => self.status_msg = format!("Upload failed: {e}"),
+                            }
+                        } else {
+                            self.status_msg = "Connect GP-150 (USB, BLE, or Virtual) to upload .ogfx.".to_string();
+                        }
+                    }
+                    Err(e) => self.status_msg = format!("Read error: {e}"),
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let mut pending_classify: Option<(u8, u8)> = None;
+        let mut pending_assign: Option<(u8, u8)> = None;
+        let mut pending_delete: Option<u8> = None;
+        let assign_ch = self.user_fx_assign_chain;
+        for idx in 0..self.user_fx_slots.len() {
+            let entry = self.user_fx_slots[idx];
+            Frame::new()
+                .fill(pal.card)
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let faulted = (entry.flags & opengp150_core::OGFX_STATUS_FLAG_FAULTED) != 0;
+                        ui.label(
+                            RichText::new(format!("FX #{}", idx + 1))
+                                .small()
+                                .strong()
+                                .color(if entry.occupied { pal.accent } else { pal.muted }),
+                        );
+                        if entry.occupied {
+                            let badge = opengp150_core::user_fx_cat_short_name(entry.category);
+                            ui.label(RichText::new(format!("[{badge}]")).small().strong().color(pal.warn));
+                            ui.label(RichText::new(entry.name_str()).strong().color(pal.text));
+                            ui.colored_label(
+                                if faulted { Color32::from_rgb(239, 68, 68) } else { pal.muted },
+                                if faulted {
+                                    format!("{} B (FAULTED)", entry.code_len)
+                                } else {
+                                    format!("{} B", entry.code_len)
+                                },
+                            );
+                            let mut cat = entry.category;
+                            egui::ComboBox::from_id_salt(("ufx_row_cat", idx))
+                                .width(70.0)
+                                .selected_text(badge)
+                                .show_ui(ui, |ui| {
+                                    for &c in &opengp150_core::USER_FX_VALID_CATS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cat,
+                                                c,
+                                                opengp150_core::user_fx_cat_short_name(c),
+                                            )
+                                            .clicked()
+                                        {
+                                            pending_classify = Some((idx as u8, c));
+                                        }
+                                    }
+                                });
+                            if ui.small_button(format!("Assign Ch {}", assign_ch + 1)).clicked() {
+                                pending_assign = Some((idx as u8, assign_ch));
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                pending_delete = Some(idx as u8);
+                            }
+                        } else {
+                            ui.colored_label(pal.muted, "<Empty Custom FX Slot>");
+                        }
+                    });
+                });
+            ui.add_space(2.0);
+        }
+        if let Some((slot, cat)) = pending_classify
+            && let Some(link) = self.link.as_mut()
+        {
+            match link.classify_user_fx(slot, cat) {
+                Ok(sum) => {
+                    if let Some(dst) = self.user_fx_slots.get_mut(slot as usize) {
+                        *dst = sum;
+                    }
+                    self.status_msg = format!(
+                        "Re-classified FX #{} as {}.",
+                        slot + 1,
+                        opengp150_core::user_fx_cat_short_name(cat)
+                    );
+                }
+                Err(e) => self.status_msg = format!("Classify failed: {e}"),
+            }
+        }
+        if let Some((slot, ch)) = pending_assign
+            && let Some(link) = self.link.as_mut()
+        {
+            match link.assign_user_fx(slot, ch) {
+                Ok(_) => {
+                    if let Ok(p) = link.read_preset(None) {
+                        self.preset = p;
+                    }
+                    self.status_msg = format!("Assigned FX #{} to chain slot {}.", slot + 1, ch + 1);
+                }
+                Err(e) => self.status_msg = format!("Assign failed: {e}"),
+            }
+        }
+        if let Some(slot) = pending_delete
+            && let Some(link) = self.link.as_mut()
+        {
+            match link.delete_user_fx(slot) {
+                Ok(sum) => {
+                    if let Some(dst) = self.user_fx_slots.get_mut(slot as usize) {
+                        *dst = sum;
+                    }
+                    self.status_msg = format!("Cleared User FX #{}.", slot + 1);
+                }
+                Err(e) => self.status_msg = format!("Delete failed: {e}"),
+            }
+        }
     }
 
     fn render_custom_fw_tab(&mut self, ui: &mut Ui, pal: Palette) {

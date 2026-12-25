@@ -99,6 +99,9 @@ mod bare_metal {
     #[unsafe(link_section = ".sdram_bss")]
     static SETLIST_BANK: StaticCell<opengp150_core::SetlistBank> =
         StaticCell::new(opengp150_core::SetlistBank::empty());
+    #[unsafe(link_section = ".sdram_bss")]
+    static SDRAM_USER_FX_BANK: StaticCell<opengp150_core::UserFxBank> =
+        StaticCell::new(opengp150_core::UserFxBank::zeroed());
     const DMA_TX_WORDS: usize = AUDIO_BLOCK_SAMPLES * 4;  // 2 halves x 64 stereo frames (2 words/frame)
     const DMA_RX_WORDS: usize = AUDIO_BLOCK_SAMPLES * 12; // 2 halves x 64 3-line RX frames ([L0,L1,L2,R0,R1,R2] = 6 words/frame)
     #[unsafe(link_section = ".ocram_dma")]
@@ -1338,6 +1341,41 @@ mod bare_metal {
                 }
                 unsafe { emit_bulk_status_both(node, bt) };
             }
+            BulkTarget::UserFx => {
+                let step = node.bulk.flash_sector_cursor as usize;
+                let ok = if slot < opengp150_core::USER_FX_SLOTS && step < 8 {
+                    if let Some(bank) = node.dsp.user_fx_bank_ref() {
+                        let rt = &bank.slots[slot];
+                        let total = (rt.pkg_len as usize).min(opengp150_core::USER_FX_MAX_BYTES);
+                        if rt.occupied {
+                            unsafe { flexspi::save_user_fx_sector_step(slot, step, &rt.code[..total]) }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !ok {
+                    node.bulk.fail_flash(BulkError::FlashWriteFailed);
+                    node.bulk_commit_pending = false;
+                    unsafe { emit_bulk_status_both(node, bt) };
+                    return true;
+                }
+                let next_step = step + 1;
+                node.bulk.flash_sector_cursor = next_step as u32;
+                if next_step < 8 {
+                    node.bulk.advance_flash_progress(next_step as u32, 8);
+                } else {
+                    unsafe { resync_sai1_after_flash() };
+                    node.flash_diag = unsafe { flexspi::flash_diag_bytes() };
+                    node.bulk.finish_flash();
+                    node.bulk_commit_pending = false;
+                }
+                unsafe { emit_bulk_status_both(node, bt) };
+            }
             BulkTarget::OtaApp => {
                 let total_len = node.bulk.total_len as usize;
                 let total_sectors = total_len.div_ceil(flexspi::FLASH_SECTOR_SIZE as usize) as u32;
@@ -1426,6 +1464,32 @@ mod bare_metal {
                 }
             }
         }
+        let ufx_dirty = node.dirty_user_fx_mask;
+        if ufx_dirty != 0 {
+            node.dirty_user_fx_mask = 0;
+            wrote = true;
+            if let Some(bank) = node.dsp.user_fx_bank_ref() {
+                for idx in 0..opengp150_core::USER_FX_SLOTS {
+                    if (ufx_dirty & (1u8 << idx)) != 0 && bank.slots[idx].occupied {
+                        let total = (bank.slots[idx].pkg_len as usize)
+                            .min(opengp150_core::USER_FX_MAX_BYTES);
+                        let _ = unsafe {
+                            flexspi::save_user_fx_header_sector(idx, &bank.slots[idx].code[..total])
+                        };
+                    }
+                }
+            }
+        }
+        let ufx_erase = node.erase_user_fx_mask;
+        if ufx_erase != 0 {
+            node.erase_user_fx_mask = 0;
+            wrote = true;
+            for idx in 0..opengp150_core::USER_FX_SLOTS {
+                if (ufx_erase & (1u8 << idx)) != 0 {
+                    let _ = unsafe { flexspi::erase_user_fx_slot_if_present(idx) };
+                }
+            }
+        }
         if wrote {
             unsafe { resync_sai1_after_flash() };
         }
@@ -1483,6 +1547,11 @@ mod bare_metal {
             for idx in 0..opengp150_core::NAM_BANK {
                 let _ = unsafe { flexspi::erase_nam_slot_if_present(idx) };
             }
+            for idx in 0..opengp150_core::USER_FX_SLOTS {
+                let _ = unsafe { flexspi::erase_user_fx_slot_if_present(idx) };
+            }
+            node.erase_user_fx_mask = 0;
+            node.dirty_user_fx_mask = 0;
             unsafe {
                 SDRAM_LOOPER_BUF_L.borrow_mut().fill(0);
                 SDRAM_LOOPER_UNDO_L.borrow_mut().fill(0);
@@ -1527,6 +1596,25 @@ mod bare_metal {
     }
 
     #[inline(never)]
+    unsafe fn init_user_fx_bank_from_flash(node: &mut FwNode) {
+        unsafe {
+            let bank = SDRAM_USER_FX_BANK.borrow_mut();
+            bank.clear_all();
+            node.dsp.attach_user_fx_bank(bank);
+            node.user_fx_cache_flush = Some(hal::flush_code_region);
+            let sr = node.dsp.sample_rate.max(44_100) as f32;
+            let staging = node.user_fx_bulk_staging_mut();
+            for slot in 0..opengp150_core::USER_FX_SLOTS {
+                if let Some(len) = flexspi::load_user_fx_from_flash(slot, staging) {
+                    let _ = node.dsp.user_fx_bank_mut().map(|b| {
+                        b.load_package(slot, &staging[..len], Some(hal::flush_code_region), sr)
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
     unsafe fn init_setlist_bank_from_flash(node: &mut FwNode) {
         unsafe {
             let sl_bank = SETLIST_BANK.borrow_mut();
@@ -1538,6 +1626,7 @@ mod bare_metal {
             }
             node.attach_setlist_bank(sl_bank);
         }
+        unsafe { init_user_fx_bank_from_flash(node) };
     }
 
     #[inline(never)]
@@ -1657,7 +1746,11 @@ mod bare_metal {
                 {
                     persist_globals(node);
                 }
-                if node.dirty_cab_mask != 0 || node.dirty_nam_mask != 0 {
+                if node.dirty_cab_mask != 0
+                    || node.dirty_nam_mask != 0
+                    || node.dirty_user_fx_mask != 0
+                    || node.erase_user_fx_mask != 0
+                {
                     flush_tx_links(bt);
                     persist_dirty_banks(node);
                     let _ = persist_active_bank(node);
@@ -2243,7 +2336,9 @@ mod bare_metal {
                 let sel_c = effect_category_from_id(sel_eid, sel);
                 let mut model_lbl = [0u8; 24];
                 if !opengp150_core::is_effect_empty(sel_eid) {
-                    let src_str: &str = if sel_c == 3 {
+                    let src_str: &str = if let Some(ufx_slot) = opengp150_core::user_fx_slot_from_id(sel_eid) {
+                    node.user_fx_slot_display_name(ufx_slot)
+                } else if sel_c == 3 {
                         let nam_idx = (node.dsp.slots[sel].params[opengp150_core::NAM_SLOT_PARAM_IDX]
                             .clamp(0.0, opengp150_core::NAM_BANK as f32)
                             + 0.5) as usize;

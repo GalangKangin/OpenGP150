@@ -390,6 +390,92 @@ QWidget* MainWindow::buildRigControlTab() {
     midiRow->addWidget(sendMidiBtn);
     layout->addWidget(midiBox);
 
+    auto* fxBox = new QGroupBox(QStringLiteral("Custom C/C++ FX Plugins (.ogfx)"), w);
+    auto* fxGrid = new QGridLayout(fxBox);
+
+    m_fxPathEdit = new QLineEdit(fxBox);
+    m_fxPathEdit->setPlaceholderText(QStringLiteral("Select compiled .ogfx plugin"));
+    auto* fxBrowseBtn = new QPushButton(QStringLiteral("Browse..."), fxBox);
+    connect(fxBrowseBtn, &QPushButton::clicked, this, &MainWindow::onBrowseUserFx);
+
+    m_fxSlotSpin = new QSpinBox(fxBox);
+    m_fxSlotSpin->setRange(0, 7);
+    m_fxSlotSpin->setValue(0);
+
+    m_fxCatCombo = new QComboBox(fxBox);
+    m_fxCatCombo->addItems({
+        QStringLiteral("pre"), QStringLiteral("wah"), QStringLiteral("dst"),
+        QStringLiteral("amp"), QStringLiteral("nr"), QStringLiteral("cab"),
+        QStringLiteral("eq"), QStringLiteral("mod"), QStringLiteral("dly"),
+        QStringLiteral("rvb"), QStringLiteral("vol"), QStringLiteral("other")
+    });
+    m_fxCatCombo->setCurrentText(QStringLiteral("dst"));
+
+    m_fxChainSpin = new QSpinBox(fxBox);
+    m_fxChainSpin->setRange(1, 12);
+    m_fxChainSpin->setValue(3);
+
+    auto* fxUploadBtn = new QPushButton(QStringLiteral("Upload .ogfx"), fxBox);
+    fxUploadBtn->setObjectName(QStringLiteral("accentBtn"));
+    auto* fxListBtn = new QPushButton(QStringLiteral("List FX"), fxBox);
+    auto* fxClassifyBtn = new QPushButton(QStringLiteral("Re-Classify"), fxBox);
+    auto* fxAssignBtn = new QPushButton(QStringLiteral("Assign"), fxBox);
+    auto* fxDeleteBtn = new QPushButton(QStringLiteral("Delete"), fxBox);
+    fxDeleteBtn->setObjectName(QStringLiteral("dangerBtn"));
+    m_actionButtons << fxUploadBtn << fxListBtn << fxClassifyBtn << fxAssignBtn << fxDeleteBtn;
+
+    connect(fxUploadBtn, &QPushButton::clicked, this, [this]() {
+        const QString path = m_fxPathEdit->text().trimmed();
+        if (path.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("No Plugin Selected"), QStringLiteral("Choose an .ogfx file first."));
+            return;
+        }
+        runCli({
+            QStringLiteral("--upload-fx"), path,
+            QStringLiteral("--slot"), QString::number(m_fxSlotSpin->value()),
+            QStringLiteral("--category"), m_fxCatCombo->currentText()
+        });
+    });
+    connect(fxListBtn, &QPushButton::clicked, this, [this]() {
+        runCli({QStringLiteral("--list-fx")});
+    });
+    connect(fxClassifyBtn, &QPushButton::clicked, this, [this]() {
+        runCli({
+            QStringLiteral("--classify-fx"),
+            QString::number(m_fxSlotSpin->value()),
+            m_fxCatCombo->currentText()
+        });
+    });
+    connect(fxAssignBtn, &QPushButton::clicked, this, [this]() {
+        runCli({
+            QStringLiteral("--assign-fx"),
+            QString::number(m_fxSlotSpin->value()),
+            QString::number(m_fxChainSpin->value())
+        });
+    });
+    connect(fxDeleteBtn, &QPushButton::clicked, this, [this]() {
+        runCli({
+            QStringLiteral("--delete-fx"),
+            QString::number(m_fxSlotSpin->value())
+        });
+    });
+
+    fxGrid->addWidget(new QLabel(QStringLiteral("Plugin File:"), fxBox), 0, 0);
+    fxGrid->addWidget(m_fxPathEdit, 0, 1, 1, 3);
+    fxGrid->addWidget(fxBrowseBtn, 0, 4);
+    fxGrid->addWidget(new QLabel(QStringLiteral("Slot (0..7):"), fxBox), 1, 0);
+    fxGrid->addWidget(m_fxSlotSpin, 1, 1);
+    fxGrid->addWidget(new QLabel(QStringLiteral("Category:"), fxBox), 1, 2);
+    fxGrid->addWidget(m_fxCatCombo, 1, 3);
+    fxGrid->addWidget(new QLabel(QStringLiteral("Chain (1..12):"), fxBox), 1, 4);
+    fxGrid->addWidget(m_fxChainSpin, 1, 5);
+    fxGrid->addWidget(fxUploadBtn, 2, 0);
+    fxGrid->addWidget(fxListBtn, 2, 1);
+    fxGrid->addWidget(fxClassifyBtn, 2, 2);
+    fxGrid->addWidget(fxAssignBtn, 2, 3);
+    fxGrid->addWidget(fxDeleteBtn, 2, 4);
+    layout->addWidget(fxBox);
+
     layout->addStretch();
     return w;
 }
@@ -607,6 +693,15 @@ void MainWindow::onBrowseFirmware() {
     if (!path.isEmpty()) {
         m_fwPathEdit->setText(path);
         m_fwVerifyLabel->setText(QStringLiteral("Status: Ready to verify %1").arg(QFileInfo(path).fileName()));
+    }
+}
+
+void MainWindow::onBrowseUserFx() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Select Custom Effect Plugin (.ogfx)"),
+        QDir::homePath(), QStringLiteral("OpenGP150 FX Plugins (*.ogfx);;All Files (*)"));
+    if (!path.isEmpty()) {
+        m_fxPathEdit->setText(path);
     }
 }
 

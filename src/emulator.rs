@@ -247,7 +247,9 @@ fn build_selected_model_label(node: &FwNode, sel: usize) -> [u8; 24] {
     let sel_c = effect_category_from_id(sel_eid, sel);
     let mut model_lbl = [0u8; 24];
     if !opengp150_core::is_effect_empty(sel_eid) {
-        let src_str: &str = if sel_c == 3 {
+        let src_str: &str = if let Some(ufx_slot) = opengp150_core::user_fx_slot_from_id(sel_eid) {
+            node.user_fx_slot_display_name(ufx_slot)
+        } else if sel_c == 3 {
             let nam_idx = (node.dsp.slots[sel].params[opengp150_core::NAM_SLOT_PARAM_IDX]
                 .clamp(0.0, opengp150_core::NAM_BANK as f32)
                 + 0.5) as usize;

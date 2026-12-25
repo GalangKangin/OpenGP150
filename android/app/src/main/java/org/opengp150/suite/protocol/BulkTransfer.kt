@@ -22,7 +22,8 @@ object BulkConst {
 enum class BulkTarget(val wire: Int) {
     CAB_IR(0),
     NAM(1),
-    OTA_APP(2);
+    OTA_APP(2),
+    USER_FX(3);
 
     companion object {
         fun fromWire(v: Int): BulkTarget = entries.firstOrNull { it.wire == v } ?: CAB_IR

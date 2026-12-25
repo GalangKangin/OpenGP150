@@ -698,6 +698,41 @@ class BleMidiTransport private constructor(
     override suspend fun factoryReset(scope: Int): Boolean =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_FACTORY_RESET, byteArrayOf(scope.coerceIn(0, 2).toByte())) != null
 
+    override suspend fun listUserFx(): List<UserFxSlot> {
+        val pkt = exchangePacket(3, ProtocolConst.CMD_CUSTOM_USER_FX, byteArrayOf(0), timeoutMs = 6000L)
+            ?: return List(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) }
+        return List(BlockCatalog.USER_FX_SLOTS) { i ->
+            UserFxSlot.decode(pkt.body, i * UserFxSlot.WIRE_LEN) ?: UserFxSlot.empty(i)
+        }
+    }
+
+    override suspend fun classifyUserFx(slot: Int, newCat: Int): UserFxSlot? {
+        val pkt = exchangePacket(
+            3,
+            ProtocolConst.CMD_CUSTOM_USER_FX,
+            byteArrayOf(2, slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1).toByte(), BlockCatalog.userFxCatNormalize(newCat).toByte()),
+        ) ?: return null
+        return UserFxSlot.decode(pkt.body)
+    }
+
+    override suspend fun assignUserFx(slot: Int, chainSlot0Based: Int): UserFxSlot? {
+        val pkt = exchangePacket(
+            3,
+            ProtocolConst.CMD_CUSTOM_USER_FX,
+            byteArrayOf(4, slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1).toByte(), chainSlot0Based.coerceIn(0, 11).toByte()),
+        ) ?: return null
+        return UserFxSlot.decode(pkt.body)
+    }
+
+    override suspend fun deleteUserFx(slot: Int): UserFxSlot? {
+        val pkt = exchangePacket(
+            3,
+            ProtocolConst.CMD_CUSTOM_USER_FX,
+            byteArrayOf(3, slot.coerceIn(0, BlockCatalog.USER_FX_SLOTS - 1).toByte()),
+        ) ?: return null
+        return UserFxSlot.decode(pkt.body)
+    }
+
     private fun decodeStomps(body: ByteArray): Pair<Int, List<StompAssign>>? =
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) null
         else (body[0].toInt() and 0xFF).coerceIn(0, 4) to List(12) {

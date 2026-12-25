@@ -67,6 +67,17 @@ fn print_help() {
                                               Render LCD page (home|stomp|params|chain|global|setlist|rhythm|looper|tuner|autotrim)\n  \
            opengp150 --factory-reset <global|patches|all>\n  \
                                               Full factory reset on connected GP-150\n  \
+           opengp150 --pack-fx <elf> <out.ogfx> --name <n> --category <cat> [--author <a>] [--state-bytes <N>] [--stereo] [--param Name:min:max:def ...]\n  \
+                                              Pack ARM Thumb-2 PIC ELF into CRC-protected .ogfx plugin\n  \
+           opengp150 --inspect-fx <file.ogfx> Inspect & validate an .ogfx plugin header, CRC & params\n  \
+           opengp150 --upload-fx <file.ogfx> [--slot <0..7>] [--category <cat>] [--assign <1..12>] [--virtual]\n  \
+                                              Upload custom C/C++ .ogfx plugin to GP-150\n  \
+           opengp150 --list-fx [--virtual]    List all 8 Custom C/C++ FX slots & categories\n  \
+           opengp150 --classify-fx <slot 0..7> <cat>\n  \
+                                              Re-classify an installed FX (pre|wah|dst|amp|nr|cab|eq|mod|dly|rvb|vol|other)\n  \
+           opengp150 --assign-fx <slot 0..7> <chain 1..12>\n  \
+                                              Assign an installed Custom FX slot to a rig chain slot\n  \
+           opengp150 --delete-fx <slot 0..7>  Delete a Custom C/C++ FX slot from GP-150\n  \
            opengp150 --help                   Show this help message",
         opengp150_core::FW_VERSION_STR
     );
@@ -988,6 +999,367 @@ fn cmd_flash_fw(bin_path: PathBuf, use_virtual: bool) -> i32 {
     }
 }
 
+fn cmd_pack_fx(args: &[String]) -> i32 {
+    if args.len() < 2 {
+        eprintln!(
+            "Usage: opengp150 --pack-fx <in.elf> <out.ogfx> --name <name> --category <cat> [--author <a>] [--state-bytes <N>] [--stereo] [--param Name:min:max:def ...]"
+        );
+        return 2;
+    }
+    let in_elf = PathBuf::from(&args[0]);
+    let out_ogfx = PathBuf::from(&args[1]);
+    let mut name = String::from("Custom FX");
+    let mut author = String::new();
+    let mut category = opengp150_core::USER_FX_CAT_OTHER;
+    let mut state_bytes: u32 = 256;
+    let mut stereo = false;
+    let mut params = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" if i + 1 < args.len() => {
+                name = args[i + 1].clone();
+                i += 2;
+            }
+            "--author" if i + 1 < args.len() => {
+                author = args[i + 1].clone();
+                i += 2;
+            }
+            "--category" | "--cat" if i + 1 < args.len() => {
+                match opengp150_core::user_fx_cat_from_str(&args[i + 1]) {
+                    Some(c) => category = c,
+                    None => {
+                        eprintln!(
+                            "Invalid category '{}'. Valid: pre, wah, dst, amp, nr, cab, eq, mod, dly, rvb, vol, other",
+                            args[i + 1]
+                        );
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--state-bytes" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u32>() {
+                    Ok(v) if v <= opengp150_core::USER_FX_MAX_STATE_BYTES as u32 => state_bytes = v,
+                    _ => {
+                        eprintln!("Invalid --state-bytes (0..={})", opengp150_core::USER_FX_MAX_STATE_BYTES);
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--stereo" => {
+                stereo = true;
+                i += 1;
+            }
+            "--param" if i + 1 < args.len() => {
+                match opengp150::user_fx_pack::parse_param_spec(&args[i + 1]) {
+                    Ok(p) => params.push(p),
+                    Err(e) => {
+                        eprintln!("Invalid --param '{}': {e}", args[i + 1]);
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("Unknown --pack-fx option: {other}");
+                return 2;
+            }
+        }
+    }
+    let elf = match std::fs::read(&in_elf) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed reading {}: {e}", in_elf.display());
+            return 1;
+        }
+    };
+    let opts = opengp150::user_fx_pack::PackFxOptions {
+        name,
+        author,
+        category,
+        state_bytes,
+        stereo,
+        params,
+    };
+    match opengp150::user_fx_pack::pack_elf_to_ogfx(&elf, &opts) {
+        Ok(pkg) => {
+            if let Err(e) = std::fs::write(&out_ogfx, &pkg) {
+                eprintln!("Failed writing {}: {e}", out_ogfx.display());
+                return 1;
+            }
+            println!(
+                "Packed {} -> {} ({} bytes, cat={})",
+                in_elf.display(),
+                out_ogfx.display(),
+                pkg.len(),
+                opengp150_core::user_fx_cat_short_name(opts.category)
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Pack error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_inspect_fx(path: PathBuf) -> i32 {
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed reading {}: {e}", path.display());
+            return 1;
+        }
+    };
+    match opengp150::user_fx_pack::inspect_ogfx(&bytes) {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Invalid .ogfx: {e}");
+            1
+        }
+    }
+}
+
+fn connect_fx_link(virt: bool) -> Result<TargetLink, String> {
+    if virt {
+        Ok(TargetLink::Virtual(VirtualFirmware::default()))
+    } else {
+        cli_connect().map(TargetLink::Hardware)
+    }
+}
+
+fn cmd_upload_fx(args: &[String]) -> i32 {
+    let Some(path) = args.first() else {
+        eprintln!("Usage: opengp150 --upload-fx <file.ogfx> [--slot <0..7>] [--category <cat>] [--assign <1..12>] [--virtual]");
+        return 2;
+    };
+    let mut slot: u16 = 0;
+    let mut cat_override: Option<u8> = None;
+    let mut assign_chain: Option<u8> = None;
+    let mut virt = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slot" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u16>() {
+                    Ok(s) if s < opengp150_core::USER_FX_SLOTS as u16 => slot = s,
+                    _ => {
+                        eprintln!("Invalid --slot (expected 0..7)");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--category" | "--cat" if i + 1 < args.len() => {
+                match opengp150_core::user_fx_cat_from_str(&args[i + 1]) {
+                    Some(c) => cat_override = Some(c),
+                    None => {
+                        eprintln!("Invalid --category '{}'", args[i + 1]);
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--assign" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u8>() {
+                    Ok(c) if (1..=12).contains(&c) => assign_chain = Some(c - 1),
+                    _ => {
+                        eprintln!("Invalid --assign (expected chain slot 1..12)");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--virtual" => {
+                virt = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("Unknown --upload-fx option: {other}");
+                return 2;
+            }
+        }
+    }
+    let mut bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed reading {path}: {e}");
+            return 1;
+        }
+    };
+    if let Some(cat) = cat_override {
+        if let Err(e) = opengp150::user_fx_pack::reclassify_ogfx_bytes(&mut bytes, cat) {
+            eprintln!("Reclassify failed: {e}");
+            return 1;
+        }
+    }
+    let hdr = match opengp150_core::UserFxHeader::validate_package(&bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Invalid .ogfx: {e}");
+            return 1;
+        }
+    };
+    let mut link = match connect_fx_link(virt) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = link.upload_user_fx(slot, &bytes, |pct, msg| {
+        if pct == 0.0 || pct >= 1.0 {
+            println!("  [{:3}%] {msg}", (pct * 100.0) as u32);
+        }
+    }) {
+        eprintln!("Upload FX failed: {e}");
+        return 1;
+    }
+    println!(
+        "Uploaded '{}' [{}] to User FX Slot #{} ({} B)",
+        hdr.name_str(),
+        opengp150_core::user_fx_cat_short_name(hdr.category),
+        slot,
+        bytes.len()
+    );
+    if let Some(ch) = assign_chain {
+        if let Err(e) = link.assign_user_fx(slot as u8, ch) {
+            eprintln!("Assign to chain slot {} failed: {e}", ch + 1);
+            return 1;
+        }
+        println!("Assigned User FX Slot #{} to chain slot {}", slot, ch + 1);
+    }
+    0
+}
+
+fn cmd_list_fx(virt: bool) -> i32 {
+    let mut link = match connect_fx_link(virt) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.list_user_fx() {
+        Ok(slots) => {
+            for s in slots {
+                if s.occupied {
+                    let fault = if (s.flags & opengp150_core::OGFX_STATUS_FLAG_FAULTED) != 0 {
+                        " [WATCHDOG FAULTED]"
+                    } else {
+                        ""
+                    };
+                    let ch = if (s.flags & opengp150_core::OGFX_FLAG_STEREO) != 0 {
+                        "stereo"
+                    } else {
+                        "mono"
+                    };
+                    println!(
+                        "  Slot {}: {} [{}] ({} B code, {} B state, {} params, {}){}",
+                        s.slot,
+                        s.name_str(),
+                        opengp150_core::user_fx_cat_short_name(s.category),
+                        s.code_len,
+                        s.state_bytes,
+                        s.param_count,
+                        ch,
+                        fault
+                    );
+                } else {
+                    println!("  Slot {}: (Empty)", s.slot);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("List FX failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_classify_fx(slot: u8, cat_s: &str) -> i32 {
+    let Some(cat) = opengp150_core::user_fx_cat_from_str(cat_s) else {
+        eprintln!(
+            "Invalid category '{cat_s}'. Valid: pre, wah, dst, amp, nr, cab, eq, mod, dly, rvb, vol, other"
+        );
+        return 2;
+    };
+    let mut link = match connect_fx_link(false) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.classify_user_fx(slot, cat) {
+        Ok(s) => {
+            println!(
+                "Slot {} '{}' re-classified as [{}]",
+                s.slot,
+                s.name_str(),
+                opengp150_core::user_fx_cat_short_name(s.category)
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Classify FX failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_assign_fx(slot: u8, chain_0based: u8) -> i32 {
+    let mut link = match connect_fx_link(false) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.assign_user_fx(slot, chain_0based) {
+        Ok(s) => {
+            println!(
+                "Assigned Slot {} '{}' [{}] -> Chain Slot {}",
+                s.slot,
+                s.name_str(),
+                opengp150_core::user_fx_cat_short_name(s.category),
+                chain_0based + 1
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Assign FX failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_delete_fx(slot: u8) -> i32 {
+    let mut link = match connect_fx_link(false) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.delete_user_fx(slot) {
+        Ok(_) => {
+            println!("Deleted User FX Slot {slot}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Delete FX failed: {e}");
+            1
+        }
+    }
+}
+
 fn cmd_recover_fcb(custom_path: Option<PathBuf>) -> i32 {
     let custom_bytes = match custom_path {
         Some(ref p) => match std::fs::read(p) {
@@ -1569,6 +1941,52 @@ fn main() {
                 cmd_sdp_flash_inspect(custom)
             }
             "--sdp-flash-unlock" => cmd_sdp_flash_unlock(&args[1..]),
+            "--pack-fx" => cmd_pack_fx(&args[1..]),
+            "--inspect-fx" => {
+                let Some(path) = args.get(1) else {
+                    eprintln!("Usage: opengp150 --inspect-fx <file.ogfx>");
+                    process::exit(2);
+                };
+                cmd_inspect_fx(PathBuf::from(path))
+            }
+            "--upload-fx" => cmd_upload_fx(&args[1..]),
+            "--list-fx" => {
+                let virt = args.iter().any(|a| a == "--virtual");
+                cmd_list_fx(virt)
+            }
+            "--classify-fx" => {
+                let (Some(slot_s), Some(cat_s)) = (args.get(1), args.get(2)) else {
+                    eprintln!("Usage: opengp150 --classify-fx <slot 0..7> <pre|wah|dst|amp|nr|cab|eq|mod|dly|rvb|vol|other>");
+                    process::exit(2);
+                };
+                let Ok(slot) = slot_s.parse::<u8>() else {
+                    eprintln!("Invalid slot: {slot_s} (expected 0..7)");
+                    process::exit(2);
+                };
+                cmd_classify_fx(slot, cat_s)
+            }
+            "--assign-fx" => {
+                let (Some(slot_s), Some(ch_s)) = (args.get(1), args.get(2)) else {
+                    eprintln!("Usage: opengp150 --assign-fx <slot 0..7> <chain_slot 1..12>");
+                    process::exit(2);
+                };
+                let (Ok(slot), Ok(ch)) = (slot_s.parse::<u8>(), ch_s.parse::<u8>()) else {
+                    eprintln!("Invalid numeric slot/chain argument");
+                    process::exit(2);
+                };
+                if !(1..=12).contains(&ch) {
+                    eprintln!("Chain slot must be in 1..=12");
+                    process::exit(2);
+                }
+                cmd_assign_fx(slot, ch - 1)
+            }
+            "--delete-fx" => {
+                let Some(slot) = args.get(1).and_then(|s| s.parse::<u8>().ok()) else {
+                    eprintln!("Usage: opengp150 --delete-fx <slot 0..7>");
+                    process::exit(2);
+                };
+                cmd_delete_fx(slot)
+            }
             other => {
                 eprintln!("Unknown argument: {other}\n");
                 print_help();

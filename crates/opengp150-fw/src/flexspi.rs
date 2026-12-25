@@ -1316,3 +1316,88 @@ pub unsafe fn load_setlist_from_flash(idx: usize) -> Option<opengp150_core::Setl
     }
     opengp150_core::Setlist::decode_flash_record(&rec)
 }
+
+/// Persists one 4 KiB sector (`step` in `0..8`) of a `.ogfx` User FX plugin package
+/// at `0x00FA_C000 + slot * 0x8000 + step * 0x1000` with readback verification.
+pub unsafe fn save_user_fx_sector_step(slot: usize, step: usize, pkg: &[u8]) -> bool {
+    let Some(base_addr) = opengp150_core::user_fx_slot_flash_addr(slot) else {
+        return false;
+    };
+    if step >= 8 {
+        return false;
+    }
+    let sec_addr = base_addr + (step as u32) * FLASH_SECTOR_SIZE;
+    let start = step * (FLASH_SECTOR_SIZE as usize);
+    if start >= pkg.len() {
+        // Erase unused trailing sector only if non-empty.
+        return unsafe { erase_sector_4k(sec_addr) };
+    }
+    let end = (start + FLASH_SECTOR_SIZE as usize).min(pkg.len());
+    let chunk = &pkg[start..end];
+    for _attempt in 0..2 {
+        let ok = unsafe {
+            erase_sector_4k(sec_addr)
+                && program_span(sec_addr, chunk)
+                && verify_span_ip(sec_addr, chunk)
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Updates only the first 4 KiB sector of a `.ogfx` slot (used for fast category re-classification).
+pub unsafe fn save_user_fx_header_sector(slot: usize, pkg: &[u8]) -> bool {
+    unsafe { save_user_fx_sector_step(slot, 0, pkg) }
+}
+
+/// Loads and CRC-verifies a `.ogfx` User FX plugin from NOR flash into `out_buf`.
+pub unsafe fn load_user_fx_from_flash(
+    slot: usize,
+    out_buf: &mut [u8; opengp150_core::USER_FX_MAX_BYTES],
+) -> Option<usize> {
+    let base_addr = opengp150_core::user_fx_slot_flash_addr(slot)?;
+    if !unsafe { ip_read(base_addr, &mut out_buf[..opengp150_core::USER_FX_HEADER_LEN]) } {
+        return None;
+    }
+    let hdr = opengp150_core::UserFxHeader::decode(&out_buf[..opengp150_core::USER_FX_HEADER_LEN]).ok()?;
+    let total = opengp150_core::USER_FX_HEADER_LEN + (hdr.code_len as usize);
+    if total > opengp150_core::USER_FX_MAX_BYTES {
+        return None;
+    }
+    if hdr.code_len > 0
+        && !unsafe {
+            ip_read(
+                base_addr + opengp150_core::USER_FX_HEADER_LEN as u32,
+                &mut out_buf[opengp150_core::USER_FX_HEADER_LEN..total],
+            )
+        }
+    {
+        return None;
+    }
+    if opengp150_core::UserFxHeader::validate_package(&out_buf[..total]).is_ok() {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Erases a User FX slot (8 x 4 KiB sectors) ONLY if its header carries `OGFX` magic.
+pub unsafe fn erase_user_fx_slot_if_present(slot: usize) -> bool {
+    let Some(base_addr) = opengp150_core::user_fx_slot_flash_addr(slot) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if unsafe { ip_read(base_addr, &mut magic) } && magic == opengp150_core::OGFX_MAGIC {
+        let mut ok = true;
+        for step in 0..8u32 {
+            if !unsafe { erase_sector_4k(base_addr + step * FLASH_SECTOR_SIZE) } {
+                ok = false;
+            }
+        }
+        ok
+    } else {
+        true
+    }
+}

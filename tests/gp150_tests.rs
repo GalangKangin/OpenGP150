@@ -16827,6 +16827,176 @@ fn emulator_1_to_1_renders_all_10_pages_and_matches_hw_state() {
     assert_eq!(FootswitchCtrl::mode_toast_label(4), b"MODE: SETLIST");
 }
 
+#[test]
+fn ogfx_header_crc_validation_reclassify_and_effect_ids() {
+    use opengp150_core::{
+        OGFX_ABI_VERSION, OGFX_FLAG_NATIVE_ARM, OGFX_FLAG_STEREO, USER_FX_CAT_DST,
+        USER_FX_CAT_MOD, USER_FX_CAT_OTHER, USER_FX_HEADER_LEN, UserFxHeader, UserFxParamDesc,
+        crc32_ieee, is_user_fx_id, user_fx_cat_from_str, user_fx_cat_short_name,
+        user_fx_effect_id, user_fx_slot_from_id,
+    };
+
+    assert_eq!(user_fx_cat_from_str("dst"), Some(USER_FX_CAT_DST));
+    assert_eq!(user_fx_cat_from_str("MOD"), Some(USER_FX_CAT_MOD));
+    assert_eq!(user_fx_cat_from_str("other"), Some(USER_FX_CAT_OTHER));
+    assert_eq!(user_fx_cat_short_name(USER_FX_CAT_DST), "DST");
+    assert_eq!(user_fx_cat_short_name(USER_FX_CAT_OTHER), "OTHR");
+
+    let eid = user_fx_effect_id(USER_FX_CAT_DST, 5);
+    assert!(is_user_fx_id(eid));
+    assert_eq!(user_fx_slot_from_id(eid), Some(5));
+    assert!(!is_user_fx_id(0xE402_0001));
+
+    let code = [0x70u8, 0x47, 0x00, 0xBF, 0x70, 0x47, 0x00, 0xBF]; // bx lr; nop; bx lr; nop
+    let mut hdr = UserFxHeader::empty();
+    hdr.abi_version = OGFX_ABI_VERSION;
+    hdr.category = USER_FX_CAT_DST;
+    hdr.param_count = 2;
+    hdr.flags = OGFX_FLAG_STEREO | OGFX_FLAG_NATIVE_ARM;
+    hdr.code_len = code.len() as u32;
+    hdr.init_off = 0;
+    hdr.reset_off = u32::MAX;
+    hdr.process_off = 4;
+    hdr.state_bytes = 64;
+    hdr.code_crc32 = crc32_ieee(&code);
+    hdr.set_name("Test Fuzz");
+    hdr.set_author("Unit");
+    hdr.params[0] = UserFxParamDesc::from_parts("Drive", 0.0, 100.0, 60.0);
+    hdr.params[1] = UserFxParamDesc::from_parts("Level", 0.0, 100.0, 50.0);
+
+    let mut pkg = vec![0u8; USER_FX_HEADER_LEN + code.len()];
+    hdr.encode((&mut pkg[..USER_FX_HEADER_LEN]).try_into().unwrap());
+    pkg[USER_FX_HEADER_LEN..].copy_from_slice(&code);
+
+    let parsed = UserFxHeader::validate_package(&pkg).expect("valid .ogfx");
+    assert_eq!(parsed.name_str(), "Test Fuzz");
+    assert_eq!(parsed.category, USER_FX_CAT_DST);
+    assert_eq!(parsed.param_count, 2);
+
+    // Reclassify DST -> MOD -> OTHER
+    assert!(UserFxHeader::reclassify_package(&mut pkg, USER_FX_CAT_MOD));
+    assert_eq!(UserFxHeader::validate_package(&pkg).unwrap().category, USER_FX_CAT_MOD);
+    assert!(UserFxHeader::reclassify_package(&mut pkg, USER_FX_CAT_OTHER));
+    assert_eq!(UserFxHeader::validate_package(&pkg).unwrap().category, USER_FX_CAT_OTHER);
+
+    // Reject code corruption
+    let mut bad_code = pkg.clone();
+    bad_code[USER_FX_HEADER_LEN] ^= 0x55;
+    assert!(UserFxHeader::validate_package(&bad_code).is_err());
+
+    // Reject header corruption
+    let mut bad_hdr = pkg.clone();
+    bad_hdr[41] ^= 0x01;
+    assert!(UserFxHeader::validate_package(&bad_hdr).is_err());
+
+    // Reject out-of-bounds process_off
+    let mut bad_off = hdr;
+    bad_off.process_off = 999;
+    let mut bad_off_pkg = vec![0u8; USER_FX_HEADER_LEN + code.len()];
+    bad_off.encode((&mut bad_off_pkg[..USER_FX_HEADER_LEN]).try_into().unwrap());
+    bad_off_pkg[USER_FX_HEADER_LEN..].copy_from_slice(&code);
+    assert!(UserFxHeader::validate_package(&bad_off_pkg).is_err());
+}
+
+#[test]
+fn ogfx_fwnode_bulk_upload_classify_assign_dsp_and_delete() {
+    use opengp150::link::{TargetLink, VirtualFirmware};
+    use opengp150_core::{
+        OGFX_ABI_VERSION, OGFX_FLAG_STEREO, USER_FX_CAT_DST, USER_FX_CAT_MOD,
+        USER_FX_HEADER_LEN, USER_FX_SLOTS, UserFxHeader, UserFxParamDesc, crc32_ieee,
+        is_user_fx_id, user_fx_slot_from_id,
+    };
+
+    let code = [0x70u8, 0x47, 0x00, 0xBF];
+    let mut hdr = UserFxHeader::empty();
+    hdr.abi_version = OGFX_ABI_VERSION;
+    hdr.category = USER_FX_CAT_DST;
+    hdr.param_count = 2;
+    hdr.flags = OGFX_FLAG_STEREO; // Host fallback DSP (non-native ARM)
+    hdr.code_len = code.len() as u32;
+    hdr.code_crc32 = crc32_ieee(&code);
+    hdr.set_name("Host Fuzz");
+    hdr.set_author("Test");
+    hdr.params[0] = UserFxParamDesc::from_parts("Drive", 0.0, 100.0, 70.0);
+    hdr.params[1] = UserFxParamDesc::from_parts("Level", 0.0, 100.0, 50.0);
+
+    let mut pkg = vec![0u8; USER_FX_HEADER_LEN + code.len()];
+    hdr.encode((&mut pkg[..USER_FX_HEADER_LEN]).try_into().unwrap());
+    pkg[USER_FX_HEADER_LEN..].copy_from_slice(&code);
+
+    let mut link = TargetLink::Virtual(VirtualFirmware::default());
+    link.upload_user_fx(0, &pkg, |_, _| {}).expect("upload user fx");
+
+    // Subcommand 0: list
+    let list = link.list_user_fx().expect("list user fx");
+    assert_eq!(list.len(), USER_FX_SLOTS);
+    assert!(list[0].occupied);
+    assert_eq!(list[0].name_str(), "Host Fuzz");
+    assert_eq!(list[0].category, USER_FX_CAT_DST);
+
+    // Subcommand 1: params
+    let (occ, cat, name, params) = link.get_user_fx_params(0).expect("get user fx params");
+    assert!(occ);
+    assert_eq!(cat, USER_FX_CAT_DST);
+    assert_eq!(name, "Host Fuzz");
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0].name_str(), "Drive");
+
+    // Subcommand 2: reclassify -> MOD
+    let cls = link.classify_user_fx(0, USER_FX_CAT_MOD).expect("classify user fx");
+    assert_eq!(cls.category, USER_FX_CAT_MOD);
+
+    // Subcommand 4: assign slot 0 -> chain slot 2 (index 2)
+    link.assign_user_fx(0, 2).expect("assign user fx");
+    if let TargetLink::Virtual(ref mut virt) = link {
+        let node = &mut virt.node;
+        let assigned_eid = node.dsp.slots[2].effect_id;
+        assert!(is_user_fx_id(assigned_eid));
+        assert_eq!(user_fx_slot_from_id(assigned_eid), Some(0));
+        assert!(node.dsp.slots[2].enabled);
+
+        // Verify DSP runs cleanly and produces finite bounded audio even with NaN/Inf input
+        let mut l = [0.25f32; 64];
+        let mut r = [0.25f32; 64];
+        l[0] = f32::NAN;
+        r[0] = f32::INFINITY;
+        node.dsp.process_stereo_block(&mut l, &mut r);
+        assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 16.0));
+        assert!(r.iter().all(|v| v.is_finite() && v.abs() <= 16.0));
+    } else {
+        unreachable!();
+    }
+
+    // Subcommand 3: delete
+    let del = link.delete_user_fx(0).expect("delete user fx");
+    assert!(!del.occupied);
+}
+
+#[test]
+fn ogfx_packager_rejects_bad_elf_and_parses_param_spec() {
+    use opengp150::user_fx_pack::{PackFxOptions, pack_elf_to_ogfx, parse_param_spec};
+    use opengp150_core::USER_FX_CAT_DST;
+
+    let p = parse_param_spec("Drive:0:100:65").expect("valid param spec");
+    assert_eq!(p.name_str(), "Drive");
+    assert_eq!(p.min, 0.0);
+    assert_eq!(p.max, 100.0);
+    assert_eq!(p.default, 65.0);
+    assert!(parse_param_spec("Broken:1:2").is_err());
+    assert!(parse_param_spec(":0:100:50").is_err());
+    assert!(parse_param_spec("Inv:10:0:5").is_err());
+
+    let opts = PackFxOptions {
+        name: "Bad".into(),
+        author: "T".into(),
+        category: USER_FX_CAT_DST,
+        state_bytes: 0,
+        stereo: true,
+        params: vec![p],
+    };
+    assert!(pack_elf_to_ogfx(b"not-an-elf", &opts).is_err());
+}
+
 
 
 

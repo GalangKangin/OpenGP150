@@ -22,6 +22,54 @@ object BlockCatalog {
     const val MAX_SLOT_PARAMS: Int = 18
     const val NAM_BANK: Int = 15
     const val CAB_IR_RES_PARAM_IDX: Int = 16
+    const val USER_FX_SLOTS: Int = 8
+    const val USER_FX_MODEL_BASE: Long = 0x0100L
+    const val OGFX_FLAG_STEREO: Long = 1L
+    const val OGFX_FLAG_NATIVE_ARM: Long = 2L
+    const val OGFX_STATUS_FLAG_FAULTED: Long = 1L shl 31
+
+    /** Valid user FX classification codes matching `opengp150-core/src/user_fx.rs`. */
+    val USER_FX_CATEGORIES: List<Pair<Int, String>> = listOf(
+        0 to "PRE",
+        1 to "WAH",
+        2 to "DST",
+        4 to "AMP",
+        5 to "NR",
+        6 to "CAB",
+        7 to "EQ",
+        8 to "MOD",
+        9 to "DLY",
+        10 to "RVB",
+        11 to "VOL",
+        13 to "OTHR",
+    )
+
+    fun userFxCatNormalize(cat: Int): Int = when (cat) {
+        0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13 -> cat
+        else -> 13
+    }
+
+    fun userFxCatChainIndex(cat: Int): Int = when (cat) {
+        0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11 -> cat
+        else -> 0
+    }
+
+    fun userFxCatShortName(cat: Int): String {
+        val c = userFxCatNormalize(cat)
+        return USER_FX_CATEGORIES.firstOrNull { it.first == c }?.second ?: "OTHR"
+    }
+
+    fun userFxEffectId(userCat: Int, slot: Int): Long {
+        val chainCat = userFxCatChainIndex(userCat).toLong()
+        val s = (slot and 0xFF).coerceIn(0, USER_FX_SLOTS - 1).toLong()
+        return 0xE400_0000L or (chainCat shl 16) or USER_FX_MODEL_BASE or s
+    }
+
+    fun isUserFxId(effectId: Long): Boolean =
+        (effectId and 0xFF00_FF00L) == 0xE400_0100L && (effectId and 0xFFL) < USER_FX_SLOTS.toLong()
+
+    fun userFxSlotFromId(effectId: Long): Int? =
+        if (isUserFxId(effectId)) (effectId and 0xFFL).toInt() else null
 
     const val EQ_PARA5: Int = 0
     const val EQ_GTR7: Int = 1
@@ -177,6 +225,8 @@ object BlockCatalog {
 
     fun effectTitle(slot: Int, effectId: Long): String {
         if (isEmptyEffect(effectId)) return "Empty"
+        val ufx = userFxSlotFromId(effectId)
+        if (ufx != null) return "Custom FX #${ufx + 1}"
         val cat = categoryFromId(slot, effectId)
         val model = modelFromId(slot, effectId)
         return categoryModels(cat).getOrElse(model) { "${categoryShortName(cat)} #$model" }

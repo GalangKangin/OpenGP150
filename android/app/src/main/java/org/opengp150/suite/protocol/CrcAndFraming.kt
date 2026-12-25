@@ -39,6 +39,7 @@ object ProtocolConst {
     const val CMD_UPLOAD_CAB = 0x11040
     const val CMD_UPLOAD_NAM = 0x11050
 
+    const val CMD_CUSTOM_USER_FX = 0x330E2
     const val CMD_CUSTOM_SETLIST = 0x330E3
     const val CMD_CUSTOM_LOOPER = 0x330E4
     const val CMD_CUSTOM_SCENES = 0x330E5

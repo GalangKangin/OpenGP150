@@ -28,11 +28,23 @@ pub mod setlist;
 pub mod simd_arm;
 pub mod spillover;
 pub mod uac2;
+pub mod user_fx;
 pub mod whitebox;
 
 pub use setlist::{
     FLASH_SETLIST_BASE, FLASH_SETLIST_SECTOR_STRIDE, SETLIST_COUNT, SETLIST_MAX_SONGS, Setlist,
     SetlistBank, SongEntry, setlist_flash_addr,
+};
+pub use user_fx::{
+    FLASH_USER_FX_BASE, FLASH_USER_FX_SLOT_STRIDE, OGFX_ABI_VERSION, OGFX_FLAG_NATIVE_ARM,
+    OGFX_FLAG_STEREO, OGFX_MAGIC, OGFX_STATUS_FLAG_FAULTED, USER_FX_CAT_AMP, USER_FX_CAT_CAB,
+    USER_FX_CAT_DLY, USER_FX_CAT_DST, USER_FX_CAT_EQ, USER_FX_CAT_MOD, USER_FX_CAT_NR,
+    USER_FX_CAT_OTHER, USER_FX_CAT_PRE, USER_FX_CAT_RVB, USER_FX_CAT_VOL, USER_FX_CAT_WAH,
+    USER_FX_HEADER_LEN, USER_FX_MAX_BYTES, USER_FX_MAX_CODE_LEN, USER_FX_MAX_PARAMS,
+    USER_FX_MAX_STATE_BYTES, USER_FX_SLOTS, USER_FX_VALID_CATS, UserFxBank, UserFxHeader,
+    UserFxParamDesc, UserFxSlotSummary, is_user_fx_id, user_fx_cat_chain_index,
+    user_fx_cat_from_str, user_fx_cat_normalize, user_fx_cat_short_name, user_fx_effect_id,
+    user_fx_slot_flash_addr, user_fx_slot_from_id,
 };
 
 pub use bt_proto::{
@@ -117,6 +129,7 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+pub const CMD_CUSTOM_USER_FX: u32 = 0x330E2;
 pub const CMD_CUSTOM_SETLIST: u32 = 0x330E3;
 pub const CMD_CUSTOM_LOOPER: u32 = 0x330E4;
 pub const CMD_CUSTOM_SCENES: u32 = 0x330E5;
@@ -3361,9 +3374,23 @@ const PARAMS_MOD_MICRO_DOUBLER: [BlockParamDesc; 8] = [
     pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
 ];
 
+const PARAMS_USER_FX_GENERIC: [BlockParamDesc; 8] = [
+    pdesc(0, "Param 1", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Param 2", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(2, "Param 3", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(3, "Param 4", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Param 5", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(5, "Param 6", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(6, "Param 7", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Param 8", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+];
+
 pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [BlockParamDesc] {
     if is_effect_empty(effect_id) {
         return &[];
+    }
+    if is_user_fx_id(effect_id) {
+        return &PARAMS_USER_FX_GENERIC;
     }
     let cat = effect_category_from_id(effect_id, fallback_slot);
     let model = effect_model_from_id(effect_id, fallback_slot);

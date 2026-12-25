@@ -11,3 +11,4 @@ pub mod ota;
 pub mod protocol;
 pub mod sdp;
 pub mod ui;
+pub mod user_fx_pack;

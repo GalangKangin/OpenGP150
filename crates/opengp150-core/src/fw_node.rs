@@ -19,9 +19,8 @@ use crate::{
     CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
     CMD_CUSTOM_LOOPER, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
     CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SCENES, CMD_CUSTOM_SETLIST,
-    CMD_CUSTOM_SLOT_NAMES,
-    CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
-    CMD_CUSTOM_TUNER, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END,
+    CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
+    CMD_CUSTOM_TUNER, CMD_CUSTOM_USER_FX, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END,
     CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
     CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT,
     CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB,
@@ -171,6 +170,15 @@ static SDRAM_BULK_ASSET_BUF: SdramBulkAssetBuf =
     SdramBulkAssetBuf(core::cell::UnsafeCell::new([0u8; BULK_ASSET_MAX_LEN]));
 
 #[cfg(target_os = "none")]
+struct SdramBulkUserFxBuf(core::cell::UnsafeCell<[u8; crate::USER_FX_MAX_BYTES]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramBulkUserFxBuf {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_BULK_USER_FX_BUF: SdramBulkUserFxBuf =
+    SdramBulkUserFxBuf(core::cell::UnsafeCell::new([0u8; crate::USER_FX_MAX_BYTES]));
+
+#[cfg(target_os = "none")]
 struct SdramCabNamOpnm(core::cell::UnsafeCell<[u8; OPNM_WIRE_LEN]>);
 #[cfg(target_os = "none")]
 unsafe impl Sync for SdramCabNamOpnm {}
@@ -302,6 +310,9 @@ pub struct FwNode {
     pub pending_exp_disengage_mask: u16,
     pub dirty_factory_reset: Option<u8>,
     pub dirty_setlist_save: Option<u8>,
+    pub dirty_user_fx_mask: u8,
+    pub erase_user_fx_mask: u8,
+    pub user_fx_cache_flush: Option<unsafe fn(usize, usize)>,
     #[cfg(target_os = "none")]
     setlist_bank_ptr: usize,
     #[cfg(not(target_os = "none"))]
@@ -356,6 +367,8 @@ pub struct FwNode {
     pub bulk: BulkTransferEngine,
     #[cfg(not(target_os = "none"))]
     pub bulk_asset_buf: [u8; BULK_ASSET_MAX_LEN],
+    #[cfg(not(target_os = "none"))]
+    pub bulk_user_fx_buf: alloc::vec::Vec<u8>,
     pub bulk_commit_pending: bool,
     pub bulk_reboot_requested: bool,
     pub hw_deferred_bulk_flash: bool,
@@ -451,6 +464,9 @@ impl FwNode {
             pending_exp_disengage_mask: 0,
             dirty_factory_reset: None,
             dirty_setlist_save: None,
+            dirty_user_fx_mask: 0,
+            erase_user_fx_mask: 0,
+            user_fx_cache_flush: None,
             #[cfg(target_os = "none")]
             setlist_bank_ptr: 0,
             #[cfg(not(target_os = "none"))]
@@ -501,6 +517,8 @@ impl FwNode {
             bulk: BulkTransferEngine::new(),
             #[cfg(not(target_os = "none"))]
             bulk_asset_buf: [0u8; BULK_ASSET_MAX_LEN],
+            #[cfg(not(target_os = "none"))]
+            bulk_user_fx_buf: alloc::vec::Vec::new(),
             bulk_commit_pending: false,
             bulk_reboot_requested: false,
             hw_deferred_bulk_flash: false,
@@ -617,6 +635,8 @@ impl FwNode {
         self.dirty_save_slot = None;
         self.dirty_factory_reset = None;
         self.dirty_setlist_save = None;
+        self.dirty_user_fx_mask = 0;
+        self.erase_user_fx_mask = 0;
         #[cfg(not(target_os = "none"))]
         {
             self.setlist_bank = crate::SetlistBank::defaults();
@@ -1728,6 +1748,11 @@ impl FwNode {
                 self.dsp.whitebox.spec = crate::whitebox::WhiteboxSpec::default();
                 self.dsp.clear_fx_states();
                 self.clear_asset_banks();
+                if let Some(ub) = self.dsp.user_fx_bank_mut() {
+                    ub.clear_all();
+                }
+                self.dirty_user_fx_mask = 0;
+                self.erase_user_fx_mask = 0xFF;
             }
         }
         self.dirty_factory_reset = Some(scope);
@@ -4459,6 +4484,7 @@ impl FwNode {
                         let max_len = match target {
                             BulkTarget::CabIr | BulkTarget::Nam => BULK_ASSET_MAX_LEN,
                             BulkTarget::OtaApp => self.ota_stage_cap(),
+                            BulkTarget::UserFx => crate::USER_FX_MAX_BYTES,
                         };
                         let st = self.bulk.start(
                             target,
@@ -4483,6 +4509,18 @@ impl FwNode {
                                 #[cfg(not(target_os = "none"))]
                                 let asset_buf = &mut self.bulk_asset_buf;
                                 self.bulk.receive_chunk(offset, data, req_ack, asset_buf)
+                            }
+                            BulkTarget::UserFx => {
+                                #[cfg(target_os = "none")]
+                                let ufx_buf = unsafe { &mut *SDRAM_BULK_USER_FX_BUF.0.get() };
+                                #[cfg(not(target_os = "none"))]
+                                let ufx_buf = {
+                                    if self.bulk_user_fx_buf.len() < crate::USER_FX_MAX_BYTES {
+                                        self.bulk_user_fx_buf.resize(crate::USER_FX_MAX_BYTES, 0);
+                                    }
+                                    &mut self.bulk_user_fx_buf[..crate::USER_FX_MAX_BYTES]
+                                };
+                                self.bulk.receive_chunk(offset, data, req_ack, ufx_buf)
                             }
                             BulkTarget::OtaApp => {
                                 #[cfg(target_os = "none")]
@@ -4528,6 +4566,13 @@ impl FwNode {
                                 let asset_buf = &self.bulk_asset_buf;
                                 self.bulk.begin_commit(asset_buf)
                             }
+                            BulkTarget::UserFx => {
+                                #[cfg(target_os = "none")]
+                                let ufx_buf = unsafe { &*SDRAM_BULK_USER_FX_BUF.0.get() };
+                                #[cfg(not(target_os = "none"))]
+                                let ufx_buf = &self.bulk_user_fx_buf[..];
+                                self.bulk.begin_commit(ufx_buf)
+                            }
                             BulkTarget::OtaApp => {
                                 #[cfg(target_os = "none")]
                                 {
@@ -4553,6 +4598,9 @@ impl FwNode {
                             match target {
                                 BulkTarget::CabIr | BulkTarget::Nam => {
                                     self.commit_bulk_asset(target, total);
+                                }
+                                BulkTarget::UserFx => {
+                                    self.commit_bulk_user_fx(self.bulk.slot as usize, total);
                                 }
                                 BulkTarget::OtaApp => {
                                     if self.hw_deferred_bulk_flash {
@@ -4855,6 +4903,9 @@ impl FwNode {
                     s.encode(&mut reply[off..off + StompAssign::WIRE_LEN]);
                 }
                 self.emit_packet(3, CMD_CUSTOM_MIDI_STOMP, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_USER_FX => {
+                self.handle_user_fx_cmd(body, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_SETLIST => {
                 // Subcommands:
@@ -5248,6 +5299,194 @@ impl FwNode {
         } else {
             self.bulk.finish_flash();
         }
+    }
+
+    #[inline(never)]
+    fn commit_bulk_user_fx(&mut self, slot: usize, total: usize) {
+        if slot >= crate::USER_FX_SLOTS {
+            self.bulk.fail_flash(BulkError::InvalidArgs);
+            return;
+        }
+        let take = total.min(crate::USER_FX_MAX_BYTES);
+        let flush_cb = self.user_fx_cache_flush;
+        let sr = self.dsp.sample_rate.max(44_100) as f32;
+        let Some(bank) = self.dsp.ensure_user_fx_bank() else {
+            self.bulk.fail_flash(BulkError::InvalidImage);
+            return;
+        };
+        #[cfg(target_os = "none")]
+        let res = {
+            let pkg = unsafe {
+                core::slice::from_raw_parts(SDRAM_BULK_USER_FX_BUF.0.get().cast::<u8>(), take)
+            };
+            bank.load_package(slot, pkg, flush_cb, sr)
+        };
+        #[cfg(not(target_os = "none"))]
+        let res = {
+            let t = take.min(self.bulk_user_fx_buf.len());
+            bank.load_package(slot, &self.bulk_user_fx_buf[..t], flush_cb, sr)
+        };
+        match res {
+            Ok(hdr) => {
+                // Keep any active preset slot already referencing this User FX slot synced with its category.
+                for s in 0..BLOCK_COUNT {
+                    if crate::user_fx_slot_from_id(self.dsp.slots[s].effect_id) == Some(slot) {
+                        let new_eid = crate::user_fx_effect_id(hdr.category, slot);
+                        self.set_slot_effect_id(s, new_eid);
+                    }
+                }
+                if self.hw_deferred_bulk_flash {
+                    self.bulk_commit_pending = true;
+                } else {
+                    self.bulk.finish_flash();
+                }
+            }
+            Err(_) => {
+                self.bulk.fail_flash(BulkError::InvalidImage);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn handle_user_fx_cmd<F>(&mut self, body: &[u8], tag: u8, emit_sysex: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
+        let sub = body.first().copied().unwrap_or(0);
+        let slot = (body.get(1).copied().unwrap_or(0) as usize).min(crate::USER_FX_SLOTS - 1);
+        match sub {
+            0 => {
+                let mut reply = [0u8; crate::USER_FX_SLOTS * crate::UserFxSlotSummary::WIRE_LEN];
+                for i in 0..crate::USER_FX_SLOTS {
+                    let sum = self
+                        .dsp
+                        .user_fx_bank_ref()
+                        .map(|b| b.slots[i].summary(i as u8))
+                        .unwrap_or_else(|| crate::UserFxSlotSummary::empty(i as u8));
+                    let off = i * crate::UserFxSlotSummary::WIRE_LEN;
+                    sum.encode(&mut reply[off..off + crate::UserFxSlotSummary::WIRE_LEN]);
+                }
+                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+            }
+            1 => {
+                let mut reply =
+                    [0u8; 28 + crate::USER_FX_MAX_PARAMS * crate::UserFxParamDesc::WIRE_LEN];
+                reply[0] = slot as u8;
+                if let Some(b) = self.dsp.user_fx_bank_ref() {
+                    let rt = &b.slots[slot];
+                    if rt.occupied {
+                        reply[1] = 1;
+                        reply[2] = rt.header.category;
+                        reply[3] = rt.header.param_count;
+                        reply[4..28].copy_from_slice(&rt.header.name);
+                        for i in 0..crate::USER_FX_MAX_PARAMS {
+                            let off = 28 + i * crate::UserFxParamDesc::WIRE_LEN;
+                            rt.header.params[i]
+                                .encode(&mut reply[off..off + crate::UserFxParamDesc::WIRE_LEN]);
+                        }
+                    }
+                }
+                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+            }
+            2 if body.len() >= 3 => {
+                let new_cat = crate::user_fx_cat_normalize(body[2]);
+                let ok = self
+                    .dsp
+                    .user_fx_bank_mut()
+                    .is_some_and(|b| b.reclassify(slot, new_cat));
+                if ok {
+                    let new_eid = crate::user_fx_effect_id(new_cat, slot);
+                    for s in 0..BLOCK_COUNT {
+                        if crate::user_fx_slot_from_id(self.dsp.slots[s].effect_id) == Some(slot) {
+                            self.set_slot_effect_id(s, new_eid);
+                        }
+                    }
+                    self.dirty_user_fx_mask |= 1u8 << slot;
+                }
+                let mut reply = [0u8; crate::UserFxSlotSummary::WIRE_LEN];
+                let sum = self
+                    .dsp
+                    .user_fx_bank_ref()
+                    .map(|b| b.slots[slot].summary(slot as u8))
+                    .unwrap_or_else(|| crate::UserFxSlotSummary::empty(slot as u8));
+                sum.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+            }
+            3 => {
+                if let Some(b) = self.dsp.user_fx_bank_mut() {
+                    b.clear_slot(slot);
+                }
+                for s in 0..BLOCK_COUNT {
+                    if crate::user_fx_slot_from_id(self.dsp.slots[s].effect_id) == Some(slot) {
+                        self.set_slot_effect_id(s, crate::EFFECT_ID_EMPTY);
+                        self.dsp.slots[s].enabled = false;
+                        self.active_preset[0x84 + s * 0x44] = 0;
+                    }
+                }
+                self.erase_user_fx_mask |= 1u8 << slot;
+                self.dirty_user_fx_mask &= !(1u8 << slot);
+                let mut reply = [0u8; crate::UserFxSlotSummary::WIRE_LEN];
+                crate::UserFxSlotSummary::empty(slot as u8).encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+            }
+            4 if body.len() >= 3 => {
+                let chain_slot = (body[2] as usize).min(BLOCK_COUNT - 1);
+                let assigned = self
+                    .dsp
+                    .user_fx_bank_ref()
+                    .filter(|b| b.slots[slot].occupied)
+                    .map(|b| (b.slots[slot].header.category, b.slots[slot].header.params));
+                if let Some((cat, params)) = assigned {
+                    let eid = crate::user_fx_effect_id(cat, slot);
+                    self.set_slot_effect_id(chain_slot, eid);
+                    self.dsp.slots[chain_slot].enabled = true;
+                    let base = 0x84 + chain_slot * 0x44;
+                    self.active_preset[base] = 1;
+                    for p in 0..crate::USER_FX_MAX_PARAMS {
+                        let def = params[p].default;
+                        self.dsp.slots[chain_slot].params[p] = def;
+                        let off = preset_param_offset(chain_slot, p);
+                        self.active_preset[off..off + 4].copy_from_slice(&def.to_le_bytes());
+                    }
+                    self.sync_dsp_from_active();
+                }
+                let mut reply = [0u8; crate::UserFxSlotSummary::WIRE_LEN];
+                let sum = self
+                    .dsp
+                    .user_fx_bank_ref()
+                    .map(|b| b.slots[slot].summary(slot as u8))
+                    .unwrap_or_else(|| crate::UserFxSlotSummary::empty(slot as u8));
+                sum.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+            }
+            _ => {
+                let mut reply = [0u8; crate::UserFxSlotSummary::WIRE_LEN];
+                let sum = self
+                    .dsp
+                    .user_fx_bank_ref()
+                    .map(|b| b.slots[slot].summary(slot as u8))
+                    .unwrap_or_else(|| crate::UserFxSlotSummary::empty(slot as u8));
+                sum.encode(&mut reply);
+                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+            }
+        }
+    }
+
+    /// Returns a mutable reference to the bare-metal SDRAM staging buffer for boot-time `.ogfx` loads.
+    #[cfg(target_os = "none")]
+    pub unsafe fn user_fx_bulk_staging_mut(&mut self) -> &'static mut [u8; crate::USER_FX_MAX_BYTES] {
+        unsafe { &mut *SDRAM_BULK_USER_FX_BUF.0.get() }
+    }
+
+    /// Returns the display name for a User FX slot (`0..8`), or `"Empty User FX"`.
+    pub fn user_fx_slot_display_name(&self, slot: usize) -> &str {
+        if slot < crate::USER_FX_SLOTS
+            && let Some(b) = self.dsp.user_fx_bank_ref()
+            && b.slots[slot].occupied
+        {
+            return b.slots[slot].header.name_str();
+        }
+        "Empty User FX"
     }
 
     pub fn emit_bulk_status<F>(&mut self, mut emit_sysex: F)

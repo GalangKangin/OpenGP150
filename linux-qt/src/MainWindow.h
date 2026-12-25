@@ -38,6 +38,7 @@ private slots:
     void onFlashFirmware();
     void onRenderEmuPreview();
     void onSaveEmuPreview();
+    void onBrowseUserFx();
     void onFactoryReset(const QString& scope);
     void onProcStdout();
     void onProcStderr();
@@ -77,6 +78,11 @@ private:
     QComboBox* m_cpuModeCombo = nullptr;
     QComboBox* m_extJackCombo = nullptr;
     QLineEdit* m_rawMidiEdit = nullptr;
+
+    QLineEdit* m_fxPathEdit = nullptr;
+    QSpinBox* m_fxSlotSpin = nullptr;
+    QComboBox* m_fxCatCombo = nullptr;
+    QSpinBox* m_fxChainSpin = nullptr;
 
     QLineEdit* m_fwPathEdit = nullptr;
     QCheckBox* m_fwVirtualCheck = nullptr;
