@@ -384,20 +384,25 @@ pub unsafe fn init_codecs(
 }
 
 /// Updates the ES7243/ES7243E hardware ADC PGA gain safely (never enables ALC or hardware noise gate).
-/// Maps `trim_db` (`-20..=+12 dB`) onto discrete PGA register steps around stock baseline (`0 dB = 0x11` / `0x10`).
+/// NOTE: Hardware PGA is intentionally kept at stock calibrated unity (`0x11` on ES7243 alt / `0x10` on
+/// ES7243E) during runtime so `DualAdcInput`'s 10.01x dual-gain crossfade and software `input_level_db`
+/// stay exact; on ES7243E (`0x20`), `0x08` is the LRCK clock divider, NOT PGA gain (gain is `0x20`/`0x21`).
+#[allow(dead_code)]
 pub unsafe fn set_adc_pga_trim(core_clock_hz: u32, trim_db: i8, es7243_alt: bool) -> u8 {
     let clamped = trim_db.clamp(-20, 12);
-    // Hardware step is 3 dB per PGA code on ES7243 (`reg 0x08` = `(step << 1) | 1` with PGA_EN=1).
     let step = (8 + (clamped + 1) / 3).clamp(0, 14) as u8;
-    let reg_val = if es7243_alt { (step << 1) | 1 } else { step << 1 };
-    let addr = if es7243_alt {
-        ES7243_ALT_I2C_8BIT
-    } else {
-        ES7243E_I2C_8BIT
-    };
     let i2c = unsafe { BitBangI2c::new(core_clock_hz, 200_000) };
-    let _ = unsafe { i2c.write_reg(addr, 0x08, reg_val) };
-    reg_val
+    if es7243_alt {
+        let reg_val = (step << 1) | 1;
+        let _ = unsafe { i2c.write_reg(ES7243_ALT_I2C_8BIT, 0x08, reg_val) };
+        reg_val
+    } else {
+        // ES7243E (`0x20`): PGA1/PGA2 gain are registers `0x20` and `0x21`, never `0x08` (LRCK div!).
+        let reg_val = (0x10i32 + (clamped / 3) as i32).clamp(0x00, 0x1F) as u8;
+        let _ = unsafe { i2c.write_reg(ES7243E_I2C_8BIT, 0x20, reg_val) };
+        let _ = unsafe { i2c.write_reg(ES7243E_I2C_8BIT, 0x21, reg_val) };
+        reg_val
+    }
 }
 
 /// Re-asserts and reads back ES8156 `reg 0x12` (automute OFF = `0x00`) and `reg 0x13` (unmute = `0x10`)

@@ -378,7 +378,7 @@
               <span>Download latest release</span>
             </a>
             <p id="release-status-text" class="ui-text text-silver tabular">
-              Latest release: v0.5.3-hotfix.5 (Build #2026122505), open-source GPLv3
+              Latest release: v0.5.3-hotfix.5 (Build #2026122506), open-source GPLv3
             </p>
           </div>
         </div>
@@ -782,14 +782,14 @@
             <div class="rounded-2xl border border-hairline bg-graphite p-5 flex flex-col justify-between gap-4">
               <div>
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 04</div>
-                <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Boot check &amp; Auto Trim</h4>
+                <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Boot check &amp; Gain Calibration</h4>
                 <p id="inst-step4-text" class="ui-text text-silver mt-2">
-                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122505</span>, then run the 5s "Strum Hard" Auto Input Trim Wizard (<span class="tabular">-6 dBFS</span> target).
+                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122506</span>, then run the 5s "Strum Hard" Gain Calibration (<span class="tabular">-6 dBFS</span> target).
                 </p>
               </div>
               <div class="grid grid-cols-3 gap-1.5 pt-1">
                 <img src="images/lcd_home.png" alt="GP-150 Home LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
-                <img src="images/lcd_autotrim.png" alt="GP-150 5-second Auto Input Trim Wizard LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_autotrim.png" alt="GP-150 5-second Gain Calibration LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
                 <img src="images/lcd_global.png" alt="GP-150 Global Settings LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
               </div>
             </div>
@@ -1091,9 +1091,9 @@ opengp150 --classify-fx 0 mod</pre>
           <!-- Row 2: Asymmetric 7 / 5 Editorial Split -->
           <div class="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-hairline">
             <div class="md:col-span-7 py-8 md:pr-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">USB Re-Amp, Auto Input Trim &amp; Main Out Modes</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">USB Re-Amp, Gain Calibration &amp; Main Out Modes</h3>
               <p class="body-text mt-3">
-                Route DAW DI tracks straight through OpenGP150 via USB Re-Amp mode with 0 dB unity 24-bit scaling. Calibrate single-coils or hot humbuckers in 5 seconds with the "Strum Hard" Auto Input Trim Wizard (-6 dBFS target), and run clean Stereo, Mono Sum (0.5×(L+R)), or Left Only Main Out.
+                Route DAW DI tracks straight through OpenGP150 via USB Re-Amp mode with 0 dB unity 24-bit scaling. Calibrate single-coils or hot humbuckers in 5 seconds with the "Strum Hard" Gain Calibration (-6 dBFS target), and run clean Stereo, Mono Sum (0.5×(L+R)), or Left Only Main Out.
               </p>
             </div>
             <div class="md:col-span-5 py-8 md:pl-10">
@@ -2468,12 +2468,12 @@ opengp150 --classify-fx 0 mod</pre>
         return {
           firmware: {
             title: 'GP-150 Bare-Metal Firmware',
-            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Runs 48 kHz audio at 58.5% measured CPU on P001 with DTCM-mirrored NAM A2-Lite, 8 persistent C/C++ .ogfx plugin slots, Setlists, Auto Trim, Spillover, 3-Min Looper, and 864 MHz EXTREME mode.',
+            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Runs 48 kHz audio at 58.5% measured CPU on P001 with DTCM-mirrored NAM A2-Lite, 8 persistent C/C++ .ogfx plugin slots, Setlists, Gain Calibration, Spillover, 3-Min Looper, and 864 MHz EXTREME mode.',
             bullets: [
               'DTCM-mirrored NAM A2-Lite (-18.3%, <= 1e-5 parity), Dual NAM Series/Parallel & Poly Drop',
               '8 persistent C/C++ .ogfx Custom FX slots with live 12-category classification & watchdog',
               'Setlist & Song Mode (8×32), 4-target EXP Morph + Auto-Engage, Spillover & USB Re-Amp',
-              'Factory CC Map across TRS/USB/BLE MIDI, 5s Auto Trim Wizard & 2-step Factory Reset'
+              'Factory CC Map across TRS/USB/BLE MIDI, 5s Gain Calibration & 2-step Factory Reset'
             ],
             transport: 'USB-C flashing, USB-MIDI, Bluetooth BLE, 6.35 mm TRS MIDI',
             artifact: 'OpenGP150-FW-' + cleanVer + '.bin',
@@ -2551,7 +2551,7 @@ opengp150 --classify-fx 0 mod</pre>
         '2': {
           badge: 'Callout 2 · Center Console',
           title: '2.4" TFT LCD & K1–K3 Knobs',
-          body: 'Crisp 320×240 RGB565 display rendering all 13 firmware screens including the Home Rig View, full-screen 2×4 Stomp Deck, Setlist Deck, and 5-second Auto Input Trim Wizard. K1–K3 directly adjust the three active quick parameters.',
+          body: 'Crisp 320×240 RGB565 display rendering all 13 firmware screens including the Home Rig View, full-screen 2×4 Stomp Deck, Setlist Deck, and 5-second Gain Calibration. K1–K3 directly adjust the three active quick parameters.',
           bullets: [
             'Live CPU% telemetry, scene pill (S1–S4), BPM & battery gauge',
             'On-pedal CAB -> IR Res (512 | 1024 | 2048) selector',
@@ -2564,7 +2564,7 @@ opengp150 --classify-fx 0 mod</pre>
           body: 'Push-turn PARA encoder navigates menus, grabs blocks to reorder the 12-slot chain, and steps parameters in Norm (1.0) or Fine (0.1) mode. Back/Global/BT and Edit/Save/Drum provide instant direct access.',
           bullets: [
             'BACK: toggle between Home Rig View and full-screen Stomp Deck',
-            'GLOBAL: open 29-item setup incl. Auto Trim, Main Out & Factory Reset',
+            'GLOBAL: open 29-item setup incl. Gain Calibration, Main Out & Factory Reset',
             'DRUM: acoustic drum kit styles including Odd 5/4 & Prog 7/8'
           ]
         },
@@ -2654,7 +2654,7 @@ opengp150 --classify-fx 0 mod</pre>
           s2c: 'opengp150 --verify-fw OpenGP150-FW-0.5.3-hotfix.5.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
           s3t: 'Plug into the rear USB-C port (callout 1). Works from App Mode (0x0186) or Mode 2 Bootloader (0x0187).',
           s3c: 'opengp150 --flash-fw OpenGP150-FW-0.5.3-hotfix.5.bin',
-          s4t: 'Wait ~4 s for reboot, confirm Build #2026122505, then run the 5s "Strum Hard" Auto Input Trim Wizard (-6 dBFS target).'
+          s4t: 'Wait ~4 s for reboot, confirm Build #2026122506, then run the 5s "Strum Hard" Gain Calibration (-6 dBFS target).'
         },
         linux: {
           s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.5-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
@@ -2663,7 +2663,7 @@ opengp150 --classify-fx 0 mod</pre>
           s2c: 'cd OpenGP150-Suite-*-linux-x64-qt\nsudo ./install-linux.sh',
           s3t: 'Open opengp150-qt -> Firmware Updater tab (runs --verify-fw automatically before flashing over USB-C).',
           s3c: 'opengp150-qt   # or: opengp150 --flash-fw <fw.bin>',
-          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122505, and run Auto Trim.'
+          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122506, and run Gain Calibration.'
         },
         android: {
           s1t: 'Download OpenGP150-Suite-0.5.3-hotfix.5-android.apk and install it on Android 8.0+ (API 26+).',
@@ -2672,7 +2672,7 @@ opengp150 --classify-fx 0 mod</pre>
           s2c: 'Transport: USB-C OTG (Fast)\nFallback:  BLE OTA (Wireless)',
           s3t: 'Connect phone to the GP-150 rear USB-C port with an OTG adapter, grant USB permission, and tap Flash Firmware.',
           s3c: 'Mode 2 Bootloader (0x0187) & App Mode\n(0x0186) both supported over USB-C OTG',
-          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122505, upload .ogfx FX, and run Auto Trim.'
+          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122506, upload .ogfx FX, and run Gain Calibration.'
         }
       };
 
@@ -2728,7 +2728,7 @@ opengp150 --classify-fx 0 mod</pre>
         },
         {
           id: 'global', label: 'Global & Factory Reset', file: 'images/lcd_global.png',
-          desc: 'Scroll through all 29 global settings: I/O trim, Main Out (Stereo | Mono Sum | Left Only), USB Re-Amp, BT volume, MIDI CC Profile, CPU Mode, Auto Trim, and 2-step armed FactoryRst.',
+          desc: 'Scroll through all 29 global settings: I/O trim, Main Out (Stereo | Mono Sum | Left Only), USB Re-Amp, BT volume, MIDI CC Profile, CPU Mode, Gain Calibration, and 2-step armed FactoryRst.',
           controls: ['Turn PARA: browse 29 settings', 'Push PARA: enter sub-menu / arm', 'FactoryRst: 2-step confirm, no downgrade']
         },
         {
@@ -2752,8 +2752,8 @@ opengp150 --classify-fx 0 mod</pre>
           controls: ['Tap A+B: open Tuner anytime', 'FS A: toggle MUTED / BYPASS', 'FS B: exit Tuner']
         },
         {
-          id: 'autotrim', label: '5s Auto Input Trim', file: 'images/lcd_autotrim.png',
-          desc: 'Guided "Strum Hard" 5-second calibration that measures raw ADC peak against the -6 dBFS target marker and recommends optimal hardware PGA gain.',
+          id: 'autotrim', label: '5s Gain Calibration', file: 'images/lcd_autotrim.png',
+          desc: 'Guided "Strum Hard" 5-second calibration that measures raw guitar ADC peak on a dB-scaled meter against the -6 dBFS target marker and recommends optimal input gain.',
           controls: ['Strum hard for 5 seconds', 'Push PARA: apply recommended trim', 'BACK: cancel without changes']
         }
       ];

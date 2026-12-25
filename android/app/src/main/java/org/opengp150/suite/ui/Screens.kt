@@ -2637,7 +2637,7 @@ fun SettingsTunerScreen(
                     StudioCompactSwitch(checked = g.setlistInCycle, onCheckedChange = { vm.updateGlobal(g.copy(setlistInCycle = it)) })
                 }
 
-                Text("Input Trim: ${g.inputLevelDb} dB", style = MaterialTheme.typography.labelMedium)
+                Text("Input Gain: ${g.inputLevelDb} dB", style = MaterialTheme.typography.labelMedium)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2648,7 +2648,15 @@ fun SettingsTunerScreen(
                         enabled = !vm.autoTrimActive,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
-                        Text(if (vm.autoTrimActive) "Strum (${vm.autoTrimSecondsLeft}s)..." else "5s Auto Trim", style = MaterialTheme.typography.labelSmall)
+                        Text(if (vm.autoTrimActive) "Strum (${vm.autoTrimSecondsLeft}s)..." else "Start 5s Gain Calibration", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (vm.autoTrimActive) {
+                        OutlinedButton(
+                            onClick = { vm.cancelGainCalibration() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                     if (vm.autoTrimActive || vm.autoTrimMessage.isNotBlank()) {
                         Text(
@@ -2660,9 +2668,11 @@ fun SettingsTunerScreen(
                     }
                 }
                 if (vm.autoTrimActive) {
+                    val liveDb = 20.0 * kotlin.math.log10(vm.autoTrimLiveLinear.coerceAtLeast(1e-5f).toDouble())
+                    val barFrac = ((liveDb + 60.0) / 60.0).toFloat().coerceIn(0f, 1f)
                     LinearProgressIndicator(
-                        progress = { vm.autoTrimPeakLinear.coerceIn(0f, 1f) },
-                        color = if (vm.autoTrimPeakLinear > 0.7f) StudioColors.Red else StudioColors.Green,
+                        progress = { barFrac },
+                        color = if (vm.autoTrimPeakLinear > 0.84f) StudioColors.Red else StudioColors.Green,
                         trackColor = StudioColors.Canvas,
                         modifier = Modifier.fillMaxWidth().height(6.dp),
                     )

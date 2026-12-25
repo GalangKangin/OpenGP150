@@ -288,6 +288,7 @@ mod bare_metal {
     #[unsafe(link_section = ".text.Reset_Handler")]
     unsafe extern "C" fn reset_init() -> ! {
         unsafe {
+            clocks::sanitize_dirty_bootloader_jump();
             hal::system_init(&raw const VECTOR_TABLE as u32);
             clocks::configure_clocks();
 
@@ -820,6 +821,7 @@ mod bare_metal {
             if !bt_active && !read_aux_pk {
                 adc.process_block_sai6(&rx[rx_half..rx_half + AUDIO_BLOCK_SAMPLES * 6], &mut dry_l);
             } else {
+                adc.raw_adc_block_peak = 0.0;
                 for i in 0..AUDIO_BLOCK_SAMPLES {
                     // SAI1 3-line FCOMB=2 RX frame layout (verified from stock V1.1.1 PendSV `0x1e5aa..0x1e5f0`):
                     // - DATA00 (L0=0, R0=3): ES7243E Guitar dual-gain ADC (Left=0dB, Right=+20dB)
@@ -885,6 +887,13 @@ mod bare_metal {
             }
             node.service_stereo_audio_block(&mut l_blk, &mut r_blk);
             node.dsp.raw_adc_peak = opengp150_core::dsp::sanitize_meter_peak(adc.raw_adc_peak);
+            let adc_blk_pk = opengp150_core::dsp::sanitize_meter_peak(adc.raw_adc_block_peak);
+            if adc_blk_pk > node.dsp.raw_adc_peak_hold_ui {
+                node.dsp.raw_adc_peak_hold_ui = adc_blk_pk;
+            }
+            if adc_blk_pk > node.dsp.raw_adc_peak_hold_host {
+                node.dsp.raw_adc_peak_hold_host = adc_blk_pk;
+            }
 
             // Apply smooth 8 ms (384-sample) lock-free switch fade-out / fade-in right on the DSP wet bus.
             if sw_state == SW_FADING_OUT {
@@ -2097,6 +2106,7 @@ mod bare_metal {
         save_cursor: u8,
         auto_trim_until_ms: u32,
         auto_trim_peak: f32,
+        auto_trim_live_peak: f32,
         factory_reset_arm: bool,
     }
 
@@ -2586,7 +2596,8 @@ mod bare_metal {
                 0
             },
             auto_trim_peak: panel.auto_trim_peak,
-            auto_trim_rec_db: opengp150_core::recommend_input_trim_db(
+            auto_trim_live_peak: panel.auto_trim_live_peak,
+            auto_trim_rec_db: opengp150_core::recommend_gain_calibration_db(
                 panel.auto_trim_peak,
                 ui_global.input_level_db,
             ),
@@ -3140,6 +3151,7 @@ mod bare_metal {
                 save_cursor: 0,
                 auto_trim_until_ms: 0,
                 auto_trim_peak: 0.0,
+                auto_trim_live_peak: 0.0,
                 factory_reset_arm: false,
             };
             render_ui(
@@ -3195,6 +3207,7 @@ mod bare_metal {
             let mut save_banner_until: u32 = 0;
             let mut cpu_guard_until_ms: u32 = 0;
             let mut last_looper_ui_ms: u32 = 0;
+            let mut last_gain_cal_ui_ms: u32 = 0;
             let mut meter_env: f32 = 0.0;
             let mut meter_clip_until_ms: u32 = 0;
             let mut meter_clip_latched = false;
@@ -3223,12 +3236,6 @@ mod bare_metal {
             let mut dvfs_thermal_cap: u16 = 864;
             let mut dvfs_last_blk: u32 = with_irq_off(|| node.dsp.blocks_processed);
             let mut dvfs_last_mode: u8 = node.global.cpu_mode;
-            let mut last_adc_pga_trim_db: i8 = node.global.input_level_db;
-            let _ = sai_codec::set_adc_pga_trim(
-                clocks::current_cpu_hz(),
-                last_adc_pga_trim_db,
-                codec_status.es7243_alt_found,
-            );
             let mut bulk_muted_audio = false;
             let mut ota_reboot_due_ms: Option<u32> = None;
 
@@ -3238,22 +3245,29 @@ mod bare_metal {
                 if node.pending_exp_disengage_mask != 0 {
                     with_irq_off(|| node.drain_pending_exp_disengage());
                 }
-                if node.global.input_level_db != last_adc_pga_trim_db {
-                    last_adc_pga_trim_db = node.global.input_level_db;
-                    let _ = sai_codec::set_adc_pga_trim(
-                        clocks::current_cpu_hz(),
-                        last_adc_pga_trim_db,
-                        codec_status.es7243_alt_found,
-                    );
-                }
-                if panel.page == lpspi::UiPage::AutoTrimWizard && panel.auto_trim_until_ms != 0 {
-                    let pk = with_irq_off(|| node.dsp.raw_adc_peak);
-                    if pk.is_finite() && pk > panel.auto_trim_peak {
-                        panel.auto_trim_peak = pk;
+                if panel.page == lpspi::UiPage::AutoTrimWizard {
+                    let (pk_hold, pk_cur) = with_irq_off(|| {
+                        let h = node.dsp.raw_adc_peak_hold_ui;
+                        node.dsp.raw_adc_peak_hold_ui = 0.0;
+                        (h, node.dsp.raw_adc_peak)
+                    });
+                    let live_sample = pk_hold.max(pk_cur);
+                    if live_sample.is_finite() {
+                        panel.auto_trim_live_peak =
+                            live_sample.max(panel.auto_trim_live_peak * 0.90);
                     }
-                    if now_loop_ms.wrapping_sub(panel.auto_trim_until_ms) < 0x8000_0000 {
-                        panel.auto_trim_until_ms = 0;
-                        ui_dirty = true;
+                    if panel.auto_trim_until_ms != 0 {
+                        if live_sample.is_finite() && live_sample > panel.auto_trim_peak {
+                            panel.auto_trim_peak = live_sample;
+                        }
+                        if now_loop_ms.wrapping_sub(panel.auto_trim_until_ms) < 0x8000_0000 {
+                            panel.auto_trim_until_ms = 0;
+                            ui_dirty = true;
+                        }
+                    }
+                    if now_loop_ms.wrapping_sub(last_gain_cal_ui_ms) >= 60 {
+                        last_gain_cal_ui_ms = now_loop_ms;
+                        passive_ui_dirty = true;
                     }
                 }
                 if node.bulk_reboot_requested
@@ -4720,6 +4734,10 @@ mod bare_metal {
                                                     panel.page = lpspi::UiPage::AutoTrimWizard;
                                                     panel.auto_trim_until_ms = now_ms.wrapping_add(5000);
                                                     panel.auto_trim_peak = 0.0;
+                                                    panel.auto_trim_live_peak = 0.0;
+                                                    with_irq_off(|| {
+                                                        node.dsp.raw_adc_peak_hold_ui = 0.0;
+                                                    });
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
@@ -4767,7 +4785,7 @@ mod bare_metal {
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::AutoTrimWizard => {
-                                            let rec_db = opengp150_core::recommend_input_trim_db(
+                                            let rec_db = opengp150_core::recommend_gain_calibration_db(
                                                 panel.auto_trim_peak,
                                                 node.global.input_level_db,
                                             );
@@ -4926,6 +4944,10 @@ mod bare_metal {
                                                 panel.page = lpspi::UiPage::AutoTrimWizard;
                                                 panel.auto_trim_until_ms = now_ms.wrapping_add(5000);
                                                 panel.auto_trim_peak = 0.0;
+                                                panel.auto_trim_live_peak = 0.0;
+                                                with_irq_off(|| {
+                                                    node.dsp.raw_adc_peak_hold_ui = 0.0;
+                                                });
                                                 panel.param_editing = false;
                                                 full_clear_next = true;
                                             } else if cur == 28 {

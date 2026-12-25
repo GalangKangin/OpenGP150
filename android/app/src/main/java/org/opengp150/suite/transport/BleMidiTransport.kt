@@ -809,6 +809,10 @@ class BleMidiTransport private constructor(
             ?.let { TelemetrySnapshot.decode(it.body) }
     }
 
+    override suspend fun getExtDiag(): org.opengp150.suite.protocol.ExtDiagSnapshot? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_EXT_DIAG, byteArrayOf(), timeoutMs = 600L)
+            ?.let { org.opengp150.suite.protocol.ExtDiagSnapshot.decode(it.body) }
+
     override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
         val s = startSlot.coerceIn(1, 99)
         val c = count.coerceIn(1, 16)

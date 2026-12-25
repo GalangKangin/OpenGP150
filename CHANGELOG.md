@@ -2,6 +2,24 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.5.3-hotfix.5](https://github.com/GalangKangin/OpenGP150/compare/v0.5.3-hotfix.4...v0.5.3-hotfix.5) (2026-12-25)
+
+### Fixes & Improvements
+
+* **whitebox,cab,dsp:** rebalance all 8 built-in schematic amp models, `ReactiveLoadState`, `cab_spec()`, and `MicBranchFilter` proximity to eliminate stacked sub-100 Hz boominess (`+15..+20 dB` -> balanced IRL enclosure/impedance response); tighten `Brit Stack 800` (remove nonexistent Depth, rebalance `470k||470pF` peaker + TMB) and `Dual Tread Ch2/Ch3` (interstage bass tightening + lower modern thump); update custom `.amp` whitebox peak meters and support `AMP MIX` (`cat == 12`) in `CAB = Matched` resolution
+* **presets,scenes:** refine `Punky` factory opening preset (`P001` seeded ONLY for new users on blank flash or explicit factory reset — never replaces an existing user's saved `P001`) with `Dyn 57` + `Rib 121` dual-mic blend, tighter cab/EQ lows, and properly synced `S1..S4` scenes
+* **calibration,codec,ui,android:** rename `Auto Trim` -> **`Gain Calibration`** and fix broken raw guitar ADC input metering across GP-150 LCD, Desktop Suite, Android Suite, and Emulator: stop runtime `set_adc_pga_trim()` calls that caused double attenuation and wrote `ES7243E` `0x08` (LRCK divider!), track full-range dual-gain `raw_adc_block_peak` with hold-until-read UI/host latches, slow `input_peak` decay, animate the LCD wizard smoothly at ~16 fps with a dB-scaled `-60..0 dBFS` meter, poll `CMD_CUSTOM_EXT_DIAG` (`0x330EB`) directly on Desktop (`50 ms`) and Android (`100 ms`), and use idempotent absolute `recommend_gain_calibration_db()` targeting `-6 dBFS`
+* **docs,ci:** add zero-dependency `scripts/sync_docs.py` (version/Build ID sync + 10-screen emulator screenshot regen + CI consistency check wired into `.github/workflows/build-release.yml`) and sync `README.md`, `docs/index.html`, `linux-qt/`, and `android/` manifests
+
+## [0.5.3-hotfix.1 – 0.5.3-hotfix.4](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2-hotfix.1...v0.5.3-hotfix.4) (2026-12-25)
+
+### Highlights
+
+* **nam,dsp,fw:** DTCM-mirrored tap-outer `NAM A2-Lite` kernel (`-18.3%` NAM cycles, `<= 1e-5` `f32` parity), `tiles8` kernels reclaiming `40 KiB` ITCM, and `P001` CPU reduced from `64.5%` to `58.5%`
+* **sdk,fx:** C/C++ `.ogfx` Custom Effect Plugin SDK (8 persistent slots, watchdog auto-bypass, D/I-cache flush, live 12-category classification)
+* **linux,emu:** native `linux-qt` (Qt6 Widgets) suite, 1:1 Desktop Hardware Emulator (`--emulator` / `--emu-snapshot`), and 2-step armed Full Factory Reset
+* **fw,ci:** fixed warm-boot & cold-boot HardFaults (`hal.rs`, `clocks.rs`, `flexspi.rs`, `main.rs`) and removed Release Please in favor of direct `v*` tag releases
+
 ## [0.5.2-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2...v0.5.2-hotfix.1) (2026-12-18)
 
 ### Features & Fixes

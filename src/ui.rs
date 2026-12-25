@@ -513,6 +513,7 @@ pub struct OpenGp150App {
     exp_preview_pos: f32,
     auto_trim_until: Option<std::time::Instant>,
     auto_trim_peak: f32,
+    auto_trim_live_peak: f32,
     auto_trim_msg: String,
     pending_factory_reset_scope: Option<u8>,
     setlist_bank: opengp150_core::setlist::SetlistBank,
@@ -681,6 +682,7 @@ impl Default for OpenGp150App {
             exp_preview_pos: 0.5,
             auto_trim_until: None,
             auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
             auto_trim_msg: String::new(),
             pending_factory_reset_scope: None,
             setlist_bank: opengp150_core::setlist::SetlistBank::empty(),
@@ -1431,7 +1433,9 @@ impl OpenGp150App {
         } else {
             None
         };
-        let interval_ms = if ble_connected {
+        let interval_ms = if self.auto_trim_until.is_some() {
+            if ble_connected { 120 } else { 50 }
+        } else if ble_connected {
             if edit_gr_slot.is_some() { 115 } else { 250 }
         } else if custom_connected {
             if edit_gr_slot.is_some() { 55 } else { 90 }
@@ -1616,12 +1620,31 @@ impl OpenGp150App {
                         self.ble_connected = bt[2] >= 2 || bt[3] >= 8;
                     }
                 }
+                if self.auto_trim_until.is_some() {
+                    if let Ok(ed) = link.read_ext_diag() {
+                        let pk = opengp150_core::dsp::sanitize_meter_peak(ed.raw_adc_peak);
+                        self.custom_ext_diag = Some(ed);
+                        self.auto_trim_live_peak = pk.max(self.auto_trim_live_peak * 0.85);
+                        if pk > self.auto_trim_peak {
+                            self.auto_trim_peak = pk;
+                        }
+                    } else if let Some(t) = self.custom_telemetry {
+                        let trim_lin = 10.0f32.powf((self.global.input_level_db as f32) / 20.0).max(0.05);
+                        let est = opengp150_core::dsp::sanitize_meter_peak(t.input_peak / trim_lin);
+                        self.auto_trim_live_peak = est.max(self.auto_trim_live_peak * 0.85);
+                        if est > self.auto_trim_peak {
+                            self.auto_trim_peak = est;
+                        }
+                    }
+                }
                 if !ui_busy && self.sync_tick % 8 == 0 {
                     if let Ok(g) = link.get_global() {
                         self.global = g;
                     }
-                    if let Ok(ed) = link.read_ext_diag() {
-                        self.custom_ext_diag = Some(ed);
+                    if self.auto_trim_until.is_none() {
+                        if let Ok(ed) = link.read_ext_diag() {
+                            self.custom_ext_diag = Some(ed);
+                        }
                     }
                 }
                 if !ui_busy && self.sync_tick % 16 == 0 {
@@ -9690,7 +9713,7 @@ impl OpenGp150App {
                             ui.end_row();
                         });
                     ui.add_space(6.0);
-                    // === 5-Second "Strum Hard" Auto Input Trim Wizard ===
+                    // === 5-Second "Strum Hard" Gain Calibration ===
                     Frame::new()
                         .fill(pal.bg)
                         .corner_radius(CornerRadius::same(6))
@@ -9698,16 +9721,8 @@ impl OpenGp150App {
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Auto Input Trim Wizard:").strong().color(pal.accent));
+                                ui.label(RichText::new("Gain Calibration:").strong().color(pal.accent));
                                 if let Some(deadline) = self.auto_trim_until {
-                                    let live_pk = self
-                                        .custom_ext_diag
-                                        .map(|d| d.raw_adc_peak)
-                                        .unwrap_or(0.0)
-                                        .max(self.custom_telemetry.map(|t| t.input_peak).unwrap_or(0.0));
-                                    if live_pk > self.auto_trim_peak {
-                                        self.auto_trim_peak = live_pk;
-                                    }
                                     let now = std::time::Instant::now();
                                     if now >= deadline {
                                         let pk = self.auto_trim_peak;
@@ -9718,26 +9733,37 @@ impl OpenGp150App {
                                                 self.global.input_level_db
                                             );
                                         } else {
-                                            let next_db = opengp150_core::recommend_input_trim_db(pk, self.global.input_level_db);
+                                            let next_db = opengp150_core::recommend_gain_calibration_db(pk, self.global.input_level_db);
                                             let pk_db = 20.0 * pk.max(1e-6).log10();
                                             self.global.input_level_db = next_db;
                                             self.auto_trim_msg = format!(
-                                                "Measured peak {pk_db:.1} dBFS -> Applied trim {next_db:+} dB (target -6 dBFS)."
+                                                "Raw peak {pk_db:.1} dBFS -> Applied gain {next_db:+} dB (target -6 dBFS)."
                                             );
                                             changed = true;
                                         }
                                     } else {
                                         let rem = deadline.duration_since(now).as_secs_f32();
+                                        let live_db = 20.0 * self.auto_trim_live_peak.max(1e-5).log10();
+                                        let pk_db = 20.0 * self.auto_trim_peak.max(1e-5).log10();
+                                        let bar_frac = ((live_db + 60.0) / 60.0).clamp(0.0, 1.0);
                                         ui.ctx().request_repaint();
-                                        ui.colored_label(pal.warn, format!("Strum hard! {rem:.1}s left"));
-                                        ui.add_sized(
-                                            Vec2::new(120.0, 12.0),
-                                            egui::ProgressBar::new(self.auto_trim_peak.clamp(0.0, 1.0)),
+                                        ui.colored_label(
+                                            pal.warn,
+                                            format!("Strum hard! {rem:.1}s left | Live {live_db:.0} dBFS | Peak {pk_db:.1} dBFS"),
                                         );
+                                        ui.add_sized(
+                                            Vec2::new(140.0, 12.0),
+                                            egui::ProgressBar::new(bar_frac),
+                                        );
+                                        if ui.button("Cancel").clicked() {
+                                            self.auto_trim_until = None;
+                                            self.auto_trim_msg = "Gain Calibration cancelled.".to_string();
+                                        }
                                     }
-                                } else if ui.button("Start 5s Auto Trim").clicked() {
+                                } else if ui.button("Start 5s Gain Calibration").clicked() {
                                     self.auto_trim_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
                                     self.auto_trim_peak = 0.0;
+                                    self.auto_trim_live_peak = 0.0;
                                     self.auto_trim_msg = "Strum your loudest chord for 5 seconds...".to_string();
                                 }
                                 if !self.auto_trim_msg.is_empty() && self.auto_trim_until.is_none() {

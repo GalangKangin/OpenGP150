@@ -673,9 +673,9 @@ impl FwNode {
     }
 
     /// Factory opening preset (`P001`, "Punky"): parallel dual-amp rhythm tone (Brit Stack 800 + Dual Tread Ch3)
-    /// with gate, built-in dual-mic 4x12, studio EQ and tight room. Only seeded when presets are initialized
-    /// from factory defaults (blank flash or explicit factory reset); presets restored from flash always win,
-    /// so a user's own saved P001 is never replaced.
+    /// with gate, built-in dual-mic 4x12 (Dyn 57 + Rib 121), tight studio EQ and compact room.
+    /// Only seeded when presets are initialized from factory defaults (blank flash or explicit factory reset);
+    /// presets restored from flash always win, so a user's own saved P001 is never replaced.
     pub fn apply_factory_opening_preset(&mut self) {
         fn put(dsp: &mut crate::dsp::DspEngine, slot: usize, id: u32, on: bool, p: &[(usize, f32)]) {
             let s = &mut dsp.slots[slot];
@@ -696,9 +696,9 @@ impl FwNode {
             0xE40C_0001,
             true,
             &[
-                (0, 2.0), (1, 64.0), (2, 55.0), (3, 46.0), (4, 68.0), (5, 72.0),
-                (6, 7.0), (7, 74.0), (8, 52.0), (9, 58.0), (10, 42.0), (11, 68.0),
-                (12, 52.0), (13, 0.0), (14, 0.0), (15, 0.0),
+                (0, 2.0), (1, 66.0), (2, 56.0), (3, 44.0), (4, 68.0), (5, 70.0),
+                (6, 7.0), (7, 68.0), (8, 52.0), (9, 46.0), (10, 50.0), (11, 66.0),
+                (12, 46.0), (13, 0.0), (14, 0.0), (15, 0.0),
             ],
         );
         put(
@@ -706,7 +706,7 @@ impl FwNode {
             5,
             0xE405_0001,
             true,
-            &[(0, -56.0), (1, 55.0), (2, 4.0), (3, 0.0), (4, -60.0)],
+            &[(0, -54.0), (1, 55.0), (2, 4.0), (3, 0.0), (4, -60.0)],
         );
         put(
             &mut self.dsp,
@@ -714,9 +714,9 @@ impl FwNode {
             0xE406_0001,
             true,
             &[
-                (0, 56.0), (1, 85.0), (2, 9500.0), (3, 0.0), (4, 85.0), (5, 58.0), (6, 3.0),
-                (7, 0.0), (8, 22.0), (9, 15.0), (10, 2.0), (11, 48.0), (12, 28.0), (13, 0.0),
-                (14, 12.0), (15, 0.0),
+                (0, 56.0), (1, 105.0), (2, 9200.0), (3, 0.0), (4, 86.0), (5, 54.0), (6, 3.0),
+                (7, 0.0), (8, 20.0), (9, 18.0), (10, 1.0), (11, 42.0), (12, 34.0), (13, 0.0),
+                (14, 10.0), (15, 0.0),
             ],
         );
         put(
@@ -725,9 +725,9 @@ impl FwNode {
             0xE407_0001,
             true,
             &[
-                (0, 80.0), (1, 140.0), (2, 1.2), (3, 1.0), (4, 360.0), (5, -2.2), (6, 1.4),
-                (7, 1600.0), (8, 1.8), (9, 1.2), (10, 4200.0), (11, -1.5), (12, 2.2),
-                (13, 7500.0), (14, 1.0), (15, 0.8), (16, 11500.0), (17, 0.0),
+                (0, 95.0), (1, 120.0), (2, -1.8), (3, 1.2), (4, 340.0), (5, -2.4), (6, 1.4),
+                (7, 1500.0), (8, 2.2), (9, 1.1), (10, 3600.0), (11, 0.8), (12, 1.6),
+                (13, 7500.0), (14, -0.8), (15, 0.9), (16, 10500.0), (17, 0.0),
             ],
         );
         put(&mut self.dsp, 8, 0xE408_0001, false, &[(0, 38.0), (1, 0.85), (2, 52.0)]);
@@ -743,13 +743,16 @@ impl FwNode {
             10,
             0xE40A_0001,
             true,
-            &[(0, 10.0), (1, 650.0), (2, 10.0), (3, 5000.0), (7, 180.0), (8, 7000.0), (15, 1.0)],
+            &[(0, 8.0), (1, 580.0), (2, 10.0), (3, 5200.0), (7, 200.0), (8, 6800.0), (15, 1.0)],
         );
         put(&mut self.dsp, 11, 0xE40B_0000, true, &[(0, 75.0)]);
         self.dsp.order = [5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11];
         self.write_preset_snapshot(PRESET_SLOT_MIN, b"Punky");
         let p1 = self.active_preset;
         self.bank_presets_mut()[PRESET_SLOT_MIN as usize] = p1;
+        let p1_scenes = PresetScenes::from_preset_bytes(&p1);
+        self.active_scenes = p1_scenes;
+        self.bank_scenes_mut()[PRESET_SLOT_MIN as usize] = p1_scenes;
     }
 
     fn write_preset_snapshot(&mut self, slot: u16, name: &[u8]) {
@@ -1294,7 +1297,7 @@ impl FwNode {
             pmu_chg_ma: self.pmu_chg_ma,
             exp1_raw: self.exp1_raw,
             exp2_raw: self.exp2_raw,
-            raw_adc_peak: self.dsp.raw_adc_peak,
+            raw_adc_peak: self.dsp.raw_adc_peak_hold_host.max(self.dsp.raw_adc_peak),
             post_dsp_peak: self.dsp.output_peak,
             input_trim_db: self.global.input_level_db,
             codec_regs: self.codec_regs,
@@ -1349,6 +1352,24 @@ impl FwNode {
         let n = left.len().min(right.len()).min(64);
         let left = &mut left[..n];
         let right = &mut right[..n];
+        #[cfg(not(target_os = "none"))]
+        {
+            let mut raw_blk_pk = 0.0f32;
+            for i in 0..n {
+                let a = left[i].abs().max(right[i].abs());
+                if a.is_finite() && a > raw_blk_pk {
+                    raw_blk_pk = a;
+                }
+            }
+            let bpk = crate::dsp::sanitize_meter_peak(raw_blk_pk);
+            self.dsp.raw_adc_peak = bpk.max(self.dsp.raw_adc_peak * 0.995);
+            if bpk > self.dsp.raw_adc_peak_hold_ui {
+                self.dsp.raw_adc_peak_hold_ui = bpk;
+            }
+            if bpk > self.dsp.raw_adc_peak_hold_host {
+                self.dsp.raw_adc_peak_hold_host = bpk;
+            }
+        }
         self.dsp.apply_input_gain(left, right, &self.global);
         if !self.looper.post_fx && !matches!(self.looper.state, LooperState::Empty | LooperState::Stopped) {
             self.looper_process_audio_block(left, right);
@@ -4953,6 +4974,7 @@ impl FwNode {
             CMD_CUSTOM_EXT_DIAG => {
                 let mut reply = [0u8; CustomExtDiag::WIRE_LEN];
                 self.ext_diag().encode(&mut reply);
+                self.dsp.raw_adc_peak_hold_host = 0.0;
                 self.emit_packet(3, CMD_CUSTOM_EXT_DIAG, &reply, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_MIDI_STOMP => {

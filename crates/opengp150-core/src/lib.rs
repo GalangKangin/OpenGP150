@@ -1432,6 +1432,29 @@ pub fn apply_exp_curve(norm: f32, curve: u8, invert: bool) -> f32 {
     }
 }
 
+/// Recommends an absolute software input gain trim (`-20..=+12 dB`) from a raw pre-trim ADC peak,
+/// targeting `-6.0 dBFS` peak headroom. Leaves `fallback_trim_db` unchanged when `< -60 dBFS`.
+pub fn recommend_gain_calibration_db(raw_adc_peak: f32, fallback_trim_db: i8) -> i8 {
+    if !raw_adc_peak.is_finite() || raw_adc_peak < 0.001 {
+        return fallback_trim_db.clamp(-20, 12);
+    }
+    let pk = raw_adc_peak.clamp(0.001, 4.0);
+    let bits = pk.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let log2_pk = exp as f32 + t * (2.885_39 + t2 * (0.961_796_7 + 0.577_078 * t2));
+    let db = log2_pk * 6.020_6;
+    let target = -6.0 - db;
+    let rounded = if target >= 0.0 {
+        (target + 0.5) as i32
+    } else {
+        (target - 0.5) as i32
+    };
+    rounded.clamp(-20, 12) as i8
+}
+
 /// Recommends a hardware input trim (`-20..=+12 dB`) targeting `-6.0 dBFS` peak headroom.
 /// Leaves `current_trim_db` unchanged when signal peak is below `-60 dBFS` (`< 0.001`).
 pub fn recommend_input_trim_db(peak_linear: f32, current_trim_db: i8) -> i8 {

@@ -48,6 +48,7 @@ object ProtocolConst {
     const val CMD_CUSTOM_MIDI_STOMP = 0x330E8
     const val CMD_CUSTOM_MIDI_CC_MAP = 0x330E9
     const val CMD_CUSTOM_SLOT_NAMES = 0x330EA
+    const val CMD_CUSTOM_EXT_DIAG = 0x330EB
     const val CMD_CUSTOM_BT_DIAG = 0x330ED
     const val CMD_CUSTOM_MIDI_DIAG = 0x330EF
     const val CMD_CUSTOM_INFO = 0x330F0

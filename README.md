@@ -1,9 +1,9 @@
 # OpenGP150
 
-[![Release](https://img.shields.io/badge/Release-v0.5.3--hotfix.4-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.5.3--hotfix.5-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-**Status:** Release `0.5.3-hotfix.5` (`Build #2026122505`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.5.3-hotfix.5` (`Build #2026122506`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ `528–792 MHz` `AUTO` DVFS & `864 MHz` `EXTREME` mode).
 
@@ -32,11 +32,11 @@ Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar
   - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, **`Poly Drop`** polyphonic down-tuning pitch shifter (`-1..-12 st` & `Oct+Dry`), BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **4 Gapless Scenes (`S1..S4`) with SDRAM NAM pre-staging**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
   - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`), and stock-matched `Main Out` (`Stereo | Mono Sum (L+R) | Left Only`) headroom.
   - **Lossless DTCM-Accelerated `NAM A2-Lite`:** ARMv7E-M tap-outer single-stream kernel (`a2lite_conv_lrelu_head_tap_outer`) with zero-wait `792 MHz` DTCM weight mirror (`7,488 B`) cutting NAM compute by **`-18.3%`** (`283,964 cyc`) at exact **`<= 1e-5` `f32` parity**.
-  - **Live Stage Suite (Phase 2A–2D):** **Setlist & Song Mode** (8 setlists × 32 songs in QSPI tail + SDRAM), **5-second "Strum Hard" Auto Input Trim Wizard**, **USB Re-Amp routing**, **4-target EXP Morph + Auto-Engage**, **portable `.ogp` preset bundles**, **Delay/Reverb Spillover**, **Micro-Pitch & Acoustic Sim**, **CC0/CC-BY Acoustic Drum Machine** (including `5/4` & `7/8` grooves), and **Full Factory Reset** (`global | patches | all`, 2-step LCD arm/confirm, zero downgrade).
+  - **Live Stage Suite (Phase 2A–2D):** **Setlist & Song Mode** (8 setlists × 32 songs in QSPI tail + SDRAM), **5-second "Strum Hard" Gain Calibration**, **USB Re-Amp routing**, **4-target EXP Morph + Auto-Engage**, **portable `.ogp` preset bundles**, **Delay/Reverb Spillover**, **Micro-Pitch & Acoustic Sim**, **CC0/CC-BY Acoustic Drum Machine** (including `5/4` & `7/8` grooves), and **Full Factory Reset** (`global | patches | all`, 2-step LCD arm/confirm, zero downgrade).
   - **Custom C/C++ Effect Plugin Hook (`.ogfx`):** Load up to **8 persistent user-authored C/C++ DSP plugins** (`32 KiB` PIC Thumb-2 code/rodata + `32 KiB` zero-init SDRAM state each, QSPI `0x00FA_C000..0x00FE_C000`) with Cortex-M7F D/I-cache flush, `550k`-cycle × `3` watchdog auto-bypass, `NaN`/Inf output clamp, and **live user category classification** (`PRE | WAH | DST | AMP | NR | CAB | EQ | MOD | DLY | RVB | VOL | OTHER`). See [docs/CUSTOM_FX_SDK.md](docs/CUSTOM_FX_SDK.md).
 - **On-Pedal Ergonomics, Tuner Mute/Bypass, Stomp Deck & 1:1 Hardware Emulator:**
   - `Hold FS B >= 500 ms` cycles **`PRESET -> STOMP -> SCENE`** (plus **`SETLIST`** when enabled in cycle), `Hold FS A >= 500 ms` enters **`Tap Tempo`** (`2.5 s` timeout, BPM-flashing LED), `Tap A+B` opens Tuner (**`[A] MUTE/BYP  [B] EXIT`** with bold `MUTED`/`BYPASS` badge), and `Hold A+B >= 600 ms` opens the 3-Min Looper (Home) or cycles all FS modes (Stomp Deck).
-  - Full-screen high-contrast **2×4 Stomp Deck LCD View**, **Setlist Deck**, **Auto Trim Wizard**, and on-pedal **`CAB -> IR Res (512 | 1024 | 2048)`** selector.
+  - Full-screen high-contrast **2×4 Stomp Deck LCD View**, **Setlist Deck**, **Gain Calibration**, and on-pedal **`CAB -> IR Res (512 | 1024 | 2048)`** selector.
   - **1:1 Desktop Hardware Emulator** (`opengp150 --emulator`, `--headless-screenshot <png>`, `--emu-snapshot <screen> <png>`) rendering all 13 `UiPage` screens with exact firmware control logic, live DSP/meter/tuner/auto-trim/looper ticking, `Strum Input` synth toggle, virtual `FS A`/`FS B`/`A+B`/`K1–K3`/`PARA`/`EXP`/`Toe 1-A/1-B`, PNG export, and frame recording.
 - **Unified Multi-Action MIDI Engine, `Factory CC Map` & Visual Stomp GUI:**
   - Simultaneous `USB-MIDI`, RFC 7612 **MMA `BLE MIDI`**, and **`TRS MIDI`** (`LPUART1` on `EXP/FS` jack mode `2`), plus a Desktop & Android **BT MIDI Controller Bridge** for wireless BLE MIDI pedals.
@@ -115,7 +115,7 @@ Toggle **`Global → CC Profile`** between **`Factory CC Map`** (default, works 
 | `CC#93` / `CC#95` / `CC#96` | Drum Play/Stop / Style / Volume | `0..127` |
 
 ### 7. Desktop GP-150 1:1 Hardware Emulator & Visual LCD User Guide
-Test all 13 firmware screens, Stomp Deck, Tuner Mute/Bypass, Setlist Deck, Auto Input Trim, `Poly Drop`, `Factory CC Map`, and capture crisp documentation screenshots with zero physical hardware attached:
+Test all 13 firmware screens, Stomp Deck, Tuner Mute/Bypass, Setlist Deck, Gain Calibration, `Poly Drop`, `Factory CC Map`, and capture crisp documentation screenshots with zero physical hardware attached:
 ```bash
 # Interactive 1:1 emulator window (1x / 2x / 3x scaling + Strum Input + K1-K3 + PARA + Frame Recorder)
 opengp150 --emulator
@@ -138,12 +138,12 @@ opengp150 --emu-snapshot setlist ./lcd_setlist.png
 | ![Stomp Deck](docs/images/lcd_stomp.png) | **Full-Screen Stomp Deck:** High-contrast 2×4 pedalboard grid for stage use. Bright borders & glowing LEDs show active stomps (`FS A`, `FS B`, `M3–M8`). Push `PARA` for help overlay; hold `FS A+B` to cycle FS modes. |
 | ![Block Params](docs/images/lcd_params.png) | **Block Parameters (CAB Showcase):** Scroll with `PARA`, push to edit (`Norm 1.0` / `Fine 0.1`), or adjust `IR Res` (`512 \| 1024 \| 2048`), `Out Mode` (`Mono \| Stereo`), and Dual Studio Mics live on the pedal. |
 | ![Chain Editor](docs/images/lcd_chain.png) | **Signal Chain Editor:** Browse the 12-slot chain with `PARA`. Push `PARA` to grab the highlighted block and turn `PARA` left/right to reorder routing live. |
-| ![Global Settings](docs/images/lcd_global.png) | **Global Settings & Factory Reset:** Scroll through all 29 items (I/O, Main Out, USB/BT, MIDI Profile, CPU Mode, `FS Mode`, **`Auto Trim`**, and 2-step armed **`FactoryRst`**). |
+| ![Global Settings](docs/images/lcd_global.png) | **Global Settings & Factory Reset:** Scroll through all 29 items (I/O, Main Out, USB/BT, MIDI Profile, CPU Mode, `FS Mode`, **`Gain Calib`**, and 2-step armed **`FactoryRst`**). |
 | ![Setlist Deck](docs/images/lcd_setlist.png) | **Setlist & Song Mode:** Displays active setlist, song position, BPM, target preset/scene pills, and next-song preview. Tap `FS A` / `FS B` for Prev/Next song; hold `FS B` to switch FS mode. |
 | ![Rhythm / Drum](docs/images/lcd_rhythm.png) | **Acoustic Drum Machine:** Toggle playback, select styles including **`Odd 5/4`** and **`Prog 7/8`**, adjust BPM/division/level, and enable tempo sync (`K1–K3` map directly to Style/BPM/Level). |
 | ![3-Min Looper](docs/images/lcd_looper.png) | **3-Minute SDRAM Looper:** `FS A` cycles Rec/Play/Overdub, `FS B` stops (hold `FS B` to clear), and `PARA` push undoes the last overdub (`Pre-FX \| Post-FX` routing). |
 | ![Chromatic Tuner](docs/images/lcd_tuner.png) | **Chromatic Tuner:** Shows note, octave, cents needle, and bold `MUTED` / `BYPASS` badge. Tap `FS A` to toggle Mute vs Bypass; tap `FS B` to exit. |
-| ![Auto Input Trim](docs/images/lcd_autotrim.png) | **Auto Input Trim Wizard:** 5-second "Strum Hard" calibration measuring live raw ADC peak against the `-6 dBFS` target marker. Push `PARA` to apply recommended trim, or `BACK` to cancel. |
+| ![Gain Calibration](docs/images/lcd_autotrim.png) | **Gain Calibration:** 5-second "Strum Hard" calibration measuring live raw guitar ADC peak on a dB-scaled meter against the `-6 dBFS` target marker. Push `PARA` to apply recommended gain, or `BACK` to cancel. |
 
 ### 8. Firmware Flashing (Desktop & Android USB-C OTG / BLE OTA)
 - **Desktop CLI:** `opengp150 --verify-fw OpenGP150-FW-<ver>.bin` (confirm `SAFE FOR PHYSICAL GP-150 HARDWARE`), then `opengp150 --flash-fw OpenGP150-FW-<ver>.bin`.

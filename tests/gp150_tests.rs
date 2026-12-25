@@ -17028,3 +17028,118 @@ fn factory_opening_preset_seeds_only_p001_and_only_when_enabled() {
     let p2 = node.bank_presets_mut()[2];
     assert_eq!(&p2[0x2c..0x2c + 14], b"OpenGP150 Bank");
 }
+
+#[test]
+fn whitebox_all_8_amps_balanced_low_end_no_boom_and_custom_spec_ok() {
+    use opengp150_core::dsp::DspEngine;
+    use opengp150_core::whitebox::{BUILTIN_AMP_COUNT, WhiteboxSpec};
+    use opengp150_core::{default_params_for_effect, effect_id_for_model};
+
+    let measure_rms = |amp_idx: usize, freq_hz: f32| -> f32 {
+        let mut dsp = DspEngine::new();
+        for s in 0..12 {
+            dsp.slots[s].enabled = false;
+        }
+        dsp.slots[4].enabled = true;
+        dsp.slots[4].effect_id = effect_id_for_model(4, amp_idx);
+        dsp.slots[4].params = default_params_for_effect(dsp.slots[4].effect_id, 4);
+        dsp.slots[6].enabled = true;
+        dsp.slots[6].effect_id = 0xE406_0001;
+        dsp.slots[6].params = default_params_for_effect(0xE406_0001, 6);
+        let mut ph = 0.0f32;
+        let dph = std::f32::consts::TAU * freq_hz / 48_000.0;
+        let mut sq = 0.0f64;
+        let mut cnt = 0usize;
+        for blk in 0..40usize {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            for i in 0..64 {
+                let x = 0.12 * ph.sin();
+                l[i] = x;
+                r[i] = x;
+                ph += dph;
+            }
+            dsp.process_stereo_block(&mut l, &mut r);
+            if blk >= 20 {
+                for &y in &l {
+                    assert!(y.is_finite());
+                    sq += (y as f64) * (y as f64);
+                    cnt += 1;
+                }
+            }
+        }
+        (sq / cnt as f64).sqrt() as f32
+    };
+
+    for amp_idx in 0..BUILTIN_AMP_COUNT {
+        let rms_85 = measure_rms(amp_idx, 85.0);
+        let rms_440 = measure_rms(amp_idx, 440.0);
+        let ratio_db = 20.0 * (rms_85.max(1e-6) / rms_440.max(1e-6)).log10();
+        assert!(
+            ratio_db < 6.0,
+            "amp {amp_idx} sub-100 Hz boom ratio too high: {ratio_db:.2} dB (85Hz={rms_85:.4}, 440Hz={rms_440:.4})"
+        );
+    }
+
+    // Custom OWBX whitebox path must populate last_in_peak and last_out_peak meters.
+    let mut wb_eng = DspEngine::new();
+    for s in 0..12 {
+        wb_eng.slots[s].enabled = false;
+    }
+    let spec = WhiteboxSpec::preset(0);
+    wb_eng.whitebox.load_spec(spec);
+    wb_eng.slots[4].enabled = true;
+    wb_eng.slots[4].effect_id = effect_id_for_model(4, 0);
+    wb_eng.slots[4].params = default_params_for_effect(wb_eng.slots[4].effect_id, 4);
+    let mut l = [0.2f32; 64];
+    let mut r = [0.2f32; 64];
+    wb_eng.process_stereo_block(&mut l, &mut r);
+    assert!(wb_eng.whitebox.last_in_peak > 0.1 && wb_eng.whitebox.last_out_peak > 0.01);
+}
+
+#[test]
+fn punky_opening_preset_uses_r121_tight_lows_and_syncs_scenes() {
+    let mut node = Box::new(opengp150_core::fw_node::FwNode::new());
+    node.seed_opening_preset = true;
+    node.init_defaults();
+    assert_eq!(&node.active_preset[0x2c..0x2c + 5], b"Punky");
+    // CAB Mic A = Dyn 57 (0), Mic B = Rib 121 (1), Lo Cut >= 100 Hz
+    assert_eq!(node.dsp.slots[6].params[7] as u8, 0);
+    assert_eq!(node.dsp.slots[6].params[10] as u8, 1);
+    assert!(node.dsp.slots[6].params[1] >= 100.0);
+    // EQ B1 trims low-end mud rather than boosting it
+    assert!(node.dsp.slots[7].params[2] < 0.0);
+    // Active scene & bank scenes for P001 must match Punky's enabled mask (slots 4,5,6,7,10,11)
+    let expected_mask: u16 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11);
+    assert_eq!(node.active_scenes.scenes[0].bypass_mask, expected_mask);
+    assert_eq!(node.bank_scenes_mut()[1].scenes[0].bypass_mask, expected_mask);
+}
+
+#[test]
+fn gain_calibration_raw_adc_peak_hold_and_idempotent_trim() {
+    use opengp150_core::dsp::DualAdcInput;
+    use opengp150_core::recommend_gain_calibration_db;
+
+    // Absolute calibration is idempotent regardless of previous trim setting.
+    assert_eq!(recommend_gain_calibration_db(0.25, 0), recommend_gain_calibration_db(0.25, -12));
+    assert_eq!(recommend_gain_calibration_db(0.501, 9), 0);
+    assert!(recommend_gain_calibration_db(0.99, 0) <= -5);
+    assert!(recommend_gain_calibration_db(0.125, -12) >= 10);
+    assert_eq!(recommend_gain_calibration_db(0.0005, -3), -3);
+
+    // DualAdcInput measures full-range combined peak (including quiet-signal Right +20 dB path)
+    // and resets raw_adc_block_peak cleanly per block.
+    let mut adc = DualAdcInput::new();
+    let mut rx = [0i32; 64 * 6];
+    for i in 0..64 {
+        // 440 Hz AC signal on Right (+20 dB) channel only simulating quiet pickup detail.
+        let ph = std::f32::consts::TAU * 440.0 * (i as f32) / 48_000.0;
+        rx[i * 6 + 3] = (500_000_000.0 * ph.sin()) as i32;
+    }
+    let mut dry = [0.0f32; 64];
+    adc.process_block_sai6(&rx, &mut dry);
+    assert!(adc.raw_adc_block_peak > 0.01 && adc.raw_adc_peak > 0.01 && adc.raw_adc_block_peak >= adc.raw_adc_peak);
+    rx.fill(0);
+    adc.process_block_sai6(&rx, &mut dry);
+    assert!(adc.raw_adc_block_peak < 0.01);
+}

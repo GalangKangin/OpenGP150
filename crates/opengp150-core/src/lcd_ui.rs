@@ -282,6 +282,7 @@ pub struct LcdUiState<'a> {
     pub setlist_scene_idx: u8,
     pub auto_trim_rem_ms: u16,
     pub auto_trim_peak: f32,
+    pub auto_trim_live_peak: f32,
     pub auto_trim_rec_db: i8,
     pub factory_reset_arm: bool,
 }
@@ -497,6 +498,10 @@ struct CachedUiState {
     tap_tempo_active: bool,
     tap_blink_on: bool,
     exp1_b_active: bool,
+    auto_trim_rem_ms: u16,
+    auto_trim_peak: f32,
+    auto_trim_live_peak: f32,
+    auto_trim_rec_db: i8,
     factory_reset_arm: bool,
 }
 
@@ -1136,6 +1141,10 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         tap_tempo_active: state.tap_tempo_active,
         tap_blink_on: state.tap_blink_on,
         exp1_b_active: state.exp1_b_active,
+        auto_trim_rem_ms: state.auto_trim_rem_ms,
+        auto_trim_peak: state.auto_trim_peak,
+        auto_trim_live_peak: state.auto_trim_live_peak,
+        auto_trim_rec_db: state.auto_trim_rec_db,
         factory_reset_arm: state.factory_reset_arm,
     };
 
@@ -1235,7 +1244,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     UiPage::HelpGuide => b"HELP GUIDE  ",
                     UiPage::SavePrompt => b"SAVE PRESET ",
                     UiPage::SetlistDeck => b"SETLIST     ",
-                    UiPage::AutoTrimWizard => b"AUTO TRIM   ",
+                    UiPage::AutoTrimWizard => b"GAIN CALIB  ",
                 };
                 lcd_draw_bytes(sink, 6, 6, title, CYAN, TOP_BG, 2);
             }
@@ -2606,7 +2615,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         24 => (b"Looper    ", *b"OPEN >  "),
                         25 => (b"Help Guide", *b"OPEN >  "),
                         26 => (b"DFU Mode  ", *b"REBOOT >"),
-                        27 => (b"Auto Trim ", *b"RUN 5s >"),
+                        27 => (b"Gain Calib", *b"RUN 5s >"),
                         _ => (
                             b"FactoryRst",
                             if state.factory_reset_arm {
@@ -3630,11 +3639,17 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 }
             }
             UiPage::AutoTrimWizard => {
-                if redraw_all {
+                if redraw_all
+                    || state.auto_trim_rem_ms != prev.auto_trim_rem_ms
+                    || (state.auto_trim_peak - prev.auto_trim_peak).abs() > 0.002
+                    || (state.auto_trim_live_peak - prev.auto_trim_live_peak).abs() > 0.002
+                    || state.auto_trim_rec_db != prev.auto_trim_rec_db
+                {
                     render_auto_trim_wizard(
                         sink,
                         state.auto_trim_rem_ms,
                         state.auto_trim_peak,
+                        state.auto_trim_live_peak,
                         state.global.input_level_db,
                         state.auto_trim_rec_db,
                     );
@@ -3873,11 +3888,12 @@ pub fn render_setlist_deck<S: LcdSink>(
     lcd_draw_bytes(sink, 228, 220, b"[B] NEXT SONG", GREEN, BG, 1);
 }
 
-/// Renders the 5-second "Strum Hard" Auto Input Trim Wizard screen (320x240, zero clipping).
+/// Renders the 5-second "Strum Hard" Gain Calibration screen (320x240, dB-scaled meter).
 pub fn render_auto_trim_wizard<S: LcdSink>(
     sink: &mut S,
     remaining_ms: u16,
     peak_linear: f32,
+    live_linear: f32,
     current_trim_db: i8,
     recommended_trim_db: i8,
 ) {
@@ -3892,62 +3908,101 @@ pub fn render_auto_trim_wizard<S: LcdSink>(
     const GREEN: u16 = rgb565(67, 209, 88);
     const AMBER: u16 = rgb565(232, 197, 71);
     const RED: u16 = rgb565(229, 57, 53);
+
+    fn lin_to_db(x: f32) -> f32 {
+        if !x.is_finite() || x <= 1.0e-5 {
+            return -96.0;
+        }
+        let v = x.clamp(1.0e-5, 4.0);
+        let bits = v.to_bits();
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+        let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+        let t = (m - 1.0) / (m + 1.0);
+        let t2 = t * t;
+        let log2_v = exp as f32 + t * (2.885_39 + t2 * (0.961_796_7 + 0.577_078 * t2));
+        log2_v * 6.020_6
+    }
+
     lcd_draw_rect(sink, 0, 0, 320, 240, BG);
     lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
     lcd_draw_rect(sink, 0, 26, 320, 1, CYAN);
-    lcd_draw_bytes(sink, 10, 6, b"AUTO INPUT TRIM", CYAN, TOP_BG, 2);
+    lcd_draw_bytes(sink, 10, 6, b"GAIN CALIBRATION", CYAN, TOP_BG, 2);
 
     lcd_draw_rect(sink, 10, 38, 300, 162, CARD_BG);
     draw_box_outline(sink, 10, 38, 300, 162, 1, BORDER);
 
     let done = remaining_ms == 0;
     let headline: &[u8] = if done { b"CALIBRATION READY" } else { b"STRUM HARD NOW!" };
-    lcd_draw_bytes(sink, 24, 52, headline, if done { GREEN } else { AMBER }, CARD_BG, 2);
+    lcd_draw_bytes(sink, 24, 50, headline, if done { GREEN } else { AMBER }, CARD_BG, 2);
 
     // Countdown progress bar (5000 ms total)
     let elapsed_frac = (1.0 - (remaining_ms.min(5000) as f32) / 5000.0).clamp(0.0, 1.0);
-    lcd_draw_rect(sink, 24, 82, 272, 12, ROW_SEL_BG);
+    lcd_draw_rect(sink, 24, 78, 272, 10, ROW_SEL_BG);
     let fill_w = (272.0 * elapsed_frac) as u16;
     if fill_w > 0 {
-        lcd_draw_rect(sink, 24, 82, fill_w, 12, if done { GREEN } else { CYAN });
+        lcd_draw_rect(sink, 24, 78, fill_w, 10, if done { GREEN } else { CYAN });
     }
     let mut t_buf = *b"0.0s left";
     let secs = remaining_ms / 1000;
     let tenths = (remaining_ms % 1000) / 100;
     t_buf[0] = b'0' + (secs.min(9) as u8);
     t_buf[2] = b'0' + (tenths.min(9) as u8);
-    lcd_draw_bytes(sink, 232, 99, &t_buf, MUTED, CARD_BG, 1);
+    lcd_draw_bytes(sink, 232, 93, &t_buf, MUTED, CARD_BG, 1);
 
-    // Live raw ADC peak bar (target = -6 dBFS = ~0.50 linear)
-    lcd_draw_bytes(sink, 24, 112, b"PEAK INPUT (TARGET -6 dBFS)", MUTED, CARD_BG, 1);
-    lcd_draw_rect(sink, 24, 126, 272, 20, ROW_SEL_BG);
-    let pk_frac = peak_linear.clamp(0.0, 1.0);
-    let pk_w = (272.0 * pk_frac) as u16;
-    let pk_col = if pk_frac >= 0.85 {
+    // dB-scaled raw guitar ADC meter (-60..0 dBFS; -6 dBFS target sits at 90% width = 245 px)
+    let live_db = lin_to_db(live_linear);
+    let pk_db = lin_to_db(peak_linear);
+    let live_frac = ((live_db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let pk_frac = ((pk_db + 60.0) / 60.0).clamp(0.0, 1.0);
+    lcd_draw_bytes(sink, 24, 108, b"RAW GUITAR (TARGET -6 dBFS)", MUTED, CARD_BG, 1);
+    lcd_draw_rect(sink, 24, 122, 272, 20, ROW_SEL_BG);
+    let live_w = (272.0 * live_frac) as u16;
+    let bar_col = if pk_db >= -1.5 {
         RED
-    } else if pk_frac >= 0.45 {
+    } else if pk_db >= -18.0 {
         GREEN
     } else {
         AMBER
     };
-    if pk_w > 0 {
-        lcd_draw_rect(sink, 24, 126, pk_w, 20, pk_col);
+    if live_w > 0 {
+        lcd_draw_rect(sink, 24, 122, live_w, 20, bar_col);
     }
-    // -6 dBFS marker tick (50% of full scale)
-    lcd_draw_rect(sink, 24 + 136, 123, 2, 26, TEXT);
+    let pk_x = 24 + (270.0 * pk_frac) as u16;
+    if pk_frac > 0.01 {
+        lcd_draw_rect(sink, pk_x, 121, 2, 22, AMBER);
+    }
+    // -6 dBFS marker tick (90% of -60..0 dB scale = 245 px)
+    lcd_draw_rect(sink, 24 + 245, 119, 2, 26, TEXT);
 
-    // Current vs recommended trim readout
-    lcd_draw_bytes(sink, 24, 160, b"CURRENT:", MUTED, CARD_BG, 1);
+    // Numeric peak readout
+    let mut pk_buf = *b"PK:-00dB";
+    if peak_linear < 0.001 {
+        pk_buf = *b"PK: <-60";
+    } else {
+        let mut d_buf = *b"+00dB";
+        let di = if pk_db >= 0.0 {
+            (pk_db + 0.5) as i8
+        } else {
+            (pk_db - 0.5) as i8
+        };
+        format_signed_db(di, &mut d_buf);
+        pk_buf[3..8].copy_from_slice(&d_buf);
+    }
+    lcd_draw_bytes(sink, 24, 146, &pk_buf, AMBER, CARD_BG, 1);
+    lcd_draw_bytes(sink, 242, 146, b"-6dB", TEXT, CARD_BG, 1);
+
+    // Current vs recommended gain readout
+    lcd_draw_bytes(sink, 24, 169, b"CURRENT:", MUTED, CARD_BG, 1);
     let mut cur_buf = *b"+00dB";
     format_signed_db(current_trim_db, &mut cur_buf);
-    lcd_draw_bytes(sink, 80, 157, &cur_buf, TEXT, CARD_BG, 2);
+    lcd_draw_bytes(sink, 80, 166, &cur_buf, TEXT, CARD_BG, 2);
 
-    lcd_draw_bytes(sink, 166, 160, b"APPLY:", MUTED, CARD_BG, 1);
+    lcd_draw_bytes(sink, 166, 169, b"APPLY:", MUTED, CARD_BG, 1);
     let mut rec_buf = *b"+00dB";
     format_signed_db(recommended_trim_db, &mut rec_buf);
-    lcd_draw_bytes(sink, 212, 157, &rec_buf, GREEN, CARD_BG, 2);
+    lcd_draw_bytes(sink, 212, 166, &rec_buf, GREEN, CARD_BG, 2);
 
-    lcd_draw_bytes(sink, 16, 214, b"[PARA PUSH] APPLY TRIM   [BACK] CANCEL", CYAN, BG, 1);
+    lcd_draw_bytes(sink, 16, 214, b"[PARA PUSH] APPLY GAIN   [BACK] CANCEL", CYAN, BG, 1);
 }
 
 fn format_signed_db(db: i8, out: &mut [u8; 5]) {

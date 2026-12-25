@@ -454,6 +454,7 @@ struct EmuRenderState<'a> {
     help_page: u8,
     auto_trim_rem_ms: u16,
     auto_trim_peak: f32,
+    auto_trim_live_peak: f32,
     factory_reset_arm: bool,
     cpu_pct: u8,
     dsp_warn: u8,
@@ -578,7 +579,8 @@ fn render_node_to_fb(
         setlist_scene_idx: sl.songs[si].default_scene,
         auto_trim_rem_ms: rs.auto_trim_rem_ms,
         auto_trim_peak: rs.auto_trim_peak,
-        auto_trim_rec_db: opengp150_core::recommend_input_trim_db(
+        auto_trim_live_peak: rs.auto_trim_live_peak,
+        auto_trim_rec_db: opengp150_core::recommend_gain_calibration_db(
             rs.auto_trim_peak,
             node.global.input_level_db,
         ),
@@ -628,6 +630,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
     let mut global_cursor = 0u8;
     let mut auto_trim_rem_ms = 0u16;
     let mut auto_trim_peak = 0.0f32;
+    let mut auto_trim_live_peak = 0.0f32;
     let mut meter_level = 36u8;
     let mut cpu_pct = 58u8;
     let mut dsp_warn = 0u8;
@@ -650,7 +653,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         }
         "global" => {
             page = UiPage::GlobalMenu;
-            global_cursor = 28; // scrolled tail showing Auto Trim & FactoryRst
+            global_cursor = 28; // scrolled tail showing Gain Calib & FactoryRst
         }
         "setlist" => {
             node.global.footswitch_mode = 4;
@@ -685,6 +688,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             page = UiPage::AutoTrimWizard;
             auto_trim_rem_ms = 2800;
             auto_trim_peak = 0.71;
+            auto_trim_live_peak = 0.56;
         }
         _ => {
             node.global.footswitch_mode = 1;
@@ -723,6 +727,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         help_page: 0,
         auto_trim_rem_ms,
         auto_trim_peak,
+        auto_trim_live_peak,
         factory_reset_arm: false,
         cpu_pct,
         dsp_warn,
@@ -799,6 +804,7 @@ struct EmulatorApp {
     factory_reset_arm: bool,
     auto_trim_until_ms: u32,
     auto_trim_peak: f32,
+    auto_trim_live_peak: f32,
     strum_active: bool,
     synth_phase: f32,
     fs_a_down: bool,
@@ -860,6 +866,7 @@ impl EmulatorApp {
             factory_reset_arm: false,
             auto_trim_until_ms: 0,
             auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
             strum_active: false,
             synth_phase: 0.0,
             fs_a_down: false,
@@ -949,19 +956,24 @@ impl EmulatorApp {
             }
         }
 
-        if self.page == UiPage::AutoTrimWizard && self.auto_trim_until_ms != 0 {
-            if peak > self.auto_trim_peak {
-                self.auto_trim_peak = peak;
-            }
-            let rem = if self.auto_trim_until_ms.wrapping_sub(now_ms) < 0x8000_0000 {
-                self.auto_trim_until_ms.wrapping_sub(now_ms).min(5000) as u16
-            } else {
-                self.auto_trim_until_ms = 0;
-                0
-            };
-            let bucket = rem / 100;
-            if bucket != self.last_auto_trim_bucket || self.strum_active {
-                self.last_auto_trim_bucket = bucket;
+        if self.page == UiPage::AutoTrimWizard {
+            self.auto_trim_live_peak = peak.max(self.auto_trim_live_peak * 0.88);
+            if self.auto_trim_until_ms != 0 {
+                if peak > self.auto_trim_peak {
+                    self.auto_trim_peak = peak;
+                }
+                let rem = if self.auto_trim_until_ms.wrapping_sub(now_ms) < 0x8000_0000 {
+                    self.auto_trim_until_ms.wrapping_sub(now_ms).min(5000) as u16
+                } else {
+                    self.auto_trim_until_ms = 0;
+                    0
+                };
+                let bucket = rem / 100;
+                if bucket != self.last_auto_trim_bucket || self.strum_active {
+                    self.last_auto_trim_bucket = bucket;
+                    self.dirty_full = true;
+                }
+            } else if self.strum_active {
                 self.dirty_full = true;
             }
         }
@@ -1171,6 +1183,7 @@ impl EmulatorApp {
                     self.page = UiPage::AutoTrimWizard;
                     self.auto_trim_until_ms = now_ms.wrapping_add(5000);
                     self.auto_trim_peak = 0.0;
+                    self.auto_trim_live_peak = 0.0;
                     self.param_editing = false;
                     self.dirty_full = true;
                 }
@@ -1213,13 +1226,13 @@ impl EmulatorApp {
                 self.dirty_full = true;
             }
             UiPage::AutoTrimWizard => {
-                let rec = opengp150_core::recommend_input_trim_db(
+                let rec = opengp150_core::recommend_gain_calibration_db(
                     self.auto_trim_peak,
                     self.node.global.input_level_db,
                 );
                 if self.auto_trim_peak >= 0.001 {
                     self.node.global.input_level_db = rec;
-                    self.status_msg = format!("Applied Auto Trim: {rec:+} dB");
+                    self.status_msg = format!("Applied Gain Calibration: {rec:+} dB");
                 }
                 self.auto_trim_until_ms = 0;
                 self.page = UiPage::Home;
@@ -1549,6 +1562,7 @@ impl eframe::App for EmulatorApp {
             help_page: self.help_page,
             auto_trim_rem_ms: rem_ms,
             auto_trim_peak: self.auto_trim_peak,
+            auto_trim_live_peak: self.auto_trim_live_peak,
             factory_reset_arm: self.factory_reset_arm,
             cpu_pct: self.cpu_pct,
             dsp_warn: self.dsp_warn,

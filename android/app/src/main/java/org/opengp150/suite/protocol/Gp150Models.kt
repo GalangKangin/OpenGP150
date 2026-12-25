@@ -810,6 +810,18 @@ data class CustomFwInfoSnapshot(
     }
 }
 
+data class ExtDiagSnapshot(
+    val rawAdcPeak: Float = 0f,
+) {
+    companion object {
+        fun decode(bytes: ByteArray): ExtDiagSnapshot? {
+            if (bytes.size < 70) return null
+            val pk = leF32(bytes, 66)
+            return ExtDiagSnapshot(rawAdcPeak = if (pk.isFinite()) pk.coerceIn(0f, 4f) else 0f)
+        }
+    }
+}
+
 data class TelemetrySnapshot(
     val activeSlot: Int = 1,
     val activeBlocksMask: Int = 0,
@@ -1270,6 +1282,16 @@ data class DrumState(
             )
         }
     }
+}
+
+/** Recommends an absolute software input gain trim (`-20..+12 dB`) from a raw pre-trim ADC peak, targeting `-6.0 dBFS`. */
+fun recommendGainCalibrationDb(rawAdcPeak: Float, fallbackTrimDb: Int): Int {
+    if (!rawAdcPeak.isFinite() || rawAdcPeak < 0.001f) return fallbackTrimDb.coerceIn(-20, 12)
+    val pk = rawAdcPeak.coerceIn(0.001f, 4f)
+    val db = 20.0 * kotlin.math.log10(pk.toDouble())
+    val target = -6.0 - db
+    val rounded = if (target >= 0.0) (target + 0.5).toInt() else (target - 0.5).toInt()
+    return rounded.coerceIn(-20, 12)
 }
 
 /** Recommends a hardware input trim (`-20..+12 dB`) targeting `-6.0 dBFS` peak headroom. */

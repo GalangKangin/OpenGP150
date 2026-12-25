@@ -36,7 +36,7 @@ import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
 import org.opengp150.suite.protocol.UsbFirmwareUpdater
-import org.opengp150.suite.protocol.recommendInputTrimDb
+import org.opengp150.suite.protocol.recommendGainCalibrationDb
 import org.opengp150.suite.transport.BleMidiBridge
 import org.opengp150.suite.transport.BleMidiScanner
 import org.opengp150.suite.transport.BleMidiTransport
@@ -181,6 +181,8 @@ class MainViewModel : ViewModel() {
     var autoTrimSecondsLeft by mutableIntStateOf(0)
         private set
     var autoTrimPeakLinear by mutableStateOf(0f)
+        private set
+    var autoTrimLiveLinear by mutableStateOf(0f)
         private set
     var autoTrimMessage by mutableStateOf("")
         private set
@@ -949,28 +951,51 @@ class MainViewModel : ViewModel() {
         autoTrimJob?.cancel()
         autoTrimActive = true
         autoTrimPeakLinear = 0f
+        autoTrimLiveLinear = 0f
         autoTrimSecondsLeft = 5
         autoTrimMessage = "Strum your loudest chord for 5 seconds..."
         autoTrimJob = viewModelScope.launch {
-            for (s in 5 downTo 1) {
-                autoTrimSecondsLeft = s
-                if (latestInputPeakLinear > autoTrimPeakLinear) {
-                    autoTrimPeakLinear = latestInputPeakLinear
+            val endMs = System.currentTimeMillis() + 5000L
+            while (true) {
+                val remMs = endMs - System.currentTimeMillis()
+                if (remMs <= 0L) break
+                autoTrimSecondsLeft = ((remMs + 999L) / 1000L).toInt().coerceIn(1, 5)
+                val ext = transport.getExtDiag()
+                val rawPk = if (ext != null) {
+                    ext.rawAdcPeak
+                } else {
+                    val trimLin = Math.pow(10.0, global.inputLevelDb.toDouble() / 20.0).toFloat().coerceAtLeast(0.05f)
+                    (latestInputPeakLinear / trimLin).coerceIn(0f, 4f)
                 }
-                delay(1000L)
+                autoTrimLiveLinear = maxOf(rawPk, autoTrimLiveLinear * 0.85f)
+                if (rawPk > autoTrimPeakLinear) {
+                    autoTrimPeakLinear = rawPk
+                }
+                val liveDb = 20.0 * kotlin.math.log10(autoTrimLiveLinear.coerceAtLeast(1e-5f).toDouble())
+                val pkDb = 20.0 * kotlin.math.log10(autoTrimPeakLinear.coerceAtLeast(1e-5f).toDouble())
+                autoTrimMessage = "Strum hard! Live %.0f dBFS | Peak %.1f dBFS".format(liveDb, pkDb)
+                delay(100L)
             }
             autoTrimActive = false
             autoTrimSecondsLeft = 0
             val pk = autoTrimPeakLinear
-            val nextDb = recommendInputTrimDb(pk, global.inputLevelDb)
+            val nextDb = recommendGainCalibrationDb(pk, global.inputLevelDb)
             if (pk < 0.001f) {
-                autoTrimMessage = "Signal too quiet (<-60 dBFS); trim unchanged (${global.inputLevelDb} dB)."
+                autoTrimMessage = "Signal too quiet (<-60 dBFS); gain unchanged (${global.inputLevelDb} dB)."
             } else {
                 val pkDb = 20.0 * kotlin.math.log10(pk.toDouble())
-                autoTrimMessage = "Peak %.1f dBFS -> Applied trim %+d dB (target -6 dBFS).".format(pkDb, nextDb)
+                autoTrimMessage = "Raw peak %.1f dBFS -> Applied gain %+d dB (target -6 dBFS).".format(pkDb, nextDb)
                 updateGlobal(global.copy(inputLevelDb = nextDb))
             }
         }
+    }
+
+    fun cancelGainCalibration() {
+        autoTrimJob?.cancel()
+        autoTrimActive = false
+        autoTrimSecondsLeft = 0
+        autoTrimLiveLinear = 0f
+        autoTrimMessage = "Gain Calibration cancelled."
     }
 
     fun factoryReset(scope: Int) {

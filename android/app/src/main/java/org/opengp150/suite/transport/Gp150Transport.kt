@@ -133,6 +133,7 @@ interface Gp150Transport {
     suspend fun getMidiDiag(): MidiDiagSnapshot?
     suspend fun getCustomInfo(): CustomFwInfoSnapshot?
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
+    suspend fun getExtDiag(): org.opengp150.suite.protocol.ExtDiagSnapshot? = null
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
     suspend fun listUserFx(): List<UserFxSlot> = List(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) }
@@ -382,6 +383,9 @@ class DemoTransport : Gp150Transport {
         presetDirty = false,
         outputClip = false,
     )
+
+    override suspend fun getExtDiag(): org.opengp150.suite.protocol.ExtDiagSnapshot =
+        org.opengp150.suite.protocol.ExtDiagSnapshot(rawAdcPeak = 0.22f)
 
     override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
         val s = startSlot.coerceIn(1, 99)

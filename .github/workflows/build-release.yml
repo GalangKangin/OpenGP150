@@ -68,6 +68,9 @@ jobs:
           echo "build_id=${BUILD_ID}" >> "${GITHUB_OUTPUT}"
           echo "git_hash=${GIT_HASH}" >> "${GITHUB_OUTPUT}"
 
+      - name: Verify documentation & version consistency
+        run: python3 scripts/sync_docs.py --check-consistency
+
       - name: Run clippy
         run: cargo clippy -p opengp150-core -p opengp150 --all-targets
 

@@ -77,8 +77,9 @@ const PIT_IRQ: u8 = 122;
 // GPT1
 pub const GPT1_BASE: usize = 0x401E_C000;
 
-// SNVS GPR0, SNVS_LPGPR & Cache clean+invalidate
+// SNVS GPR0, SNVS GPR1, SNVS_LPGPR & Cache clean+invalidate
 pub const IOMUXC_SNVS_GPR0: Reg32<0x400A_4000> = Reg32;
+pub const IOMUXC_SNVS_GPR1: Reg32<0x400A_4004> = Reg32;
 pub const SNVS_LPGPR: Reg32<0x400D_4068> = Reg32;
 const NVIC_ICER_BASE: usize = 0xE000_E180;
 const SCB_DCCISW: usize = 0xE000_EF74;
@@ -723,6 +724,97 @@ pub unsafe fn clear_sticky_boot_flags() {
     }
 }
 
+/// Detects a dirty software jump from the stock Mode 2 USB bootloader (where USB1 is still
+/// running/addressed) and converts it into a clean one-shot `SCB_AIRCR.SYSRESETREQ` SoC reset
+/// so the chip boots from silicon reset state. Completely self-contained in ITCM with ZERO DTCM
+/// reads, ZERO GPT1 calls, and ZERO FlexSPI calls (runs before `.data` init and LUT setup).
+/// Guarded by `IOMUXC_SNVS_GPR1 == 0x4F47_5253` ("OGRS") so it can never loop.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn sanitize_dirty_bootloader_jump() {
+    const MARKER: u32 = 0x4F47_5253; // "OGRS"
+    const USB1_USBCMD: usize = 0x402E_0140;
+    const USB1_DEVICEADDR: usize = 0x402E_0154;
+    unsafe {
+        mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
+        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
+        dsb();
+        isb();
+        if IOMUXC_SNVS_GPR1.read() == MARKER {
+            IOMUXC_SNVS_GPR1.write(0);
+            dsb();
+            return;
+        }
+        let usb_clk_on = (mmio_read32(CCM_CCGR6) & 0x3) != 0;
+        if usb_clk_on
+            && ((mmio_read32(USB1_USBCMD) & 1) != 0 || (mmio_read32(USB1_DEVICEADDR) >> 25) != 0)
+        {
+            core::arch::asm!("cpsid if", options(nomem, nostack));
+            dsb();
+            isb();
+            IOMUXC_SNVS_GPR1.write(MARKER);
+            IOMUXC_SNVS_GPR0.write(0);
+            SNVS_LPGPR.write(0);
+            dsb();
+            // Detach USB1 cleanly so the host notices disconnect before reset.
+            mmio_modify32(USB1_USBCMD, |v| v & !1);
+            dsb();
+
+            // Clean & invalidate D-Cache BEFORE disabling D-Cache (Cortex-M7 TRM requirement).
+            if (SCB_CCR.read() & (1 << 16)) != 0 {
+                SCB_CSSELR.write(0);
+                dsb();
+                isb();
+                let ccsidr = SCB_CCSIDR.read();
+                let sets_m1 = (ccsidr >> 13) & 0x7FFF;
+                let ways_m1 = (ccsidr >> 3) & 0x3FF;
+                let mut set = sets_m1;
+                loop {
+                    let mut way = ways_m1;
+                    loop {
+                        mmio_write32(SCB_DCCISW, ((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
+                        if way == 0 {
+                            break;
+                        }
+                        way -= 1;
+                    }
+                    if set == 0 {
+                        break;
+                    }
+                    set -= 1;
+                }
+                dsb();
+                SCB_CCR.modify(|v| v & !(1 << 16));
+                dsb();
+                isb();
+            }
+
+            // Disable & invalidate I-Cache and disable MPU before SoC reset.
+            SCB_CCR.modify(|v| v & !(1 << 17));
+            SCB_ICIALLU.write(0);
+            dsb();
+            isb();
+            SCB_SHCSR.modify(|v| v & !(1 << 16));
+            MPU_CTRL.write(0);
+            dsb();
+            isb();
+
+            // Pure CPU spin delay so the host sees USB detach cleanly without touching GPT1/DTCM.
+            for _ in 0..4_000_000u32 {
+                core::hint::spin_loop();
+            }
+            dsb();
+            isb();
+
+            let prigroup = SCB_AIRCR.read() & 0x0700;
+            SCB_AIRCR.write(prigroup | 0x05FA_0004);
+            dsb();
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// Disables NVIC IRQs, MPU (`0xE000_ED94`), cleans & invalidates L1 D/I-caches, updates
 /// `IOMUXC_SNVS_GPR0` / `SNVS_LPGPR`, resets FlexSPI1 cleanly, waits `wait_us`, and performs either
 /// a `WDOG1` SoC hardware reset (with `SCB_AIRCR` fallback) or `SCB_AIRCR.SYSRESETREQ`.
@@ -745,13 +837,12 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
             let _ = set_arm_clock_core(600, true);
         }
 
-        // Clean & invalidate all D-cache ways/sets (`0xE000_EF74`) and disable D-cache when enabled.
+        // Clean & invalidate all D-cache ways/sets (`0xE000_EF74`) BEFORE disabling D-cache
+        // (ARM Cortex-M7 TRM requirement).
         if (SCB_CCR.read() & (1 << 16)) != 0 {
             SCB_CSSELR.write(0);
             dsb();
             isb();
-            SCB_CCR.modify(|v| v & !(1 << 16));
-            dsb();
             let ccsidr = SCB_CCSIDR.read();
             let sets_m1 = (ccsidr >> 13) & 0x7FFF;
             let ways_m1 = (ccsidr >> 3) & 0x3FF;
@@ -771,6 +862,9 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
                 set -= 1;
             }
             dsb();
+            SCB_CCR.modify(|v| v & !(1 << 16));
+            dsb();
+            isb();
         }
 
         // Disable I-cache and invalidate I-cache (`0xE000_EF50`).
@@ -818,8 +912,9 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
             mmio_modify32(CCM_CCGR3, |v| v | (3 << 16)); // WDOG1 clock gate CG8
             dsb();
             WDOG1_WMCR.modify(|v| v & !1);
-            // WDE=1 (bit 2), SRS=0 (bit 4) -> immediate internal WDOG_RESET_B SoC reset.
-            WDOG1_WCR.write(0x0004);
+            // WDA=1 (bit 5), WDE=1 (bit 2), SRS=0 (bit 4) -> internal software reset only,
+            // never asserting external WDOG_B.
+            WDOG1_WCR.write(0x0024);
             dsb();
             let w_start = mmio_read32(GPT1_BASE + 0x24);
             let mut w_guard = 0u32;

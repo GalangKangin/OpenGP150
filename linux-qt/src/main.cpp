@@ -9,7 +9,7 @@
 #include <QString>
 
 #ifndef OPENGP150_QT_VERSION
-#define OPENGP150_QT_VERSION "0.5.3-hotfix.3"
+#define OPENGP150_QT_VERSION "0.5.3-hotfix.5"
 #endif
 
 int main(int argc, char* argv[]) {

@@ -94,6 +94,7 @@ pub struct DualAdcInput {
     w_smooth: f32,
     hold_samples: u16,
     pub raw_adc_peak: f32,
+    pub raw_adc_block_peak: f32,
 }
 
 impl Default for DualAdcInput {
@@ -111,6 +112,7 @@ impl DualAdcInput {
             w_smooth: 0.0,
             hold_samples: 0,
             raw_adc_peak: 0.0,
+            raw_adc_block_peak: 0.0,
         }
     }
 
@@ -121,6 +123,7 @@ impl DualAdcInput {
         self.w_smooth = 0.0;
         self.hold_samples = 0;
         self.raw_adc_peak = 0.0;
+        self.raw_adc_block_peak = 0.0;
     }
 
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
@@ -153,13 +156,6 @@ impl DualAdcInput {
         let r_ac = rr - self.dc_r;
 
         let abs_l = l_ac.abs();
-        let norm_l = abs_l * INV_SCALE;
-        if norm_l.is_finite() && norm_l > self.raw_adc_peak {
-            self.raw_adc_peak = norm_l;
-        } else {
-            self.raw_adc_peak *= 0.99995;
-        }
-
         if abs_l >= self.env_l {
             self.env_l = abs_l;
             self.hold_samples = HOLD_SAMPLES;
@@ -184,6 +180,15 @@ impl DualAdcInput {
         let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
         let combined = (r_safe * INV_RIGHT_RATIO) * (1.0 - self.w_smooth) + l_ac * self.w_smooth;
         if combined.is_finite() {
+            let norm = combined.abs() * INV_SCALE;
+            if norm > self.raw_adc_peak {
+                self.raw_adc_peak = norm;
+            } else {
+                self.raw_adc_peak *= 0.99996;
+            }
+            if norm > self.raw_adc_block_peak {
+                self.raw_adc_block_peak = norm;
+            }
             combined * INV_SCALE
         } else {
             0.0
@@ -216,6 +221,7 @@ impl DualAdcInput {
         let mut w_smooth = self.w_smooth;
         let mut hold_samples = self.hold_samples;
         let mut raw_adc_peak = self.raw_adc_peak;
+        let mut raw_adc_block_peak = 0.0f32;
         if !dc_l.is_finite() || !dc_r.is_finite() {
             dc_l = 0.0;
             dc_r = 0.0;
@@ -236,13 +242,6 @@ impl DualAdcInput {
             let r_ac = rr - dc_r;
 
             let abs_l = l_ac.abs();
-            let norm_l = abs_l * INV_SCALE;
-            if norm_l > raw_adc_peak {
-                raw_adc_peak = norm_l;
-            } else {
-                raw_adc_peak *= 0.99995;
-            }
-
             if abs_l >= env_l {
                 env_l = abs_l;
                 hold_samples = HOLD_SAMPLES;
@@ -263,6 +262,15 @@ impl DualAdcInput {
             }
             let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
             let combined = (r_safe * INV_RIGHT_RATIO) * (1.0 - w_smooth) + l_ac * w_smooth;
+            let norm = combined.abs() * INV_SCALE;
+            if norm > raw_adc_peak {
+                raw_adc_peak = norm;
+            } else {
+                raw_adc_peak *= 0.99996;
+            }
+            if norm > raw_adc_block_peak {
+                raw_adc_block_peak = norm;
+            }
             dry_l[i] = combined * INV_SCALE;
         }
         if !dc_l.is_finite() || !dc_r.is_finite() || !raw_adc_peak.is_finite() {
@@ -276,6 +284,7 @@ impl DualAdcInput {
         self.w_smooth = w_smooth;
         self.hold_samples = hold_samples;
         self.raw_adc_peak = raw_adc_peak;
+        self.raw_adc_block_peak = raw_adc_block_peak;
     }
 }
 
@@ -1070,6 +1079,8 @@ pub struct DspEngine {
     pub tempo_bpm: u16,
     pub input_peak: f32,
     pub raw_adc_peak: f32,
+    pub raw_adc_peak_hold_ui: f32,
+    pub raw_adc_peak_hold_host: f32,
     pub input_rms: f32,
     pub amp_in_peak: f32,
     pub amp_stage_peaks: [f32; 4],
@@ -1466,6 +1477,8 @@ impl DspEngine {
             tempo_bpm: 120,
             input_peak: 0.0,
             raw_adc_peak: 0.0,
+            raw_adc_peak_hold_ui: 0.0,
+            raw_adc_peak_hold_host: 0.0,
             input_rms: 0.0,
             amp_in_peak: 0.0,
             amp_stage_peaks: [0.0; 4],
@@ -2967,7 +2980,7 @@ impl DspEngine {
             in_sq += s * s;
         }
         let prev_in_pk = sanitize_meter_peak(self.input_peak);
-        self.input_peak = sanitize_meter_peak(in_pk).max(prev_in_pk * 0.97);
+        self.input_peak = sanitize_meter_peak(in_pk).max(prev_in_pk * 0.995);
         let blk_rms = if n > 0 && in_sq.is_finite() && in_sq > 1.0e-12 {
             let mean = in_sq / (n as f32);
             let mut y = f32::from_bits(0x1FBD_1DF5 + (mean.to_bits() >> 1));
@@ -4490,12 +4503,38 @@ impl DspEngine {
             if !s.enabled || crate::is_effect_empty(s.effect_id) {
                 continue;
             }
-            if effect_category_from_id(s.effect_id, i) == 4 {
+            let cat = effect_category_from_id(s.effect_id, i);
+            if cat == 4 {
                 let model = effect_model_from_id(s.effect_id, i);
                 let amp = BuiltinAmpId::from_usize(model);
                 let cab_match_idx = crate::amp_cab_match_param_idx(model);
                 let load = crate::whitebox::cab_load_for_match_param(amp, s.params[cab_match_idx]);
                 return Some((amp, load));
+            } else if cat == 12 {
+                let max_src = (7 + crate::NAM_BANK) as f32;
+                let src_a = if s.params[0].is_finite() {
+                    (s.params[0].clamp(0.0, max_src) + 0.5) as usize
+                } else {
+                    0
+                };
+                let src_b = if s.params[6].is_finite() {
+                    (s.params[6].clamp(0.0, max_src) + 0.5) as usize
+                } else {
+                    2
+                };
+                let mix = if s.params[12].is_finite() { s.params[12] } else { 50.0 };
+                let chosen = if mix >= 50.0 && src_b < 8 {
+                    Some(src_b)
+                } else if src_a < 8 {
+                    Some(src_a)
+                } else if src_b < 8 {
+                    Some(src_b)
+                } else {
+                    None
+                };
+                if let Some(m) = chosen {
+                    return Some((BuiltinAmpId::from_usize(m), ReactiveCabLoad::Matched));
+                }
             }
         }
         None

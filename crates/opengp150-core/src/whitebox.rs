@@ -703,12 +703,12 @@ impl ReactiveLoadState {
         let hf_coupling = (1.0 - 0.25 * nfb_damping.clamp(0.0, 1.0) + 0.42 * pres_norm.clamp(-0.5, 0.5))
             .clamp(0.55, 1.35);
         let (f_res, g_res, q_res, f_dip, g_dip, q_dip, f_hf, g_hf) = match load {
-            ReactiveCabLoad::BritVCone_4x12 => (102.0, 6.8, 2.5, 360.0, -2.0, 1.10, 2400.0, 3.0),
-            ReactiveCabLoad::GreenCone_4x12 => (96.0, 6.2, 2.25, 330.0, -1.8, 1.05, 2650.0, 3.8),
-            ReactiveCabLoad::Oversized_4x12 => (88.0, 7.8, 2.75, 290.0, -2.2, 1.15, 2250.0, 3.2),
-            ReactiveCabLoad::OpenBack_2x12 => (92.0, 5.6, 1.85, 410.0, -1.5, 1.00, 2900.0, 3.4),
+            ReactiveCabLoad::BritVCone_4x12 => (104.0, 4.4, 2.30, 360.0, -1.8, 1.10, 2400.0, 1.6),
+            ReactiveCabLoad::GreenCone_4x12 => (98.0, 4.0, 2.15, 330.0, -1.6, 1.05, 2650.0, 1.8),
+            ReactiveCabLoad::Oversized_4x12 => (90.0, 4.6, 2.35, 310.0, -2.0, 1.15, 2300.0, 1.8),
+            ReactiveCabLoad::OpenBack_2x12 => (94.0, 3.6, 1.75, 410.0, -1.4, 1.00, 2900.0, 1.8),
             ReactiveCabLoad::Matched | ReactiveCabLoad::FlatResistive => {
-                (100.0, 6.0, 2.2, 350.0, -1.7, 1.0, 2500.0, 3.8)
+                (100.0, 4.0, 2.1, 350.0, -1.6, 1.0, 2500.0, 1.8)
             }
         };
         self.lf_res.set_peaking(f_res, fs, q_res, g_res * lf_coupling);
@@ -2909,8 +2909,28 @@ impl WhiteboxEngine {
 
     #[inline(never)]
     fn process_channel_hoisted(&mut self, ch: usize, buf: &mut [f32], c: &WhiteboxHoistedCoeffs) {
+        let meter_on = (ch & 1) == 0;
+        let mut pk_in = 0.0f32;
+        let mut pk_out = 0.0f32;
         for s in buf.iter_mut() {
-            *s = self.process_sample_hoisted(ch, *s, c);
+            if meter_on {
+                let a = s.abs();
+                if a.is_finite() && a > pk_in {
+                    pk_in = a;
+                }
+            }
+            let y = self.process_sample_hoisted(ch, *s, c);
+            if meter_on {
+                let a = y.abs();
+                if a.is_finite() && a > pk_out {
+                    pk_out = a;
+                }
+            }
+            *s = y;
+        }
+        if meter_on {
+            self.last_in_peak = pk_in.max(self.last_in_peak * 0.95);
+            self.last_out_peak = pk_out.max(self.last_out_peak * 0.95);
         }
     }
 
@@ -3069,7 +3089,7 @@ impl WhiteboxEngine {
                 let cab_load = cab_load_for_match_param(amp, p9);
                 st.power.reactive.configure(cab_load, 0.78, pres_norm, fs);
 
-                let a_in = one_pole_alpha_fast(12.0, fs_os2);
+                let a_in = one_pole_alpha_fast(22.0, fs_os2);
                 let a_br = one_pole_alpha_fast(2200.0, fs_os2);
                 let a_fk = one_pole_alpha_fast(4.24, fs_os2); // 1.5k || 25uF
                 let a_cc = one_pole_alpha_fast(if vibrato_ch { 15.0 } else { 7.2 }, fs_os2);
@@ -3083,7 +3103,7 @@ impl WhiteboxEngine {
                 let a_ts_lo = one_pole_alpha_fast(115.0, fs_os2);
                 let a_ts_mid = one_pole_alpha_fast(500.0, fs_os2);
                 let a_ts_hi = one_pole_alpha_fast(2200.0, fs_os2);
-                let g_ts_lo = 0.42 + b_norm * 0.95;
+                let g_ts_lo = 0.34 + b_norm * 0.86;
                 let g_ts_mid = 0.16 + mid_eff * 0.72;
                 let g_ts_hi = 0.28 + t_norm * 1.18;
                 let ts_makeup = 1.04;
@@ -3160,7 +3180,7 @@ impl WhiteboxEngine {
                 // ZERO global NFB (`nfb_damping = 0.0`) -> full expressive open-back Alnico resonance!
                 st.power.reactive.configure(cab_load, 0.0, pres_norm, fs);
 
-                let a_in = one_pole_alpha_fast(12.0, fs_os2);
+                let a_in = one_pole_alpha_fast(32.0, fs_os2);
                 let a_br = one_pole_alpha_fast(1900.0, fs_os2);
                 let a_fk1 = one_pole_alpha_fast(4.24, fs_os2); // 1.5k || 25uF
                 // Chime Boost couples via 500pF cap into 500kA Vol (fc ~ 318..636 Hz depending on Vol taper).
@@ -3176,7 +3196,7 @@ impl WhiteboxEngine {
                         one_pole_alpha_fast(150.0, fs),
                         one_pole_alpha_fast(580.0, fs),
                         one_pole_alpha_fast(2100.0, fs),
-                        0.48 + b_norm * 0.90,
+                        0.36 + b_norm * 0.86,
                         0.72 + m_norm * 0.55,
                         0.28 + t_norm * 0.88,
                         0.96,
@@ -3186,7 +3206,7 @@ impl WhiteboxEngine {
                         one_pole_alpha_fast(135.0, fs),
                         one_pole_alpha_fast(620.0, fs), // 480-780 Hz interactive TB mid-scoop
                         one_pole_alpha_fast(2900.0, fs),
-                        0.38 + b_norm * 1.05 - t_norm * 0.14,
+                        0.30 + b_norm * 0.92 - t_norm * 0.14,
                         0.36 + m_norm * 0.58,
                         0.32 + t_norm * 1.25 - b_norm * 0.10,
                         0.98,
@@ -3269,7 +3289,7 @@ impl WhiteboxEngine {
                 let cab_load = cab_load_for_match_param(amp, p9);
                 st.power.reactive.configure(cab_load, 0.58, pres_norm, fs);
 
-                let a_in = one_pole_alpha_fast(12.0, fs_os2);
+                let a_in = one_pole_alpha_fast(30.0, fs_os2);
                 let a_br = one_pole_alpha_fast(1100.0, fs_os2);
                 let a_boost = one_pole_alpha_fast(160.0, fs_os2);
                 let a_fk1 = one_pole_alpha_fast(86.7, fs_os2);   // 2.7k || 0.68uF
@@ -3281,24 +3301,24 @@ impl WhiteboxEngine {
                 let a_peak = one_pole_alpha_fast(721.0, fs_os2); // 470k || 470pF
 
                 let boost_mul = if boost_on { 1.48 } else { 1.0 };
-                let g1 = (2.1 + gain_norm * 5.0) * boost_mul;
+                let g1 = (2.1 + gain_norm * 4.8) * boost_mul;
                 let g_v1a = if low_in {
-                    (0.45 + gain_taper * 2.6) * boost_mul
+                    (0.45 + gain_taper * 2.8) * boost_mul
                 } else {
-                    (0.28 + gain_taper * 13.5) * boost_mul
+                    (0.28 + gain_taper * 13.8) * boost_mul
                 };
                 let g_v2a = if low_in { 1.45 * boost_mul } else { 1.80 + gain_taper * 13.5 };
                 let bright_wt = if bright_on { 0.62 * (1.0 - gain_norm * 0.85) } else { 0.0 };
-                let pk_base = 0.76;
-                let pk_hi = 0.68;
+                let pk_base = 0.74;
+                let pk_hi = 0.70;
 
                 let a_ts_lo = one_pole_alpha_fast(120.0, fs);
                 let a_ts_mid = one_pole_alpha_fast(720.0, fs);
                 let a_ts_hi = one_pole_alpha_fast(2350.0, fs);
-                let g_ts_lo = 0.44 + b_norm * 0.92;
+                let g_ts_lo = 0.44 + b_norm * 0.86;
                 let g_ts_mid = 0.44 + m_norm * 1.08;
-                let g_ts_hi = 0.32 + t_norm * 1.12;
-                let ts_makeup = 0.90;
+                let g_ts_hi = 0.30 + t_norm * 1.12;
+                let ts_makeup = 0.92;
 
                 let a_nfb = one_pole_alpha_fast(1900.0, fs);
                 let a_depth = one_pole_alpha_fast(80.0, fs);
@@ -3375,7 +3395,7 @@ impl WhiteboxEngine {
                         a_nfb,
                         pres_g,
                         a_depth,
-                        depth_boost: 0.08,
+                        depth_boost: 0.0,
                         a_cut,
                         ot_sat: 0.38,
                         a_ot_hpf,
@@ -3410,7 +3430,7 @@ impl WhiteboxEngine {
                 let a_ts_lo = one_pole_alpha_fast(110.0, fs_os2);
                 let a_ts_mid = one_pole_alpha_fast(560.0, fs_os2);
                 let a_ts_hi = one_pole_alpha_fast(1850.0, fs_os2);
-                let g_ts_lo = 0.42 + b_norm * 1.18;
+                let g_ts_lo = 0.34 + b_norm * 1.02;
                 let g_ts_mid = 0.72 + m_norm * 0.55;
                 let g_ts_hi = 0.34 + t_norm * 0.96;
                 let ts_makeup = 0.92;
@@ -3478,7 +3498,7 @@ impl WhiteboxEngine {
                         a_nfb,
                         pres_g,
                         a_depth,
-                        depth_boost: 0.14,
+                        depth_boost: 0.06,
                         a_cut,
                         ot_sat: 0.48,
                         a_ot_hpf,
@@ -3527,7 +3547,7 @@ impl WhiteboxEngine {
                 let a_ts_lo = one_pole_alpha_fast(115.0, fs);
                 let a_ts_mid = one_pole_alpha_fast(640.0, fs);
                 let a_ts_hi = one_pole_alpha_fast(2500.0, fs);
-                let g_ts_lo = 0.42 + b_norm * 0.96;
+                let g_ts_lo = 0.32 + b_norm * 0.88;
                 let g_ts_mid = 0.42 + m_norm * 1.02;
                 let g_ts_hi = 0.34 + t_norm * 1.18;
                 let ts_makeup = if chan == 2 { 0.96 } else { 0.90 };
@@ -3543,7 +3563,7 @@ impl WhiteboxEngine {
                 let push_hard = if chan == 2 { 0.95 } else { 1.30 };
                 let pwr_drive = (0.45 + 0.85 * master) * pi_drive;
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.35);
-                let depth_boost = depth_norm * 0.82;
+                let depth_boost = depth_norm * 0.42;
                 let master_g = (0.28 + 0.72 * master) * match chan {
                     2 => 0.195,
                     1 => 0.132,
@@ -3639,7 +3659,7 @@ impl WhiteboxEngine {
                 let cab_load = cab_load_for_match_param(amp, p10);
                 st.power.reactive.configure(cab_load, 0.68, pres_norm, fs);
 
-                let a_in = one_pole_alpha_fast(12.0, fs_os2);
+                let a_in = one_pole_alpha_fast(22.0, fs_os2);
                 let a_fk = one_pole_alpha_fast(if pushed { 42.0 } else { 7.0 }, fs_os2); // 1.5k || 15uF
                 let a_cc = one_pole_alpha_fast(if pushed { 20.0 } else { 7.2 }, fs_os2);
                 let a_mil = one_pole_alpha_fast(if pushed { 12_400.0 } else { 14_500.0 }, fs_os2);
@@ -3649,7 +3669,7 @@ impl WhiteboxEngine {
                 let a_ts_lo = one_pole_alpha_fast(115.0, fs_os2);
                 let a_ts_mid = one_pole_alpha_fast(480.0, fs_os2);
                 let a_ts_hi = one_pole_alpha_fast(2250.0, fs_os2);
-                let g_ts_lo = 0.42 + b_norm * 0.96;
+                let g_ts_lo = 0.34 + b_norm * 0.86;
                 let g_ts_mid = if pushed { 0.36 + m_norm * 0.92 } else { 0.24 + m_norm * 0.80 };
                 let g_ts_hi = 0.32 + t_norm * 1.12;
                 let ts_makeup = if pushed { 1.02 } else { 1.04 };
@@ -3736,12 +3756,13 @@ impl WhiteboxEngine {
                 };
                 st.power.reactive.configure(cab_load, nfb_damp, pres_norm, fs);
 
-                let a_in = one_pole_alpha_fast(if is_ch3 { 45.0 } else { 28.0 }, fs_os2);
+                let a_in = one_pole_alpha_fast(if is_ch3 { 65.0 } else { 42.0 }, fs_os2);
                 let a_br = one_pole_alpha_fast(if is_ch3 { 2400.0 } else { 1500.0 }, fs_os2);
                 let bright_wt = (if is_ch3 { 0.44 } else { 0.22 }) * (1.0 - gain_norm.min(0.75) * 0.65);
                 let a_fk_in = one_pole_alpha_fast(7.0, fs_os2);  // V1A 1.5k || 15uF
                 let a_fk_b = one_pole_alpha_fast(88.4, fs_os2);  // V1B 1.8k || 1uF
-                let a_cc_inter = one_pole_alpha_fast(if is_ch3 { 95.0 } else { 48.0 }, fs_os2);
+                let a_cc_v1a = one_pole_alpha_fast(if is_ch3 { 58.0 } else { 32.0 }, fs_os2);
+                let a_cc_inter = one_pole_alpha_fast(if is_ch3 { 125.0 } else { 72.0 }, fs_os2);
                 let a_cc = one_pole_alpha_fast(7.2, fs_os2);
                 let a_cc4 = one_pole_alpha_fast(7.2, fs_os2 * 2.0);
                 let a_peak = one_pole_alpha_fast(721.0, fs_os2);
@@ -3754,13 +3775,13 @@ impl WhiteboxEngine {
                 let g_v2a = (0.85 + gain_taper * 4.2) * raw_scale;
                 let g_v3a = (1.10 + gain_taper * 4.5) * if is_ch3 { 1.10 } else { 1.0 };
 
-                let a_ts_lo = one_pole_alpha_fast(if is_ch3 { 120.0 } else { 105.0 }, fs);
-                let a_ts_mid = one_pole_alpha_fast(640.0, fs);
-                let a_ts_hi = one_pole_alpha_fast(if is_ch3 { 2650.0 } else { 2200.0 }, fs);
-                let g_ts_lo = 0.42 + b_norm * 1.08;
-                let g_ts_mid = 0.36 + m_norm * 0.96;
-                let g_ts_hi = (0.34 + t_norm * 1.24) * if is_ch3 { 1.08 } else { 1.0 };
-                let ts_makeup = 0.90;
+                let a_ts_lo = one_pole_alpha_fast(105.0, fs);
+                let a_ts_mid = one_pole_alpha_fast(560.0, fs);
+                let a_ts_hi = one_pole_alpha_fast(if is_ch3 { 2750.0 } else { 2300.0 }, fs);
+                let g_ts_lo = 0.30 + b_norm * 0.90;
+                let g_ts_mid = 0.34 + m_norm * 0.98;
+                let g_ts_hi = (0.36 + t_norm * 1.24) * if is_ch3 { 1.08 } else { 1.0 };
+                let ts_makeup = 0.94;
 
                 // Post-EQ Modern/Raw Presence axis: Ch2 Amber 25k @ 1.6 kHz vs Ch3 Red 100k @ 2.24 kHz
                 let mod_axis_hz = if is_ch3 { 2240.0 } else { 1600.0 };
@@ -3779,7 +3800,7 @@ impl WhiteboxEngine {
                     0 => -0.10,
                     _ => 0.0,
                 };
-                let modern_thump = if mode == 2 { 0.24 } else { 0.0 };
+                let modern_thump = if mode == 2 { 0.08 } else { 0.0 };
                 let a_thump = one_pole_alpha_fast(85.0, fs);
 
                 let sag_amt = if tube_rect { 0.64 } else { 0.14 };
@@ -3821,13 +3842,13 @@ impl WhiteboxEngine {
                         st.bright_lp += a_br * (hp - st.bright_lp);
                         let sig_in = hp + (hp - st.bright_lp) * bright_wt;
 
-                        let v1a = st.pre[0].process_fast_precomp(sig_in, g_v1a, 1.0, 1.0, a_fk_in, 0.35, a_cc, a_mil, asym_v1a);
+                        let v1a = st.pre[0].process_fast_precomp(sig_in, g_v1a, 1.0, 1.0, a_fk_in, 0.35, a_cc_v1a, a_mil, asym_v1a);
                         pk_st[0] = pk_st[0].max(v1a.abs());
                         let v1b = st.pre[1].process_fast_precomp(v1a, g_v1b, 1.0, 1.0, a_fk_b, 0.72, a_cc_inter, a_mil, asym_v1b);
                         pk_st[1] = pk_st[1].max(v1b.abs());
 
                         st.peaker_lp += a_peak * (v1b - st.peaker_lp);
-                        let pk = v1b * 0.75 + (v1b - st.peaker_lp) * 0.68;
+                        let pk = v1b * 0.64 + (v1b - st.peaker_lp) * 0.78;
                         let v2a = st.pre[2].process_fast_precomp(pk, g_v2a, 1.0, 1.0, a_fk_b, 0.48, a_cc, a_mil, asym_v2a);
                         // Nested 4x OS around iconic 39k cold clipper (`V3A`) for surgical palm-mute definition!
                         let (c0, c1) = st.os4.upsample(v2a);
