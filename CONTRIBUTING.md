@@ -42,7 +42,7 @@ cd android && ./gradlew test assembleDebug
 
 ## Multi-Platform CI, Releases & Optional Android Signing Secrets
 
-Every push to `main`, pull request, and `v*` tag runs [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) across four parallel build jobs (`build-firmware`, `build-macos`, `build-windows`, `build-android`), plus `release-please` on `main` and `publish-release` (producing unified `SHA256SUMS.txt`). Use Conventional Commit prefixes (`feat:`, `fix:`, `chore:`) so merged PRs automatically feed `CHANGELOG.md` and the next Release PR.
+Every push to `main`, pull request, and `v*` tag runs [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) across five parallel build jobs (`build-firmware`, `build-macos`, `build-windows`, `build-android`, `build-linux-qt`). Pushing a `v*` tag directly triggers `publish-release` to create the GitHub Release with all platform assets and a unified `SHA256SUMS.txt`.
 
 For signed release Android APKs in CI, configure these optional GitHub repository secrets:
 

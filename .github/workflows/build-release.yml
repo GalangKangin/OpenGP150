@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,22 +18,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-please:
-    name: Release Please
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
-    steps:
-      - name: Run release-please
-        id: release
-        uses: googleapis/release-please-action@v4
-        with:
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-
   build-firmware:
     name: Build & Verify GP-150 Firmware
     runs-on: ubuntu-latest
@@ -551,7 +534,7 @@ jobs:
 
   publish-release:
     name: Publish Multi-Platform Release
-    needs: [release-please, build-firmware, build-macos, build-windows, build-android, build-linux-qt]
+    needs: [build-firmware, build-macos, build-windows, build-android, build-linux-qt]
     if: >-
       !cancelled() &&
       needs.build-firmware.result == 'success' &&
@@ -559,7 +542,7 @@ jobs:
       needs.build-windows.result == 'success' &&
       needs.build-android.result == 'success' &&
       needs.build-linux-qt.result == 'success' &&
-      (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true')
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
     steps:
@@ -578,11 +561,7 @@ jobs:
       - name: Resolve release channel (stable vs pre-release)
         id: channel
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="${{ needs.release-please.outputs.tag_name }}"
-          fi
+          TAG="${GITHUB_REF_NAME}"
           if [[ "${TAG}" == *-alpha* || "${TAG}" == *-beta* || "${TAG}" == *-rc* ]]; then
             IS_PRE=true
             echo "is_prerelease=true" >> "${GITHUB_OUTPUT}"
@@ -593,33 +572,6 @@ jobs:
             echo "make_latest=true" >> "${GITHUB_OUTPUT}"
           fi
           echo "Release tag=${TAG} prerelease=${IS_PRE}"
-
-      - name: Upload assets to Release Please release
-        if: needs.release-please.outputs.release_created == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          TAG="${{ needs.release-please.outputs.tag_name }}"
-          BUILD_ID="${{ needs.build-firmware.outputs.build_id || '0' }}"
-          CUR_NOTES="$(gh release view "${TAG}" --repo "${{ github.repository }}" --json body -q .body 2>/dev/null || true)"
-          if ! grep -q "^build_id:" <<< "${CUR_NOTES}"; then
-            NEW_NOTES="$(printf '%s\n\nbuild_id: %s\ncommit: %s\n' "${CUR_NOTES}" "${BUILD_ID}" "${{ github.sha }}")"
-            gh release edit "${TAG}" --repo "${{ github.repository }}" --notes "${NEW_NOTES}"
-          fi
-          gh release upload "${TAG}" \
-            release-dist/OpenGP150-FW-*.bin \
-            release-dist/OpenGP150-Suite-*.zip \
-            release-dist/OpenGP150-Suite-*.tar.gz \
-            release-dist/OpenGP150-Suite-*.apk \
-            release-dist/SHA256SUMS.txt \
-            --repo "${{ github.repository }}" \
-            --clobber
-          if [[ "${{ steps.channel.outputs.is_prerelease }}" == "true" ]]; then
-            gh release edit "${TAG}" --repo "${{ github.repository }}" --prerelease --latest=false
-          else
-            gh release edit "${TAG}" --repo "${{ github.repository }}" --prerelease=false --latest
-          fi
 
       - name: Create GitHub Release from manual tag
         if: startsWith(github.ref, 'refs/tags/v')
