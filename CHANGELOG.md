@@ -2,6 +2,29 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.0](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2...v0.6.0) (2026-12-25)
+
+
+### Features
+
+* add C/C++ .ogfx custom FX plugin SDK, classification & visual site guide (v0.5.3-hotfix.4) ([a7dc114](https://github.com/GalangKangin/OpenGP150/commit/a7dc114d2ac6eb3241f28c277b6b57d56a817bd8))
+* add Linux Qt6 wrapper, 1:1 hardware emulator, and visual LCD README guide (v0.5.3-hotfix.3) ([f4aaf60](https://github.com/GalangKangin/OpenGP150/commit/f4aaf609b1aedc4181518d9d1e6277adc0272a88))
+* **midi,ui,android,tests:** unified multi-action MIDI engine, visual MIDI GUI, Android USB-C OTG updater & latency benchmarks ([d980734](https://github.com/GalangKangin/OpenGP150/commit/d980734df8b5fba8a6f1dcbbf92fc249aaeca01e))
+
+
+### Bug Fixes
+
+* **dsp,fw,suite:** Loop 1 audit fixes, ITCM/DSP optimisations & tile8 NAM A2-Lite (v0.5.3-hotfix.1) ([e5f8621](https://github.com/GalangKangin/OpenGP150/commit/e5f862157ca7ec41e7b3b0333e8fd93be2cb483e))
+* **fw:** eliminate DTCM stack overflow into DTCM_A2_MIRROR and add CI stack budget guard ([bb0f34b](https://github.com/GalangKangin/OpenGP150/commit/bb0f34b631b32b9d45b7466d11b3835532494018))
+* **fw:** load SDRAM app uncached with readback verify, CSSELR ISB, and safe D-Cache maintenance ([9041e07](https://github.com/GalangKangin/OpenGP150/commit/9041e076a62b858d0bb70cea95f64a3c3f706473))
+* hotfix 1 for 0.5.2 (unified TRS/USB/BLE MIDI engine, visual MIDI GUI, Android USB-C OTG updater & latency benchmarks) ([041e92f](https://github.com/GalangKangin/OpenGP150/commit/041e92f7ebbed1675f28ee42a10d12ac14a44cfb))
+* hotfix 2 for 0.5.2 (main out fix, Build-ID OTA, 4 scenes, stomp deck, poly drop, factory CC, emulator & audit fixes) ([322ce0f](https://github.com/GalangKangin/OpenGP150/commit/322ce0f2551c44318fc9a63e691c22ffda085bc0))
+
+
+### Performance Improvements
+
+* **nam:** DTCM weight mirror + tap-outer ASM (-18.3% nam_cyc); feat: full factory reset (v0.5.3-hotfix.2) ([fa6e82b](https://github.com/GalangKangin/OpenGP150/commit/fa6e82b979d8014242f0f9915ff3634f3de1b6ba))
+
 ## [0.5.2-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.2...v0.5.2-hotfix.1) (2026-12-18)
 
 ### Features & Fixes
