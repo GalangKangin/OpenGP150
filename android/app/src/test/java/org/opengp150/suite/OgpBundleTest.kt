@@ -62,23 +62,23 @@ class OgpBundleTest {
         song.encodeTo(sb, 0)
         assertEquals(song, SongEntry.decodeFrom(sb, 0))
 
-        // Build preset referencing NAM slot 5 and IR slot 3
+        // Build preset referencing NAM slot 5 and IR slot 3 at exact wire offsets
         val preset = ByteArray(OgpSharePayload.PRESET_LEN)
-        "TestBundle".toByteArray().copyInto(preset, 0)
+        "TestBundle".toByteArray().copyInto(preset, 0x2C)
         val bb = ByteBuffer.wrap(preset).order(ByteOrder.LITTLE_ENDIAN)
-        bb.putInt(0x84 + 3 * 0x44, 0x00030001) // NAM cat 3
+        bb.putInt(0x84 + 3 * 0x44 + 4, 0xE4030001.toInt()) // NAM cat 3
         bb.putFloat(0x84 + 3 * 0x44 + 8 + 6 * 4, 5.0f)
-        bb.putInt(0x84 + 6 * 0x44, 0x00060001) // CAB cat 6
-        bb.putFloat(0x84 + 6 * 0x44 + 8, 3.0f)
+        bb.putInt(0x84 + 6 * 0x44 + 4, 0xE4060001.toInt()) // CAB cat 6
+        bb.putFloat(0x84 + 6 * 0x44 + 8 + 3 * 4, 3.0f)     // CAB_IR_SLOT_PARAM_IDX = 3
 
         val payload = OgpSharePayload(
             version = 1,
             preset = preset,
             ctrlMap = ctrl,
             midiCfg = PresetMidiConfig(),
-            scenesBytes = ByteArray(OgpSharePayload.PRESET_SCENES_WIRE_LEN),
             sceneLedColors = listOf(2, 3, 5, 6),
         )
+        assertEquals("TestBundle", payload.presetName())
         val code = payload.encodeShareCode()
         assertTrue(code.startsWith("OGP1:"))
         val dec = OgpSharePayload.decodeShareCode(code).getOrThrow()

@@ -299,6 +299,7 @@ pub struct FwNode {
     pub exp1_a_frozen_pct: u8,
     pub exp1_disengage_blocks: u16,
     pub exp2_disengage_blocks: u16,
+    pub pending_exp_disengage_mask: u16,
     pub dirty_factory_reset: Option<u8>,
     pub dirty_setlist_save: Option<u8>,
     #[cfg(target_os = "none")]
@@ -447,6 +448,7 @@ impl FwNode {
             exp1_a_frozen_pct: 100,
             exp1_disengage_blocks: 0,
             exp2_disengage_blocks: 0,
+            pending_exp_disengage_mask: 0,
             dirty_factory_reset: None,
             dirty_setlist_save: None,
             #[cfg(target_os = "none")]
@@ -591,6 +593,7 @@ impl FwNode {
         self.exp1_a_frozen_pct = 100;
         self.exp1_disengage_blocks = 0;
         self.exp2_disengage_blocks = 0;
+        self.pending_exp_disengage_mask = 0;
         self.cab_ir_len.fill(0);
         self.cab_ir_stereo.fill(false);
         self.cab_nam_slot = None;
@@ -1479,14 +1482,27 @@ impl FwNode {
         self.looper_with_slices(|lp, bl, br, _, _| lp.process_block(left, right, bl, br));
     }
 
+    /// Triggers bar-quantized looper Rec/Play transitions on the drum engine bar downbeat.
+    #[inline(never)]
+    pub fn looper_on_drum_bar_downbeat(&mut self) {
+        self.looper_with_slices(|lp, bl, br, ul, ur| lp.on_drum_bar_downbeat(bl, br, ul, ur));
+    }
+
     /// Executes a hardware looper action: `0=Rec/Play/Odub, 1=Stop, 2=Undo, 3=Clear, 4=Play, 5=Rec, 6=Odub`.
     pub fn looper_action(&mut self, op: u8) {
         #[cfg(not(target_os = "none"))]
         if op == 0 || op == 5 {
             self.ensure_host_looper_buf(LOOPER_MAX_SAMPLES);
         }
+        let bar_sync = self.global.looper_bar_sync && self.drum.enabled;
         let _ = self.looper_with_slices(|lp, bl, br, ul, ur| match op {
-            0 => lp.trigger_rec_play_odub(bl, br, ul, ur),
+            0 => {
+                if bar_sync {
+                    lp.trigger_rec_play_synced(true, true, bl, br, ul, ur)
+                } else {
+                    lp.trigger_rec_play_odub(bl, br, ul, ur)
+                }
+            }
             1 => lp.stop(bl, br),
             2 => {
                 let ul_ref = ul.as_deref();
@@ -1708,6 +1724,9 @@ impl FwNode {
         };
         self.global.active_setlist_idx = li as u8;
         self.global.active_song_idx = si;
+        if self.global.preset_spillover {
+            self.dsp.trigger_spillover(0.55);
+        }
         self.load_bank_slot(song.preset_idx as u16);
         let _ = self.select_scene(song.default_scene);
         if song.bpm_tenths >= 400 {
@@ -3643,7 +3662,8 @@ impl FwNode {
         self.exp1_b_active
     }
 
-    /// Ticks EXP 1/2 Position Auto-Engage disengage countdown timers (called only when non-zero).
+    /// Ticks EXP 1/2 Position Auto-Engage disengage countdown timers inside the audio ISR.
+    /// Never calls `set_slot_power()` directly in IRQ context; defers to `pending_exp_disengage_mask`.
     pub fn tick_exp_auto_engage_block(&mut self) {
         if self.exp1_disengage_blocks > 0 {
             self.exp1_disengage_blocks -= 1;
@@ -3659,7 +3679,7 @@ impl FwNode {
                         && !crate::is_effect_empty(self.dsp.slots[t.slot as usize].effect_id)
                         && effect_category_from_id(self.dsp.slots[t.slot as usize].effect_id, t.slot as usize) != 11
                     {
-                        self.set_slot_power(t.slot as usize, false);
+                        self.pending_exp_disengage_mask |= 1u16 << (t.slot as usize);
                     }
                 }
             }
@@ -3671,9 +3691,32 @@ impl FwNode {
                 if !crate::is_effect_empty(self.dsp.slots[s].effect_id)
                     && effect_category_from_id(self.dsp.slots[s].effect_id, s) != 11
                 {
-                    self.set_slot_power(s, false);
+                    self.pending_exp_disengage_mask |= 1u16 << s;
                 }
             }
+        }
+        #[cfg(not(target_os = "none"))]
+        if self.pending_exp_disengage_mask != 0 {
+            self.drain_pending_exp_disengage();
+        }
+    }
+
+    /// Applies deferred EXP auto-disengage slot bypasses outside the real-time audio ISR,
+    /// preserving preset dirty state so clean presets are never marked `*`.
+    pub fn drain_pending_exp_disengage(&mut self) {
+        let mask = self.pending_exp_disengage_mask;
+        if mask == 0 {
+            return;
+        }
+        self.pending_exp_disengage_mask = 0;
+        let was_clean = self.saved_preset_valid && !self.preset_dirty();
+        for s in 0..BLOCK_COUNT {
+            if ((mask >> s) & 1) != 0 {
+                self.set_slot_power(s, false);
+            }
+        }
+        if was_clean {
+            self.mark_preset_saved();
         }
     }
 
@@ -4175,6 +4218,9 @@ impl FwNode {
             CMD_PRESET_READ => {
                 let slot = if body.len() >= 7 && body[6] == 0 {
                     let s = normalize_preset_slot(u16::from_le_bytes([body[4], body[5]]));
+                    if self.global.preset_spillover && s != self.active_slot {
+                        self.dsp.trigger_spillover(0.55);
+                    }
                     self.load_bank_slot(s);
                     s
                 } else {
@@ -5325,6 +5371,7 @@ impl FwSysExReceiver {
                 }
             }
             CMD_CUSTOM_SCENES => take_n >= 9 && matches!(hdr[8], 2 | 3 | 4),
+            CMD_CUSTOM_SETLIST => take_n >= 9 && hdr[8] == 2,
             CMD_UPLOAD_NAM | CMD_UPLOAD_CAB => offset + payload_len >= total_len,
             CMD_CUSTOM_BULK_XFER => take_n >= 9 && matches!(hdr[8], BULK_OP_START | BULK_OP_COMMIT),
             _ => false,

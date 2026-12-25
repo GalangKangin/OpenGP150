@@ -41,7 +41,7 @@ fn decode_stomp_reply(bytes: &[u8]) -> Option<(u8, [StompAssign; STOMP_SLOT_COUN
     if bytes.len() < 1 + STOMP_SLOT_COUNT * StompAssign::WIRE_LEN {
         return None;
     }
-    let fs_mode = bytes[0].min(3);
+    let fs_mode = bytes[0].min(4);
     let mut stomps = [StompAssign::zeroed(); STOMP_SLOT_COUNT];
     for (i, s) in stomps.iter_mut().enumerate() {
         let off = 1 + i * StompAssign::WIRE_LEN;
@@ -1604,7 +1604,7 @@ impl TargetLink {
         &mut self,
         mode: u8,
     ) -> Result<(u8, [StompAssign; STOMP_SLOT_COUNT]), String> {
-        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &[3, mode.min(3)], decode_stomp_reply)
+        self.custom_exchange(CMD_CUSTOM_MIDI_STOMP, &[3, mode.min(4)], decode_stomp_reply)
     }
 
     pub fn trigger_stomp(

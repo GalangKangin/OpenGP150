@@ -2,7 +2,7 @@
 // OpenGP150-Core — Official NAM A2-Lite (23L x 3ch WaveNet) & OPNM v1/v2/v3 neural amp DSP engine.
 
 use crate::simd_arm::{
-    a2lite_conv_lrelu_head_tile6, a2lite_head_k16_tile12, a2lite_res3x3_tile6, fma_f32,
+    a2lite_conv_lrelu_head_tiles8, a2lite_head_k16_tile12, a2lite_res3x3_tiles8, fma_f32,
     nam_conv1d_ch4_2out_block, nam_conv1d_ch8_4out_acc_block, nam_conv1d_ch8_4out_init_block,
     nam_res1x1_ch4_4out_block, nam_res1x1_ch8_4out_block, nam_tanh_skip_ch4_block,
     nam_tanh_skip_ch8_4ch_block,
@@ -1097,6 +1097,7 @@ impl NamA2LiteEngine {
     }
 
     /// Runs WaveNet + 5 Hz DC blocker using an explicit pre-computed input scale factor.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_block_with_scale(&mut self, samples: &mut [f32], in_scale: f32) {
         if !self.loaded || samples.is_empty() {
             return;
@@ -1175,7 +1176,10 @@ impl NamA2LiteEngine {
         let rw2 = self.a2_weights[2];
         let cols0 = A2_RB_COLS[0];
         let off0 = A2_RB_OFFSETS[0];
-        let mut col0 = (self.a2_wp[0] as usize) % cols0;
+        let mut col0 = self.a2_wp[0] as usize;
+        if col0 >= cols0 {
+            col0 %= cols0;
+        }
         // Safety: `off0 == 0` and `(cols0 + NAM_BLOCK_MAX) * 3 <= A2_RB_FLOATS`.
         let rb0 = unsafe { self.ring_buf.get_unchecked_mut(off0..off0 + (cols0 + NAM_BLOCK_MAX) * 3) };
         for s in 0..nf {
@@ -1213,7 +1217,10 @@ impl NamA2LiteEngine {
         for l_idx in 0..A2_LITE_LAYERS {
             // Safety: `l_idx < A2_LITE_LAYERS`, and all table offsets fit `ring_buf`/`a2_weights`.
             let cols = unsafe { *A2_RB_COLS.get_unchecked(l_idx) };
-            let wp = (unsafe { *self.a2_wp.get_unchecked(l_idx) } as usize) % cols;
+            let mut wp = unsafe { *self.a2_wp.get_unchecked(l_idx) } as usize;
+            if wp >= cols {
+                wp %= cols;
+            }
             let dil = unsafe { *A2_LITE_DILATIONS.get_unchecked(l_idx) } as usize;
             let w_off = unsafe { *A2_W_OFFSETS.get_unchecked(l_idx) };
             let next_wp = if l_idx + 1 < A2_LITE_LAYERS {
@@ -1229,11 +1236,12 @@ impl NamA2LiteEngine {
                     let out_start = unsafe { *A2_RB_OFFSETS.get_unchecked(l_idx + 1) };
                     let out_cols = unsafe { *A2_RB_COLS.get_unchecked(l_idx + 1) };
                     let out_len = (out_cols + NAM_BLOCK_MAX) * 3;
+                    let nwp = if next_wp >= out_cols { next_wp % out_cols } else { next_wp };
                     // Layers are strictly ordered by offset so `in_start + in_len <= out_start`.
                     let (left_half, right_half) = unsafe { self.ring_buf.split_at_mut_unchecked(out_start) };
                     (
                         unsafe { left_half.get_unchecked(in_start..in_start + in_len) },
-                        Some((unsafe { right_half.get_unchecked_mut(..out_len) }, out_cols, next_wp % out_cols)),
+                        Some((unsafe { right_half.get_unchecked_mut(..out_len) }, out_cols, nwp)),
                     )
                 } else {
                     (unsafe { self.ring_buf.get_unchecked(in_start..in_start + in_len) }, None)
@@ -1620,7 +1628,7 @@ fn a2lite_layer_run<const K: usize>(
     let mut tap_col = [0usize; K];
     for k in 0..K {
         let lag = (K - 1 - k) * dil;
-        let rem = lag % cols;
+        let rem = if lag < cols { lag } else { lag % cols };
         // Safety: `k < K` and `cols > 0` checked above.
         unsafe {
             *tap_col.get_unchecked_mut(k) = if wp >= rem { wp - rem } else { wp + cols - rem };
@@ -1652,105 +1660,120 @@ fn a2lite_layer_run<const K: usize>(
     let last_tap_col = unsafe { *tap_col.get_unchecked(K - 1) };
     let mut f = 0usize;
 
-    if nf >= 6 {
+    let n_tiles = nf / 8;
+    if n_tiles > 0 {
+        let n_frames = n_tiles * 8;
+        let n_floats = n_frames * 3;
         let mut tap_byte_offs = [0u32; K];
         for k in 0..K {
             unsafe {
                 *tap_byte_offs.get_unchecked_mut(k) = (*tap_col.get_unchecked(k) * 12) as u32;
             }
         }
-        let mut act_buf = [0.0f32; 18];
-        let mut res_split = [0.0f32; 18];
+        let mut act_buf = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
         let w_conv = unsafe { w.get_unchecked(..K * 9) };
-        while f + 6 <= nf {
-            a2lite_conv_lrelu_head_tile6(
-                w_conv,
-                &cb,
-                &mx,
-                rb,
-                &tap_byte_offs,
-                cond,
-                head,
-                &mut act_buf,
-                f,
-            );
-            if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
-                let ocols = *out_cols;
-                let wp0 = *out_wp;
-                if ocols > 0 && wp0 < ocols && out_rb.len() >= (ocols + NAM_BLOCK_MAX) * 3 {
-                    let mut l0 = wp0 + f;
-                    if l0 >= ocols {
-                        l0 %= ocols;
-                    }
-                    // Safety: `(last_tap_col + f + 6) <= cols + nf <= cols + NAM_BLOCK_MAX`.
-                    let rb_in = unsafe { rb.get_unchecked((last_tap_col + f) * 3..) };
-                    if l0 + 6 <= ocols {
-                        if l0 + 6 <= NAM_BLOCK_MAX {
-                            let (left_half, right_half) = out_rb.split_at_mut((ocols + l0) * 3);
-                            a2lite_res3x3_tile6(
-                                rb_in,
-                                &act_buf,
-                                lw,
-                                &lb,
-                                &mut left_half[l0 * 3..(l0 + 6) * 3],
-                                Some(&mut right_half[..18]),
-                            );
-                        } else if l0 >= NAM_BLOCK_MAX {
-                            a2lite_res3x3_tile6(
-                                rb_in,
-                                &act_buf,
-                                lw,
-                                &lb,
-                                &mut out_rb[l0 * 3..(l0 + 6) * 3],
-                                None,
-                            );
-                        } else {
-                            let live_slice = &mut out_rb[l0 * 3..(l0 + 6) * 3];
-                            a2lite_res3x3_tile6(rb_in, &act_buf, lw, &lb, live_slice, None);
-                            let m = NAM_BLOCK_MAX - l0;
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    out_rb.as_ptr().add(l0 * 3),
-                                    out_rb.as_mut_ptr().add((ocols + l0) * 3),
-                                    m * 3,
-                                );
-                            }
-                        }
+        a2lite_conv_lrelu_head_tiles8(
+            w_conv,
+            &cb,
+            &mx,
+            rb,
+            &tap_byte_offs,
+            cond,
+            head,
+            &mut act_buf.0[..n_floats],
+            n_tiles,
+        );
+        if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
+            let ocols = *out_cols;
+            let wp0 = *out_wp;
+            if ocols > 0 && wp0 < ocols && out_rb.len() >= (ocols + NAM_BLOCK_MAX) * 3 {
+                // Safety: `(last_tap_col + n_frames) <= cols + nf <= cols + NAM_BLOCK_MAX`.
+                let rb_in = unsafe { rb.get_unchecked(last_tap_col * 3..) };
+                if wp0 + n_frames <= ocols {
+                    if wp0 + n_frames <= NAM_BLOCK_MAX {
+                        let (left_half, right_half) = out_rb.split_at_mut((ocols + wp0) * 3);
+                        a2lite_res3x3_tiles8(
+                            rb_in,
+                            &act_buf.0[..n_floats],
+                            lw,
+                            &lb,
+                            &mut left_half[wp0 * 3..(wp0 + n_frames) * 3],
+                            Some(&mut right_half[..n_floats]),
+                            n_tiles,
+                        );
+                    } else if wp0 >= NAM_BLOCK_MAX {
+                        a2lite_res3x3_tiles8(
+                            rb_in,
+                            &act_buf.0[..n_floats],
+                            lw,
+                            &lb,
+                            &mut out_rb[wp0 * 3..(wp0 + n_frames) * 3],
+                            None,
+                            n_tiles,
+                        );
                     } else {
-                        a2lite_res3x3_tile6(rb_in, &act_buf, lw, &lb, &mut res_split, None);
-                        let first = ocols - l0;
-                        let rem = 6 - first;
+                        let live_slice = &mut out_rb[wp0 * 3..(wp0 + n_frames) * 3];
+                        a2lite_res3x3_tiles8(
+                            rb_in,
+                            &act_buf.0[..n_floats],
+                            lw,
+                            &lb,
+                            live_slice,
+                            None,
+                            n_tiles,
+                        );
+                        let m = NAM_BLOCK_MAX - wp0;
                         unsafe {
                             core::ptr::copy_nonoverlapping(
-                                res_split.as_ptr(),
-                                out_rb.as_mut_ptr().add(l0 * 3),
-                                first * 3,
-                            );
-                            core::ptr::copy_nonoverlapping(
-                                res_split.as_ptr().add(first * 3),
-                                out_rb.as_mut_ptr(),
-                                rem * 3,
-                            );
-                            if l0 < NAM_BLOCK_MAX {
-                                let m1 = first.min(NAM_BLOCK_MAX - l0);
-                                core::ptr::copy_nonoverlapping(
-                                    res_split.as_ptr(),
-                                    out_rb.as_mut_ptr().add((ocols + l0) * 3),
-                                    m1 * 3,
-                                );
-                            }
-                            let m2 = rem.min(NAM_BLOCK_MAX);
-                            core::ptr::copy_nonoverlapping(
-                                res_split.as_ptr().add(first * 3),
-                                out_rb.as_mut_ptr().add(ocols * 3),
-                                m2 * 3,
+                                out_rb.as_ptr().add(wp0 * 3),
+                                out_rb.as_mut_ptr().add((ocols + wp0) * 3),
+                                m * 3,
                             );
                         }
+                    }
+                } else {
+                    let mut res_buf = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
+                    a2lite_res3x3_tiles8(
+                        rb_in,
+                        &act_buf.0[..n_floats],
+                        lw,
+                        &lb,
+                        &mut res_buf.0[..n_floats],
+                        None,
+                        n_tiles,
+                    );
+                    let first = ocols - wp0;
+                    let rem = n_frames - first;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            res_buf.0.as_ptr(),
+                            out_rb.as_mut_ptr().add(wp0 * 3),
+                            first * 3,
+                        );
+                        core::ptr::copy_nonoverlapping(
+                            res_buf.0.as_ptr().add(first * 3),
+                            out_rb.as_mut_ptr(),
+                            rem * 3,
+                        );
+                        if wp0 < NAM_BLOCK_MAX {
+                            let m1 = first.min(NAM_BLOCK_MAX - wp0);
+                            core::ptr::copy_nonoverlapping(
+                                res_buf.0.as_ptr(),
+                                out_rb.as_mut_ptr().add((ocols + wp0) * 3),
+                                m1 * 3,
+                            );
+                        }
+                        let m2 = rem.min(NAM_BLOCK_MAX);
+                        core::ptr::copy_nonoverlapping(
+                            res_buf.0.as_ptr().add(first * 3),
+                            out_rb.as_mut_ptr().add(ocols * 3),
+                            m2 * 3,
+                        );
                     }
                 }
             }
-            f += 6;
         }
+        f = n_frames;
     }
 
     if f < nf {

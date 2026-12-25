@@ -504,7 +504,8 @@ data class PresetMidiConfig(
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
         out[0] = 'P'.code.toByte(); out[1] = 'M'.code.toByte(); out[2] = 'D'.code.toByte(); out[3] = '1'.code.toByte()
-        var pos = 4
+        out[4] = 1 // version matching Rust `crates/opengp150-core/src/midi.rs`
+        var pos = 8
         for (i in 0 until 12) {
             val enc = (stomps.getOrNull(i) ?: StompAssign()).encode()
             System.arraycopy(enc, 0, out, pos, StompAssign.WIRE_LEN)
@@ -515,9 +516,9 @@ data class PresetMidiConfig(
             System.arraycopy(enc, 0, out, pos, MidiCcParamMap.WIRE_LEN)
             pos += MidiCcParamMap.WIRE_LEN
         }
-        val crc = Crc.crc16Modbus(out, 0, WIRE_LEN - 2)
-        out[WIRE_LEN - 2] = (crc and 0xFF).toByte()
-        out[WIRE_LEN - 1] = ((crc ushr 8) and 0xFF).toByte()
+        val crc = Crc.crc16Modbus(out, 8, WIRE_LEN - 8)
+        out[6] = (crc and 0xFF).toByte()
+        out[7] = ((crc ushr 8) and 0xFF).toByte()
         return out
     }
 
@@ -588,10 +589,10 @@ data class PresetMidiConfig(
             if (bytes[0] != 'P'.code.toByte() || bytes[1] != 'M'.code.toByte() || bytes[2] != 'D'.code.toByte() || bytes[3] != '1'.code.toByte()) {
                 return null
             }
-            val expected = leU16(bytes, WIRE_LEN - 2)
-            if (Crc.crc16Modbus(bytes, 0, WIRE_LEN - 2) != expected) return null
-            val stomps = List(12) { i -> StompAssign.decode(bytes, 4 + i * StompAssign.WIRE_LEN) ?: return null }
-            val maps = List(12) { i -> MidiCcParamMap.decode(bytes, 244 + i * MidiCcParamMap.WIRE_LEN) ?: return null }
+            val expected = leU16(bytes, 6)
+            if (Crc.crc16Modbus(bytes, 8, WIRE_LEN - 8) != expected) return null
+            val stomps = List(12) { i -> StompAssign.decode(bytes, 8 + i * StompAssign.WIRE_LEN) ?: return null }
+            val maps = List(12) { i -> MidiCcParamMap.decode(bytes, 248 + i * MidiCcParamMap.WIRE_LEN) ?: return null }
             return PresetMidiConfig(stomps, maps)
         }
     }
@@ -997,6 +998,31 @@ data class LooperStatus(
 object PresetScenesWire {
     const val WIRE_LEN = 580
 
+    /** Encodes a valid 580-byte `OGS1` scenes payload matching Rust `PresetScenes::encode`. */
+    fun defaultEncoded(presetBytes: ByteArray? = null): ByteArray {
+        val out = ByteArray(WIRE_LEN)
+        out[0] = 'O'.code.toByte(); out[1] = 'G'.code.toByte(); out[2] = 'S'.code.toByte(); out[3] = '1'.code.toByte()
+        out[4] = 1
+        out[5] = 0
+        var mask = 0
+        if (presetBytes != null && presetBytes.size >= ProtocolConst.PRESET_LEN) {
+            for (s in 0 until 12) {
+                if (presetBytes[0x84 + s * 0x44].toInt() != 0) mask = mask or (1 shl s)
+            }
+        }
+        var off = 6
+        val stride = 2 + 12 + 1 + 32 * 4 // 143 B per scene
+        for (sc in 0 until 4) {
+            out[off] = (mask and 0xFF).toByte()
+            out[off + 1] = ((mask ushr 8) and 0xFF).toByte()
+            off += stride
+        }
+        val crc = Crc.crc16Modbus(out, 0, WIRE_LEN - 2)
+        out[WIRE_LEN - 2] = (crc and 0xFF).toByte()
+        out[WIRE_LEN - 1] = ((crc ushr 8) and 0xFF).toByte()
+        return out
+    }
+
     fun decodeActiveScene(bytes: ByteArray): Int? {
         if (bytes.size < WIRE_LEN) return null
         if (bytes[0] != 'O'.code.toByte() || bytes[1] != 'G'.code.toByte() || bytes[2] != 'S'.code.toByte() || bytes[3] != '1'.code.toByte()) {
@@ -1254,4 +1280,15 @@ fun recommendInputTrimDb(peakLinear: Float, currentTrimDb: Int): Int {
     val delta = -6.0 - db
     val rounded = if (delta >= 0.0) (delta + 0.5).toInt() else (delta - 0.5).toInt()
     return (currentTrimDb + rounded).coerceIn(-20, 12)
+}
+
+data class Setlist(
+    val name: String = "Setlist",
+    val songCount: Int = 0,
+    val songs: List<SongEntry> = List(32) { SongEntry() },
+) {
+    companion object {
+        const val SETLIST_COUNT = 8
+        const val MAX_SONGS = 32
+    }
 }

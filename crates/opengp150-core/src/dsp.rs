@@ -596,6 +596,42 @@ impl BiquadState {
         self.z1 = z1;
         self.z2 = z2;
     }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn process_block_3(
+        buf: &mut [f32],
+        s0: &mut Self,
+        c0: [f32; 5],
+        s1: &mut Self,
+        c1: [f32; 5],
+        s2: &mut Self,
+        c2: [f32; 5],
+        out_gain: f32,
+    ) {
+        let (b00, b01, b02, na01, na02) = (c0[0], c0[1], c0[2], -c0[3], -c0[4]);
+        let (b10, b11, b12, na11, na12) = (c1[0], c1[1], c1[2], -c1[3], -c1[4]);
+        let (b20, b21, b22, na21, na22) = (c2[0], c2[1], c2[2], -c2[3], -c2[4]);
+        let (mut z01, mut z02) = (s0.z1, s0.z2);
+        let (mut z11, mut z12) = (s1.z1, s1.z2);
+        let (mut z21, mut z22) = (s2.z1, s2.z2);
+        for x_ref in buf.iter_mut() {
+            let x0 = *x_ref;
+            let y0 = fma_f32(b00, x0, z01);
+            z01 = flush_denorm(fma_f32(b01, x0, fma_f32(na01, y0, z02)));
+            z02 = flush_denorm(fma_f32(b02, x0, na02 * y0));
+            let y1 = fma_f32(b10, y0, z11);
+            z11 = flush_denorm(fma_f32(b11, y0, fma_f32(na11, y1, z12)));
+            z12 = flush_denorm(fma_f32(b12, y0, na12 * y1));
+            let y2 = fma_f32(b20, y1, z21);
+            z21 = flush_denorm(fma_f32(b21, y1, fma_f32(na21, y2, z22)));
+            z22 = flush_denorm(fma_f32(b22, y1, na22 * y2));
+            *x_ref = y2 * out_gain;
+        }
+        s0.z1 = z01; s0.z2 = z02;
+        s1.z1 = z11; s1.z2 = z12;
+        s2.z1 = z21; s2.z2 = z22;
+    }
 }
 
 /// Large 32-bit `f32` delay, reverb FDN/diffuser/pre-delay/shimmer, and stereo modulation lines.
@@ -835,7 +871,7 @@ pub struct FxLineMemory {
     pub _pad_cr0: [f32; RING_CACHE_STAGGER],
     pub cab_room_er_r: [f32; CAB_ROOM_BUF_LEN],
     pub _pad_cr1: [f32; RING_CACHE_STAGGER],
-    pub cab_room_fdn: [[f32; CAB_ROOM_BUF_LEN]; 4],
+    pub cab_room_fdn: [[f32; CAB_ROOM_BUF_LEN + RING_CACHE_STAGGER]; 4],
     pub acoustic_sim: crate::acoustic_sim::AcousticSimState,
     pub micro_doubler: crate::micro_doubler::MicroDoublerBuf,
     pub spillover: crate::spillover::SpilloverBuf,
@@ -868,7 +904,7 @@ impl FxLineMemory {
             _pad_cr0: [0.0; RING_CACHE_STAGGER],
             cab_room_er_r: [0.0; CAB_ROOM_BUF_LEN],
             _pad_cr1: [0.0; RING_CACHE_STAGGER],
-            cab_room_fdn: [[0.0; CAB_ROOM_BUF_LEN]; 4],
+            cab_room_fdn: [[0.0; CAB_ROOM_BUF_LEN + RING_CACHE_STAGGER]; 4],
             acoustic_sim: crate::acoustic_sim::AcousticSimState::new(),
             micro_doubler: crate::micro_doubler::MicroDoublerBuf::zeroed(),
             spillover: crate::spillover::SpilloverBuf::zeroed(),
@@ -934,6 +970,8 @@ impl FxLineMemory {
         self.clear_amp_mix();
         self.clear_cab_hist();
         self.clear_cab_delay();
+        self.acoustic_sim.reset();
+        self.micro_doubler.clear();
     }
 }
 
@@ -1137,6 +1175,8 @@ pub struct DspEngine {
     nam_b_ts_r: [BiquadState; 3],
     amp_mix_a_nam_ts: [BiquadState; 3],
     amp_mix_nam_ts: [BiquadState; 3],
+    nam_ts_cache_key: [[u32; 4]; 6],
+    nam_ts_cache_coeffs: [[[f32; 5]; 3]; 6],
     prev_in_l: [f32; BLOCK_COUNT],
     prev_in_r: [f32; BLOCK_COUNT],
     dc_in_l: [f32; BLOCK_COUNT],
@@ -1326,7 +1366,7 @@ impl PolyDropState {
 #[inline(always)]
 fn poly_drop_read_frac(buf: &[f32; POLY_DROP_BUF_LEN], write_idx: usize, delay: f32) -> f32 {
     let d = delay.clamp(2.0, (POLY_DROP_BUF_LEN - 4) as f32);
-    let d_int = d as usize;
+    let d_int = d as u32 as usize;
     let frac = d - (d_int as f32);
     let p0 = (write_idx + POLY_DROP_BUF_LEN - d_int) & POLY_DROP_BUF_MASK;
     let p1 = (p0 + POLY_DROP_BUF_MASK) & POLY_DROP_BUF_MASK;
@@ -1522,6 +1562,8 @@ impl DspEngine {
             nam_b_ts_r: [BiquadState::zeroed(); 3],
             amp_mix_a_nam_ts: [BiquadState::zeroed(); 3],
             amp_mix_nam_ts: [BiquadState::zeroed(); 3],
+            nam_ts_cache_key: [[0; 4]; 6],
+            nam_ts_cache_coeffs: [[[1.0, 0.0, 0.0, 0.0, 0.0]; 3]; 6],
             prev_in_l: [0.0; BLOCK_COUNT],
             prev_in_r: [0.0; BLOCK_COUNT],
             dc_in_l: [0.0; BLOCK_COUNT],
@@ -1710,6 +1752,11 @@ impl DspEngine {
         self.mod_mix_smooth = [-1.0; FX_BANKS];
         self.mod_rate_smooth = [-1.0; FX_BANKS];
         self.mod_depth_smooth = [-1.0; FX_BANKS];
+        self.wham_pedal_smooth = [-1.0; FX_BANKS];
+        self.wham_mix_smooth = [-1.0; FX_BANKS];
+        self.micro_doubler_st = crate::micro_doubler::MicroDoublerState::new();
+        self.spillover_st = crate::spillover::SpilloverEngine::new();
+        self.spillover_enabled = false;
         self.vol_smooth.fill((75.0f32 / 100.0) * 1.4);
 
         for (i, dst) in self.order.iter_mut().enumerate() {
@@ -1736,6 +1783,8 @@ impl DspEngine {
             && self.rvb_damp_smooth == [-1.0; FX_BANKS]
             && self.rvb_wet_smooth == [-1.0; FX_BANKS]
             && self.rvb_dry_smooth == [-1.0; FX_BANKS]
+            && self.wham_pedal_smooth == [-1.0; FX_BANKS]
+            && self.wham_mix_smooth == [-1.0; FX_BANKS]
             && self.cab_sim.cached_key() == u64::MAX
             && self.cpu_mhz == 600
     }
@@ -1805,6 +1854,7 @@ impl DspEngine {
         self.amp_mix_eq_hi = 0.0;
         self.amp_mix_a_nam_ts = [BiquadState::zeroed(); 3];
         self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
+        self.nam_ts_cache_key = [[0; 4]; 6];
     }
 
     #[inline]
@@ -2307,6 +2357,7 @@ impl DspEngine {
         self.nam_ts_r = [BiquadState::zeroed(); 3];
         self.amp_mix_a_nam_ts = [BiquadState::zeroed(); 3];
         self.amp_mix_nam_ts = [BiquadState::zeroed(); 3];
+        self.nam_ts_cache_key = [[0; 4]; 6];
         self.prev_in_l.fill(0.0);
         self.prev_in_r.fill(0.0);
         self.dc_in_l.fill(0.0);
@@ -2430,6 +2481,7 @@ impl DspEngine {
         self.amp_mix_eq_lo = 0.0;
         self.amp_mix_eq_hi = 0.0;
         self.amp_mix_nam_guarded = false;
+        self.micro_doubler_st.reset(None);
         self.nam.clear_state();
         if let Some(hot) = self.hot_lines.try_get_mut() {
             hot.clear_all();
@@ -2891,27 +2943,31 @@ impl DspEngine {
             let mut amp_bank = 0usize;
             let mut delay_bank = 0usize;
             let mut rvb_bank = 0usize;
+            let capture_spill = self.spillover_enabled && !self.spillover_st.is_draining() && n <= 64;
+            let mut spill_wet_l = [0.0f32; 64];
+            let mut spill_wet_r = [0.0f32; 64];
+            let mut had_spill_wet = false;
             for idx_pos in 0..BLOCK_COUNT {
                 let slot_idx = (self.order[idx_pos] as usize).min(BLOCK_COUNT - 1);
-                let slot = self.slots[slot_idx];
-                if crate::is_effect_empty(slot.effect_id) {
+                if crate::is_effect_empty(self.slots[slot_idx].effect_id) {
                     continue;
                 }
                 let route = self.routes[slot_idx].min(2);
-                let cat = effect_category_from_id(slot.effect_id, slot_idx);
-                let model = effect_model_from_id(slot.effect_id, slot_idx);
-                if !slot.enabled {
+                let cat = effect_category_from_id(self.slots[slot_idx].effect_id, slot_idx);
+                let model = effect_model_from_id(self.slots[slot_idx].effect_id, slot_idx);
+                if !self.slots[slot_idx].enabled {
                     if cat == 9 {
                         let b = delay_bank.min(FX_BANKS - 1);
                         delay_bank += 1;
                         if self.delay_tail_energy[b] > 0.0 {
-                            if slot.params[10] >= 0.5 && self.delay_tail_energy[b] > 3.16e-5 {
+                            let params = self.slots[slot_idx].params;
+                            if params[10] >= 0.5 && self.delay_tail_energy[b] > 3.16e-5 {
                                 if !is_stereo {
                                     right[..n].copy_from_slice(&left[..n]);
                                     is_stereo = true;
                                 }
                                 let t0 = dwt_cyccnt_inline();
-                                self.run_stereo_delay(slot_idx, model, b, left, right, &slot.params, route, true);
+                                self.run_stereo_delay(slot_idx, model, b, left, right, &params, route, true);
                                 blk_dly = blk_dly.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                             } else {
                                 self.delay_tail_energy[b] = 0.0;
@@ -2921,13 +2977,14 @@ impl DspEngine {
                         let b = rvb_bank.min(FX_BANKS - 1);
                         rvb_bank += 1;
                         if self.rvb_tail_energy[b] > 0.0 {
-                            if slot.params[9] >= 0.5 && self.rvb_tail_energy[b] > 3.16e-5 {
+                            let params = self.slots[slot_idx].params;
+                            if params[9] >= 0.5 && self.rvb_tail_energy[b] > 3.16e-5 {
                                 if !is_stereo {
                                     right[..n].copy_from_slice(&left[..n]);
                                     is_stereo = true;
                                 }
                                 let t0 = dwt_cyccnt_inline();
-                                self.run_stereo_reverb(model, b, left, right, &slot.params, route, true);
+                                self.run_stereo_reverb(model, b, left, right, &params, route, true);
                                 blk_rvb = blk_rvb.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                             } else {
                                 self.rvb_tail_energy[b] = 0.0;
@@ -2947,6 +3004,7 @@ impl DspEngine {
                     is_stereo = true;
                 }
                 let eff_route = if !is_stereo && route == 0 { 1 } else { route };
+                let slot = self.slots[slot_idx];
                 match cat {
                     0 if model == 0 => {
                         let t0 = dwt_cyccnt_inline();
@@ -3057,14 +3115,40 @@ impl DspEngine {
                         let t0 = dwt_cyccnt_inline();
                         let b = delay_bank.min(FX_BANKS - 1);
                         delay_bank += 1;
+                        let mut pre_l = [0.0f32; 64];
+                        let mut pre_r = [0.0f32; 64];
+                        if capture_spill {
+                            pre_l[..n].copy_from_slice(&left[..n]);
+                            pre_r[..n].copy_from_slice(&right[..n]);
+                        }
                         self.run_stereo_delay(slot_idx, model, b, left, right, &slot.params, route, false);
+                        if capture_spill {
+                            for i in 0..n {
+                                spill_wet_l[i] += left[i] - pre_l[i];
+                                spill_wet_r[i] += right[i] - pre_r[i];
+                            }
+                            had_spill_wet = true;
+                        }
                         blk_dly = blk_dly.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     10 => {
                         let t0 = dwt_cyccnt_inline();
                         let b = rvb_bank.min(FX_BANKS - 1);
                         rvb_bank += 1;
+                        let mut pre_l = [0.0f32; 64];
+                        let mut pre_r = [0.0f32; 64];
+                        if capture_spill {
+                            pre_l[..n].copy_from_slice(&left[..n]);
+                            pre_r[..n].copy_from_slice(&right[..n]);
+                        }
                         self.run_stereo_reverb(model, b, left, right, &slot.params, route, false);
+                        if capture_spill {
+                            for i in 0..n {
+                                spill_wet_l[i] += left[i] - pre_l[i];
+                                spill_wet_r[i] += right[i] - pre_r[i];
+                            }
+                            had_spill_wet = true;
+                        }
                         blk_rvb = blk_rvb.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     11 => {
@@ -3083,7 +3167,12 @@ impl DspEngine {
                     if self.spillover_st.is_draining() {
                         self.spillover_st.process_add(&mut lines.spillover, left, right);
                     } else if self.spillover_enabled {
-                        self.spillover_st.capture_wet(&mut lines.spillover, left, right);
+                        if had_spill_wet {
+                            self.spillover_st.capture_wet(&mut lines.spillover, &spill_wet_l[..n], &spill_wet_r[..n]);
+                        } else if n <= 64 {
+                            let z = [0.0f32; 64];
+                            self.spillover_st.capture_wet(&mut lines.spillover, &z[..n], &z[..n]);
+                        }
                     }
                 }
             }
@@ -3243,16 +3332,10 @@ impl DspEngine {
     }
 
     /// Official Desktop NAM BasicNamToneStack (Bass LowShelf 150Hz Q=0.707 +/-20dB, Mid Peaking 425Hz Q=0.7/1.5 +/-15dB, Treble HighShelf 1800Hz Q=0.707 +/-10dB).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn apply_nam_tonestack_ch(&mut self, buf: &mut [f32], ch: usize, bmt: [f32; 3]) {
         let sr = self.sample_rate.max(44_100) as f32;
-        let st = match ch {
-            0 => &mut self.nam_ts_l,
-            1 => &mut self.nam_ts_r,
-            2 => &mut self.amp_mix_a_nam_ts,
-            3 => &mut self.amp_mix_nam_ts,
-            4 => &mut self.nam_b_ts_l,
-            _ => &mut self.nam_b_ts_r,
-        };
+        let ch_idx = ch.min(5);
         let b_val = if bmt[0].is_finite() { bmt[0].clamp(0.0, 10.0) } else { 5.0 };
         let m_val = if bmt[1].is_finite() { bmt[1].clamp(0.0, 10.0) } else { 5.0 };
         let t_val = if bmt[2].is_finite() { bmt[2].clamp(0.0, 10.0) } else { 5.0 };
@@ -3263,6 +3346,39 @@ impl DspEngine {
         let use_b = bass_db.abs() > 0.01;
         let use_m = mid_db.abs() > 0.01;
         let use_t = treb_db.abs() > 0.01;
+        let key = [b_val.to_bits(), m_val.to_bits(), t_val.to_bits(), sr.to_bits()];
+        let (cb, cm, ct) = if self.nam_ts_cache_key[ch_idx] == key {
+            let c = self.nam_ts_cache_coeffs[ch_idx];
+            (c[0], c[1], c[2])
+        } else {
+            let cb = if use_b {
+                biquad_low_shelf_q(150.0, bass_db, 0.707, sr)
+            } else {
+                [1.0, 0.0, 0.0, 0.0, 0.0]
+            };
+            let cm = if use_m {
+                let q = if mid_db < 0.0 { 1.5 } else { 0.7 };
+                biquad_peaking(425.0, mid_db, q, sr)
+            } else {
+                [1.0, 0.0, 0.0, 0.0, 0.0]
+            };
+            let ct = if use_t {
+                biquad_high_shelf_q(1800.0, treb_db, 0.707, sr)
+            } else {
+                [1.0, 0.0, 0.0, 0.0, 0.0]
+            };
+            self.nam_ts_cache_key[ch_idx] = key;
+            self.nam_ts_cache_coeffs[ch_idx] = [cb, cm, ct];
+            (cb, cm, ct)
+        };
+        let st = match ch_idx {
+            0 => &mut self.nam_ts_l,
+            1 => &mut self.nam_ts_r,
+            2 => &mut self.amp_mix_a_nam_ts,
+            3 => &mut self.amp_mix_nam_ts,
+            4 => &mut self.nam_b_ts_l,
+            _ => &mut self.nam_b_ts_r,
+        };
         if !use_b {
             st[0] = BiquadState::zeroed();
         }
@@ -3275,35 +3391,9 @@ impl DspEngine {
         if !use_b && !use_m && !use_t {
             return;
         }
-        let cb = if use_b {
-            biquad_low_shelf_q(150.0, bass_db, 0.707, sr)
-        } else {
-            [1.0, 0.0, 0.0, 0.0, 0.0]
-        };
-        let cm = if use_m {
-            let q = if mid_db < 0.0 { 1.5 } else { 0.7 };
-            biquad_peaking(425.0, mid_db, q, sr)
-        } else {
-            [1.0, 0.0, 0.0, 0.0, 0.0]
-        };
-        let ct = if use_t {
-            biquad_high_shelf_q(1800.0, treb_db, 0.707, sr)
-        } else {
-            [1.0, 0.0, 0.0, 0.0, 0.0]
-        };
-        for s in buf.iter_mut() {
-            let mut x = *s;
-            if use_b {
-                x = st[0].process(x, cb[0], cb[1], cb[2], cb[3], cb[4]);
-            }
-            if use_m {
-                x = st[1].process(x, cm[0], cm[1], cm[2], cm[3], cm[4]);
-            }
-            if use_t {
-                x = st[2].process(x, ct[0], ct[1], ct[2], ct[3], ct[4]);
-            }
-            *s = x;
-        }
+        let (s0, rest) = st.split_at_mut(1);
+        let (s1, s2) = rest.split_at_mut(1);
+        BiquadState::process_block_3(buf, &mut s0[0], cb, &mut s1[0], cm, &mut s2[0], ct, 1.0);
     }
 
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
@@ -3846,11 +3936,12 @@ impl DspEngine {
             *g = 1.0;
         }
 
+        let inv_thresh_open = 1.0 / (thresh_open + 1.0e-7);
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let sl = if (*l).is_finite() { *l } else { 0.0 };
-            let sr_s = if (*r).is_finite() { *r } else { 0.0 };
-            *l = sl;
-            *r = sr_s;
+            let sl = if route != 2 { if (*l).is_finite() { *l } else { 0.0 } } else { 0.0 };
+            let sr_s = if route != 1 { if (*r).is_finite() { *r } else { 0.0 } } else { 0.0 };
+            if route != 2 { *l = sl; }
+            if route != 1 { *r = sr_s; }
             let a = match route {
                 1 => sl.abs(),
                 2 => sr_s.abs(),
@@ -3858,7 +3949,7 @@ impl DspEngine {
             };
             let c_env = if a > *env { att_env } else { rel_env };
             let next_env = *env + c_env * (a - *env);
-            *env = if next_env.is_finite() { flush_denorm(next_env) } else { 0.0 };
+            *env = flush_denorm(next_env);
             let trig = if *open_flag { thresh_close } else { thresh_open };
             let target = if *env >= trig {
                 *open_flag = true;
@@ -3869,7 +3960,7 @@ impl DspEngine {
                 1.0
             } else {
                 *open_flag = false;
-                let ratio = (*env / (thresh_open + 1e-7)).clamp(0.0, 1.0);
+                let ratio = (*env * inv_thresh_open).clamp(0.0, 1.0);
                 if expander {
                     floor_gain + (1.0 - floor_gain) * ratio * ratio * 0.35
                 } else {
@@ -3878,7 +3969,7 @@ impl DspEngine {
             };
             let coef = if target > *g { coef_open } else { coef_close };
             let next_g = *g + coef * (target - *g);
-            *g = if next_g.is_finite() { flush_denorm(next_g).clamp(floor_gain, 1.0) } else { 1.0 };
+            *g = flush_denorm(next_g).clamp(floor_gain, 1.0);
             if route != 2 {
                 *l *= *g;
             }
@@ -3924,27 +4015,53 @@ impl DspEngine {
             eqs.r = [BiquadState::zeroed(); 7];
             return;
         }
-        let coeffs = eqs.cached_coeffs;
+        let coeffs = &eqs.cached_coeffs;
         let lvl_g = eqs.cached_lvl;
         let scale_lvl = (lvl_g - 1.0).abs() > 1.0e-5;
-
-        let apply_ch = |buf: &mut [f32], st: &mut [BiquadState; 7]| {
-            for b in 0..7 {
-                if (flags & (1u8 << b)) != 0 {
-                    st[b].process_block(buf, coeffs[b]);
-                }
+        let mut active_idx = [0u8; 7];
+        let mut active_n = 0usize;
+        for b in 0..7u8 {
+            if (flags & (1u8 << b)) != 0 {
+                active_idx[active_n] = b;
+                active_n += 1;
             }
-            if scale_lvl {
+        }
+        #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+        #[inline(always)]
+        fn apply_peq_ch(
+            buf: &mut [f32],
+            st: &mut [BiquadState; 7],
+            coeffs: &[[f32; 5]; 7],
+            active_idx: &[u8; 7],
+            active_n: usize,
+            lvl_g: f32,
+            scale_lvl: bool,
+        ) {
+            let mut i = 0usize;
+            while i + 3 <= active_n {
+                let (i0, i1, i2) = (active_idx[i] as usize, active_idx[i + 1] as usize, active_idx[i + 2] as usize);
+                let g = if i + 3 == active_n && scale_lvl { lvl_g } else { 1.0 };
+                let (lo, rest) = st.split_at_mut(i1);
+                let (mid, hi) = rest.split_at_mut(i2 - i1);
+                BiquadState::process_block_3(buf, &mut lo[i0], coeffs[i0], &mut mid[0], coeffs[i1], &mut hi[0], coeffs[i2], g);
+                i += 3;
+            }
+            let rem_gain_done = i == active_n && active_n > 0 && scale_lvl && (active_n % 3 == 0);
+            while i < active_n {
+                st[active_idx[i] as usize].process_block(buf, coeffs[active_idx[i] as usize]);
+                i += 1;
+            }
+            if scale_lvl && !rem_gain_done {
                 for s in buf.iter_mut() {
                     *s *= lvl_g;
                 }
             }
-        };
+        }
         if route != 2 {
-            apply_ch(left, &mut eqs.l);
+            apply_peq_ch(left, &mut eqs.l, coeffs, &active_idx, active_n, lvl_g, scale_lvl);
         }
         if route != 1 {
-            apply_ch(right, &mut eqs.r);
+            apply_peq_ch(right, &mut eqs.r, coeffs, &active_idx, active_n, lvl_g, scale_lvl);
         }
     }
 
@@ -6572,14 +6689,22 @@ impl DspEngine {
         let fdn_buf = &mut lines.rvb_fdn[bank];
         let shim_buf_l = &mut lines.rvb_shim_l[bank];
         let shim_buf_r = &mut lines.rvb_shim_r[bank];
-        let mut pd_idx = self.rvb_pd_idx[bank];
+        let mut pd_idx = self.rvb_pd_idx[bank] & RVB_PD_MASK;
         let mut pd_s = self.rvb_pd_smooth[bank];
         let mut lfo_ph = self.rvb_lfo_phase[bank];
         let mut shim_ph = self.rvb_shim_phase[bank];
         let mut shim_ph2 = self.rvb_shim_phase2[bank];
-        let mut shim_idx = self.rvb_shim_idx[bank];
-        let mut diff_idx = self.rvb_diff_idx[bank];
+        let mut shim_idx = self.rvb_shim_idx[bank] & RVB_SHIM_MASK;
+        let mut diff_idx = [
+            self.rvb_diff_idx[bank][0] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][1] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][2] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][3] & RVB_DIFF_MASK,
+        ];
         let mut fdn_idx = self.rvb_fdn_idx[bank];
+        for idx in &mut fdn_idx {
+            *idx &= RVB_FDN_MASK;
+        }
         let mut damp_lp = self.rvb_damp_lp[bank];
         let mut locut_l = self.rvb_locut_l[bank];
         let mut locut_r = self.rvb_locut_r[bank];
@@ -6900,11 +7025,6 @@ impl DspEngine {
         let spec_amt = norm_0_100(p[10]);
         let rvb_modern = model <= 2 && p[10].is_finite() && p[10] >= 0.5;
         let spring_2 = model == 3 && p[11].is_finite() && p[11] >= 0.5;
-        let shim_int = if model == 4 && p[11].is_finite() {
-            (p[11].clamp(0.0, 2.0) + 0.5) as usize
-        } else {
-            0
-        };
 
         let pd_target = (pre_ms * 0.001 * sr).clamp(0.0, (RVB_PD_LEN - 8) as f32);
         if self.rvb_pd_smooth[bank] < 0.0 {
@@ -6966,6 +7086,251 @@ impl DspEngine {
         let dry_gain_tgt = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
         let wet_gain_tgt = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
         let g_scale_tgt = (1.0 - 0.14 * spec_amt * u8::from(model == 4) as f32).clamp(0.76, 1.0);
+        let mut g_scale_s = if self.rvb_g_smooth[bank] < 0.0 || !self.rvb_g_smooth[bank].is_finite() { g_scale_tgt } else { self.rvb_g_smooth[bank] };
+        let mut shim_s = if self.rvb_shim_smooth[bank] < 0.0 || !self.rvb_shim_smooth[bank].is_finite() { shimmer_mix_tgt } else { self.rvb_shim_smooth[bank] };
+        let mut damp_a_s = if self.rvb_damp_smooth[bank] < 0.0 || !self.rvb_damp_smooth[bank].is_finite() { damp_a_tgt } else { self.rvb_damp_smooth[bank] };
+        let mut wet_s = if self.rvb_wet_smooth[bank] < 0.0 || !self.rvb_wet_smooth[bank].is_finite() { wet_gain_tgt } else { self.rvb_wet_smooth[bank] };
+        let mut dry_s = if self.rvb_dry_smooth[bank] < 0.0 || !self.rvb_dry_smooth[bank].is_finite() { dry_gain_tgt } else { self.rvb_dry_smooth[bank] };
+
+        let lines = self.fx_lines.get_mut();
+        let hot = self.hot_lines.get_mut();
+        let pd_l = &mut lines.rvb_predelay_l[bank];
+        let diff_l = &mut hot.rvb_diff_l[bank];
+        let fdn_buf = &mut lines.rvb_fdn[bank];
+        let mut pd_idx = self.rvb_pd_idx[bank] & RVB_PD_MASK;
+        let mut pd_s = self.rvb_pd_smooth[bank];
+        let mut lfo_ph = self.rvb_lfo_phase[bank];
+        let mut diff_idx = [
+            self.rvb_diff_idx[bank][0] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][1] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][2] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][3] & RVB_DIFF_MASK,
+        ];
+        let mut fdn_idx = self.rvb_fdn_idx[bank];
+        for idx in &mut fdn_idx {
+            *idx &= RVB_FDN_MASK;
+        }
+        let mut damp_lp = self.rvb_damp_lp[bank];
+        let mut locut_l = self.rvb_locut_l[bank];
+        let mut hicut_l = self.rvb_hicut_l[bank];
+        let mut dc_xl = self.rvb_dc_x_l[bank];
+        let mut dc_yl = self.rvb_dc_y_l[bank];
+        let mut blk_pk = 0.0f32;
+        let mod_active = mod_amp > 0.02;
+        let step_s = fast_sin(mod_inc);
+        let step_c = fast_sin(wrap01_inc(mod_inc + 0.25));
+        let mut lfo_s = fast_sin(lfo_ph);
+        let mut lfo_c = fast_sin(wrap01_inc(lfo_ph + 0.25));
+        let diff_dry_wt = 0.22 * (0.35 + 0.65 * diff);
+        let smooth_active = (pd_target - pd_s).abs() >= 1.0e-4
+            || (g_scale_tgt - g_scale_s).abs() >= 1.0e-5
+            || (shimmer_mix_tgt - shim_s).abs() >= 1.0e-5
+            || (damp_a_tgt - damp_a_s).abs() >= 1.0e-5
+            || (wet_gain_tgt - wet_s).abs() >= 1.0e-5
+            || (dry_gain_tgt - dry_s).abs() >= 1.0e-5;
+        let mut g_eff_fix = [0.0f32; 4];
+        if is_shimmer || smooth_active || is_spring {
+            self.run_mono_reverb_slow(model, bank, left, right, p, trails_mute_in);
+            return;
+        }
+        pd_s = pd_target;
+        g_scale_s = g_scale_tgt;
+        shim_s = shimmer_mix_tgt;
+        damp_a_s = damp_a_tgt;
+        wet_s = wet_gain_tgt;
+        dry_s = dry_gain_tgt;
+        for c in 0..4 {
+            g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.94);
+        }
+
+        // Lean steady-state mono reverb fast path (zero shimmer/spring/smooth branches, zero spills).
+        let use_diff = diff > 0.01;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let in_m = if trails_mute_in { 0.0 } else { 0.5 * (*l + *r) };
+            pd_l[pd_idx] = in_m;
+            let mut dl = if pd_s < 0.5 {
+                in_m
+            } else {
+                read_linear_pow2::<_, RVB_PD_MASK>(pd_l, pd_idx, pd_s)
+            };
+            pd_idx = (pd_idx + 1) & RVB_PD_MASK;
+
+            if use_diff {
+                for a in 0..4 {
+                    let w = diff_idx[a] & RVB_DIFF_MASK;
+                    let rl = (w + RVB_DIFF_LEN - DIFF_LENS_L[a]) & RVB_DIFF_MASK;
+                    let ap_l = diff_l[a][rl];
+                    let vl = fma_f32(diff_g, ap_l, dl).clamp(-3.5, 3.5);
+                    diff_l[a][w] = vl;
+                    dl = fma_f32(-diff_g, vl, ap_l);
+                    diff_idx[a] = (w + 1) & RVB_DIFF_MASK;
+                }
+            }
+
+            let mut fdn_out = [0.0f32; 4];
+            if mod_active {
+                let ns = fma_f32(lfo_s, step_c, lfo_c * step_s);
+                let nc = fma_f32(lfo_c, step_c, -lfo_s * step_s);
+                lfo_s = ns;
+                lfo_c = nc;
+                let lfo_4 = [lfo_s, lfo_c, -lfo_s, -lfo_c];
+                for c in 0..4 {
+                    let w = fdn_idx[c] & RVB_FDN_MASK;
+                    let mod_d = fma_f32(mod_amp, lfo_4[c], fdn_lens_f32[c]);
+                    let s = read_linear_pow2::<_, RVB_FDN_MASK>(&fdn_buf[c], w, mod_d);
+                    damp_lp[c] = flush_denorm(fma_f32(damp_a_s, s - damp_lp[c], damp_lp[c]));
+                    fdn_out[c] = damp_lp[c] * g_eff_fix[c];
+                }
+            } else {
+                for c in 0..4 {
+                    let w = fdn_idx[c] & RVB_FDN_MASK;
+                    let r_pos = (w + RVB_FDN_LEN - fdn_lens[c]) & RVB_FDN_MASK;
+                    let s = fdn_buf[c][r_pos];
+                    damp_lp[c] = flush_denorm(fma_f32(damp_a_s, s - damp_lp[c], damp_lp[c]));
+                    fdn_out[c] = damp_lp[c] * g_eff_fix[c];
+                }
+            }
+
+            let a0 = fdn_out[0] + fdn_out[1];
+            let a1 = fdn_out[0] - fdn_out[1];
+            let a2 = fdn_out[2] + fdn_out[3];
+            let a3 = fdn_out[2] - fdn_out[3];
+            let h = [(a0 + a2) * 0.5, (a1 + a3) * 0.5, (a0 - a2) * 0.5, (a1 - a3) * 0.5];
+            let tank = (fdn_out[0] - fdn_out[1] + fdn_out[2] - fdn_out[3]) * 0.5;
+            let feed = dl * 0.353_553_39;
+            for c in 0..4 {
+                let w = fdn_idx[c] & RVB_FDN_MASK;
+                fdn_buf[c][w] = soft_sat_fdn(h[c] + feed);
+                fdn_idx[c] = (w + 1) & RVB_FDN_MASK;
+            }
+            let raw_wet = fma_f32(tank, 0.78, dl * diff_dry_wt);
+            let rw_abs = raw_wet.abs();
+            if rw_abs > blk_pk { blk_pk = rw_abs; }
+            locut_l = flush_denorm(fma_f32(lo_a, raw_wet - locut_l, locut_l));
+            let lc_l = raw_wet - locut_l;
+            hicut_l = flush_denorm(fma_f32(hi_a, lc_l - hicut_l, hicut_l));
+            let dc_ol = fma_f32(0.9985, dc_yl, hicut_l - dc_xl);
+            dc_xl = hicut_l;
+            dc_yl = flush_denorm(dc_ol);
+            let wet_out = dc_yl * wet_s;
+            *l = fma_f32(*l, dry_s, wet_out).clamp(-1.5, 1.5);
+            *r = fma_f32(*r, dry_s, wet_out).clamp(-1.5, 1.5);
+        }
+
+        lfo_ph = wrap01_any(lfo_ph + mod_inc * (left.len() as f32));
+        self.rvb_pd_idx[bank] = pd_idx;
+        self.rvb_pd_smooth[bank] = pd_s;
+        self.rvb_lfo_phase[bank] = lfo_ph;
+        self.rvb_diff_idx[bank] = diff_idx;
+        self.rvb_fdn_idx[bank] = fdn_idx;
+        self.rvb_damp_lp[bank] = damp_lp;
+        self.rvb_locut_l[bank] = locut_l;
+        self.rvb_locut_r[bank] = locut_l;
+        self.rvb_hicut_l[bank] = hicut_l;
+        self.rvb_hicut_r[bank] = hicut_l;
+        self.rvb_dc_x_l[bank] = dc_xl;
+        self.rvb_dc_y_l[bank] = dc_yl;
+        self.rvb_dc_x_r[bank] = dc_xl;
+        self.rvb_dc_y_r[bank] = dc_yl;
+        self.rvb_g_smooth[bank] = g_scale_s;
+        self.rvb_shim_smooth[bank] = shim_s;
+        self.rvb_damp_smooth[bank] = damp_a_s;
+        self.rvb_wet_smooth[bank] = wet_s;
+        self.rvb_dry_smooth[bank] = dry_s;
+        self.rvb_tail_energy[bank] = blk_pk.max(self.rvb_tail_energy[bank] * 0.985);
+    }
+
+    /// Cold Flash-resident slow path for mono reverb (shimmer, spring drip, or active parameter smoothing).
+    #[cold]
+    #[inline(never)]
+    fn run_mono_reverb_slow(
+        &mut self,
+        model: usize,
+        bank: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32],
+        trails_mute_in: bool,
+    ) {
+        let bank = bank.min(FX_BANKS - 1);
+        const DIFF_LENS_L: [usize; 4] = [142, 211, 379, 521];
+        const FDN_BASE_PRIMES: [usize; 8] = [1151, 1453, 1811, 2237, 2671, 3163, 3697, 4219];
+
+        let sr = self.sample_rate.max(44_100) as f32;
+        let mix = norm_0_100(p[0]);
+        let decay_ms = if p[1].is_finite() { p[1].clamp(100.0, 20000.0) } else { 1800.0 };
+        let pre_ms = if p[2].is_finite() { p[2].clamp(0.0, 250.0) } else { 20.0 };
+        let damp_hz = if p[3].is_finite() { p[3].clamp(500.0, 16000.0) } else { 5500.0 };
+        let diff = norm_0_100(p[4]);
+        let mod_rate = if p[5].is_finite() { p[5].clamp(0.1, 5.0) } else { 0.6 };
+        let mod_depth = norm_0_100(p[6]);
+        let locut_hz = if p[7].is_finite() { p[7].clamp(20.0, 600.0) } else { 120.0 };
+        let hicut_hz = if p[8].is_finite() { p[8].clamp(1000.0, 20000.0) } else { 9000.0 };
+        let spec_amt = norm_0_100(p[10]);
+        let rvb_modern = model <= 2 && p[10].is_finite() && p[10] >= 0.5;
+        let spring_2 = model == 3 && p[11].is_finite() && p[11] >= 0.5;
+        let shim_int = if model == 4 && p[11].is_finite() {
+            (p[11].clamp(0.0, 2.0) + 0.5) as usize
+        } else {
+            0
+        };
+        let pd_target = (pre_ms * 0.001 * sr).clamp(0.0, (RVB_PD_LEN - 8) as f32);
+        if self.rvb_pd_smooth[bank] < 0.0 {
+            self.rvb_pd_smooth[bank] = pd_target;
+        }
+
+        let rt60_key = ((model as u64) << 48)
+            | ((u64::from(rvb_modern)) << 44)
+            | ((u64::from(spring_2)) << 43)
+            | ((self.sample_rate.max(44_100) as u64) << 24)
+            | ((decay_ms * 10.0 + 0.5) as u64);
+        let (fdn_lens, fdn_lens_f32, g_rt60) = if self.rvb_rt60_key[bank] == rt60_key {
+            (self.rvb_fdn_lens[bank], self.rvb_fdn_lens_f32[bank], self.rvb_g_rt60[bank])
+        } else {
+            let room_scale = match model {
+                1 => if rvb_modern { 1.12 } else { 1.00 },
+                2 => if rvb_modern { 0.78 } else { 0.68 },
+                3 => if spring_2 { 0.44 } else { 0.56 },
+                4 => 1.15,
+                _ => if rvb_modern { 0.56 } else { 0.48 },
+            };
+            let mut lens = [0usize; 8];
+            let mut lens_f32 = [0.0f32; 8];
+            let mut rt60 = [0.0f32; 8];
+            let rt60_s = decay_ms * 0.001;
+            for c in 0..8 {
+                let l_samp = ((FDN_BASE_PRIMES[c] as f32 * room_scale) as usize)
+                    .clamp(256, RVB_FDN_LEN - 32);
+                lens[c] = l_samp;
+                lens_f32[c] = l_samp as f32;
+                let delay_s = (l_samp as f32) / sr;
+                let g_cap = if model == 4 { 0.92 } else { 0.985 };
+                rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, g_cap);
+            }
+            self.rvb_rt60_key[bank] = rt60_key;
+            self.rvb_fdn_lens[bank] = lens;
+            self.rvb_fdn_lens_f32[bank] = lens_f32;
+            self.rvb_g_rt60[bank] = rt60;
+            (lens, lens_f32, rt60)
+        };
+
+        let diff_g = match model {
+            3 => -(if spring_2 { 0.62 } else { 0.52 } * diff + 0.14 * spec_amt).clamp(0.0, 0.76),
+            _ => (0.58 * diff).clamp(0.0, 0.68),
+        };
+        let eff_damp_hz = if rvb_modern { (damp_hz * 1.45).min(16_000.0) } else { damp_hz };
+        let eff_hi_hz = if rvb_modern { (hicut_hz * 1.35).min(20_000.0) } else { hicut_hz };
+        let damp_a_tgt = one_pole_hz_coeff(eff_damp_hz, sr);
+        let lo_a = one_pole_hz_coeff(locut_hz, sr);
+        let hi_a = one_pole_hz_coeff(eff_hi_hz, sr);
+        let mod_inc = mod_rate / sr;
+        let mod_amp = mod_depth * (sr * 0.00022);
+        let is_shimmer = model == 4 && (spec_amt > 0.005 || self.rvb_shim_smooth[bank] > 0.002);
+        let is_spring = model == 3;
+        let shimmer_mix_tgt = if model == 4 { (spec_amt * 0.22).clamp(0.0, 0.24) } else { 0.0 };
+        let dry_gain_tgt = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
+        let wet_gain_tgt = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
+        let g_scale_tgt = (1.0 - 0.14 * spec_amt * u8::from(model == 4) as f32).clamp(0.76, 1.0);
         let sm_alpha = one_pole_ms_coeff(20.0, sr);
         let mut g_scale_s = if self.rvb_g_smooth[bank] < 0.0 || !self.rvb_g_smooth[bank].is_finite() { g_scale_tgt } else { self.rvb_g_smooth[bank] };
         let mut shim_s = if self.rvb_shim_smooth[bank] < 0.0 || !self.rvb_shim_smooth[bank].is_finite() { shimmer_mix_tgt } else { self.rvb_shim_smooth[bank] };
@@ -6982,14 +7347,22 @@ impl DspEngine {
         let diff_l = &mut hot.rvb_diff_l[bank];
         let fdn_buf = &mut lines.rvb_fdn[bank];
         let shim_buf_l = &mut lines.rvb_shim_l[bank];
-        let mut pd_idx = self.rvb_pd_idx[bank];
+        let mut pd_idx = self.rvb_pd_idx[bank] & RVB_PD_MASK;
         let mut pd_s = self.rvb_pd_smooth[bank];
         let mut lfo_ph = self.rvb_lfo_phase[bank];
         let mut shim_ph = self.rvb_shim_phase[bank];
         let mut shim_ph2 = self.rvb_shim_phase2[bank];
-        let mut shim_idx = self.rvb_shim_idx[bank];
-        let mut diff_idx = self.rvb_diff_idx[bank];
+        let mut shim_idx = self.rvb_shim_idx[bank] & RVB_SHIM_MASK;
+        let mut diff_idx = [
+            self.rvb_diff_idx[bank][0] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][1] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][2] & RVB_DIFF_MASK,
+            self.rvb_diff_idx[bank][3] & RVB_DIFF_MASK,
+        ];
         let mut fdn_idx = self.rvb_fdn_idx[bank];
+        for idx in &mut fdn_idx {
+            *idx &= RVB_FDN_MASK;
+        }
         let mut damp_lp = self.rvb_damp_lp[bank];
         let mut locut_l = self.rvb_locut_l[bank];
         let mut hicut_l = self.rvb_hicut_l[bank];
@@ -8455,7 +8828,7 @@ fn upols_convolve_channel(
 fn read_linear_pow2<const CAP: usize, const MASK: usize>(buf: &[f32; CAP], write_idx: usize, delay_samples: f32) -> f32 {
     const { assert!(MASK < CAP); }
     let d = if delay_samples.is_finite() { delay_samples.max(0.0) } else { 0.0 };
-    let d_int = d as usize;
+    let d_int = d as u32 as usize;
     let t = d - d_int as f32;
     let len = MASK + 1;
     let i0 = (write_idx.wrapping_add(len).wrapping_sub(d_int & MASK)) & MASK;
@@ -8471,7 +8844,7 @@ fn read_linear_pow2<const CAP: usize, const MASK: usize>(buf: &[f32; CAP], write
 fn read_cubic_hermite_pow2<const CAP: usize, const MASK: usize>(buf: &[f32; CAP], write_idx: usize, delay_samples: f32) -> f32 {
     const { assert!(MASK < CAP); }
     let d = if delay_samples.is_finite() { delay_samples.max(0.0) } else { 0.0 };
-    let d_int = d as usize;
+    let d_int = d as u32 as usize;
     let t = d - d_int as f32;
     let len = MASK + 1;
     let i0 = (write_idx.wrapping_add(len).wrapping_sub(d_int & MASK)) & MASK;

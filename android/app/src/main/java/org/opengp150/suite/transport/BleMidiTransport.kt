@@ -644,6 +644,57 @@ class BleMidiTransport private constructor(
     override suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState) =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_DRUM, byteArrayOf(1) + d.encode())?.let { org.opengp150.suite.protocol.DrumState.decode(it.body) }
 
+    override suspend fun getSetlist(listIdx: Int): org.opengp150.suite.protocol.Setlist? {
+        val li = listIdx.coerceIn(0, 7)
+        var name = "Setlist"
+        var count = 0
+        val songs = MutableList(32) { org.opengp150.suite.protocol.SongEntry() }
+        for (chunk in 0 until 4) {
+            val start = chunk * 8
+            val pkt = exchangePacket(3, ProtocolConst.CMD_CUSTOM_SETLIST, byteArrayOf(0, li.toByte(), start.toByte(), 8)) ?: return null
+            val b = pkt.body
+            if (b.size < 22) return null
+            if (chunk == 0) {
+                count = (b[3].toInt() and 0xFF).coerceIn(0, 32)
+                val end = (6 until 22).firstOrNull { b[it].toInt() == 0 } ?: 22
+                name = String(b, 6, end - 6, Charsets.UTF_8)
+            }
+            val actual = (b[5].toInt() and 0xFF).coerceIn(0, 8).coerceAtMost(32 - start)
+            for (i in 0 until actual) {
+                val off = 22 + i * org.opengp150.suite.protocol.SongEntry.WIRE_LEN
+                if (off + org.opengp150.suite.protocol.SongEntry.WIRE_LEN <= b.size) {
+                    songs[start + i] = org.opengp150.suite.protocol.SongEntry.decodeFrom(b, off)
+                }
+            }
+        }
+        return org.opengp150.suite.protocol.Setlist(name = name, songCount = count, songs = songs)
+    }
+
+    override suspend fun writeSetlist(listIdx: Int, sl: org.opengp150.suite.protocol.Setlist): Boolean {
+        val li = listIdx.coerceIn(0, 7)
+        val meta = ByteArray(20)
+        meta[0] = 1; meta[1] = li.toByte(); meta[2] = 0xFF.toByte()
+        meta[3] = sl.songCount.coerceIn(0, 32).toByte()
+        val nb = sl.name.toByteArray(Charsets.UTF_8)
+        for (i in 0 until 16) meta[4 + i] = if (i < nb.size) nb[i] else 0
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SETLIST, meta) ?: return false
+        for (si in 0 until sl.songCount.coerceIn(0, 32)) {
+            val s = sl.songs[si]
+            val row = ByteArray(23)
+            row[0] = 1; row[1] = li.toByte(); row[2] = si.toByte()
+            row[3] = s.presetIdx.coerceIn(1, 99).toByte()
+            row[4] = s.defaultScene.coerceIn(0, 3).toByte()
+            row[5] = (s.bpmTenths and 0xFF).toByte(); row[6] = ((s.bpmTenths ushr 8) and 0xFF).toByte()
+            val sn = s.name.toByteArray(Charsets.UTF_8)
+            for (i in 0 until 16) row[7 + i] = if (i < sn.size) sn[i] else 0
+            exchangePacket(3, ProtocolConst.CMD_CUSTOM_SETLIST, row) ?: return false
+        }
+        return exchangePacket(3, ProtocolConst.CMD_CUSTOM_SETLIST, byteArrayOf(3, li.toByte())) != null
+    }
+
+    override suspend fun selectSetlistSong(listIdx: Int, songIdx: Int): Boolean =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SETLIST, byteArrayOf(2, listIdx.coerceIn(0, 7).toByte(), songIdx.coerceIn(0, 31).toByte())) != null
+
     private fun decodeStomps(body: ByteArray): Pair<Int, List<StompAssign>>? =
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) null
         else (body[0].toInt() and 0xFF).coerceIn(0, 4) to List(12) {

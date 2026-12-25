@@ -61,15 +61,15 @@ Compiler flags: `-std=c++20 -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -O3 
 
 ## 3. Verified Memory Maps (Zero-Overlap Contract)
 
-### A. On-Chip & External RAM (Verified from `opengp150-fw` v0.5.2/v0.5.3 ELF)
+### A. On-Chip & External RAM (Verified from `opengp150-fw` v0.5.3-hotfix.1 ELF)
 
 | Region | Base Address | Used | Limit | Free | Contents |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `.vector_table + .itcm` | `0x0000_0000` | `225,176 B` | `229,376 B` | `4,200 B` | ISR vectors, hottest DSP kernels (`UPOLS FFT`, `DST`, `Whitebox`, `NAM A2-Lite`) |
-| `DTCM (.data + .bss)` | `0x2000_0000` | `492 B` | `16,384 B` | `15,892 B` | Tiny IRQ-hot counters/pointers only |
+| `.vector_table + .itcm` | `0x0000_0000` | `185,056 B` | `229,376 B` | `44,320 B` | ISR vectors, hottest DSP kernels (`UPOLS FFT`, `DST`, `Whitebox` block passes, `NAM A2-Lite tile8`) |
+| `DTCM (.data + .bss)` | `0x2000_0000` | `500 B` | `16,384 B` | `15,884 B` | Tiny IRQ-hot counters/pointers only |
 | `.ocram_dma` | `0x2020_0000` | `14,816 B` | `16,384 B` | `1,568 B` | 32-byte-aligned non-cacheable `SAI1`/USB/SPI DMA descriptors & rings |
-| `.ocram_bss` | `0x2020_39E0` | `506,272 B` | `507,904 B` | `1,632 B` | Active DSP scratch, FFT workbuffers, `DspEngine` core state |
-| `.sdram_bss` | `0x8040_0000` | `27,575,680 B` | `29,360,128 B` | `1,784,448 B` | 3-Min Looper (`~16.5 MiB`), 4-Scene NAM Cache, `FxLineMemory` (`MicroDoublerBuf` `32 KiB`, `SpilloverBuf` `128 KiB`, `AcousticSimState`), `SetlistBank` (`5.3 KiB`) |
+| `.ocram_bss` | `0x2020_39E0` | `506,752 B` | `507,904 B` | `1,152 B` | Active DSP scratch, FFT workbuffers, `DspEngine` core state (`+nam_ts_cache`) |
+| `.sdram_bss` | `0x8040_0000` | `27,576,704 B` | `29,360,128 B` | `1,783,424 B` | 3-Min Looper (`~16.5 MiB`), 4-Scene NAM Cache, `FxLineMemory` (`MicroDoublerBuf` `32 KiB`, `SpilloverBuf` `128 KiB`, `AcousticSimState`), `SetlistBank` (`5.3 KiB`) |
 
 > [!CAUTION]
 > **Explicit Runtime Init:** Every `.ocram_bss` and `.sdram_bss` static with non-zero defaults MUST be initialized explicitly inside `firmware_main()` before enabling audio DMA or interrupts.

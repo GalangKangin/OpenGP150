@@ -696,7 +696,8 @@ impl WhiteboxCabEngine {
         self.room_mix_smooth = 0.0;
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(always)]
     fn configure_dual(&mut self, cfg: &DualMicCabConfig, fs: f32) {
         let ax_a = (cfg.pos_a.clamp(0.0, 1.0) + if cfg.off_axis_a { 0.36 } else { 0.0 }).clamp(0.0, 1.0);
         let ds_a = cfg.dist_a.clamp(0.0, 1.0);
@@ -714,6 +715,22 @@ impl WhiteboxCabEngine {
         if self.cached_key == key {
             return;
         }
+        self.reconfigure_dual(cfg, ax_a, ds_a, ax_b, ds_b, key, fs);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reconfigure_dual(
+        &mut self,
+        cfg: &DualMicCabConfig,
+        ax_a: f32,
+        ds_a: f32,
+        ax_b: f32,
+        ds_b: f32,
+        key: u64,
+        fs: f32,
+    ) {
         self.cached_key = key;
 
         let cs = cab_spec(cfg.cab);
@@ -918,7 +935,7 @@ impl WhiteboxCabEngine {
         right: &mut [f32],
         er_l: &mut [f32; CAB_ROOM_BUF_LEN],
         er_r: &mut [f32; CAB_ROOM_BUF_LEN],
-        fdn: &mut [[f32; CAB_ROOM_BUF_LEN]; 4],
+        fdn: &mut [[f32; CAB_ROOM_BUF_LEN + 64]; 4],
         room_mix: f32,
         room_size: f32,
         room_type: CabRoomType,
@@ -971,9 +988,14 @@ impl WhiteboxCabEngine {
         ];
 
         const HP_R: f32 = 0.9805; // ~150 Hz room-mic bottom tightener @ 48 kHz
-        let mut idx_l = self.room_er_idx_l;
-        let mut idx_r = self.room_er_idx_r;
-        let mut f_idx = self.room_fdn_idx;
+        let mut idx_l = self.room_er_idx_l & CAB_ROOM_BUF_MASK;
+        let mut idx_r = self.room_er_idx_r & CAB_ROOM_BUF_MASK;
+        let mut f_idx = [
+            self.room_fdn_idx[0] & CAB_ROOM_BUF_MASK,
+            self.room_fdn_idx[1] & CAB_ROOM_BUF_MASK,
+            self.room_fdn_idx[2] & CAB_ROOM_BUF_MASK,
+            self.room_fdn_idx[3] & CAB_ROOM_BUF_MASK,
+        ];
         let mut mix_s = self.room_mix_smooth;
         let smooth_active = (target_mix - mix_s).abs() >= 1.0e-5;
         if !smooth_active {

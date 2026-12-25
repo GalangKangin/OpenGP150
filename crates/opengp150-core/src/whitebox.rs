@@ -221,6 +221,53 @@ pub fn adaa1_asym_precomp(
     y
 }
 
+/// Fast 1st-order ADAA asymmetric waveshaper for pre-sanitized finite block audio (zero per-stage `is_finite`).
+#[inline(always)]
+fn adaa1_asym_precomp_finite(
+    u: f32,
+    inv_pos: f32,
+    pos2: f32,
+    inv_neg: f32,
+    neg2: f32,
+    prev_u: &mut f32,
+    prev_f1: &mut f32,
+) -> f32 {
+    let uc = u.clamp(-40.0, 40.0);
+    let pu = *prev_u;
+    if uc.abs() < 1.0e-6 && pu.abs() < 1.0e-6 {
+        *prev_u = uc;
+        *prev_f1 = 0.0;
+        return 0.5 * (uc + pu);
+    }
+    let (inv_cap, cap2) = if uc >= 0.0 { (inv_pos, pos2) } else { (inv_neg, neg2) };
+    let r = uc * inv_cap;
+    let r2 = r * r;
+    let du = uc - pu;
+    let (f1, y) = if r2 < 0.01 {
+        let f1_t = 0.5 * r2 * fma_f32(-0.25, r2, 1.0) * cap2;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            let m = 0.5 * (uc + pu);
+            let rm = m * if m >= 0.0 { inv_pos } else { inv_neg };
+            m * fma_f32(-0.5, rm * rm, 1.0)
+        };
+        (f1_t, y_t)
+    } else {
+        let sq = unsafe { sqrt_pos_f32(r2 + 1.0) };
+        let f1_t = (sq - 1.0) * cap2;
+        let y_t = if du.abs() > 1.0e-4 {
+            (f1_t - *prev_f1) / du
+        } else {
+            (0.5 * (uc + pu)) / sq
+        };
+        (f1_t, y_t)
+    };
+    *prev_u = uc;
+    *prev_f1 = f1;
+    y
+}
+
 /// 1st-order ADAA asymmetric triode/tube waveshaper (`1x VSQRT.F32` per sample, zero hard clamp corners).
 #[inline(always)]
 pub fn adaa1_asym(u: f32, pos_cap: f32, neg_cap: f32, prev_u: &mut f32, prev_f1: &mut f32) -> f32 {
@@ -374,6 +421,26 @@ impl Halfband2xState {
         self.dn_o[1] = self.dn_o[0];
         self.dn_o[0] = y_odd;
         0.5 * (d_even + fir_odd)
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn upsample_block(&mut self, src: &[f32], dst: &mut [f32; 128]) {
+        let n = src.len().min(64);
+        for i in 0..n {
+            let (e, o) = self.upsample(src[i]);
+            dst[i * 2] = e;
+            dst[i * 2 + 1] = o;
+        }
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn downsample_block(&mut self, src: &[f32; 128], dst: &mut [f32]) {
+        let n = dst.len().min(64);
+        for i in 0..n {
+            dst[i] = self.downsample(src[i * 2], src[i * 2 + 1]);
+        }
     }
 }
 
@@ -1743,6 +1810,82 @@ impl TriodeChState {
         self.coup_lp += coup_alpha * (self.miller_lp - self.coup_lp);
         flush_subnormal(self.miller_lp - self.coup_lp)
     }
+
+    /// Zero-spill ITCM block pass for a single pre-sanitized 12AX7 triode gain stage.
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn process_block_precomp(
+        &mut self,
+        buf: &mut [f32],
+        in_gain: f32,
+        inv_rail: f32,
+        rail: f32,
+        fk_alpha: f32,
+        fk_boost: f32,
+        coup_alpha: f32,
+        miller_alpha: f32,
+        asym: TriodeAsym,
+        track_peak: bool,
+    ) -> f32 {
+        let mut cath = self.cathode_lp;
+        let mut coup = self.coup_lp;
+        let mut mil = self.miller_lp;
+        let mut gb = self.grid_bias;
+        let mut pu = self.adaa_prev_u;
+        let mut pf1 = self.adaa_prev_f1;
+        let use_fk = fk_boost > 0.0;
+        let fk_k = 0.55 * fk_boost;
+        let mut pk = 0.0f32;
+
+        for s in buf.iter_mut() {
+            let x = *s;
+            let xin = if use_fk {
+                cath += fk_alpha * (x - cath);
+                x + (x - cath) * fk_k
+            } else {
+                x
+            };
+            let v_raw = (xin * in_gain) * inv_rail;
+            let pos_grid = if v_raw > 0.55 { v_raw - 0.55 } else { 0.0 };
+            if pos_grid > gb {
+                gb += 0.014 * (pos_grid - gb);
+            } else {
+                gb *= 0.9994;
+            }
+            if gb > 1.6 {
+                gb = 1.6;
+            }
+            let v = v_raw - 0.14 * gb;
+            let nl = adaa1_asym_precomp_finite(
+                v,
+                asym.inv_pos,
+                asym.pos2,
+                asym.inv_neg,
+                asym.neg2,
+                &mut pu,
+                &mut pf1,
+            );
+            let plate = nl * rail;
+            mil += miller_alpha * (plate - mil);
+            coup += coup_alpha * (mil - coup);
+            let y = flush_subnormal(mil - coup);
+            if track_peak {
+                let a = y.abs();
+                if a > pk {
+                    pk = a;
+                }
+            }
+            *s = y;
+        }
+        self.cathode_lp = cath;
+        self.coup_lp = coup;
+        self.miller_lp = mil;
+        self.grid_bias = flush_subnormal(gb);
+        self.adaa_prev_u = pu;
+        self.adaa_prev_f1 = pf1;
+        pk
+    }
 }
 
 /// Single-channel passive RC tone-stack filter states.
@@ -1789,6 +1932,41 @@ impl ToneStackChState {
                 + band_pres_hi * g_hi)
                 * makeup,
         )
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn process_block_fast(
+        &mut self,
+        buf: &mut [f32],
+        a_lo: f32,
+        a_mid: f32,
+        a_hi: f32,
+        g_lo: f32,
+        g_mid: f32,
+        g_hi: f32,
+        makeup: f32,
+    ) {
+        let mut lp_lo = self.lp_low;
+        let mut lp_mid = self.lp_mid;
+        let mut lp_hi = self.lp_hi;
+        let g_um = 0.45 * g_mid + 0.55 * g_hi;
+        for s in buf.iter_mut() {
+            let x = *s;
+            lp_lo += a_lo * (x - lp_lo);
+            lp_mid += a_mid * (x - lp_mid);
+            lp_hi += a_hi * (x - lp_hi);
+            let y = (lp_lo * g_lo
+                + (lp_mid - lp_lo) * g_mid
+                + (lp_hi - lp_mid) * g_um
+                + (x - lp_hi) * g_hi)
+                * makeup;
+            *s = flush_subnormal(y);
+        }
+        self.lp_low = lp_lo;
+        self.lp_mid = lp_mid;
+        self.lp_hi = lp_hi;
     }
 }
 
@@ -1956,6 +2134,9 @@ impl PowerAmpChState {
         let a_ot_lpf = cfg.a_ot_lpf;
 
         let mut pk_pwr = 0.0f32;
+        let init_sag = 0.55 * sag_env + 0.45 * sag_cap;
+        let init_rail = ((1.0 - sag_k * init_sag) * variac_scale).clamp(0.42, 1.0);
+        let mut inv_rail_nr = 1.0 / init_rail;
         for sample in buf.iter_mut() {
             let x_in = *sample;
             let pre_drive = x_in * pwr_drive;
@@ -1969,12 +2150,15 @@ impl PowerAmpChState {
             let total_sag = 0.55 * sag_env + 0.45 * sag_cap;
             let rail = ((1.0 - sag_k * total_sag) * variac_scale).clamp(0.42, 1.0);
             let inv_rail = if total_sag < 1.0e-4 && variac_unit {
+                inv_rail_nr = 1.0;
                 1.0
             } else {
-                1.0 / rail
+                // 1-step Newton-Raphson (rail changes <0.1%/sample via B+ sag -> <1e-7 error, zero vdiv!)
+                inv_rail_nr = inv_rail_nr * fma_f32(-rail, inv_rail_nr, 2.0);
+                inv_rail_nr
             };
             let driven = pre_drive * inv_rail + bias_asym;
-            let push = adaa1_asym_precomp(
+            let push = adaa1_asym_precomp_finite(
                 driven,
                 pc.inv_pos,
                 pc.pos2,
@@ -1985,7 +2169,10 @@ impl PowerAmpChState {
             ) * pc.push_hard
                 - bias_comp;
             let pwr = push * rail;
-            pk_pwr = pk_pwr.max(pwr.abs());
+            let pa = pwr.abs();
+            if pa > pk_pwr {
+                pk_pwr = pa;
+            }
 
             let with_pres = if use_pres {
                 nfb_lp += a_nfb * (pwr - nfb_lp);
@@ -2791,7 +2978,6 @@ impl WhiteboxEngine {
     ///   V1A (100k/1.8k/1uF) -> V1B (100k/1.8k/1uF) -> V2A 39k Cold Clipper + 470pF snubber ->
     ///   V2B (100k/1.8k) -> V3A Cathode Follower (100k) -> Solo Lead TMB -> Quad 6L6GC (495V, Presence + Depth)
     /// Compatibility wrapper: processes a single sample on Bank 0 (prefers `process_builtin_stereo_bank`).
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_builtin_sample(
         &mut self,
         amp_idx: usize,
@@ -2812,7 +2998,6 @@ impl WhiteboxEngine {
     /// - `2` **Brit Stack 800**: Input (`High` / `Low` bypassing V1B), `Bright` (`1000 pF`), `Boost` (mod gain).
     /// - `3` **Citrus Roar 120**: 6-pos `FAC` coupling switch (`16..380 Hz`), `Boost` (Drive), `HF Drive`.
     /// - `4` **Solo Lead 100**: Channel (`Overdrive` / `Crunch` / `Clean`), `Bright`, NFB `Depth` control.
-    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn process_builtin_channel_block(
         &mut self,
         bank_idx: usize,
@@ -3242,55 +3427,44 @@ impl WhiteboxEngine {
                 let asym_v1b = TriodeAsym::from_bias(0.24);
                 let asym_v2a = TriodeAsym::from_bias(0.18);
                 let asym_od = TriodeAsym::from_bias(0.14);
-
-                let mut os2 = st.os2;
-                let mut pre0 = st.pre[0];
-                let mut pre1 = st.pre[1];
-                let mut pre2 = st.pre[2];
-                let mut pre3 = st.pre[3];
-                let mut tmb = st.tmb;
-                let mut in_hpf = st.in_hpf;
+                let meter_on = (ch & 1) == 0;
                 const INV_094: f32 = 1.0 / 0.94;
                 const INV_096: f32 = 1.0 / 0.96;
 
-                for sample in buf.iter_mut() {
+                let n = buf.len().min(64);
+                for sample in buf[..n].iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
-                    pk_in = pk_in.max(dry.abs());
-                    let (u_even, u_odd) = os2.upsample(dry);
-
-                    let v1a0 = pre0.process_fast_precomp(u_even, g1, INV_094, 0.94, a_fk, 0.45, a_cc, a_mil, asym_v1a);
-                    pk_st[0] = pk_st[0].max(v1a0.abs());
-                    let ts0 = tmb.process_fast(v1a0, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                    let v1b0 = pre1.process_fast_precomp(ts0, g_v1b, INV_094, 0.94, a_fk, 0.30, a_cc, a_mil, asym_v1b);
-                    pk_st[1] = pk_st[1].max(v1b0.abs());
-                    in_hpf += a_fac * (v1b0 - in_hpf);
-                    let mut o0 = pre2.process_fast_precomp(v1b0 - in_hpf, g_v2a, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v2a);
-                    if boost_on {
-                        o0 = pre3.process_fast_precomp(o0, g_od, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_od);
+                    *sample = dry;
+                    if meter_on {
+                        let a = dry.abs();
+                        if a > pk_in {
+                            pk_in = a;
+                        }
                     }
-                    pk_st[2] = pk_st[2].max(o0.abs());
-
-                    let v1a1 = pre0.process_fast_precomp(u_odd, g1, INV_094, 0.94, a_fk, 0.45, a_cc, a_mil, asym_v1a);
-                    pk_st[0] = pk_st[0].max(v1a1.abs());
-                    let ts1 = tmb.process_fast(v1a1, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
-                    let v1b1 = pre1.process_fast_precomp(ts1, g_v1b, INV_094, 0.94, a_fk, 0.30, a_cc, a_mil, asym_v1b);
-                    pk_st[1] = pk_st[1].max(v1b1.abs());
-                    in_hpf += a_fac * (v1b1 - in_hpf);
-                    let mut o1 = pre2.process_fast_precomp(v1b1 - in_hpf, g_v2a, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v2a);
-                    if boost_on {
-                        o1 = pre3.process_fast_precomp(o1, g_od, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_od);
-                    }
-                    pk_st[2] = pk_st[2].max(o1.abs());
-
-                    *sample = os2.downsample(o0, o1);
                 }
-                st.os2 = os2;
-                st.pre[0] = pre0;
-                st.pre[1] = pre1;
-                st.pre[2] = pre2;
-                st.pre[3] = pre3;
-                st.tmb = tmb;
+                let mut os_buf = [0.0f32; 128];
+                let os_len = n * 2;
+                st.os2.upsample_block(&buf[..n], &mut os_buf);
+                let p0 = st.pre[0].process_block_precomp(&mut os_buf[..os_len], g1, INV_094, 0.94, a_fk, 0.45, a_cc, a_mil, asym_v1a, meter_on);
+                st.tmb.process_block_fast(&mut os_buf[..os_len], a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, ts_makeup);
+                let p1 = st.pre[1].process_block_precomp(&mut os_buf[..os_len], g_v1b, INV_094, 0.94, a_fk, 0.30, a_cc, a_mil, asym_v1b, meter_on);
+                let mut in_hpf = st.in_hpf;
+                for s in os_buf[..os_len].iter_mut() {
+                    let x = *s;
+                    in_hpf += a_fac * (x - in_hpf);
+                    *s = x - in_hpf;
+                }
                 st.in_hpf = in_hpf;
+                let mut p2 = st.pre[2].process_block_precomp(&mut os_buf[..os_len], g_v2a, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_v2a, meter_on && !boost_on);
+                if boost_on {
+                    p2 = st.pre[3].process_block_precomp(&mut os_buf[..os_len], g_od, INV_096, 0.96, 0.1, 0.0, a_cc, a_mil, asym_od, meter_on);
+                }
+                st.os2.downsample_block(&os_buf, &mut buf[..n]);
+                if meter_on {
+                    if p0 > pk_st[0] { pk_st[0] = p0; }
+                    if p1 > pk_st[1] { pk_st[1] = p1; }
+                    if p2 > pk_st[2] { pk_st[2] = p2; }
+                }
                 (
                     master_g,
                     PowerStageBlockCfg {

@@ -5558,6 +5558,7 @@ impl OpenGp150App {
                         (1u8, "Stomp"),
                         (2u8, "Scenes"),
                         (3u8, "Hybrid"),
+                        (4u8, "Setlist"),
                     ] {
                         if ui
                             .selectable_label(self.global.footswitch_mode == mode_id, mode_lbl)
@@ -9735,10 +9736,30 @@ impl OpenGp150App {
             self.preset_dirty = true;
         }
         self.ctrl_map = payload.ctrl_map;
-        self.sync_ctrl_map();
         self.midi_cfg = payload.midi_cfg;
         self.scenes = payload.scenes;
         self.global.scene_led_colors = payload.scene_led_colors;
+        if let Some(link) = self.link.as_mut() {
+            let _ = link.set_chain_order(&self.preset.order);
+            let _ = link.set_slot_routes(&self.preset.routes);
+            for (s, m) in self.preset.modules.iter().enumerate() {
+                let _ = link.select_fx(s as u8, m.effect_id);
+                let _ = link.set_fx_power(s as u8, m.enabled);
+                if !opengp150_core::is_effect_empty(m.effect_id) {
+                    for (pi, &val) in m.params.iter().enumerate() {
+                        let _ = link.set_fx_param(s as u8, m.effect_id, pi as u8, val);
+                    }
+                }
+            }
+            for i in 0..opengp150_core::midi::STOMP_SLOT_COUNT {
+                let _ = link.set_stomp_slot(i, &self.midi_cfg.stomps[i]);
+            }
+            for i in 0..opengp150_core::midi::MIDI_CC_MAP_COUNT {
+                let _ = link.set_cc_map(i, &self.midi_cfg.cc_maps[i]);
+            }
+            let _ = link.set_scenes(&self.scenes);
+        }
+        self.sync_ctrl_map();
         self.sync_global();
     }
 

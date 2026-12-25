@@ -878,9 +878,11 @@ pub unsafe fn load_preset_with_midi_and_scenes_from_flash(
     bank_idx: usize,
     preset: &mut [u8],
     ctrl_map: &mut [u8],
+    ctrl_len_out: &mut usize,
     midi_cfg_out: Option<&mut [u8]>,
     scenes_out: Option<&mut [u8]>,
 ) -> bool {
+    *ctrl_len_out = 0;
     if bank_idx < opengp150_core::PRESET_SLOT_MIN as usize
         || bank_idx > opengp150_core::PRESET_SLOT_MAX as usize
     {
@@ -910,6 +912,7 @@ pub unsafe fn load_preset_with_midi_and_scenes_from_flash(
     if crc != expected {
         return false;
     }
+    *ctrl_len_out = clen;
     if let Some(m_out) = midi_cfg_out
         && m_out.len() <= 512
         && !unsafe { ip_read(sec_addr + 256 + 2048 + 512, m_out) }

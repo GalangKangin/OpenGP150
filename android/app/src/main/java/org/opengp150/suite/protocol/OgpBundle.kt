@@ -15,12 +15,13 @@ data class OgpSharePayload(
     val preset: ByteArray,
     val ctrlMap: PresetControlMap,
     val midiCfg: PresetMidiConfig,
-    val scenesBytes: ByteArray = ByteArray(PRESET_SCENES_WIRE_LEN),
+    val scenesBytes: ByteArray = PresetScenesWire.defaultEncoded(preset),
     val sceneLedColors: List<Int> = listOf(2, 3, 5, 6),
 ) {
     fun presetName(): String {
-        val end = preset.indexOfFirst { it.toInt() == 0 }.let { if (it in 0..32) it else 32 }
-        return String(preset, 0, end, Charsets.UTF_8).trim()
+        val slice = preset.copyOfRange(0x2C, 0x3C)
+        val end = slice.indexOfFirst { it.toInt() == 0 }.let { if (it < 0) 16 else it }
+        return String(slice, 0, end, Charsets.UTF_8).trim()
     }
 
     fun requiredAssets(): Pair<List<Int>, List<Int>> {
@@ -29,17 +30,18 @@ data class OgpSharePayload(
         val bb = ByteBuffer.wrap(preset).order(ByteOrder.LITTLE_ENDIAN)
         for (slot in 0 until 12) {
             val base = 0x84 + slot * 0x44
-            val eid = bb.getInt(base)
+            val eid = bb.getInt(base + 4)
             if (eid == 0 || (eid ushr 24) == 0xFF) continue
             val cat = (eid ushr 16) and 0xFF
             if (cat == 3) {
                 val v = bb.getFloat(base + 8 + 6 * 4)
                 val idx = if (v.isFinite()) (v + 0.5f).toInt() else 0
-                if (idx in 1..20 && idx !in nams) nams.add(idx)
+                if (idx in 1..BlockCatalog.NAM_BANK && idx !in nams) nams.add(idx)
             } else if (cat == 6) {
-                val v = bb.getFloat(base + 8)
+                // CAB_IR_SLOT_PARAM_IDX = 3
+                val v = bb.getFloat(base + 8 + 3 * 4)
                 val idx = if (v.isFinite()) (v + 0.5f).toInt() else 0
-                if (idx in 1..20 && idx !in irs) irs.add(idx)
+                if (idx in 1..10 && idx !in irs) irs.add(idx)
             }
         }
         return nams to irs

@@ -115,6 +115,8 @@ mod bare_metal {
     static ATOMIC_OUTPUT_CLIP: AtomicBool = AtomicBool::new(false);
     static BT_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
     static HP_PLUGGED_STATE: AtomicBool = AtomicBool::new(false);
+    static DRUM_TONE_ATOM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(50);
+    static DRUM_PHONES_ONLY_ATOM: AtomicBool = AtomicBool::new(false);
 
     #[inline(always)]
     unsafe fn with_irq_off<R>(f: impl FnOnce() -> R) -> R {
@@ -575,7 +577,18 @@ mod bare_metal {
                 }
                 let mut drum_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
-                drum_eng.process_stereo_block(&mut drum_l, &mut drum_r, &drum_cfg);
+                drum_eng.process_stereo_block_with_tone(
+                    &mut drum_l,
+                    &mut drum_r,
+                    &drum_cfg,
+                    DRUM_TONE_ATOM.load(Ordering::Relaxed),
+                );
+                if DRUM_PHONES_ONLY_ATOM.load(Ordering::Relaxed)
+                    && !HP_PLUGGED_STATE.load(Ordering::Relaxed)
+                {
+                    drum_l.fill(0.0);
+                    drum_r.fill(0.0);
+                }
                 if bt_active {
                     let (corr, corr_valid) = bt_aligner.process_block(&mut bt_l, &mut bt_r);
                     BT_CORR_PACKED.store(
@@ -622,7 +635,18 @@ mod bare_metal {
                 AUDIO_RESYNC_REQ.store(true, Ordering::Release);
                 let mut drum_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
                 let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
-                drum_eng.process_stereo_block(&mut drum_l, &mut drum_r, &drum_cfg);
+                drum_eng.process_stereo_block_with_tone(
+                    &mut drum_l,
+                    &mut drum_r,
+                    &drum_cfg,
+                    DRUM_TONE_ATOM.load(Ordering::Relaxed),
+                );
+                if DRUM_PHONES_ONLY_ATOM.load(Ordering::Relaxed)
+                    && !HP_PLUGGED_STATE.load(Ordering::Relaxed)
+                {
+                    drum_l.fill(0.0);
+                    drum_r.fill(0.0);
+                }
                 let out_trim = f32::from_bits(OUT_TRIM_BITS.load(Ordering::Relaxed));
                 for i in 0..AUDIO_BLOCK_SAMPLES {
                     drum_l[i] *= out_trim;
@@ -793,6 +817,8 @@ mod bare_metal {
             let mut drum_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
             let mut drum_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
             if drum_active {
+                DRUM_TONE_ATOM.store(node.global.drum_tone, Ordering::Relaxed);
+                DRUM_PHONES_ONLY_ATOM.store(node.global.drum_phones_only, Ordering::Relaxed);
                 let hit_bar = drum_eng.process_stereo_block_with_tone(
                     &mut drum_l,
                     &mut drum_r,
@@ -800,8 +826,7 @@ mod bare_metal {
                     node.global.drum_tone,
                 );
                 if hit_bar && (node.looper.pending_rec_sync || node.looper.pending_play_sync) {
-                    let bl = SDRAM_LOOPER_BUF_L.borrow_mut();
-                    node.looper.on_drum_bar_downbeat(bl, None, None, None);
+                    node.looper_on_drum_bar_downbeat();
                 }
                 if node.global.drum_phones_only && !HP_PLUGGED_STATE.load(Ordering::Relaxed) {
                     drum_l.fill(0.0);
@@ -1460,6 +1485,7 @@ mod bare_metal {
         for bank_idx in (opengp150_core::PRESET_SLOT_MIN as usize)..=(opengp150_core::PRESET_SLOT_MAX as usize) {
             let mut preset = [0u8; PRESET_LEN];
             let mut ctrl_bytes = [0u8; PresetControlMap::WIRE_LEN];
+            let mut ctrl_len: usize = 0;
             let mut midi_bytes = [0u8; PresetMidiConfig::WIRE_LEN];
             let mut scenes_bytes = [0u8; opengp150_core::PRESET_SCENES_WIRE_LEN];
             if unsafe {
@@ -1467,6 +1493,7 @@ mod bare_metal {
                     bank_idx,
                     &mut preset,
                     &mut ctrl_bytes,
+                    &mut ctrl_len,
                     Some(&mut midi_bytes),
                     Some(&mut scenes_bytes),
                 )
@@ -1502,7 +1529,7 @@ mod bare_metal {
                 let _ = opengp150_core::migrate_legacy_preset_bytes(&mut preset);
                 if let Some((slot_preset, slot_ctrl)) = node.bank_slot_mut(bank_idx) {
                     *slot_preset = preset;
-                    if let Some(cm) = PresetControlMap::decode(&ctrl_bytes) {
+                    if let Some(cm) = PresetControlMap::decode(&ctrl_bytes[..ctrl_len]) {
                         *slot_ctrl = cm;
                     }
                 }
@@ -1622,10 +1649,10 @@ mod bare_metal {
             *global_save_due_ms = Some(now_ms.wrapping_add(500));
         }
         if node.global.footswitch_mode != prev_fs_mode {
-            panel.page = if node.global.footswitch_mode == 1 {
-                lpspi::UiPage::StompGig
-            } else {
-                lpspi::UiPage::Home
+            panel.page = match node.global.footswitch_mode {
+                1 => lpspi::UiPage::StompGig,
+                4 => lpspi::UiPage::SetlistDeck,
+                _ => lpspi::UiPage::Home,
             };
             panel.param_editing = false;
             *full_clear_next = true;
@@ -1716,6 +1743,8 @@ mod bare_metal {
         save_orig_slot: u16,
         save_name: [u8; 16],
         save_cursor: u8,
+        auto_trim_until_ms: u32,
+        auto_trim_peak: f32,
     }
 
     fn sync_panel_param_menu_eid(panel: &mut PanelUiState, eid: u32, was_editing_model: bool) {
@@ -2153,6 +2182,59 @@ mod bare_metal {
             tap_tempo_active: panel.tap_tempo_active,
             tap_blink_on: panel.tap_blink_on,
             exp1_b_active,
+            setlist_name: {
+                let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+                unsafe { &SETLIST_BANK.borrow_mut().lists[li].name }
+            },
+            setlist_song_idx: ui_global.active_song_idx,
+            setlist_song_count: {
+                let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+                unsafe { SETLIST_BANK.borrow_mut().lists[li].song_count }
+            },
+            setlist_now_name: {
+                let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+                let sl = unsafe { &SETLIST_BANK.borrow_mut().lists[li] };
+                let si = (ui_global.active_song_idx as usize).min(opengp150_core::SETLIST_MAX_SONGS - 1);
+                &sl.songs[si].name
+            },
+            setlist_next_name: {
+                let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+                let sl = unsafe { &SETLIST_BANK.borrow_mut().lists[li] };
+                let cnt = sl.song_count as usize;
+                if cnt > 1 {
+                    let ni = ((ui_global.active_song_idx as usize) + 1) % cnt;
+                    &sl.songs[ni].name
+                } else {
+                    b""
+                }
+            },
+            setlist_preset_idx: {
+                let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+                let sl = unsafe { &SETLIST_BANK.borrow_mut().lists[li] };
+                let si = (ui_global.active_song_idx as usize).min(opengp150_core::SETLIST_MAX_SONGS - 1);
+                sl.songs[si].preset_idx as u16
+            },
+            setlist_scene_idx: {
+                let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+                let sl = unsafe { &SETLIST_BANK.borrow_mut().lists[li] };
+                let si = (ui_global.active_song_idx as usize).min(opengp150_core::SETLIST_MAX_SONGS - 1);
+                sl.songs[si].default_scene
+            },
+            auto_trim_rem_ms: if panel.auto_trim_until_ms != 0 {
+                let now_t = TICK_MS.load(Ordering::Relaxed);
+                if panel.auto_trim_until_ms.wrapping_sub(now_t) < 0x8000_0000 {
+                    panel.auto_trim_until_ms.wrapping_sub(now_t).min(5000) as u16
+                } else {
+                    0
+                }
+            } else {
+                0
+            },
+            auto_trim_peak: panel.auto_trim_peak,
+            auto_trim_rec_db: opengp150_core::recommend_input_trim_db(
+                panel.auto_trim_peak,
+                ui_global.input_level_db,
+            ),
         };
         unsafe { lpspi::lcd_render_status(&ui, full_clear) };
     }
@@ -2266,7 +2348,7 @@ mod bare_metal {
                 g.lcd_brightness = (g.lcd_brightness as i32 + d * 5).clamp(10, 100) as u8;
                 unsafe { lpspi::set_backlight_brightness(g.lcd_brightness) };
             }
-            18 => g.footswitch_mode = (g.footswitch_mode as i32 + d).rem_euclid(4) as u8,
+            18 => g.footswitch_mode = (g.footswitch_mode as i32 + d).rem_euclid(5) as u8,
             19 => g.midi_tx_feedback = !g.midi_tx_feedback,
             20 => g.midi_clock_sync = !g.midi_clock_sync,
             21 => g.auto_save_preset = !g.auto_save_preset,
@@ -2708,6 +2790,8 @@ mod bare_metal {
                 save_orig_slot: node.active_slot,
                 save_name: copy_preset_name_for_edit(&node.active_preset[0x2c..0x3c]),
                 save_cursor: 0,
+                auto_trim_until_ms: 0,
+                auto_trim_peak: 0.0,
             };
             render_ui(
                 node,
@@ -2790,12 +2874,39 @@ mod bare_metal {
             let mut dvfs_thermal_cap: u16 = 864;
             let mut dvfs_last_blk: u32 = with_irq_off(|| node.dsp.blocks_processed);
             let mut dvfs_last_mode: u8 = node.global.cpu_mode;
+            let mut last_adc_pga_trim_db: i8 = node.global.input_level_db;
+            let _ = sai_codec::set_adc_pga_trim(
+                clocks::current_cpu_hz(),
+                last_adc_pga_trim_db,
+                codec_status.es7243_alt_found,
+            );
             let mut bulk_muted_audio = false;
             let mut ota_reboot_due_ms: Option<u32> = None;
 
             loop {
                 let mut did_work = false;
                 let now_loop_ms = TICK_MS.load(Ordering::Relaxed);
+                if node.pending_exp_disengage_mask != 0 {
+                    with_irq_off(|| node.drain_pending_exp_disengage());
+                }
+                if node.global.input_level_db != last_adc_pga_trim_db {
+                    last_adc_pga_trim_db = node.global.input_level_db;
+                    let _ = sai_codec::set_adc_pga_trim(
+                        clocks::current_cpu_hz(),
+                        last_adc_pga_trim_db,
+                        codec_status.es7243_alt_found,
+                    );
+                }
+                if panel.page == lpspi::UiPage::AutoTrimWizard && panel.auto_trim_until_ms != 0 {
+                    let pk = with_irq_off(|| node.dsp.raw_adc_peak);
+                    if pk.is_finite() && pk > panel.auto_trim_peak {
+                        panel.auto_trim_peak = pk;
+                    }
+                    if now_loop_ms.wrapping_sub(panel.auto_trim_until_ms) < 0x8000_0000 {
+                        panel.auto_trim_until_ms = 0;
+                        ui_dirty = true;
+                    }
+                }
                 if node.bulk_reboot_requested
                     || ota_reboot_due_ms
                         .is_some_and(|due| now_loop_ms.wrapping_sub(due) < 0x8000_0000)
@@ -2955,10 +3066,10 @@ mod bare_metal {
                         }
                         if node.global != prev_g {
                             if node.global.footswitch_mode != prev_g.footswitch_mode {
-                                panel.page = if node.global.footswitch_mode != 0 {
-                                    lpspi::UiPage::StompGig
-                                } else {
-                                    lpspi::UiPage::Home
+                                panel.page = match node.global.footswitch_mode {
+                                    1 | 2 | 3 => lpspi::UiPage::StompGig,
+                                    4 => lpspi::UiPage::SetlistDeck,
+                                    _ => lpspi::UiPage::Home,
                                 };
                                 panel.param_editing = false;
                                 full_clear_next = true;
@@ -3165,10 +3276,10 @@ mod bare_metal {
                             }
                             if node.global != prev_global {
                                 if node.global.footswitch_mode != prev_global.footswitch_mode {
-                                    panel.page = if node.global.footswitch_mode != 0 {
-                                        lpspi::UiPage::StompGig
-                                    } else {
-                                        lpspi::UiPage::Home
+                                    panel.page = match node.global.footswitch_mode {
+                                        1 | 2 | 3 => lpspi::UiPage::StompGig,
+                                        4 => lpspi::UiPage::SetlistDeck,
+                                        _ => lpspi::UiPage::Home,
                                     };
                                     panel.param_editing = false;
                                     full_clear_next = true;
@@ -3586,7 +3697,17 @@ mod bare_metal {
                                     }
                                 }
                             }
-                            lpspi::UiPage::SetlistDeck | lpspi::UiPage::AutoTrimWizard => {}
+                            lpspi::UiPage::SetlistDeck => {
+                                if d_para != 0 {
+                                    let switched = with_irq_off(|| node.step_setlist_song(d_para as i32));
+                                    if switched {
+                                        let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                        let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                        sync_panel_param_menu_eid(&mut panel, eid, false);
+                                    }
+                                }
+                            }
+                            lpspi::UiPage::AutoTrimWizard => {}
                             lpspi::UiPage::SavePrompt => {
                                 let cur = (panel.save_cursor as usize).min(15);
                                 panel.save_name[cur] = step_save_char(panel.save_name[cur], d_para);
@@ -4462,6 +4583,13 @@ mod bare_metal {
                                                 26 => {
                                                     usb1::request_bootloader_reboot();
                                                 }
+                                                27 => {
+                                                    panel.page = lpspi::UiPage::AutoTrimWizard;
+                                                    panel.auto_trim_until_ms = now_ms.wrapping_add(5000);
+                                                    panel.auto_trim_peak = 0.0;
+                                                    panel.param_editing = false;
+                                                    full_clear_next = true;
+                                                }
                                                 _ => {
                                                     panel.param_editing = !panel.param_editing;
                                                 }
@@ -4483,7 +4611,25 @@ mod bare_metal {
                                             }
                                             ui_dirty = true;
                                         }
-                                        lpspi::UiPage::SetlistDeck | lpspi::UiPage::AutoTrimWizard => {}
+                                        lpspi::UiPage::SetlistDeck => {
+                                            panel.page = lpspi::UiPage::Home;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        lpspi::UiPage::AutoTrimWizard => {
+                                            let rec_db = opengp150_core::recommend_input_trim_db(
+                                                panel.auto_trim_peak,
+                                                node.global.input_level_db,
+                                            );
+                                            if panel.auto_trim_peak >= 0.001 {
+                                                with_irq_off(|| node.global.input_level_db = rec_db);
+                                                global_save_due_ms = Some(now_ms.wrapping_add(500));
+                                            }
+                                            panel.auto_trim_until_ms = 0;
+                                            panel.page = lpspi::UiPage::Home;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
                                         lpspi::UiPage::SavePrompt => {
                                             panel.save_cursor = (panel.save_cursor + 1) % 16;
                                             ui_dirty = true;

@@ -26,11 +26,11 @@ pub struct OgpSharePayload {
 
 impl OgpSharePayload {
     pub fn preset_name(&self) -> String {
-        let end = self.preset[..32]
+        let end = self.preset[0x2C..0x3C]
             .iter()
             .position(|&b| b == 0)
-            .unwrap_or(32);
-        String::from_utf8_lossy(&self.preset[..end])
+            .unwrap_or(16);
+        String::from_utf8_lossy(&self.preset[0x2C..0x2C + end])
             .trim()
             .to_string()
     }
@@ -42,10 +42,10 @@ impl OgpSharePayload {
         for slot in 0..crate::BLOCK_COUNT {
             let base = 0x84 + slot * 0x44;
             let eff_id = u32::from_le_bytes([
-                self.preset[base],
-                self.preset[base + 1],
-                self.preset[base + 2],
-                self.preset[base + 3],
+                self.preset[base + 4],
+                self.preset[base + 5],
+                self.preset[base + 6],
+                self.preset[base + 7],
             ]);
             if is_effect_empty(eff_id) {
                 continue;
@@ -61,12 +61,12 @@ impl OgpSharePayload {
                     self.preset[p_off + 3],
                 ]);
                 let idx = if val.is_finite() { (val + 0.5) as i32 } else { 0 };
-                if idx > 0 && idx <= 20 && !nam_slots.contains(&(idx as u8)) {
+                if idx > 0 && idx <= crate::NAM_BANK as i32 && !nam_slots.contains(&(idx as u8)) {
                     nam_slots.push(idx as u8);
                 }
             } else if cat == 6 {
-                // User IR slot index is param[0] when >= 1 (0 = whitebox cab)
-                let p_off = crate::preset_param_offset(slot, 0);
+                // User IR slot index is CAB_IR_SLOT_PARAM_IDX (3) when >= 1 (0 = whitebox cab)
+                let p_off = crate::preset_param_offset(slot, crate::CAB_IR_SLOT_PARAM_IDX);
                 let val = f32::from_le_bytes([
                     self.preset[p_off],
                     self.preset[p_off + 1],
@@ -74,7 +74,7 @@ impl OgpSharePayload {
                     self.preset[p_off + 3],
                 ]);
                 let idx = if val.is_finite() { (val + 0.5) as i32 } else { 0 };
-                if idx > 0 && idx <= 20 && !ir_slots.contains(&(idx as u8)) {
+                if idx > 0 && idx <= crate::CAB_IR_BANK as i32 && !ir_slots.contains(&(idx as u8)) {
                     ir_slots.push(idx as u8);
                 }
             }

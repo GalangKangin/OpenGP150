@@ -2739,36 +2739,59 @@ fun SettingsTunerScreen(
                     val list = if (isB) cm.exp1BMorph else cm.exp1AMorph
                     for (ti in 0 until 4) {
                         val t = list.getOrElse(ti) { ExpMorphTarget() }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            StudioCompactSwitch(
-                                checked = t.enabled,
-                                onCheckedChange = { en ->
-                                    val nl = list.toMutableList()
-                                    nl[ti] = t.copy(enabled = en)
-                                    vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
-                                },
-                            )
-                            Text(
-                                "$label T${ti + 1}: #${t.slot + 1} P${t.param} ${t.minTenths / 10}-${t.maxTenths / 10}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val cLbl = when (t.curve) { 1 -> "Log"; 2 -> "Exp"; else -> "Lin" }
-                            OutlinedButton(
-                                onClick = {
-                                    val nl = list.toMutableList()
-                                    nl[ti] = t.copy(curve = (t.curve + 1) % 3)
-                                    vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
-                                },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp),
-                                modifier = Modifier.height(24.dp),
-                            ) { Text(cLbl, style = MaterialTheme.typography.labelSmall) }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                StudioCompactSwitch(
+                                    checked = t.enabled,
+                                    onCheckedChange = { en ->
+                                        val nl = list.toMutableList()
+                                        nl[ti] = t.copy(enabled = en)
+                                        vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
+                                    },
+                                )
+                                Text(
+                                    "$label T${ti + 1}: #${t.slot + 1} P${t.param} ${t.minTenths / 10}-${t.maxTenths / 10}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val cLbl = when (t.curve) { 1 -> "Log"; 2 -> "Exp"; else -> "Lin" }
+                                OutlinedButton(
+                                    onClick = {
+                                        val nl = list.toMutableList()
+                                        nl[ti] = t.copy(curve = (t.curve + 1) % 3)
+                                        vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp),
+                                    modifier = Modifier.height(24.dp),
+                                ) { Text(cLbl, style = MaterialTheme.typography.labelSmall) }
+                            }
+                            if (t.enabled) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val updateT: (ExpMorphTarget) -> Unit = { updated ->
+                                        val nl = list.toMutableList()
+                                        nl[ti] = updated
+                                        vm.updateCtrlMap(if (isB) cm.copy(exp1BMorph = nl) else cm.copy(exp1AMorph = nl))
+                                    }
+                                    OutlinedButton(onClick = { updateT(t.copy(slot = (t.slot + 11) % 12)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("S-", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(slot = (t.slot + 1) % 12)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("S+", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(param = (t.param + 17) % 18)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("P-", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(param = (t.param + 1) % 18)) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("P+", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(minTenths = (t.minTenths - 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Lo-", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(minTenths = (t.minTenths + 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Lo+", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(maxTenths = (t.maxTenths - 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Hi-", style = MaterialTheme.typography.labelSmall) }
+                                    OutlinedButton(onClick = { updateT(t.copy(maxTenths = (t.maxTenths + 50).coerceIn(0, 1000))) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(22.dp)) { Text("Hi+", style = MaterialTheme.typography.labelSmall) }
+                                }
+                            }
                         }
                     }
                 }
@@ -2833,6 +2856,67 @@ fun SettingsTunerScreen(
                     onSelect = { idx -> vm.updateGlobal(g.copy(looperBarSync = idx == 1)) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            val sl = vm.activeSetlist
+            var newSongName by remember { mutableStateOf("") }
+            var newSongPreset by remember { mutableIntStateOf(1) }
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("SETLIST & SONG MODE", fontWeight = FontWeight.Bold, color = StudioColors.Accent)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (i in 0 until 8) {
+                        FilterChip(
+                            selected = vm.activeSetlistIdx == i,
+                            onClick = { vm.loadSetlist(i) },
+                            label = { Text("S${i + 1}", style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.loadSetlist(vm.activeSetlistIdx) }) { Text("Load") }
+                    Button(onClick = { vm.saveActiveSetlist() }) { Text("Save to Pedal") }
+                }
+                if (vm.setlistStatus.isNotBlank()) {
+                    Text(vm.setlistStatus, style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+                }
+                for (si in 0 until sl.songCount.coerceIn(0, 32)) {
+                    val song = sl.songs[si]
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("${si + 1}. ${song.name.ifBlank { "Song ${si + 1}" }} (P%03d S${song.defaultScene + 1})".format(song.presetIdx), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        OutlinedButton(onClick = { vm.jumpSetlistSong(si) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp), modifier = Modifier.height(24.dp)) { Text("Jump", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(onClick = {
+                            val nextSongs = sl.songs.toMutableList()
+                            for (k in si until sl.songCount - 1) nextSongs[k] = nextSongs[k + 1]
+                            vm.activeSetlist = sl.copy(songCount = (sl.songCount - 1).coerceAtLeast(0), songs = nextSongs)
+                        }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp), modifier = Modifier.height(24.dp)) { Text("Del", style = MaterialTheme.typography.labelSmall) }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = newSongName, onValueChange = { newSongName = it.take(16) }, label = { Text("Song") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { newSongPreset = ((newSongPreset - 2 + 99) % 99) + 1 }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.height(28.dp)) { Text("P-", style = MaterialTheme.typography.labelSmall) }
+                    Text("P%02d".format(newSongPreset), style = MaterialTheme.typography.labelSmall)
+                    OutlinedButton(onClick = { newSongPreset = (newSongPreset % 99) + 1 }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.height(28.dp)) { Text("P+", style = MaterialTheme.typography.labelSmall) }
+                    Button(onClick = {
+                        if (sl.songCount < 32) {
+                            val nextSongs = sl.songs.toMutableList()
+                            nextSongs[sl.songCount] = org.opengp150.suite.protocol.SongEntry(
+                                name = newSongName.trim().ifEmpty { "Song ${sl.songCount + 1}" },
+                                presetIdx = newSongPreset,
+                                defaultScene = 0,
+                                bpmTenths = 0,
+                            )
+                            vm.activeSetlist = sl.copy(songCount = sl.songCount + 1, songs = nextSongs)
+                            newSongName = ""
+                        }
+                    }, contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.height(28.dp)) { Text("+Add", style = MaterialTheme.typography.labelSmall) }
+                }
             }
         }
 

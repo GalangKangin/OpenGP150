@@ -16412,12 +16412,14 @@ fn ogp_share_code_and_bundle_roundtrip_crc_and_missing_asset_warning() {
     let mut preset = [0u8; PRESET_LEN];
     preset[..11].copy_from_slice(b"SharePreset");
     // Reference NAM slot 4 and Cab IR slot 2
-    preset[0x84 + 3 * 0x44..0x84 + 3 * 0x44 + 4].copy_from_slice(&0x0003_0001u32.to_le_bytes());
+    preset[0x84 + 3 * 0x44] = 1;
+    preset[0x84 + 3 * 0x44 + 4..0x84 + 3 * 0x44 + 8].copy_from_slice(&0xE403_0001u32.to_le_bytes());
     let nam_p6 = opengp150_core::preset_param_offset(3, 6);
     preset[nam_p6..nam_p6 + 4].copy_from_slice(&4.0f32.to_le_bytes());
-    preset[0x84 + 6 * 0x44..0x84 + 6 * 0x44 + 4].copy_from_slice(&0x0006_0001u32.to_le_bytes());
-    let cab_p0 = opengp150_core::preset_param_offset(6, 0);
-    preset[cab_p0..cab_p0 + 4].copy_from_slice(&2.0f32.to_le_bytes());
+    preset[0x84 + 6 * 0x44] = 1;
+    preset[0x84 + 6 * 0x44 + 4..0x84 + 6 * 0x44 + 8].copy_from_slice(&0xE406_0001u32.to_le_bytes());
+    let cab_p3 = opengp150_core::preset_param_offset(6, opengp150_core::CAB_IR_SLOT_PARAM_IDX);
+    preset[cab_p3..cab_p3 + 4].copy_from_slice(&2.0f32.to_le_bytes());
 
     let payload = OgpSharePayload {
         version: 1,
@@ -16605,6 +16607,75 @@ fn drum_16_grooves_odd_meters_tone_and_bar_quantized_looper_sync() {
     lp.on_drum_bar_downbeat(&mut buf, None, None, None);
     assert_eq!(lp.state, LooperState::Playing);
     assert_eq!(lp.loop_len, 12_000);
+}
+
+#[test]
+fn loop1_ogp_offsets_midi_crc_exp_defer_and_looper_bar_sync() {
+    use opengp150_core::{
+        CAB_IR_SLOT_PARAM_IDX, PRESET_LEN, PresetControlMap, PresetScenes,
+        fw_node::FwNode,
+        looper::LooperState,
+        midi::PresetMidiConfig,
+        ogp_bundle::OgpSharePayload,
+        preset_param_offset,
+    };
+
+    // 1. OgpSharePayload reads name from 0x2C..0x3C, effect_id from base+4, CAB IR slot from param[3]
+    let mut preset = [0u8; PRESET_LEN];
+    preset[0x2C..0x2C + 10].copy_from_slice(b"Loop1Audit");
+    let nam_base = 0x84 + 3 * 0x44;
+    preset[nam_base] = 1; // enabled
+    preset[nam_base + 4..nam_base + 8].copy_from_slice(&0xE403_0001u32.to_le_bytes());
+    let nam_slot_off = preset_param_offset(3, 6);
+    preset[nam_slot_off..nam_slot_off + 4].copy_from_slice(&4.0f32.to_le_bytes());
+    let cab_base = 0x84 + 6 * 0x44;
+    preset[cab_base] = 1; // enabled
+    preset[cab_base + 4..cab_base + 8].copy_from_slice(&0xE406_0001u32.to_le_bytes());
+    let ir_slot_off = preset_param_offset(6, CAB_IR_SLOT_PARAM_IDX);
+    preset[ir_slot_off..ir_slot_off + 4].copy_from_slice(&3.0f32.to_le_bytes());
+
+    let payload = OgpSharePayload {
+        version: 1,
+        preset,
+        ctrl_map: PresetControlMap::default(),
+        midi_cfg: PresetMidiConfig::defaults(),
+        scenes: PresetScenes::from_preset_bytes(&preset),
+        scene_led_colors: [2, 3, 5, 6],
+    };
+    assert_eq!(payload.preset_name(), "Loop1Audit");
+    assert_eq!(payload.required_assets(), (vec![4], vec![3]));
+    let code = payload.encode_share_code();
+    let round = OgpSharePayload::decode_share_code(&code).expect("OGP1 decode");
+    assert_eq!(round.required_assets(), (vec![4], vec![3]));
+
+    // 2. PresetMidiConfig wire uses 8-byte header with version=1 and CRC16 over bytes[8..]
+    let mut midi_wire = [0u8; PresetMidiConfig::WIRE_LEN];
+    PresetMidiConfig::defaults().encode(&mut midi_wire);
+    assert_eq!(&midi_wire[0..4], b"PMD1");
+    assert_eq!(midi_wire[4], 1);
+    assert_eq!(
+        u16::from_le_bytes([midi_wire[6], midi_wire[7]]),
+        opengp150_core::crc16_modbus(&midi_wire[8..])
+    );
+
+    // 3. Deferred EXP auto-disengage preserves clean preset state
+    let mut node = FwNode::new();
+    node.init_defaults();
+    node.mark_preset_saved();
+    node.dsp.slots[9].enabled = true;
+    node.pending_exp_disengage_mask = 1u16 << 9;
+    node.drain_pending_exp_disengage();
+    assert!(!node.dsp.slots[9].enabled);
+    assert!(!node.preset_dirty(), "Auto-disengage must not mark clean presets dirty");
+
+    // 4. Bar-quantized looper sync arms via looper_action(0) and fires on drum downbeat
+    node.global.looper_bar_sync = true;
+    node.drum.enabled = true;
+    node.looper_action(0);
+    assert!(node.looper.pending_rec_sync);
+    assert_eq!(node.looper.state, LooperState::Empty);
+    node.looper_on_drum_bar_downbeat();
+    assert_eq!(node.looper.state, LooperState::Recording);
 }
 
 

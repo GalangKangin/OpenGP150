@@ -268,6 +268,16 @@ fn render_node_to_fb(
         tap_tempo_active,
         tap_blink_on,
         exp1_b_active: node.exp1_b_active,
+        setlist_name: b"Live Set 1",
+        setlist_song_idx: 0,
+        setlist_song_count: 4,
+        setlist_now_name: node.active_preset[0x2C..0x3C].as_ref(),
+        setlist_next_name: b"Clean Verse",
+        setlist_preset_idx: node.active_slot,
+        setlist_scene_idx: node.active_scenes.active_scene,
+        auto_trim_rem_ms: 2800,
+        auto_trim_peak: 0.65,
+        auto_trim_rec_db: opengp150_core::recommend_input_trim_db(0.65, node.global.input_level_db),
     };
     render_ui_frame(fb, cache, &ui, full_clear);
 }

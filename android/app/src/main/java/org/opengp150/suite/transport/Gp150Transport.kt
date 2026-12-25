@@ -50,6 +50,9 @@ interface Gp150Transport {
     suspend fun setTuner(t: TunerState): TunerState?
     suspend fun getDrum(): org.opengp150.suite.protocol.DrumState? = null
     suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState): org.opengp150.suite.protocol.DrumState? = null
+    suspend fun getSetlist(listIdx: Int): org.opengp150.suite.protocol.Setlist? = null
+    suspend fun writeSetlist(listIdx: Int, sl: org.opengp150.suite.protocol.Setlist): Boolean = false
+    suspend fun selectSetlistSong(listIdx: Int, songIdx: Int): Boolean = false
     suspend fun getStompConfig(): Pair<Int, List<StompAssign>>?
     suspend fun setStompSlot(idx: Int, assign: StompAssign): Pair<Int, List<StompAssign>>?
     suspend fun setFootswitchMode(mode: Int): Pair<Int, List<StompAssign>>?
@@ -100,6 +103,7 @@ class DemoTransport : Gp150Transport {
     private var global = GlobalSettings()
     private var tuner = TunerState(enabled = false, noteIdx = 4, octave = 2, cents = -3, freqHz = 82.41f)
     private var drum = org.opengp150.suite.protocol.DrumState()
+    private val demoSetlists = MutableList(8) { i -> org.opengp150.suite.protocol.Setlist(name = "Set ${i + 1}") }
     private var midiCfg = PresetMidiConfig()
     private var learn: MidiLearnState = MidiLearnState.Idle
     private var stompMask = 0b0000_0000_0101
@@ -122,7 +126,7 @@ class DemoTransport : Gp150Transport {
             slot = s,
             enabled = s in listOf(2, 4, 6, 10),
             effectId = eid,
-            params = FloatArray(15) { p -> BlockCatalog.paramSpecs(s, eid).firstOrNull { it.idx == p }?.min?.let { mn ->
+            params = FloatArray(BlockCatalog.MAX_SLOT_PARAMS) { p -> BlockCatalog.paramSpecs(s, eid).firstOrNull { it.idx == p }?.min?.let { mn ->
                 val mx = BlockCatalog.paramSpecs(s, eid).firstOrNull { it.idx == p }?.max ?: mn
                 if (mn < 0f && mx > 0f) 0f else (mn + mx) * 0.5f
             } ?: 0f },
@@ -166,7 +170,9 @@ class DemoTransport : Gp150Transport {
 
     override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) {
         val m = modules.getOrNull(slot) ?: return
-        m.params[paramIdx.coerceIn(0, 14)] = value
+        if (paramIdx in m.params.indices) {
+            m.params[paramIdx] = value
+        }
     }
 
     override suspend fun setChainOrder(order: IntArray) {
@@ -198,6 +204,23 @@ class DemoTransport : Gp150Transport {
     override suspend fun setDrum(d: org.opengp150.suite.protocol.DrumState): org.opengp150.suite.protocol.DrumState {
         drum = d
         return drum
+    }
+
+    override suspend fun getSetlist(listIdx: Int): org.opengp150.suite.protocol.Setlist =
+        demoSetlists[listIdx.coerceIn(0, 7)]
+
+    override suspend fun writeSetlist(listIdx: Int, sl: org.opengp150.suite.protocol.Setlist): Boolean {
+        demoSetlists[listIdx.coerceIn(0, 7)] = sl
+        return true
+    }
+
+    override suspend fun selectSetlistSong(listIdx: Int, songIdx: Int): Boolean {
+        val sl = demoSetlists[listIdx.coerceIn(0, 7)]
+        if (sl.songCount <= 0) return false
+        val song = sl.songs[songIdx.coerceIn(0, sl.songCount - 1)]
+        activeSlot = song.presetIdx.coerceIn(1, 99)
+        global = global.copy(activeSetlistIdx = listIdx.coerceIn(0, 7), activeSongIdx = songIdx.coerceIn(0, sl.songCount - 1))
+        return true
     }
 
     override suspend fun getStompConfig() = global.footswitchMode to midiCfg.stomps

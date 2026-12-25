@@ -650,9 +650,9 @@ class ProtocolTest {
         val cfg = PresetMidiConfig(stomps = tmpl)
         val wire = cfg.encode()
         assertEquals(PresetMidiConfig.WIRE_LEN, wire.size)
-        // Slot 5 sits at 4 + 5 * 20 = 104; blockMask LE bytes at 104 + 6..7 == 0x00, 0x06
-        assertEquals(0x00, wire[110].toInt() and 0xFF)
-        assertEquals(0x06, wire[111].toInt() and 0xFF)
+        // Slot 5 sits at 8 + 5 * 20 = 108 (matching Rust `midi.rs`); blockMask LE bytes at 108 + 6..7 == 0x00, 0x06
+        assertEquals(0x00, wire[114].toInt() and 0xFF)
+        assertEquals(0x06, wire[115].toInt() and 0xFF)
         val dec = PresetMidiConfig.decode(wire)
         assertEquals(cfg, dec)
     }

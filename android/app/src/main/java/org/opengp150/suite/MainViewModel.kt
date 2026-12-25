@@ -183,6 +183,10 @@ class MainViewModel : ViewModel() {
         private set
     var autoTrimMessage by mutableStateOf("")
         private set
+    var activeSetlistIdx by mutableIntStateOf(0)
+    var activeSetlist by mutableStateOf(org.opengp150.suite.protocol.Setlist())
+    var setlistStatus by mutableStateOf("")
+        private set
     private var autoTrimJob: Job? = null
     private var latestInputPeakLinear: Float = 0f
     var stomps by mutableStateOf(PresetMidiConfig.defaultStomps())
@@ -904,6 +908,39 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch { transport.setDrum(next)?.let { drum = it } }
     }
 
+    fun loadSetlist(listIdx: Int) {
+        val li = listIdx.coerceIn(0, 7)
+        activeSetlistIdx = li
+        viewModelScope.launch {
+            val sl = transport.getSetlist(li)
+            if (sl != null) {
+                activeSetlist = sl
+                setlistStatus = "Loaded Set ${li + 1} (${sl.songCount} songs)"
+            } else {
+                setlistStatus = "Failed to load Set ${li + 1}"
+            }
+        }
+    }
+
+    fun saveActiveSetlist() {
+        val li = activeSetlistIdx.coerceIn(0, 7)
+        val sl = activeSetlist
+        viewModelScope.launch {
+            val ok = transport.writeSetlist(li, sl)
+            setlistStatus = if (ok) "Saved Set ${li + 1} to pedal flash" else "Setlist save failed"
+        }
+    }
+
+    fun jumpSetlistSong(songIdx: Int) {
+        val li = activeSetlistIdx.coerceIn(0, 7)
+        viewModelScope.launch {
+            if (transport.selectSetlistSong(li, songIdx)) {
+                global = global.copy(activeSetlistIdx = li, activeSongIdx = songIdx)
+                refreshPresetAndMidi()
+            }
+        }
+    }
+
     fun startAutoInputTrimWizard() {
         autoTrimJob?.cancel()
         autoTrimActive = true
@@ -957,6 +994,11 @@ class MainViewModel : ViewModel() {
             for (m in decodedPreset.modules) {
                 transport.setBlockEffect(m.slot, m.effectId)
                 transport.setBlockPower(m.slot, m.enabled)
+                if (!BlockCatalog.isEmptyEffect(m.effectId)) {
+                    for (pi in m.params.indices) {
+                        transport.setBlockParam(m.slot, m.effectId, pi, m.params[pi])
+                    }
+                }
             }
             transport.setCtrlMap(payload.ctrlMap)
             for (i in 0 until 12) {

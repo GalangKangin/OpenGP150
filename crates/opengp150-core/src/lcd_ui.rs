@@ -194,7 +194,7 @@ pub enum UiPage {
     AutoTrimWizard,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 27;
+pub const GLOBAL_MENU_ITEMS: usize = 28;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 15;
 pub const DRUM_MENU_ITEMS: usize = 6;
@@ -273,6 +273,16 @@ pub struct LcdUiState<'a> {
     pub tap_tempo_active: bool,
     pub tap_blink_on: bool,
     pub exp1_b_active: bool,
+    pub setlist_name: &'a [u8],
+    pub setlist_song_idx: u8,
+    pub setlist_song_count: u8,
+    pub setlist_now_name: &'a [u8],
+    pub setlist_next_name: &'a [u8],
+    pub setlist_preset_idx: u16,
+    pub setlist_scene_idx: u8,
+    pub auto_trim_rem_ms: u16,
+    pub auto_trim_peak: f32,
+    pub auto_trim_rec_db: i8,
 }
 
 /// Dims an RGB565 color to ~37% brightness for bypassed block styling.
@@ -2591,7 +2601,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         ),
                         24 => (b"Looper    ", *b"OPEN >  "),
                         25 => (b"Help Guide", *b"OPEN >  "),
-                        _ => (b"DFU Mode  ", *b"REBOOT >"),
+                        26 => (b"DFU Mode  ", *b"REBOOT >"),
+                        _ => (b"Auto Trim ", *b"RUN 5s >"),
                     };
 
                     if row_bg_changed {
@@ -3285,7 +3296,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let (hint, col): (&[u8], u16) = if state.param_editing {
                         (b"EDITING  PARA:Val  Push:Done", AMBER)
                     } else {
-                        (b"HOLD DRUM/BACK:Home  FSA:Play FSB:Tap", MUTED)
+                        (b"HOLD DRUM/BACK:Home  FSA:Play", MUTED)
                     };
                     lcd_draw_bytes(sink, 10, 38, hint, col, CARD_BG, 1);
                 }
@@ -3590,15 +3601,15 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 if redraw_all {
                     render_setlist_deck(
                         sink,
-                        state.preset_name,
-                        state.slot,
-                        state.active_scene,
+                        if state.setlist_now_name.is_empty() { state.preset_name } else { state.setlist_now_name },
+                        if state.setlist_preset_idx > 0 { state.setlist_preset_idx } else { state.slot },
+                        state.setlist_scene_idx.min(3),
                         state.clock_bpm.max(state.drum_bpm as u16),
                         state.battery_pct,
-                        b"Live Set 1",
-                        0,
-                        1,
-                        b"Next Song",
+                        if state.setlist_name.is_empty() { b"Setlist" } else { state.setlist_name },
+                        state.setlist_song_idx,
+                        state.setlist_song_count.max(1),
+                        if state.setlist_next_name.is_empty() { b"(End of Set)" } else { state.setlist_next_name },
                     );
                 }
             }
@@ -3606,10 +3617,10 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 if redraw_all {
                     render_auto_trim_wizard(
                         sink,
-                        5000,
-                        0.25,
+                        state.auto_trim_rem_ms,
+                        state.auto_trim_peak,
                         state.global.input_level_db,
-                        crate::recommend_input_trim_db(0.25, state.global.input_level_db),
+                        state.auto_trim_rec_db,
                     );
                 }
             }
@@ -3798,8 +3809,18 @@ pub fn render_setlist_deck<S: LcdSink>(
     format_u16_pad(bpm.clamp(40, 300), &mut bpm_buf[0..3], 3);
     lcd_draw_bytes(sink, 226, 9, &bpm_buf, TEXT, TOP_BG, 1);
 
-    let mut bat_buf = *b"100%";
-    format_u16_pad(battery_pct.min(100) as u16, &mut bat_buf[0..3], 3);
+    let mut bat_buf = *b"    ";
+    let bp = battery_pct.min(100);
+    if bp >= 100 {
+        bat_buf = *b"100%";
+    } else if bp >= 10 {
+        bat_buf[1] = b'0' + (bp / 10);
+        bat_buf[2] = b'0' + (bp % 10);
+        bat_buf[3] = b'%';
+    } else {
+        bat_buf[2] = b'0' + bp;
+        bat_buf[3] = b'%';
+    }
     lcd_draw_bytes(sink, 280, 9, &bat_buf, GREEN, TOP_BG, 1);
 
     // Main song card
@@ -3811,12 +3832,12 @@ pub fn render_setlist_deck<S: LcdSink>(
     let s_slice = if s_end == 0 { b"Untitled" as &[u8] } else { &song_name[..s_end] };
     lcd_draw_bytes(sink, 20, 74, s_slice, TEXT, CARD_BG, 2);
 
-    // Preset & Scene pills
+    // Preset & Scene pills (centered cleanly inside 110x32 boxes)
     lcd_draw_rect(sink, 20, 122, 110, 32, ROW_SEL_BG);
     draw_box_outline(sink, 20, 122, 110, 32, 1, CYAN);
     let mut p_buf = *b"P001";
     format_u16_pad(crate::normalize_preset_slot(preset_slot), &mut p_buf[1..4], 3);
-    lcd_draw_bytes(sink, 34, 130, &p_buf, CYAN, ROW_SEL_BG, 2);
+    lcd_draw_bytes(sink, 51, 130, &p_buf, CYAN, ROW_SEL_BG, 2);
 
     lcd_draw_rect(sink, 144, 122, 110, 32, ROW_SEL_BG);
     draw_box_outline(sink, 144, 122, 110, 32, 1, AMBER);
