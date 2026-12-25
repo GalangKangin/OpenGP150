@@ -36,6 +36,12 @@ The bare-metal firmware crates (`opengp150-core`, `opengp150-fw`, `opengp150-rec
 | [`uuid`](https://github.com/uuid-rs/uuid) | BLE GATT service/characteristic UUIDs | MIT / Apache-2.0 |
 | [`winresource`](https://github.com/mxre/winresource) | Windows application icon & version manifest | MIT |
 
+## Linux Qt6 Suite Wrapper Dependencies
+
+| Library | Purpose | License |
+| :--- | :--- | :--- |
+| [Qt 6 Widgets](https://www.qt.io/) | Native Linux desktop GUI wrapper (`opengp150-qt`) | LGPL-3.0 / GPL-3.0 |
+
 ## Android Companion Suite Dependencies
 
 | Library | Purpose | License |

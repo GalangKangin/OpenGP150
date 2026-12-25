@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// OpenGP150 — Desktop GP-150 Hardware Emulator (`--emulator` & `--headless-screenshot <path>`).
-// Runs the exact `opengp150_core::lcd_ui` 320x240 RGB565 firmware renderer and `FootswitchCtrl`
-// gesture state machine backed by a real `FwNode` DSP/MIDI/Preset engine.
+// OpenGP150 — 1:1 Desktop GP-150 Hardware Emulator (`--emulator`, `--headless-screenshot`, `--emu-snapshot`).
+// Runs the exact `opengp150_core::lcd_ui` 320x240 RGB565 firmware renderer, `FootswitchCtrl`
+// gesture state machine, and `ExpMenuDraft` staging backed by a real `FwNode` DSP/MIDI/Preset engine.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -9,16 +9,287 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
-use opengp150_core::crc32_ieee;
 use opengp150_core::fs_ctrl::{
     FS_BIT_A, FS_BIT_B, FootswitchCtrl, FsAction, FsContext, MODE_TOAST_MS,
 };
-use opengp150_core::fw_node::FwNode;
+use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
 use opengp150_core::lcd_ui::{
+    DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_EQ_MENU_ITEMS, GLOBAL_MENU_ITEMS, HELP_GUIDE_PAGES,
     LCD_HEIGHT, LCD_WIDTH, LcdSink, LcdUiState, UiPage, UiRenderCache, render_ui_frame,
 };
+use opengp150_core::looper::{LOOPER_MAX_SAMPLES, LooperState};
 use opengp150_core::midi::{MidiMessage, MidiTransport};
-use opengp150_core::{BLOCK_COUNT, effect_category_from_id, is_amp_mix_effect};
+use opengp150_core::{
+    BLOCK_COUNT, SetlistBank, crc32_ieee, effect_category_from_id, effect_param_descs,
+    is_amp_mix_effect,
+};
+
+const SAVE_CHARSET: &[u8] =
+    b" ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/!.";
+
+fn step_save_char(cur: u8, delta: i8) -> u8 {
+    let pos = SAVE_CHARSET.iter().position(|&c| c == cur).unwrap_or(0) as i32;
+    let next = (pos + delta as i32).rem_euclid(SAVE_CHARSET.len() as i32) as usize;
+    SAVE_CHARSET[next]
+}
+
+fn copy_preset_name_for_edit(src: &[u8]) -> [u8; 16] {
+    let mut out = [b' '; 16];
+    for i in 0..16.min(src.len()) {
+        let c = src[i];
+        if c == 0 {
+            break;
+        }
+        out[i] = if SAVE_CHARSET.contains(&c) { c } else { b' ' };
+    }
+    out
+}
+
+fn commit_edited_preset_name(src: &[u8; 16], dst: &mut [u8]) {
+    let trimmed_len = src.iter().rposition(|&c| c != b' ').map(|i| i + 1).unwrap_or(0);
+    dst[..16].fill(0);
+    if trimmed_len == 0 {
+        dst[..16].copy_from_slice(b"OpenGP150 Preset");
+    } else {
+        dst[..trimmed_len].copy_from_slice(&src[..trimmed_len]);
+    }
+}
+
+fn peak_to_meter_pct(peak: f32) -> u8 {
+    if !peak.is_finite() || peak <= 0.003 {
+        0
+    } else if peak < 0.05 {
+        ((peak - 0.003) * (30.0 / 0.047)) as u8
+    } else if peak < 0.25 {
+        (30.0 + (peak - 0.05) * (35.0 / 0.20)) as u8
+    } else if peak < 0.71 {
+        (65.0 + (peak - 0.25) * (23.0 / 0.46)) as u8
+    } else {
+        (88.0 + ((peak - 0.71) / 0.285).clamp(0.0, 1.0) * 12.0) as u8
+    }
+}
+
+fn step_selected_in_order(order: &[u8; BLOCK_COUNT], selected: u8, delta: i8) -> u8 {
+    let sel = (selected as usize).min(BLOCK_COUNT - 1) as u8;
+    let cur_pos = order
+        .iter()
+        .position(|&s| (s as usize).min(BLOCK_COUNT - 1) as u8 == sel)
+        .unwrap_or(0);
+    let next_pos = ((cur_pos as i16 + delta as i16).rem_euclid(BLOCK_COUNT as i16)) as usize;
+    (order[next_pos] as usize).min(BLOCK_COUNT - 1) as u8
+}
+
+fn move_slot_in_order(node: &mut FwNode, slot_idx: usize, delta: i8) {
+    if delta == 0 {
+        return;
+    }
+    let target = slot_idx.min(BLOCK_COUNT - 1) as u8;
+    let Some(mut pos) = node
+        .dsp
+        .order
+        .iter()
+        .position(|&s| (s as usize).min(BLOCK_COUNT - 1) as u8 == target)
+    else {
+        return;
+    };
+    let dest = (pos as i16 + delta as i16).clamp(0, (BLOCK_COUNT - 1) as i16) as usize;
+    while pos < dest {
+        node.dsp.order.swap(pos, pos + 1);
+        pos += 1;
+    }
+    while pos > dest {
+        node.dsp.order.swap(pos, pos - 1);
+        pos -= 1;
+    }
+    node.active_preset[0x78..0x84].copy_from_slice(&node.dsp.order);
+}
+
+fn adjust_block_param(node: &mut FwNode, block_idx: usize, row_idx: usize, delta: i8) {
+    let slot = block_idx.min(BLOCK_COUNT - 1);
+    let eid = node.dsp.slots[slot].effect_id;
+    let cat = effect_category_from_id(eid, slot);
+    let descs = effect_param_descs(eid, slot);
+    let Some(desc) = descs.get(row_idx) else {
+        return;
+    };
+    let ir_val = node.dsp.slots[slot].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
+    let nam_pwr_val = node.dsp.slots[slot].params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
+    if opengp150_core::is_cab_param_disabled_for_ir(cat, desc.param_idx, ir_val)
+        || opengp150_core::is_nam_power_param_disabled(cat, desc.param_idx, nam_pwr_val)
+    {
+        return;
+    }
+    let is_model = desc.unit == opengp150_core::ParamUnit::ModelIndex
+        || desc.param_idx as usize >= opengp150_core::MAX_SLOT_PARAMS;
+    let p_idx = if is_model {
+        opengp150_core::MODEL_SELECT_PARAM_IDX
+    } else {
+        (desc.param_idx as usize).min(opengp150_core::MAX_SLOT_PARAMS - 1)
+    };
+    let cur = if is_model {
+        opengp150_core::effect_model_from_id(eid, slot) as f32
+    } else {
+        node.dsp.slots[slot].params[p_idx]
+    };
+    let next = opengp150_core::step_param_value_with_mode(
+        desc,
+        cur,
+        delta,
+        node.global.fine_param_step,
+    );
+    node.set_slot_param(slot, desc.param_idx as usize, next);
+}
+
+fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let d = delta as i32;
+    let g = &mut node.global;
+    match item_idx {
+        0 => g.input_level_db = (g.input_level_db as i32 + d).clamp(-20, 20) as i8,
+        1 => g.output_vol = (g.output_vol as i32 + d).clamp(0, 100) as u8,
+        2 => {
+            g.no_cab_left = !g.no_cab_left;
+            node.dsp.no_cab_left = g.no_cab_left;
+        }
+        3 => {
+            g.no_cab_right = !g.no_cab_right;
+            node.dsp.no_cab_right = g.no_cab_right;
+        }
+        4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(3) as u8,
+        5 => g.usb_audio_vol = (g.usb_audio_vol as i32 + d).clamp(0, 100) as u8,
+        6 => g.usb_rec_vol = (g.usb_rec_vol as i32 + d).clamp(0, 100) as u8,
+        8 => g.bt_vol = (g.bt_vol as i32 + d).clamp(0, 100) as u8,
+        9 => g.midi_channel = (g.midi_channel as i32 + d).rem_euclid(17) as u8,
+        10 => g.midi_in_source = (g.midi_in_source as i32 + d).rem_euclid(4) as u8,
+        11 => g.midi_cc_profile = u8::from(g.midi_cc_profile == 0),
+        12 => g.eq_enabled = !g.eq_enabled,
+        14 => g.hp_mode = u8::from(g.hp_mode == 0),
+        15 => g.usb_charge = (g.usb_charge as i32 + d).rem_euclid(3) as u8,
+        16 => g.cpu_mode = (g.cpu_mode as i32 + d).rem_euclid(6) as u8,
+        17 => g.lcd_brightness = (g.lcd_brightness as i32 + d * 5).clamp(10, 100) as u8,
+        18 => g.footswitch_mode = (g.footswitch_mode as i32 + d).rem_euclid(5) as u8,
+        19 => g.midi_tx_feedback = !g.midi_tx_feedback,
+        20 => g.midi_clock_sync = !g.midi_clock_sync,
+        21 => g.auto_save_preset = !g.auto_save_preset,
+        22 => g.fine_param_step = !g.fine_param_step,
+        23 => g.main_out_mode = (g.main_out_mode as i32 + d).rem_euclid(3) as u8,
+        _ => return false,
+    }
+    true
+}
+
+fn adjust_global_eq_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let d = delta as i32;
+    let g = &mut node.global;
+    let step_freq = |cur: u16| -> u16 {
+        let step = ((cur as i32) / 14).max(2);
+        (cur as i32 + d * step).clamp(20, 20000) as u16
+    };
+    match item_idx {
+        0 => g.eq_enabled = !g.eq_enabled,
+        1 => g.eq_post = !g.eq_post,
+        2 => {
+            let c = g.eq_low_cut_hz as i32;
+            let n = if c == 0 {
+                if d > 0 { 80 } else { 0 }
+            } else {
+                c + d * 10
+            };
+            g.eq_low_cut_hz = if n < 20 { 0 } else { n.clamp(20, 500) as u16 };
+        }
+        3 => {
+            let c = g.eq_high_cut_hz as i32;
+            let n = if c == 0 {
+                if d < 0 { 12000 } else { 2000 }
+            } else {
+                c + d * 500
+            };
+            g.eq_high_cut_hz = if !(2000..=20000).contains(&n) {
+                0
+            } else {
+                n as u16
+            };
+        }
+        4 => g.eq_band_types ^= 1,
+        5 => g.eq_bands[0].freq_hz = step_freq(g.eq_bands[0].freq_hz),
+        6 => g.eq_bands[0].gain_db10 = (g.eq_bands[0].gain_db10 as i32 + d).clamp(-120, 120) as i16,
+        7 => g.eq_bands[0].q_x10 = (g.eq_bands[0].q_x10 as i32 + d).clamp(3, 100) as u8,
+        8 => g.eq_bands[1].freq_hz = step_freq(g.eq_bands[1].freq_hz),
+        9 => g.eq_bands[1].gain_db10 = (g.eq_bands[1].gain_db10 as i32 + d).clamp(-120, 120) as i16,
+        10 => g.eq_bands[1].q_x10 = (g.eq_bands[1].q_x10 as i32 + d).clamp(3, 100) as u8,
+        11 => g.eq_bands[2].freq_hz = step_freq(g.eq_bands[2].freq_hz),
+        12 => g.eq_bands[2].gain_db10 = (g.eq_bands[2].gain_db10 as i32 + d).clamp(-120, 120) as i16,
+        13 => g.eq_bands[2].q_x10 = (g.eq_bands[2].q_x10 as i32 + d).clamp(3, 100) as u8,
+        14 => g.eq_band_types ^= 2,
+        15 => g.eq_bands[3].freq_hz = step_freq(g.eq_bands[3].freq_hz),
+        16 => g.eq_bands[3].gain_db10 = (g.eq_bands[3].gain_db10 as i32 + d).clamp(-120, 120) as i16,
+        17 => g.eq_bands[3].q_x10 = (g.eq_bands[3].q_x10 as i32 + d).clamp(3, 100) as u8,
+        _ => return false,
+    }
+    true
+}
+
+fn page_for_fs_mode(mode: u8) -> UiPage {
+    match mode {
+        1 => UiPage::StompGig,
+        4 => UiPage::SetlistDeck,
+        _ => UiPage::Home,
+    }
+}
+
+fn build_selected_model_label(node: &FwNode, sel: usize) -> [u8; 24] {
+    let sel_eid = node.dsp.slots[sel].effect_id;
+    let sel_c = effect_category_from_id(sel_eid, sel);
+    let mut model_lbl = [0u8; 24];
+    if !opengp150_core::is_effect_empty(sel_eid) {
+        let src_str: &str = if sel_c == 3 {
+            let nam_idx = (node.dsp.slots[sel].params[opengp150_core::NAM_SLOT_PARAM_IDX]
+                .clamp(0.0, opengp150_core::NAM_BANK as f32)
+                + 0.5) as usize;
+            node.nam_slot_display_name(nam_idx)
+        } else if sel_c == 6 {
+            let cab_idx = (node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
+                .clamp(0.0, opengp150_core::CAB_IR_BANK as f32)
+                + 0.5) as usize;
+            node.cab_slot_display_name(cab_idx)
+        } else if is_amp_mix_effect(sel_eid, sel) {
+            let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
+            let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, 17.0) + 0.5) as usize;
+            let name_a = if a_idx >= 8 {
+                node.nam_slot_display_name(a_idx - 7)
+            } else {
+                opengp150_core::model_name(4, a_idx).1
+            };
+            let name_b = if b_idx >= 8 {
+                node.nam_slot_display_name(b_idx - 7)
+            } else {
+                opengp150_core::model_name(4, b_idx).1
+            };
+            let sa = name_a.as_bytes();
+            let sb = name_b.as_bytes();
+            let ta = sa.len().min(10);
+            model_lbl[..ta].copy_from_slice(&sa[..ta]);
+            if ta + 2 < model_lbl.len() {
+                model_lbl[ta] = b'+';
+                let tb = sb.len().min(model_lbl.len() - ta - 1);
+                model_lbl[ta + 1..ta + 1 + tb].copy_from_slice(&sb[..tb]);
+            }
+            ""
+        } else {
+            let mi = opengp150_core::effect_model_from_id(sel_eid, sel);
+            opengp150_core::model_name(sel_c, mi).1
+        };
+        let sb = src_str.as_bytes();
+        let cp = sb.len().min(model_lbl.len());
+        model_lbl[..cp].copy_from_slice(&sb[..cp]);
+    }
+    model_lbl
+}
 
 pub struct FramebufferSink {
     pub pixels: Vec<u16>,
@@ -112,11 +383,10 @@ pub fn write_png_rgba(path: &std::path::Path, width: usize, height: usize, rgba:
     }
     let mut raw = Vec::with_capacity(height * (1 + width * 4));
     for y in 0..height {
-        raw.push(0); // filter type: None
+        raw.push(0);
         let start = y * width * 4;
         raw.extend_from_slice(&rgba[start..start + width * 4]);
     }
-    // zlib stream with uncompressed deflate blocks (max 65535 bytes each)
     let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
     zlib.push(0x78);
     zlib.push(0x01);
@@ -136,8 +406,8 @@ pub fn write_png_rgba(path: &std::path::Path, width: usize, height: usize, rgba:
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
     ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // RGBA
+    ihdr[8] = 8;
+    ihdr[9] = 6;
     write_png_chunk(&mut png, b"IHDR", &ihdr);
     write_png_chunk(&mut png, b"IDAT", &zlib);
     write_png_chunk(&mut png, b"IEND", &[]);
@@ -152,25 +422,49 @@ pub fn write_png_rgba(path: &std::path::Path, width: usize, height: usize, rgba:
     Ok(())
 }
 
-fn render_node_to_fb(
-    node: &FwNode,
-    fb: &mut FramebufferSink,
-    cache: &mut UiRenderCache,
+struct EmuRenderState<'a> {
     page: UiPage,
     selected_block: u8,
     param_cursor: u8,
     param_scroll: u8,
     param_editing: bool,
     global_cursor: u8,
+    global_eq_cursor: u8,
+    exp_cursor: u8,
+    drum_cursor: u8,
     exp_pct: u8,
-    mode_toast: Option<&[u8]>,
+    exp2_pct: u8,
+    exp_cal_step: u8,
+    exp_cal_target: u8,
+    exp_draft: &'a ExpMenuDraft,
+    save_banner: bool,
+    bt_active: bool,
+    save_name: &'a [u8; 16],
+    save_cursor: u8,
+    meter_level: u8,
+    meter_clip: bool,
+    preset_dirty: bool,
+    gr_db_x10: u16,
+    mode_toast: Option<&'a [u8]>,
     tap_tempo_active: bool,
     tap_blink_on: bool,
     stomp_help_open: bool,
     help_page: u8,
+    auto_trim_rem_ms: u16,
+    auto_trim_peak: f32,
+    factory_reset_arm: bool,
+    cpu_pct: u8,
+    dsp_warn: u8,
     full_clear: bool,
+}
+
+fn render_node_to_fb(
+    node: &FwNode,
+    fb: &mut FramebufferSink,
+    cache: &mut UiRenderCache,
+    rs: &EmuRenderState<'_>,
 ) {
-    let sel = (selected_block as usize).min(BLOCK_COUNT - 1);
+    let sel = (rs.selected_block as usize).min(BLOCK_COUNT - 1);
     let mut cats = [0u8; BLOCK_COUNT];
     let mut amp_mix_mask = 0u16;
     let mut amp_mix_active = false;
@@ -185,15 +479,23 @@ fn render_node_to_fb(
         }
     }
     let sel_eid = node.dsp.slots[sel].effect_id;
-    let sel_c = effect_category_from_id(sel_eid, sel);
-    let mut model_lbl = [0u8; 24];
-    let fallback = opengp150_core::model_name(
-        sel_c,
-        opengp150_core::effect_model_from_id(sel_eid, sel),
-    )
-    .1;
-    let n = fallback.len().min(24);
-    model_lbl[..n].copy_from_slice(&fallback.as_bytes()[..n]);
+    let model_lbl = build_selected_model_label(node, sel);
+    let ui_global = if rs.page == UiPage::ExpMenu && rs.exp_cal_step == 0 {
+        rs.exp_draft.draft
+    } else {
+        node.global
+    };
+
+    let li = (ui_global.active_setlist_idx as usize).min(opengp150_core::SETLIST_COUNT - 1);
+    let sl = &node.setlist_bank.lists[li];
+    let si = (ui_global.active_song_idx as usize).min(opengp150_core::SETLIST_MAX_SONGS - 1);
+    let cnt = sl.song_count as usize;
+    let next_name: &[u8] = if cnt > 1 {
+        let ni = (si + 1) % cnt;
+        &sl.songs[ni].name
+    } else {
+        b""
+    };
 
     let ui = LcdUiState {
         slot: node.active_slot,
@@ -207,8 +509,8 @@ fn render_node_to_fb(
         block_routes: &node.dsp.routes,
         sample_rate: node.dsp.sample_rate,
         usb_configured: true,
-        cpu_pct: 42,
-        dsp_warn: 0,
+        cpu_pct: rs.cpu_pct,
+        dsp_warn: rs.dsp_warn,
         tuner_enabled: node.tuner.enabled,
         tuner_mode: node.tuner.mode,
         tuner_midi_note: node.tuner.note_idx,
@@ -220,36 +522,36 @@ fn render_node_to_fb(
         drum_subdivision: node.drum.subdivision,
         drum_volume: node.drum.volume,
         drum_sync: node.drum.sync,
-        drum_cursor: 0,
+        drum_cursor: rs.drum_cursor,
         bootloader_mode: false,
-        page,
+        page: rs.page,
         selected_block: sel as u8,
         selected_effect_id: sel_eid,
         selected_model_label: &model_lbl,
         block_params: &node.dsp.slots[sel].params,
-        param_cursor,
-        param_scroll,
-        param_editing,
-        global: &node.global,
-        global_cursor,
-        global_eq_cursor: 0,
-        exp_cursor: 0,
-        exp_pct,
-        exp_raw: ((exp_pct as u32 * 4095) / 100) as u16,
-        exp2_pct: 0,
-        exp2_raw: 0,
-        exp_cal_step: 0,
-        exp_cal_target: 0,
-        exp_draft_dirty: false,
-        save_banner: false,
-        bt_active: false,
-        save_name: &[b' '; 16],
-        save_cursor: 0,
-        meter_level: 36,
-        meter_clip: false,
-        preset_dirty: false,
-        gr_db_x10: 0,
-        battery_pct: 94,
+        param_cursor: rs.param_cursor,
+        param_scroll: rs.param_scroll,
+        param_editing: rs.param_editing,
+        global: &ui_global,
+        global_cursor: rs.global_cursor,
+        global_eq_cursor: rs.global_eq_cursor,
+        exp_cursor: rs.exp_cursor,
+        exp_pct: rs.exp_pct,
+        exp_raw: ((rs.exp_pct as u32 * 4095) / 100) as u16,
+        exp2_pct: rs.exp2_pct,
+        exp2_raw: ((rs.exp2_pct as u32 * 4095) / 100) as u16,
+        exp_cal_step: rs.exp_cal_step,
+        exp_cal_target: rs.exp_cal_target,
+        exp_draft_dirty: rs.exp_draft.dirty,
+        save_banner: rs.save_banner,
+        bt_active: rs.bt_active,
+        save_name: rs.save_name,
+        save_cursor: rs.save_cursor,
+        meter_level: rs.meter_level,
+        meter_clip: rs.meter_clip,
+        preset_dirty: rs.preset_dirty,
+        gr_db_x10: rs.gr_db_x10,
+        battery_pct: node.battery_pct,
         battery_charging: false,
         stomp_active_mask: node.stomp_active_mask(),
         midi_learn_active: false,
@@ -257,78 +559,180 @@ fn render_node_to_fb(
         midi_cfg: &node.midi_cfg,
         ota_pct: None,
         active_scene: node.active_scenes.active_scene,
-        looper: node.looper.status(
-            node.dsp.sample_rate,
-            opengp150_core::looper::LOOPER_MAX_SAMPLES,
-        ),
+        looper: node.looper.status(node.dsp.sample_rate, LOOPER_MAX_SAMPLES),
         cpu_guard_banner: false,
-        stomp_help_open,
-        help_page,
-        mode_toast,
-        tap_tempo_active,
-        tap_blink_on,
+        stomp_help_open: rs.stomp_help_open,
+        help_page: rs.help_page,
+        mode_toast: rs.mode_toast,
+        tap_tempo_active: rs.tap_tempo_active,
+        tap_blink_on: rs.tap_blink_on,
         exp1_b_active: node.exp1_b_active,
-        setlist_name: b"Live Set 1",
-        setlist_song_idx: 0,
-        setlist_song_count: 4,
-        setlist_now_name: node.active_preset[0x2C..0x3C].as_ref(),
-        setlist_next_name: b"Clean Verse",
-        setlist_preset_idx: node.active_slot,
-        setlist_scene_idx: node.active_scenes.active_scene,
-        auto_trim_rem_ms: 2800,
-        auto_trim_peak: 0.65,
-        auto_trim_rec_db: opengp150_core::recommend_input_trim_db(0.65, node.global.input_level_db),
-        factory_reset_arm: false,
+        setlist_name: &sl.name,
+        setlist_song_idx: ui_global.active_song_idx,
+        setlist_song_count: sl.song_count,
+        setlist_now_name: &sl.songs[si].name,
+        setlist_next_name: next_name,
+        setlist_preset_idx: sl.songs[si].preset_idx as u16,
+        setlist_scene_idx: sl.songs[si].default_scene,
+        auto_trim_rem_ms: rs.auto_trim_rem_ms,
+        auto_trim_peak: rs.auto_trim_peak,
+        auto_trim_rec_db: opengp150_core::recommend_input_trim_db(
+            rs.auto_trim_peak,
+            node.global.input_level_db,
+        ),
+        factory_reset_arm: rs.factory_reset_arm,
     };
-    render_ui_frame(fb, cache, &ui, full_clear);
+    render_ui_frame(fb, cache, &ui, rs.full_clear);
 }
 
 fn build_demo_node() -> FwNode {
     let mut node = FwNode::new();
     node.init_defaults();
-    node.global.footswitch_mode = 1; // Stomp Deck
+    node.setlist_bank = SetlistBank::defaults();
+    node.global.footswitch_mode = 1;
     node.dsp.tempo_bpm = 120;
     node.battery_pct = 94;
-    node.set_slot_power(9, true); // DLY ON
-    node.set_slot_power(10, true); // RVB ON
-    node.set_slot_power(4, true); // AMP ON
-    node.set_slot_power(6, true); // CAB ON
+    node.set_slot_power(9, true);
+    node.set_slot_power(10, true);
+    node.set_slot_power(4, true);
+    node.set_slot_power(6, true);
     node.midi_cfg.stomps[0].enabled = true;
     node.midi_cfg.stomps[0].targets[0].kind = 1;
-    node.midi_cfg.stomps[0].targets[0].slot = 9; // DLY
+    node.midi_cfg.stomps[0].targets[0].slot = 9;
     node.midi_cfg.stomps[1].enabled = true;
     node.midi_cfg.stomps[1].targets[0].kind = 1;
-    node.midi_cfg.stomps[1].targets[0].slot = 10; // RVB
+    node.midi_cfg.stomps[1].targets[0].slot = 10;
     node.midi_cfg.stomps[2].enabled = true;
-    node.midi_cfg.stomps[2].targets[0].kind = 2; // AMP A/B
+    node.midi_cfg.stomps[2].targets[0].kind = 2;
     node.midi_cfg.stomps[3].enabled = true;
-    node.midi_cfg.stomps[3].targets[0].kind = 5; // TUNER
+    node.midi_cfg.stomps[3].targets[0].kind = 5;
     node
+}
+
+fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
+    let mut node = build_demo_node();
+    let mut fb = FramebufferSink::new();
+    let mut cache = UiRenderCache::new();
+    let exp_draft = {
+        let mut d = ExpMenuDraft::new();
+        d.begin(&node.global);
+        d
+    };
+    let save_name = copy_preset_name_for_edit(&node.active_preset[0x2c..0x3c]);
+    let key = screen.trim().to_ascii_lowercase();
+
+    let page;
+    let mut selected_block = 4u8;
+    let mut global_cursor = 0u8;
+    let mut auto_trim_rem_ms = 0u16;
+    let mut auto_trim_peak = 0.0f32;
+    let mut meter_level = 36u8;
+    let mut cpu_pct = 58u8;
+    let mut dsp_warn = 0u8;
+
+    match key.as_str() {
+        "home" => {
+            node.global.footswitch_mode = 0;
+            page = UiPage::Home;
+            selected_block = 4;
+            meter_level = 64;
+        }
+        "params" | "cab" => {
+            page = UiPage::BlockParams;
+            selected_block = 6; // CAB slot (shows IR Res, Out Mode, Dual Mics)
+            node.set_slot_power(6, true);
+        }
+        "chain" | "editchain" => {
+            page = UiPage::EditChain;
+            selected_block = 4;
+        }
+        "global" => {
+            page = UiPage::GlobalMenu;
+            global_cursor = 28; // scrolled tail showing Auto Trim & FactoryRst
+        }
+        "setlist" => {
+            node.global.footswitch_mode = 4;
+            page = UiPage::SetlistDeck;
+        }
+        "rhythm" | "drum" => {
+            node.drum.enabled = true;
+            node.drum.style = 14; // Odd 5/4
+            node.drum.bpm = 132;
+            node.drum.volume = 75;
+            page = UiPage::DrumMenu;
+        }
+        "looper" => {
+            page = UiPage::Looper;
+            node.looper.state = LooperState::Playing;
+            node.looper.loop_len = (node.dsp.sample_rate as usize) * 32;
+            node.looper.pos = (node.dsp.sample_rate as usize) * 14;
+            cpu_pct = 59;
+            dsp_warn = 0;
+        }
+        "tuner" => {
+            page = UiPage::Home;
+            node.tuner.enabled = true;
+            node.tuner.mode = 2; // MUTED
+            node.tuner.note_idx = 4; // E
+            node.tuner.octave = 2;
+            node.tuner.cents = 0;
+            node.tuner.freq_hz = 82.41;
+            meter_level = 52;
+        }
+        "autotrim" | "trim" => {
+            page = UiPage::AutoTrimWizard;
+            auto_trim_rem_ms = 2800;
+            auto_trim_peak = 0.71;
+        }
+        _ => {
+            node.global.footswitch_mode = 1;
+            page = UiPage::StompGig;
+            meter_level = 42;
+        }
+    }
+
+    let rs = EmuRenderState {
+        page,
+        selected_block,
+        param_cursor: 0,
+        param_scroll: 0,
+        param_editing: false,
+        global_cursor,
+        global_eq_cursor: 0,
+        exp_cursor: 0,
+        drum_cursor: 0,
+        exp_pct: 50,
+        exp2_pct: 0,
+        exp_cal_step: 0,
+        exp_cal_target: 0,
+        exp_draft: &exp_draft,
+        save_banner: false,
+        bt_active: false,
+        save_name: &save_name,
+        save_cursor: 0,
+        meter_level,
+        meter_clip: false,
+        preset_dirty: false,
+        gr_db_x10: 0,
+        mode_toast: None,
+        tap_tempo_active: false,
+        tap_blink_on: false,
+        stomp_help_open: false,
+        help_page: 0,
+        auto_trim_rem_ms,
+        auto_trim_peak,
+        factory_reset_arm: false,
+        cpu_pct,
+        dsp_warn,
+        full_clear: true,
+    };
+    render_node_to_fb(&node, &mut fb, &mut cache, &rs);
+    (key, fb)
 }
 
 /// Renders the full-screen Stomp Deck LCD frame headlessly to a crisp `640x480` PNG.
 pub fn run_headless_screenshot(path: &str) -> Result<(), String> {
-    let node = build_demo_node();
-    let mut fb = FramebufferSink::new();
-    let mut cache = UiRenderCache::new();
-    render_node_to_fb(
-        &node,
-        &mut fb,
-        &mut cache,
-        UiPage::StompGig,
-        4,
-        0,
-        0,
-        false,
-        0,
-        50,
-        None,
-        false,
-        false,
-        false,
-        0,
-        true,
-    );
+    let (_, fb) = render_snapshot_fb("stomp");
     let (w, h, rgba) = fb.to_rgba_scaled(2);
     let p = std::path::Path::new(path);
     write_png_rgba(p, w, h, &rgba)?;
@@ -336,59 +740,20 @@ pub fn run_headless_screenshot(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Renders a specific emulator LCD screen (`stomp`, `setlist`, `rhythm`, `autotrim`) headlessly to PNG.
+/// Renders any supported emulator LCD screen (`home`, `stomp`, `params`, `chain`, `global`,
+/// `setlist`, `rhythm`, `looper`, `tuner`, `autotrim`) headlessly via `render_node_to_fb`.
 pub fn run_headless_page_screenshot(screen: &str, path: &str) -> Result<(), String> {
-    let mut node = build_demo_node();
-    let mut fb = FramebufferSink::new();
-    let mut cache = UiRenderCache::new();
-    match screen.trim().to_ascii_lowercase().as_str() {
-        "setlist" => {
-            node.setlist_bank = opengp150_core::SetlistBank::defaults();
-            let sl = &node.setlist_bank.lists[0];
-            opengp150_core::lcd_ui::render_setlist_deck(
-                &mut fb,
-                &sl.songs[0].name,
-                sl.songs[0].preset_idx as u16,
-                sl.songs[0].default_scene,
-                (sl.songs[0].bpm_tenths / 10).max(40),
-                88,
-                &sl.name,
-                0,
-                sl.song_count,
-                &sl.songs[1].name,
-            );
-        }
-        "rhythm" | "drum" => {
-            node.drum.enabled = true;
-            node.drum.style = 14; // Odd 5/4 showcase
-            node.drum.bpm = 132;
-            node.drum.volume = 75;
-            render_node_to_fb(
-                &node, &mut fb, &mut cache, UiPage::DrumMenu, 4, 0, 0, false,
-                0, 50, None, false, false, false, 0, true,
-            );
-        }
-        "autotrim" | "trim" => {
-            opengp150_core::lcd_ui::render_auto_trim_wizard(
-                &mut fb,
-                2800,
-                0.71,
-                node.global.input_level_db,
-                opengp150_core::recommend_input_trim_db(0.71, node.global.input_level_db),
-            );
-        }
-        _ => {
-            render_node_to_fb(
-                &node, &mut fb, &mut cache, UiPage::StompGig, 4, 0, 0, false,
-                0, 50, None, false, false, false, 0, true,
-            );
-        }
-    }
+    let (key, fb) = render_snapshot_fb(screen);
     let (w, h, rgba) = fb.to_rgba_scaled(2);
     let p = std::path::Path::new(path);
     write_png_rgba(p, w, h, &rgba)?;
-    println!("Saved GP-150 emulator screenshot ({screen}): {} ({w}x{h})", p.display());
+    println!("Saved GP-150 emulator screenshot ({key}): {} ({w}x{h})", p.display());
     Ok(())
+}
+
+/// Renders `screen` into an RGB565 `320x240` framebuffer for automated parity tests.
+pub fn render_emulator_screen_for_test(screen: &str) -> Vec<u16> {
+    render_snapshot_fb(screen).1.pixels
 }
 
 struct EmulatorApp {
@@ -397,19 +762,43 @@ struct EmulatorApp {
     cache: UiRenderCache,
     tex: Option<egui::TextureHandle>,
     fs_ctrl: FootswitchCtrl,
+    exp_draft: ExpMenuDraft,
     start_instant: Instant,
+    last_tick_ms: u32,
     page: UiPage,
+    save_prev_page: UiPage,
     selected_block: u8,
     param_cursor: u8,
     param_scroll: u8,
     param_editing: bool,
     global_cursor: u8,
+    global_eq_cursor: u8,
+    exp_cursor: u8,
+    drum_cursor: u8,
     exp_pct: u8,
+    exp2_pct: u8,
+    exp_cal_step: u8,
+    exp_cal_target: u8,
+    save_name: [u8; 16],
+    save_cursor: u8,
+    save_banner_until_ms: u32,
+    bt_active: bool,
+    preset_dirty: bool,
+    meter_level: u8,
+    meter_clip: bool,
+    gr_db_x10: u16,
+    cpu_pct: u8,
+    dsp_warn: u8,
     scale: usize,
     mode_toast_until_ms: u32,
     mode_toast_code: u8,
     stomp_help_open: bool,
     help_page: u8,
+    factory_reset_arm: bool,
+    auto_trim_until_ms: u32,
+    auto_trim_peak: f32,
+    strum_active: bool,
+    synth_phase: f32,
     fs_a_down: bool,
     fs_b_down: bool,
     fs_ab_down: bool,
@@ -418,42 +807,516 @@ struct EmulatorApp {
     last_rec_ms: u32,
     status_msg: String,
     dirty_full: bool,
+    last_auto_trim_bucket: u16,
+    last_song_idx: u8,
 }
 
 impl EmulatorApp {
     fn new() -> Self {
+        let node = build_demo_node();
+        let mut exp_draft = ExpMenuDraft::new();
+        exp_draft.begin(&node.global);
+        let save_name = copy_preset_name_for_edit(&node.active_preset[0x2c..0x3c]);
         Self {
-            node: build_demo_node(),
+            node,
             fb: FramebufferSink::new(),
             cache: UiRenderCache::new(),
             tex: None,
             fs_ctrl: FootswitchCtrl::new(),
+            exp_draft,
             start_instant: Instant::now(),
+            last_tick_ms: 0,
             page: UiPage::StompGig,
+            save_prev_page: UiPage::StompGig,
             selected_block: 4,
             param_cursor: 0,
             param_scroll: 0,
             param_editing: false,
             global_cursor: 0,
+            global_eq_cursor: 0,
+            exp_cursor: 0,
+            drum_cursor: 0,
             exp_pct: 50,
+            exp2_pct: 0,
+            exp_cal_step: 0,
+            exp_cal_target: 0,
+            save_name,
+            save_cursor: 0,
+            save_banner_until_ms: 0,
+            bt_active: false,
+            preset_dirty: false,
+            meter_level: 0,
+            meter_clip: false,
+            gr_db_x10: 0,
+            cpu_pct: 42,
+            dsp_warn: 0,
             scale: 2,
             mode_toast_until_ms: 0,
             mode_toast_code: 0,
             stomp_help_open: false,
             help_page: 0,
+            factory_reset_arm: false,
+            auto_trim_until_ms: 0,
+            auto_trim_peak: 0.0,
+            strum_active: false,
+            synth_phase: 0.0,
             fs_a_down: false,
             fs_b_down: false,
             fs_ab_down: false,
             recording_dir: None,
             rec_frame_idx: 0,
             last_rec_ms: 0,
-            status_msg: "Ready · Hold FS B=Mode · Hold FS A=Tap · Space=A+B Tuner".to_string(),
+            status_msg: "1:1 HW Emulator · Hold FS B=Mode · Hold FS A=Tap · Space=A+B Tuner".to_string(),
             dirty_full: true,
+            last_auto_trim_bucket: 0,
+            last_song_idx: 0,
         }
     }
 
     fn now_ms(&self) -> u32 {
         self.start_instant.elapsed().as_millis() as u32
+    }
+
+    fn clamp_param_menu(&mut self, was_editing_model: bool) {
+        let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+        let eid = self.node.dsp.slots[sel].effect_id;
+        let (nc, ns) = opengp150_core::clamp_menu_after_effect_change(
+            eid,
+            sel,
+            was_editing_model,
+            self.param_cursor,
+            self.param_scroll,
+            5,
+        );
+        self.param_cursor = nc;
+        self.param_scroll = ns;
+    }
+
+    fn tick_dsp(&mut self, now_ms: u32) {
+        let dt_ms = now_ms.wrapping_sub(self.last_tick_ms).min(100);
+        if dt_ms < 16 {
+            return;
+        }
+        self.last_tick_ms = now_ms;
+
+        // Run a few 64-sample audio blocks through the real DspEngine so meters, tuner & auto-trim live-update.
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        let mut peak = 0.0f32;
+        let sr = self.node.dsp.sample_rate.max(44_100) as f32;
+        let blocks = if self.strum_active { 4 } else { 1 };
+        for _ in 0..blocks {
+            if self.strum_active {
+                let inc = 82.41_f32 * core::f32::consts::TAU / sr;
+                for i in 0..64 {
+                    let s = (self.synth_phase.sin() * 0.45
+                        + (self.synth_phase * 1.4983).sin() * 0.25
+                        + (self.synth_phase * 2.0).sin() * 0.12)
+                        * 0.85;
+                    self.synth_phase = (self.synth_phase + inc) % core::f32::consts::TAU;
+                    l[i] = s;
+                    r[i] = s;
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            self.node.dsp.process_stereo_block(&mut l, &mut r);
+        }
+
+        let mut out_peak = 0.0f32;
+        for i in 0..64 {
+            out_peak = out_peak.max(l[i].abs()).max(r[i].abs());
+        }
+        self.meter_level = peak_to_meter_pct(out_peak);
+        self.meter_clip = out_peak >= 0.99;
+
+        if self.node.tuner.enabled {
+            if self.strum_active {
+                self.node.tuner.note_idx = 4; // E
+                self.node.tuner.octave = 2;
+                self.node.tuner.cents = 0;
+                self.node.tuner.freq_hz = 82.41;
+            } else {
+                self.node.tuner.note_idx = 255;
+                self.node.tuner.freq_hz = 0.0;
+            }
+        }
+
+        if self.page == UiPage::AutoTrimWizard && self.auto_trim_until_ms != 0 {
+            if peak > self.auto_trim_peak {
+                self.auto_trim_peak = peak;
+            }
+            let rem = if self.auto_trim_until_ms.wrapping_sub(now_ms) < 0x8000_0000 {
+                self.auto_trim_until_ms.wrapping_sub(now_ms).min(5000) as u16
+            } else {
+                self.auto_trim_until_ms = 0;
+                0
+            };
+            let bucket = rem / 100;
+            if bucket != self.last_auto_trim_bucket || self.strum_active {
+                self.last_auto_trim_bucket = bucket;
+                self.dirty_full = true;
+            }
+        }
+
+        if self.node.looper.state == LooperState::Playing
+            || self.node.looper.state == LooperState::Recording
+            || self.node.looper.state == LooperState::Overdubbing
+        {
+            let step = ((sr * dt_ms as f32) / 1000.0) as usize;
+            if self.node.looper.state == LooperState::Recording {
+                self.node.looper.loop_len =
+                    (self.node.looper.loop_len + step).min(LOOPER_MAX_SAMPLES);
+                self.node.looper.pos = self.node.looper.loop_len;
+            } else if self.node.looper.loop_len > 0 {
+                self.node.looper.pos = (self.node.looper.pos + step) % self.node.looper.loop_len;
+            }
+        }
+
+        let mp = self.node.dsp.measured_cpu_pct;
+        if mp > 0.1 {
+            self.cpu_pct = mp.clamp(0.0, 100.0) as u8;
+        }
+        self.dsp_warn = if self.cpu_pct >= 88 {
+            2
+        } else if self.cpu_pct >= 70 {
+            1
+        } else {
+            0
+        };
+    }
+
+    fn apply_para_turn(&mut self, delta: i8, now_ms: u32) {
+        if delta == 0 {
+            return;
+        }
+        match self.page {
+            UiPage::Home | UiPage::StompGig => {
+                self.selected_block =
+                    step_selected_in_order(&self.node.dsp.order, self.selected_block, delta);
+                self.clamp_param_menu(false);
+            }
+            UiPage::EditChain => {
+                if self.param_editing {
+                    move_slot_in_order(&mut self.node, self.selected_block as usize, delta);
+                    self.preset_dirty = true;
+                } else {
+                    self.selected_block =
+                        step_selected_in_order(&self.node.dsp.order, self.selected_block, delta);
+                    self.clamp_param_menu(false);
+                }
+            }
+            UiPage::BlockParams => {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let eid = self.node.dsp.slots[sel].effect_id;
+                let descs = effect_param_descs(eid, sel);
+                if self.param_editing {
+                    let was_model = descs
+                        .get(self.param_cursor as usize)
+                        .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
+                    adjust_block_param(&mut self.node, sel, self.param_cursor as usize, delta);
+                    self.clamp_param_menu(was_model);
+                    self.preset_dirty = true;
+                } else if !descs.is_empty() {
+                    let count = descs.len();
+                    let cat = effect_category_from_id(eid, sel);
+                    let ir_val = self.node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
+                    let nam_pwr = self.node.dsp.slots[sel].params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
+                    let step_dir = if delta >= 0 { 1i16 } else { -1i16 };
+                    let mut next_cur = ((self.param_cursor as i16 + step_dir)
+                        .rem_euclid(count as i16)) as usize;
+                    for _ in 0..count {
+                        let d = &descs[next_cur];
+                        if !opengp150_core::is_cab_param_disabled_for_ir(cat, d.param_idx, ir_val)
+                            && !opengp150_core::is_nam_power_param_disabled(cat, d.param_idx, nam_pwr)
+                        {
+                            break;
+                        }
+                        next_cur = ((next_cur as i16 + step_dir).rem_euclid(count as i16)) as usize;
+                    }
+                    self.param_cursor = next_cur as u8;
+                    self.clamp_param_menu(false);
+                }
+            }
+            UiPage::GlobalMenu => {
+                if self.param_editing {
+                    let cur = self.global_cursor as usize;
+                    if cur == 7 {
+                        self.bt_active = !self.bt_active;
+                    } else {
+                        let _ = adjust_global_item(&mut self.node, cur, delta);
+                    }
+                } else {
+                    self.factory_reset_arm = false;
+                    self.global_cursor = ((self.global_cursor as i16 + delta as i16)
+                        .rem_euclid(GLOBAL_MENU_ITEMS as i16))
+                        as u8;
+                }
+            }
+            UiPage::GlobalEqMenu => {
+                if self.param_editing {
+                    let _ = adjust_global_eq_item(&mut self.node, self.global_eq_cursor as usize, delta);
+                } else {
+                    self.global_eq_cursor = ((self.global_eq_cursor as i16 + delta as i16)
+                        .rem_euclid(GLOBAL_EQ_MENU_ITEMS as i16))
+                        as u8;
+                }
+            }
+            UiPage::ExpMenu => {
+                if self.exp_cal_step == 0 {
+                    if self.param_editing {
+                        let _ = self.exp_draft.step_item(self.exp_cursor as usize, delta);
+                    } else {
+                        self.exp_cursor = ((self.exp_cursor as i16 + delta as i16)
+                            .rem_euclid(EXP_MENU_ITEMS as i16))
+                            as u8;
+                    }
+                }
+            }
+            UiPage::DrumMenu => {
+                if self.param_editing {
+                    match self.drum_cursor {
+                        0 => self.node.drum.enabled = !self.node.drum.enabled,
+                        1 => {
+                            self.node.drum.style = ((self.node.drum.style as i16 + delta as i16)
+                                .rem_euclid(opengp150_core::drums::DRUM_STYLE_COUNT as i16))
+                                as u8;
+                        }
+                        2 => {
+                            let bpm = (self.node.drum.bpm as i32 + delta as i32).clamp(40, 250) as u16;
+                            self.node.set_drum_bpm(bpm);
+                        }
+                        3 => {
+                            self.node.drum.subdivision =
+                                ((self.node.drum.subdivision as i16 + delta as i16)
+                                    .rem_euclid(opengp150_core::drums::DRUM_SUBDIV_COUNT as i16))
+                                    as u8;
+                        }
+                        4 => {
+                            self.node.drum.volume =
+                                (self.node.drum.volume as i32 + delta as i32).clamp(0, 100) as u8;
+                        }
+                        _ => self.node.set_drum_sync(!self.node.drum.sync),
+                    }
+                } else {
+                    self.drum_cursor = ((self.drum_cursor as i16 + delta as i16)
+                        .rem_euclid(DRUM_MENU_ITEMS as i16)) as u8;
+                }
+            }
+            UiPage::SetlistDeck => {
+                if self.node.step_setlist_song(delta as i32) {
+                    self.clamp_param_menu(false);
+                    self.dirty_full = true;
+                }
+            }
+            UiPage::SavePrompt => {
+                let c = (self.save_cursor as usize).min(15);
+                self.save_name[c] = step_save_char(self.save_name[c], delta);
+            }
+            UiPage::HelpGuide => {
+                let d = if delta >= 0 { 1i16 } else { -1i16 };
+                self.help_page = ((self.help_page as i16 + d).rem_euclid(HELP_GUIDE_PAGES as i16)) as u8;
+                self.dirty_full = true;
+            }
+            UiPage::Looper | UiPage::AutoTrimWizard => {}
+        }
+        let _ = now_ms;
+    }
+
+    fn apply_para_push(&mut self, now_ms: u32) {
+        match self.page {
+            UiPage::Home => {
+                self.page = UiPage::BlockParams;
+                self.param_editing = false;
+                self.clamp_param_menu(false);
+                self.dirty_full = true;
+            }
+            UiPage::BlockParams | UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
+                self.param_editing = !self.param_editing;
+            }
+            UiPage::GlobalMenu => match self.global_cursor {
+                12 => {
+                    self.page = UiPage::GlobalEqMenu;
+                    self.param_editing = false;
+                    self.dirty_full = true;
+                }
+                13 => {
+                    self.page = UiPage::ExpMenu;
+                    self.exp_draft.begin(&self.node.global);
+                    self.param_editing = false;
+                    self.dirty_full = true;
+                }
+                24 => {
+                    self.page = UiPage::Looper;
+                    self.param_editing = false;
+                    self.dirty_full = true;
+                }
+                25 => {
+                    self.page = UiPage::HelpGuide;
+                    self.help_page = 0;
+                    self.param_editing = false;
+                    self.dirty_full = true;
+                }
+                26 => {
+                    self.status_msg = "DFU Mode requested (simulated — no hardware reboot)".to_string();
+                }
+                27 => {
+                    self.page = UiPage::AutoTrimWizard;
+                    self.auto_trim_until_ms = now_ms.wrapping_add(5000);
+                    self.auto_trim_peak = 0.0;
+                    self.param_editing = false;
+                    self.dirty_full = true;
+                }
+                28 => {
+                    if !self.factory_reset_arm {
+                        self.factory_reset_arm = true;
+                        self.status_msg = "Factory Reset ARMED — push PARA again to confirm".to_string();
+                    } else {
+                        self.factory_reset_arm = false;
+                        self.node.perform_factory_reset(2);
+                        self.node.setlist_bank = SetlistBank::defaults();
+                        self.page = UiPage::Home;
+                        self.selected_block = 0;
+                        self.param_editing = false;
+                        self.preset_dirty = false;
+                        self.dirty_full = true;
+                        self.status_msg = "Factory Reset complete (simulated)".to_string();
+                    }
+                }
+                _ => {
+                    self.param_editing = !self.param_editing;
+                }
+            },
+            UiPage::ExpMenu => {
+                let cur = self.exp_cursor as usize;
+                if cur == 5 || cur == 9 {
+                    self.exp_cal_target = u8::from(cur == 9);
+                    self.exp_cal_step = 1;
+                    self.param_editing = false;
+                    self.exp_draft.cancel(&self.node.global);
+                } else if self.param_editing || self.exp_draft.dirty {
+                    self.param_editing = false;
+                    let _ = self.exp_draft.commit_into(&mut self.node, self.exp_pct, self.exp2_pct);
+                } else {
+                    self.param_editing = true;
+                }
+            }
+            UiPage::SetlistDeck => {
+                self.page = UiPage::Home;
+                self.dirty_full = true;
+            }
+            UiPage::AutoTrimWizard => {
+                let rec = opengp150_core::recommend_input_trim_db(
+                    self.auto_trim_peak,
+                    self.node.global.input_level_db,
+                );
+                if self.auto_trim_peak >= 0.001 {
+                    self.node.global.input_level_db = rec;
+                    self.status_msg = format!("Applied Auto Trim: {rec:+} dB");
+                }
+                self.auto_trim_until_ms = 0;
+                self.page = UiPage::Home;
+                self.dirty_full = true;
+            }
+            UiPage::SavePrompt => {
+                self.save_cursor = (self.save_cursor + 1) % 16;
+            }
+            UiPage::Looper => {
+                self.node.looper_action(2); // Undo
+            }
+            UiPage::HelpGuide => {
+                self.help_page = (self.help_page + 1) % HELP_GUIDE_PAGES;
+                self.dirty_full = true;
+            }
+            UiPage::StompGig => {
+                self.stomp_help_open = !self.stomp_help_open;
+                self.dirty_full = true;
+            }
+        }
+    }
+
+    fn apply_back(&mut self) {
+        if self.node.tuner.enabled {
+            self.node.tuner.enabled = false;
+        } else if self.page == UiPage::StompGig && self.stomp_help_open {
+            self.stomp_help_open = false;
+            self.dirty_full = true;
+        } else if self.page == UiPage::GlobalMenu && self.factory_reset_arm {
+            self.factory_reset_arm = false;
+            self.status_msg = "Factory Reset cancelled".to_string();
+        } else if self.page == UiPage::ExpMenu && self.exp_draft.dirty {
+            self.exp_draft.cancel(&self.node.global);
+            self.param_editing = false;
+        } else if self.page == UiPage::AutoTrimWizard {
+            self.auto_trim_until_ms = 0;
+            self.page = UiPage::GlobalMenu;
+            self.dirty_full = true;
+        } else if self.page == UiPage::SavePrompt {
+            self.page = self.save_prev_page;
+            self.dirty_full = true;
+        } else if self.page == UiPage::GlobalEqMenu || self.page == UiPage::ExpMenu || self.page == UiPage::HelpGuide {
+            self.page = UiPage::GlobalMenu;
+            self.param_editing = false;
+            self.dirty_full = true;
+        } else if self.page == UiPage::Home {
+            self.page = UiPage::StompGig;
+            self.dirty_full = true;
+        } else {
+            self.page = UiPage::Home;
+            self.param_editing = false;
+            self.dirty_full = true;
+        }
+    }
+
+    fn apply_knob(&mut self, idx: usize, delta: i8) {
+        if delta == 0 {
+            return;
+        }
+        match self.page {
+            UiPage::Home | UiPage::BlockParams => {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let row = if self.page == UiPage::Home { idx } else { self.param_cursor as usize };
+                adjust_block_param(&mut self.node, sel, row, delta);
+                self.preset_dirty = true;
+            }
+            UiPage::GlobalMenu => {
+                self.global_cursor = ((self.global_cursor as i16 + delta as i16)
+                    .rem_euclid(GLOBAL_MENU_ITEMS as i16)) as u8;
+            }
+            UiPage::SavePrompt => {
+                if idx == 0 {
+                    self.save_cursor = ((self.save_cursor as i16 + delta as i16).rem_euclid(16)) as u8;
+                } else if idx == 1 {
+                    let s = ((self.node.active_slot as i32 + delta as i32 - 1).rem_euclid(99) + 1) as u16;
+                    self.node.active_slot = s;
+                } else {
+                    let c = (self.save_cursor as usize).min(15);
+                    self.save_name[c] = step_save_char(self.save_name[c], delta);
+                }
+            }
+            UiPage::DrumMenu => {
+                match idx {
+                    0 => {
+                        self.node.drum.style = ((self.node.drum.style as i16 + delta as i16)
+                            .rem_euclid(opengp150_core::drums::DRUM_STYLE_COUNT as i16)) as u8;
+                    }
+                    1 => {
+                        let bpm = (self.node.drum.bpm as i32 + delta as i32).clamp(40, 250) as u16;
+                        self.node.set_drum_bpm(bpm);
+                    }
+                    _ => {
+                        self.node.drum.volume =
+                            (self.node.drum.volume as i32 + delta as i32).clamp(0, 100) as u8;
+                    }
+                }
+            }
+            _ => self.apply_para_turn(delta, self.now_ms()),
+        }
     }
 
     fn apply_fs_action(&mut self, action: FsAction, now_ms: u32) {
@@ -463,7 +1326,7 @@ impl EmulatorApp {
                 self.node.tuner.enabled = !self.node.tuner.enabled;
                 if self.node.tuner.enabled {
                     self.page = UiPage::Home;
-                    self.node.tuner.note_idx = 4; // E
+                    self.node.tuner.note_idx = 4;
                     self.node.tuner.octave = 2;
                     self.node.tuner.cents = 0;
                     self.status_msg = "Tuner ON ([A] Mute/Bypass, [B] Exit)".to_string();
@@ -485,26 +1348,35 @@ impl EmulatorApp {
                 self.status_msg = "Tuner Exit".to_string();
                 self.dirty_full = true;
             }
-            FsAction::CycleQuickMode(m) => {
-                self.node.global.footswitch_mode = m;
-                self.page = if m == 1 { UiPage::StompGig } else { UiPage::Home };
-                self.mode_toast_code = m;
+            FsAction::CycleQuickMode(next_mode) => {
+                let eff_mode = if self.node.global.setlist_in_cycle && self.node.global.footswitch_mode == 2 {
+                    4
+                } else if self.node.global.footswitch_mode == 4 {
+                    0
+                } else {
+                    next_mode
+                };
+                self.node.global.footswitch_mode = eff_mode;
+                self.page = page_for_fs_mode(eff_mode);
+                self.mode_toast_code = eff_mode;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
+                self.stomp_help_open = false;
+                self.param_editing = false;
                 self.dirty_full = true;
                 self.status_msg = format!(
-                    "Mode switched -> {}",
-                    match m {
-                        1 => "STOMP",
-                        2 => "SCENE",
-                        _ => "PRESET",
-                    }
+                    "Mode -> {}",
+                    String::from_utf8_lossy(FootswitchCtrl::mode_toast_label(eff_mode))
                 );
             }
             FsAction::CycleAllMode => {
-                let m = (self.node.global.footswitch_mode + 1) % 4;
+                let wrap = if self.node.global.setlist_in_cycle { 5 } else { 4 };
+                let m = (self.node.global.footswitch_mode + 1) % wrap;
                 self.node.global.footswitch_mode = m;
+                self.page = page_for_fs_mode(m);
                 self.mode_toast_code = m;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
+                self.stomp_help_open = false;
+                self.param_editing = false;
                 self.dirty_full = true;
             }
             FsAction::TapTempoHit => {
@@ -532,7 +1404,13 @@ impl EmulatorApp {
                 self.node.apply_drum_tap_tempo(now_ms);
             }
             FsAction::StepPreset(d) => {
-                self.node.step_preset(d);
+                if self.node.global.footswitch_mode == 4 || self.page == UiPage::SetlistDeck {
+                    let _ = self.node.step_setlist_song(d as i32);
+                } else {
+                    self.node.step_preset(d);
+                }
+                self.clamp_param_menu(false);
+                self.preset_dirty = false;
                 self.dirty_full = true;
             }
             FsAction::StepScene(d) => {
@@ -568,30 +1446,20 @@ impl EmulatorApp {
 impl eframe::App for EmulatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now_ms = self.now_ms();
+        self.tick_dsp(now_ms);
+
         let (kb_a, kb_b, kb_ab) = ctx.input(|i| {
             if i.key_pressed(egui::Key::ArrowLeft) {
-                self.selected_block = ((self.selected_block as i16 - 1).rem_euclid(12)) as u8;
+                self.apply_para_turn(-1, now_ms);
             }
             if i.key_pressed(egui::Key::ArrowRight) {
-                self.selected_block = ((self.selected_block as i16 + 1).rem_euclid(12)) as u8;
+                self.apply_para_turn(1, now_ms);
             }
             if i.key_pressed(egui::Key::Enter) {
-                if matches!(self.page, UiPage::Home | UiPage::StompGig) {
-                    self.page = UiPage::BlockParams;
-                } else {
-                    self.param_editing = !self.param_editing;
-                }
-                self.dirty_full = true;
+                self.apply_para_push(now_ms);
             }
             if i.key_pressed(egui::Key::Escape) {
-                self.page = if self.node.global.footswitch_mode == 1 {
-                    UiPage::StompGig
-                } else {
-                    UiPage::Home
-                };
-                self.param_editing = false;
-                self.stomp_help_open = false;
-                self.dirty_full = true;
+                self.apply_back();
             }
             (
                 i.key_down(egui::Key::A),
@@ -621,6 +1489,18 @@ impl eframe::App for EmulatorApp {
         if self.mode_toast_until_ms != 0 && !self.fs_ctrl.mode_toast_active(now_ms) {
             self.mode_toast_until_ms = 0;
         }
+        if self.save_banner_until_ms != 0
+            && now_ms.wrapping_sub(self.save_banner_until_ms) < 0x8000_0000
+        {
+            self.save_banner_until_ms = 0;
+        }
+        if self.node.global.active_song_idx != self.last_song_idx {
+            self.last_song_idx = self.node.global.active_song_idx;
+            if self.page == UiPage::SetlistDeck {
+                self.dirty_full = true;
+            }
+        }
+
         let bpm = self.node.dsp.tempo_bpm.clamp(40, 300) as u32;
         let beat_ms = (60_000 / bpm).max(150);
         let blink_on = self.fs_ctrl.tap_tempo_active && (now_ms % beat_ms) < (beat_ms / 3);
@@ -629,25 +1509,50 @@ impl eframe::App for EmulatorApp {
         } else {
             None
         };
+        let rem_ms = if self.auto_trim_until_ms != 0
+            && self.auto_trim_until_ms.wrapping_sub(now_ms) < 0x8000_0000
+        {
+            self.auto_trim_until_ms.wrapping_sub(now_ms).min(5000) as u16
+        } else {
+            0
+        };
 
-        render_node_to_fb(
-            &self.node,
-            &mut self.fb,
-            &mut self.cache,
-            self.page,
-            self.selected_block,
-            self.param_cursor,
-            self.param_scroll,
-            self.param_editing,
-            self.global_cursor,
-            self.exp_pct,
-            toast,
-            self.fs_ctrl.tap_tempo_active,
-            blink_on,
-            self.stomp_help_open,
-            self.help_page,
-            self.dirty_full,
-        );
+        let rs = EmuRenderState {
+            page: self.page,
+            selected_block: self.selected_block,
+            param_cursor: self.param_cursor,
+            param_scroll: self.param_scroll,
+            param_editing: self.param_editing,
+            global_cursor: self.global_cursor,
+            global_eq_cursor: self.global_eq_cursor,
+            exp_cursor: self.exp_cursor,
+            drum_cursor: self.drum_cursor,
+            exp_pct: self.exp_pct,
+            exp2_pct: self.exp2_pct,
+            exp_cal_step: self.exp_cal_step,
+            exp_cal_target: self.exp_cal_target,
+            exp_draft: &self.exp_draft,
+            save_banner: self.save_banner_until_ms != 0,
+            bt_active: self.bt_active,
+            save_name: &self.save_name,
+            save_cursor: self.save_cursor,
+            meter_level: self.meter_level,
+            meter_clip: self.meter_clip,
+            preset_dirty: self.preset_dirty,
+            gr_db_x10: self.gr_db_x10,
+            mode_toast: toast,
+            tap_tempo_active: self.fs_ctrl.tap_tempo_active,
+            tap_blink_on: blink_on,
+            stomp_help_open: self.stomp_help_open,
+            help_page: self.help_page,
+            auto_trim_rem_ms: rem_ms,
+            auto_trim_peak: self.auto_trim_peak,
+            factory_reset_arm: self.factory_reset_arm,
+            cpu_pct: self.cpu_pct,
+            dsp_warn: self.dsp_warn,
+            full_clear: self.dirty_full,
+        };
+        render_node_to_fb(&self.node, &mut self.fb, &mut self.cache, &rs);
         self.dirty_full = false;
 
         if let Some(ref dir) = self.recording_dir
@@ -677,7 +1582,7 @@ impl eframe::App for EmulatorApp {
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(14, 16, 20)).inner_margin(12.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("OpenGP150 Hardware Emulator");
+                    ui.heading("OpenGP150 1:1 Hardware Emulator");
                     ui.separator();
                     for s in [1usize, 2, 3] {
                         if ui.selectable_label(self.scale == s, format!("{s}x")).clicked() {
@@ -685,13 +1590,14 @@ impl eframe::App for EmulatorApp {
                         }
                     }
                     ui.separator();
-                    if ui.button("Save Screenshot (PNG)").clicked() {
+                    ui.toggle_value(&mut self.strum_active, "Strum Input");
+                    if ui.button("Save PNG").clicked() {
                         self.save_screenshot();
                     }
                     let rec_lbl = if self.recording_dir.is_some() {
                         format!("Stop Rec ({}f)", self.rec_frame_idx)
                     } else {
-                        "Record Frames".to_string()
+                        "Record".to_string()
                     };
                     if ui.button(rec_lbl).clicked() {
                         if self.recording_dir.is_some() {
@@ -704,7 +1610,7 @@ impl eframe::App for EmulatorApp {
                         }
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if let Some(ref tex) = self.tex {
                     let sz = egui::vec2(
                         LCD_WIDTH as f32 * self.scale as f32,
@@ -718,8 +1624,8 @@ impl eframe::App for EmulatorApp {
                             ui.image((tex.id(), sz));
                         });
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("HOME").clicked() {
                         self.page = UiPage::Home;
                         self.dirty_full = true;
@@ -728,76 +1634,78 @@ impl eframe::App for EmulatorApp {
                         self.page = UiPage::StompGig;
                         self.dirty_full = true;
                     }
+                    if ui.button("CHAIN").clicked() {
+                        self.page = UiPage::EditChain;
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
                     if ui.button("EDIT").clicked() {
                         self.page = UiPage::BlockParams;
+                        self.clamp_param_menu(false);
                         self.dirty_full = true;
                     }
                     if ui.button("GLOBAL").clicked() {
                         self.page = UiPage::GlobalMenu;
+                        self.factory_reset_arm = false;
+                        self.dirty_full = true;
+                    }
+                    if ui.button("DRUM").clicked() {
+                        self.page = UiPage::DrumMenu;
+                        self.param_editing = false;
                         self.dirty_full = true;
                     }
                     if ui.button("LOOPER").clicked() {
                         self.page = UiPage::Looper;
                         self.dirty_full = true;
                     }
-                    ui.separator();
-                    let resp_l = ui.button("◀ PARA");
-                    if resp_l.clicked() {
-                        match self.page {
-                            UiPage::BlockParams if self.param_editing => {
-                                let s = self.selected_block.min(11) as usize;
-                                let p = self.param_cursor as usize;
-                                let eid = self.node.dsp.slots[s].effect_id;
-                                if let Some(d) = opengp150_core::effect_param_descs(eid, s).get(p) {
-                                    let next = (self.node.dsp.slots[s].params[p] - d.step).clamp(d.min, d.max);
-                                    self.node.set_slot_param(s, p, next);
-                                }
-                            }
-                            UiPage::BlockParams => {
-                                self.param_cursor = self.param_cursor.saturating_sub(1);
-                            }
-                            UiPage::GlobalMenu => {
-                                self.global_cursor = self.global_cursor.saturating_sub(1);
-                            }
-                            _ => {
-                                self.selected_block = ((self.selected_block as i16 - 1).rem_euclid(12)) as u8;
-                            }
-                        }
-                        self.dirty_full = true;
-                    }
-                    if ui.button("PARA ●").clicked() {
-                        self.param_editing = !self.param_editing;
-                        self.dirty_full = true;
-                    }
-                    if ui.button("PARA ▶").clicked() {
-                        match self.page {
-                            UiPage::BlockParams if self.param_editing => {
-                                let s = self.selected_block.min(11) as usize;
-                                let p = self.param_cursor as usize;
-                                let eid = self.node.dsp.slots[s].effect_id;
-                                if let Some(d) = opengp150_core::effect_param_descs(eid, s).get(p) {
-                                    let next = (self.node.dsp.slots[s].params[p] + d.step).clamp(d.min, d.max);
-                                    self.node.set_slot_param(s, p, next);
-                                }
-                            }
-                            UiPage::BlockParams => {
-                                self.param_cursor = self.param_cursor.saturating_add(1).min(17);
-                            }
-                            UiPage::GlobalMenu => {
-                                self.global_cursor = self.global_cursor.saturating_add(1).min((opengp150_core::lcd_ui::GLOBAL_MENU_ITEMS - 1) as u8);
-                            }
-                            _ => {
-                                self.selected_block = ((self.selected_block as i16 + 1).rem_euclid(12)) as u8;
-                            }
-                        }
+                    if ui.button("SETLIST").clicked() {
+                        self.node.global.footswitch_mode = 4;
+                        self.page = UiPage::SetlistDeck;
                         self.dirty_full = true;
                     }
                     if ui.button("SAVE").clicked() {
-                        self.node.save_active_to_bank();
+                        if self.page == UiPage::SavePrompt {
+                            commit_edited_preset_name(&self.save_name, &mut self.node.active_preset[0x2c..0x3c]);
+                            self.node.save_active_to_bank();
+                            self.preset_dirty = false;
+                            self.save_banner_until_ms = now_ms.wrapping_add(1200);
+                            self.page = self.save_prev_page;
+                        } else {
+                            self.save_prev_page = self.page;
+                            self.save_name = copy_preset_name_for_edit(&self.node.active_preset[0x2c..0x3c]);
+                            self.save_cursor = 0;
+                            self.page = UiPage::SavePrompt;
+                        }
                         self.dirty_full = true;
                     }
+                    if ui.button("BACK").clicked() {
+                        self.apply_back();
+                    }
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("PARA:");
+                    if ui.button("◀").clicked() {
+                        self.apply_para_turn(-1, now_ms);
+                    }
+                    if ui.button("●").clicked() {
+                        self.apply_para_push(now_ms);
+                    }
+                    if ui.button("▶").clicked() {
+                        self.apply_para_turn(1, now_ms);
+                    }
+                    ui.separator();
+                    ui.label("K1");
+                    if ui.button("-##k1").clicked() { self.apply_knob(0, -1); }
+                    if ui.button("+##k1").clicked() { self.apply_knob(0, 1); }
+                    ui.label("K2");
+                    if ui.button("-##k2").clicked() { self.apply_knob(1, -1); }
+                    if ui.button("+##k2").clicked() { self.apply_knob(1, 1); }
+                    ui.label("K3");
+                    if ui.button("-##k3").clicked() { self.apply_knob(2, -1); }
+                    if ui.button("+##k3").clicked() { self.apply_knob(2, 1); }
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let sc_idx = self.node.active_scenes.active_scene.min(3) as usize;
                     let sc_code = self.node.global.scene_led_colors[sc_idx];
@@ -830,11 +1738,11 @@ impl eframe::App for EmulatorApp {
                     } else {
                         egui::Color32::from_rgb(42, 48, 58)
                     };
-                    let r_a = ui.add(egui::Button::new("  FS A  ").fill(a_col).min_size(egui::vec2(100.0, 42.0)));
+                    let r_a = ui.add(egui::Button::new("  FS A  ").fill(a_col).min_size(egui::vec2(96.0, 40.0)));
                     self.fs_a_down = r_a.is_pointer_button_down_on();
-                    let r_b = ui.add(egui::Button::new("  FS B  ").fill(b_col).min_size(egui::vec2(100.0, 42.0)));
+                    let r_b = ui.add(egui::Button::new("  FS B  ").fill(b_col).min_size(egui::vec2(96.0, 40.0)));
                     self.fs_b_down = r_b.is_pointer_button_down_on();
-                    let r_ab = ui.add(egui::Button::new("FS A+B (Tuner)").min_size(egui::vec2(120.0, 42.0)));
+                    let r_ab = ui.add(egui::Button::new("FS A+B").min_size(egui::vec2(84.0, 40.0)));
                     self.fs_ab_down = r_ab.is_pointer_button_down_on();
                     ui.separator();
                     ui.label("EXP");
@@ -847,9 +1755,9 @@ impl eframe::App for EmulatorApp {
                         self.dirty_full = true;
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("MIDI Test:");
+                    ui.label("MIDI:");
                     if ui.button("CC#61 Tuner").clicked() {
                         let _ = self.node.process_midi_message(
                             MidiTransport::Usb,
@@ -889,16 +1797,16 @@ impl eframe::App for EmulatorApp {
     }
 }
 
-/// Opens the interactive GP-150 Hardware Emulator window.
+/// Opens the interactive 1:1 GP-150 Hardware Emulator window.
 pub fn run_emulator_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 690.0])
-            .with_min_inner_size([420.0, 420.0]),
+            .with_inner_size([740.0, 740.0])
+            .with_min_inner_size([440.0, 440.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "OpenGP150 Hardware Emulator",
+        "OpenGP150 1:1 Hardware Emulator",
         options,
         Box::new(|_cc| Ok(Box::new(EmulatorApp::new()))),
     )

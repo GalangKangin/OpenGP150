@@ -16784,6 +16784,49 @@ fn full_factory_reset_clears_globals_presets_scenes_setlists_and_assets() {
     assert_eq!(node.dirty_factory_reset, Some(2));
 }
 
+#[test]
+fn emulator_1_to_1_renders_all_10_pages_and_matches_hw_state() {
+    use opengp150::emulator::render_emulator_screen_for_test;
+    use opengp150_core::fs_ctrl::FootswitchCtrl;
+    use opengp150_core::lcd_ui::{LCD_HEIGHT, LCD_WIDTH};
+
+    let expected_len = (LCD_WIDTH as usize) * (LCD_HEIGHT as usize);
+    let pages = [
+        "home", "stomp", "params", "chain", "global", "setlist", "rhythm", "looper", "tuner",
+        "autotrim",
+    ];
+    let mut frames: Vec<Vec<u16>> = Vec::with_capacity(pages.len());
+    for page in pages {
+        let fb = render_emulator_screen_for_test(page);
+        assert_eq!(fb.len(), expected_len, "wrong framebuffer size for {page}");
+        let distinct_colors = {
+            let mut set = std::collections::HashSet::new();
+            for &px in &fb {
+                set.insert(px);
+            }
+            set.len()
+        };
+        assert!(
+            distinct_colors >= 4,
+            "emulator page '{page}' rendered blank/flat ({distinct_colors} colors)"
+        );
+        for (prev_idx, prev) in frames.iter().enumerate() {
+            assert_ne!(
+                &fb, prev,
+                "emulator page '{page}' rendered identically to '{}'",
+                pages[prev_idx]
+            );
+        }
+        frames.push(fb);
+    }
+
+    assert_eq!(FootswitchCtrl::mode_toast_label(0), b"MODE: PRESET");
+    assert_eq!(FootswitchCtrl::mode_toast_label(1), b"MODE: STOMP");
+    assert_eq!(FootswitchCtrl::mode_toast_label(2), b"MODE: SCENE");
+    assert_eq!(FootswitchCtrl::mode_toast_label(3), b"MODE: HYBRID");
+    assert_eq!(FootswitchCtrl::mode_toast_label(4), b"MODE: SETLIST");
+}
+
 
 
 

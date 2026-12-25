@@ -63,6 +63,10 @@ fn print_help() {
            opengp150 --emulator               Launch desktop GP-150 hardware emulator\n  \
            opengp150 --emulator --headless-screenshot <png>\n  \
                                               Render crisp Stomp Deck LCD frame headlessly to PNG\n  \
+           opengp150 --emu-snapshot <screen> <png>\n  \
+                                              Render LCD page (home|stomp|params|chain|global|setlist|rhythm|looper|tuner|autotrim)\n  \
+           opengp150 --factory-reset <global|patches|all>\n  \
+                                              Full factory reset on connected GP-150\n  \
            opengp150 --help                   Show this help message",
         opengp150_core::FW_VERSION_STR
     );
@@ -1344,11 +1348,11 @@ fn main() {
             }
             "--emu-snapshot" => {
                 let Some(screen) = args.get(1) else {
-                    eprintln!("Usage: opengp150 --emu-snapshot <stomp|setlist|rhythm|autotrim> <out.png>");
+                    eprintln!("Usage: opengp150 --emu-snapshot <home|stomp|params|chain|global|setlist|rhythm|looper|tuner|autotrim> <out.png>");
                     process::exit(2);
                 };
                 let Some(out_path) = args.get(2) else {
-                    eprintln!("Usage: opengp150 --emu-snapshot <stomp|setlist|rhythm|autotrim> <out.png>");
+                    eprintln!("Usage: opengp150 --emu-snapshot <home|stomp|params|chain|global|setlist|rhythm|looper|tuner|autotrim> <out.png>");
                     process::exit(2);
                 };
                 match opengp150::emulator::run_headless_page_screenshot(screen, out_path) {

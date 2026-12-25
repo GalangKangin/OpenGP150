@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenGP150 Suite (Qt6)
+Comment=Native Qt6 desktop controller, emulator, and firmware updater for the GP-150
+Exec=opengp150-qt
+Icon=audio-card
+Terminal=false
+Categories=AudioVideo;Audio;Music;

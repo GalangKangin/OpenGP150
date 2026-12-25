@@ -113,6 +113,7 @@ impl FootswitchCtrl {
             1 => b"MODE: STOMP",
             2 => b"MODE: SCENE",
             3 => b"MODE: HYBRID",
+            4 => b"MODE: SETLIST",
             _ => b"MODE: PRESET",
         }
     }

@@ -1,0 +1,10 @@
+# OpenGP150 udev rules — non-root USB-C access for GP-150 and NXP ROM SDP recovery
+# Install to /etc/udev/rules.d/99-opengp150.rules, then run:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# GP-150 App Mode (USB-MIDI + UAC2 Audio + Bulk EP3)
+SUBSYSTEM=="usb", ATTR{idVendor}=="84ef", ATTR{idProduct}=="0186", MODE="0666", TAG+="uaccess"
+# GP-150 Mode 2 Bootloader
+SUBSYSTEM=="usb", ATTR{idVendor}=="84ef", ATTR{idProduct}=="0187", MODE="0666", TAG+="uaccess"
+# NXP i.MX RT1062 ROM Serial Downloader Protocol (SDP) recovery
+SUBSYSTEM=="usb", ATTR{idVendor}=="1fc9", ATTR{idProduct}=="0135", MODE="0666", TAG+="uaccess"
