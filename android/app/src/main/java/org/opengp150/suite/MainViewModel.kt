@@ -969,6 +969,23 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun factoryReset(scope: Int) {
+        val sc = scope.coerceIn(0, 2)
+        val label = when (sc) {
+            0 -> "Reset Global"
+            1 -> "Reset Patches"
+            else -> "Full Factory Reset"
+        }
+        viewModelScope.launch {
+            if (transport.factoryReset(sc)) {
+                statusText = "$label complete."
+                refreshAll()
+            } else {
+                statusText = "$label failed."
+            }
+        }
+    }
+
     fun exportOgpShareCode(): String {
         val payload = OgpSharePayload(
             preset = preset.encode(),

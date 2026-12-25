@@ -657,6 +657,23 @@ class ProtocolTest {
         assertEquals(cfg, dec)
     }
 
+    @Test
+    fun factoryResetCommandConstantAndWireEncoding() {
+        assertEquals(0x330F7, ProtocolConst.CMD_CUSTOM_FACTORY_RESET)
+        val frames = SysExFramer.buildCommandFrames(
+            sub = 3,
+            cmd = ProtocolConst.CMD_CUSTOM_FACTORY_RESET,
+            payload = byteArrayOf(2),
+            tag = 1,
+        )
+        assertTrue(frames.isNotEmpty())
+        val ev = SysExParser().receive(frames[0]) as RxEvent.Packet
+        assertEquals(3, ev.sub)
+        assertEquals(ProtocolConst.CMD_CUSTOM_FACTORY_RESET, ev.cmd)
+        assertEquals(1, ev.body.size)
+        assertEquals(2, ev.body[0].toInt() and 0xFF)
+    }
+
     private fun buildSyntheticValidHtfw(deviceName: String = "GP-150"): ByteArray {
         val s1Len = 1024
         val s2Len = 256

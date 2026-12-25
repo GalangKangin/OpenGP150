@@ -55,6 +55,7 @@ object ProtocolConst {
     const val CMD_CUSTOM_TUNER = 0x330F4
     const val CMD_CUSTOM_DRUM = 0x330F5
     const val CMD_CUSTOM_CTRL_MAP = 0x330F6
+    const val CMD_CUSTOM_FACTORY_RESET = 0x330F7
     const val CMD_CUSTOM_AUDIO_CFG = 0x330F9
     const val CMD_CUSTOM_SLOT_ROUTES = 0x330FB
 }

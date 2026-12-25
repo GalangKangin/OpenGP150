@@ -2939,6 +2939,449 @@ pub fn a2lite_res3x3_tiles8(
     }
 }
 
+/// Single-stream sequential tap-outer A2-Lite Conv1d + Mixin + LeakyReLU(0.01) + Head-Sum kernel.
+/// Loops taps `0..n_taps` outer and contiguous 4-frame quads `0..n_quads` inner so each tap reads
+/// a single sequential ring-buffer stream with 64-bit `vldr d` loads and pins all 9 tap weights
+/// in `s12..s20` across all 64 frames (including the final-tap Mixin/LeakyReLU/Head epilogue).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+#[inline(never)]
+pub fn a2lite_conv_lrelu_head_tap_outer(
+    w_conv: &[f32],
+    cb: &[f32; 3],
+    mx: &[f32; 3],
+    rb: &[f32],
+    tap_byte_offs: &[u32],
+    cond: &[f32],
+    head: &mut [f32],
+    act_out: &mut [f32],
+    acc: &mut [f32],
+    n_quads: usize,
+) {
+    let n_taps = tap_byte_offs.len();
+    let nf = n_quads * 4;
+    let n_floats = nf * 3;
+    if n_quads == 0
+        || n_taps < 2
+        || w_conv.len() < n_taps * 9
+        || cond.len() < nf
+        || head.len() < n_floats
+        || act_out.len() < n_floats
+        || acc.len() < n_floats
+    {
+        return;
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        #[repr(C)]
+        struct TapOuterArgs {
+            tap: *const u32,
+            rb_base: u32,
+            mid_taps: u32,
+            w: *const f32,
+            cb: *const f32,
+            cond: *const f32,
+            mx: *const f32,
+            act: *mut f32,
+            head: *mut f32,
+            acc: *mut f32,
+            slope: f32,
+            n_quads: u32,
+        }
+        let mut args = TapOuterArgs {
+            tap: tap_byte_offs.as_ptr(),
+            rb_base: rb.as_ptr() as u32,
+            mid_taps: (n_taps - 2) as u32,
+            w: w_conv.as_ptr(),
+            cb: cb.as_ptr(),
+            cond: cond.as_ptr(),
+            mx: mx.as_ptr(),
+            act: act_out.as_mut_ptr(),
+            head: head.as_mut_ptr(),
+            acc: acc.as_mut_ptr(),
+            slope: 0.01f32,
+            n_quads: n_quads as u32,
+        };
+        // Safety: all slice lengths verified above; `tap_byte_offs` keeps `[rb_base + off .. +nf*12)` inside `rb`.
+        unsafe {
+            core::arch::asm!(
+                // ---- Phase 0: Tap 0 (init acc from cb) ----
+                "ldr {rw}, [{a}, #12]",
+                "vldr d6, [{rw}, #0]",
+                "vldr d7, [{rw}, #8]",
+                "vldr d8, [{rw}, #16]",
+                "vldr d9, [{rw}, #24]",
+                "vldr s20, [{rw}, #32]",
+                "add {rw}, {rw}, #36",
+                "str {rw}, [{a}, #12]",
+                "ldr {rk}, [{a}, #0]",
+                "ldr {rx}, [{rk}], #4",
+                "str {rk}, [{a}, #0]",
+                "ldr {rk}, [{a}, #4]",
+                "add {rx}, {rx}, {rk}",
+                "ldr {ra}, [{a}, #36]",
+                "ldr {rk}, [{a}, #16]",
+                "ldr {rq}, [{a}, #44]",
+                "1:",
+                "vldr d0, [{rk}, #0]",
+                "vldr s2, [{rk}, #8]",
+                "vldr s3, [{rk}, #0]",
+                "vldr d2, [{rk}, #4]",
+                "vldr d3, [{rk}, #0]",
+                "vldr s8, [{rk}, #8]",
+                "vldr s9, [{rk}, #0]",
+                "vldr d5, [{rk}, #4]",
+                "vldr d11, [{rx}, #0]",
+                "vldr d12, [{rx}, #8]",
+                "vldr d13, [{rx}, #16]",
+                "vldr d14, [{rx}, #24]",
+                "vldr d15, [{rx}, #32]",
+                "pld [{rx}, #96]",
+                "vfma.f32 s0, s12, s22",
+                "vfma.f32 s1, s13, s22",
+                "vfma.f32 s2, s14, s22",
+                "vfma.f32 s0, s15, s23",
+                "vfma.f32 s1, s16, s23",
+                "vfma.f32 s2, s17, s23",
+                "vfma.f32 s0, s18, s24",
+                "vfma.f32 s1, s19, s24",
+                "vfma.f32 s2, s20, s24",
+                "vldr d11, [{rx}, #40]",
+                "vfma.f32 s3, s12, s25",
+                "vfma.f32 s4, s13, s25",
+                "vfma.f32 s5, s14, s25",
+                "vfma.f32 s3, s15, s26",
+                "vfma.f32 s4, s16, s26",
+                "vfma.f32 s5, s17, s26",
+                "vfma.f32 s3, s18, s27",
+                "vfma.f32 s4, s19, s27",
+                "vfma.f32 s5, s20, s27",
+                "vfma.f32 s6, s12, s28",
+                "vfma.f32 s7, s13, s28",
+                "vfma.f32 s8, s14, s28",
+                "vfma.f32 s6, s15, s29",
+                "vfma.f32 s7, s16, s29",
+                "vfma.f32 s8, s17, s29",
+                "vfma.f32 s6, s18, s30",
+                "vfma.f32 s7, s19, s30",
+                "vfma.f32 s8, s20, s30",
+                "vfma.f32 s9, s12, s31",
+                "vfma.f32 s10, s13, s31",
+                "vfma.f32 s11, s14, s31",
+                "vfma.f32 s9, s15, s22",
+                "vfma.f32 s10, s16, s22",
+                "vfma.f32 s11, s17, s22",
+                "vfma.f32 s9, s18, s23",
+                "vfma.f32 s10, s19, s23",
+                "vfma.f32 s11, s20, s23",
+                "vstr d0, [{ra}, #0]",
+                "vstr d1, [{ra}, #8]",
+                "vstr d2, [{ra}, #16]",
+                "vstr d3, [{ra}, #24]",
+                "vstr d4, [{ra}, #32]",
+                "vstr d5, [{ra}, #40]",
+                "add {rx}, {rx}, #48",
+                "add {ra}, {ra}, #48",
+                "subs {rq}, {rq}, #1",
+                "bne 1b",
+
+                // ---- Phase 1: Middle taps (1..n_taps-2) ----
+                "2:",
+                "ldr {rk}, [{a}, #8]",
+                "cmp {rk}, #0",
+                "beq 4f",
+                "subs {rk}, {rk}, #1",
+                "str {rk}, [{a}, #8]",
+                "ldr {rw}, [{a}, #12]",
+                "vldr d6, [{rw}, #0]",
+                "vldr d7, [{rw}, #8]",
+                "vldr d8, [{rw}, #16]",
+                "vldr d9, [{rw}, #24]",
+                "vldr s20, [{rw}, #32]",
+                "add {rw}, {rw}, #36",
+                "str {rw}, [{a}, #12]",
+                "ldr {rk}, [{a}, #0]",
+                "ldr {rx}, [{rk}], #4",
+                "str {rk}, [{a}, #0]",
+                "ldr {rk}, [{a}, #4]",
+                "add {rx}, {rx}, {rk}",
+                "ldr {ra}, [{a}, #36]",
+                "ldr {rq}, [{a}, #44]",
+                "3:",
+                "vldr d0, [{ra}, #0]",
+                "vldr d1, [{ra}, #8]",
+                "vldr d2, [{ra}, #16]",
+                "vldr d3, [{ra}, #24]",
+                "vldr d4, [{ra}, #32]",
+                "vldr d5, [{ra}, #40]",
+                "vldr d11, [{rx}, #0]",
+                "vldr d12, [{rx}, #8]",
+                "vldr d13, [{rx}, #16]",
+                "vldr d14, [{rx}, #24]",
+                "vldr d15, [{rx}, #32]",
+                "pld [{rx}, #96]",
+                "vfma.f32 s0, s12, s22",
+                "vfma.f32 s1, s13, s22",
+                "vfma.f32 s2, s14, s22",
+                "vfma.f32 s0, s15, s23",
+                "vfma.f32 s1, s16, s23",
+                "vfma.f32 s2, s17, s23",
+                "vfma.f32 s0, s18, s24",
+                "vfma.f32 s1, s19, s24",
+                "vfma.f32 s2, s20, s24",
+                "vldr d11, [{rx}, #40]",
+                "vfma.f32 s3, s12, s25",
+                "vfma.f32 s4, s13, s25",
+                "vfma.f32 s5, s14, s25",
+                "vfma.f32 s3, s15, s26",
+                "vfma.f32 s4, s16, s26",
+                "vfma.f32 s5, s17, s26",
+                "vfma.f32 s3, s18, s27",
+                "vfma.f32 s4, s19, s27",
+                "vfma.f32 s5, s20, s27",
+                "vfma.f32 s6, s12, s28",
+                "vfma.f32 s7, s13, s28",
+                "vfma.f32 s8, s14, s28",
+                "vfma.f32 s6, s15, s29",
+                "vfma.f32 s7, s16, s29",
+                "vfma.f32 s8, s17, s29",
+                "vfma.f32 s6, s18, s30",
+                "vfma.f32 s7, s19, s30",
+                "vfma.f32 s8, s20, s30",
+                "vfma.f32 s9, s12, s31",
+                "vfma.f32 s10, s13, s31",
+                "vfma.f32 s11, s14, s31",
+                "vfma.f32 s9, s15, s22",
+                "vfma.f32 s10, s16, s22",
+                "vfma.f32 s11, s17, s22",
+                "vfma.f32 s9, s18, s23",
+                "vfma.f32 s10, s19, s23",
+                "vfma.f32 s11, s20, s23",
+                "vstr d0, [{ra}, #0]",
+                "vstr d1, [{ra}, #8]",
+                "vstr d2, [{ra}, #16]",
+                "vstr d3, [{ra}, #24]",
+                "vstr d4, [{ra}, #32]",
+                "vstr d5, [{ra}, #40]",
+                "add {rx}, {rx}, #48",
+                "add {ra}, {ra}, #48",
+                "subs {rq}, {rq}, #1",
+                "bne 3b",
+                "b 2b",
+
+                // ---- Phase 2: Final tap + in-register Mixin + LeakyReLU + Act + Head ----
+                // Preserves s12..s20 weights untouched across all quads!
+                "4:",
+                "ldr {rw}, [{a}, #12]",
+                "vldr d6, [{rw}, #0]",
+                "vldr d7, [{rw}, #8]",
+                "vldr d8, [{rw}, #16]",
+                "vldr d9, [{rw}, #24]",
+                "vldr s20, [{rw}, #32]",
+                "ldr {rk}, [{a}, #0]",
+                "ldr {rx}, [{rk}]",
+                "ldr {rk}, [{a}, #4]",
+                "add {rx}, {rx}, {rk}",
+                "ldr {ra}, [{a}, #36]",
+                "ldr {rq}, [{a}, #44]",
+                "5:",
+                "vldr d0, [{ra}, #0]",
+                "vldr d1, [{ra}, #8]",
+                "vldr d2, [{ra}, #16]",
+                "vldr d3, [{ra}, #24]",
+                "vldr d4, [{ra}, #32]",
+                "vldr d5, [{ra}, #40]",
+                "vldr d11, [{rx}, #0]",
+                "vldr d12, [{rx}, #8]",
+                "vldr d13, [{rx}, #16]",
+                "vldr d14, [{rx}, #24]",
+                "vldr d15, [{rx}, #32]",
+                "pld [{rx}, #96]",
+                "vfma.f32 s0, s12, s22",
+                "vfma.f32 s1, s13, s22",
+                "vfma.f32 s2, s14, s22",
+                "vfma.f32 s0, s15, s23",
+                "vfma.f32 s1, s16, s23",
+                "vfma.f32 s2, s17, s23",
+                "vfma.f32 s0, s18, s24",
+                "vfma.f32 s1, s19, s24",
+                "vfma.f32 s2, s20, s24",
+                "vldr d11, [{rx}, #40]",
+                "vfma.f32 s3, s12, s25",
+                "vfma.f32 s4, s13, s25",
+                "vfma.f32 s5, s14, s25",
+                "vfma.f32 s3, s15, s26",
+                "vfma.f32 s4, s16, s26",
+                "vfma.f32 s5, s17, s26",
+                "vfma.f32 s3, s18, s27",
+                "vfma.f32 s4, s19, s27",
+                "vfma.f32 s5, s20, s27",
+                "vfma.f32 s6, s12, s28",
+                "vfma.f32 s7, s13, s28",
+                "vfma.f32 s8, s14, s28",
+                "vfma.f32 s6, s15, s29",
+                "vfma.f32 s7, s16, s29",
+                "vfma.f32 s8, s17, s29",
+                "vfma.f32 s6, s18, s30",
+                "vfma.f32 s7, s19, s30",
+                "vfma.f32 s8, s20, s30",
+                "vfma.f32 s9, s12, s31",
+                "vfma.f32 s10, s13, s31",
+                "vfma.f32 s11, s14, s31",
+                "vfma.f32 s9, s15, s22",
+                "vfma.f32 s10, s16, s22",
+                "vfma.f32 s11, s17, s22",
+                "vfma.f32 s9, s18, s23",
+                "vfma.f32 s10, s19, s23",
+                "vfma.f32 s11, s20, s23",
+                "add {rx}, {rx}, #48",
+                "add {ra}, {ra}, #48",
+                // Mixin using s21..s27 only
+                "ldr {rw}, [{a}, #20]",
+                "ldr {rk}, [{a}, #24]",
+                "vldr s21, [{rk}, #0]",
+                "vldr d11, [{rk}, #4]",
+                "vldr d12, [{rw}, #0]",
+                "vldr d13, [{rw}, #8]",
+                "vfma.f32 s0, s21, s24",
+                "vfma.f32 s1, s22, s24",
+                "vfma.f32 s2, s23, s24",
+                "vfma.f32 s3, s21, s25",
+                "vfma.f32 s4, s22, s25",
+                "vfma.f32 s5, s23, s25",
+                "vfma.f32 s6, s21, s26",
+                "vfma.f32 s7, s22, s26",
+                "vfma.f32 s8, s23, s26",
+                "vfma.f32 s9, s21, s27",
+                "vfma.f32 s10, s22, s27",
+                "vfma.f32 s11, s23, s27",
+                "add {rw}, {rw}, #16",
+                "str {rw}, [{a}, #20]",
+                // Branchless LeakyReLU (slope = 0.01f32) using s21..s27 only
+                "vldr s21, [{a}, #40]",
+                "vmul.f32 s22, s0, s21",
+                "vmul.f32 s23, s1, s21",
+                "vmul.f32 s24, s2, s21",
+                "vmul.f32 s25, s3, s21",
+                "vmul.f32 s26, s4, s21",
+                "vmul.f32 s27, s5, s21",
+                "vmaxnm.f32 s0, s0, s22",
+                "vmaxnm.f32 s1, s1, s23",
+                "vmaxnm.f32 s2, s2, s24",
+                "vmaxnm.f32 s3, s3, s25",
+                "vmaxnm.f32 s4, s4, s26",
+                "vmaxnm.f32 s5, s5, s27",
+                "vmul.f32 s22, s6, s21",
+                "vmul.f32 s23, s7, s21",
+                "vmul.f32 s24, s8, s21",
+                "vmul.f32 s25, s9, s21",
+                "vmul.f32 s26, s10, s21",
+                "vmul.f32 s27, s11, s21",
+                "vmaxnm.f32 s6, s6, s22",
+                "vmaxnm.f32 s7, s7, s23",
+                "vmaxnm.f32 s8, s8, s24",
+                "vmaxnm.f32 s9, s9, s25",
+                "vmaxnm.f32 s10, s10, s26",
+                "vmaxnm.f32 s11, s11, s27",
+                // Store 12 activations & advance args.act
+                "ldr {rw}, [{a}, #28]",
+                "vstr d0, [{rw}, #0]",
+                "vstr d1, [{rw}, #8]",
+                "vstr d2, [{rw}, #16]",
+                "vstr d3, [{rw}, #24]",
+                "vstr d4, [{rw}, #32]",
+                "vstr d5, [{rw}, #40]",
+                "add {rw}, {rw}, #48",
+                "str {rw}, [{a}, #28]",
+                // Accumulate 12 floats into head using s22..s29 only & advance args.head
+                "ldr {rw}, [{a}, #32]",
+                "vldr d11, [{rw}, #0]",
+                "vldr d12, [{rw}, #8]",
+                "vldr d13, [{rw}, #16]",
+                "vldr d14, [{rw}, #24]",
+                "vadd.f32 s22, s22, s0",
+                "vadd.f32 s23, s23, s1",
+                "vadd.f32 s24, s24, s2",
+                "vadd.f32 s25, s25, s3",
+                "vadd.f32 s26, s26, s4",
+                "vadd.f32 s27, s27, s5",
+                "vadd.f32 s28, s28, s6",
+                "vadd.f32 s29, s29, s7",
+                "vstr d11, [{rw}, #0]",
+                "vstr d12, [{rw}, #8]",
+                "vstr d13, [{rw}, #16]",
+                "vstr d14, [{rw}, #24]",
+                "vldr d11, [{rw}, #32]",
+                "vldr d12, [{rw}, #40]",
+                "vadd.f32 s22, s22, s8",
+                "vadd.f32 s23, s23, s9",
+                "vadd.f32 s24, s24, s10",
+                "vadd.f32 s25, s25, s11",
+                "vstr d11, [{rw}, #32]",
+                "vstr d12, [{rw}, #40]",
+                "add {rw}, {rw}, #48",
+                "str {rw}, [{a}, #32]",
+                "subs {rq}, {rq}, #1",
+                "bne 5b",
+                a = in(reg) &mut args,
+                rx = out(reg) _,
+                ra = out(reg) _,
+                rw = out(reg) _,
+                rq = out(reg) _,
+                rk = out(reg) _,
+                out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+                out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+                out("s8") _, out("s9") _, out("s10") _, out("s11") _,
+                out("s12") _, out("s13") _, out("s14") _, out("s15") _,
+                out("s16") _, out("s17") _, out("s18") _, out("s19") _,
+                out("s20") _, out("s21") _, out("s22") _, out("s23") _,
+                out("s24") _, out("s25") _, out("s26") _, out("s27") _,
+                out("s28") _, out("s29") _, out("s30") _, out("s31") _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    {
+        for f in 0..nf {
+            let b = f * 3;
+            acc[b] = cb[0];
+            acc[b + 1] = cb[1];
+            acc[b + 2] = cb[2];
+        }
+        let mut wk = 0usize;
+        for &boff in tap_byte_offs {
+            let base0 = (boff as usize) / 4;
+            let xk = &rb[base0..base0 + n_floats];
+            for ic in 0..3 {
+                let w0 = w_conv[wk];
+                let w1 = w_conv[wk + 1];
+                let w2 = w_conv[wk + 2];
+                for f in 0..nf {
+                    let b = f * 3;
+                    let x = xk[b + ic];
+                    acc[b] = fma_f32(w0, x, acc[b]);
+                    acc[b + 1] = fma_f32(w1, x, acc[b + 1]);
+                    acc[b + 2] = fma_f32(w2, x, acc[b + 2]);
+                }
+                wk += 3;
+            }
+        }
+        for f in 0..nf {
+            let cf = cond[f];
+            let b = f * 3;
+            for oc in 0..3 {
+                let z = fma_f32(mx[oc], cf, acc[b + oc]);
+                let act = z.max(0.01 * z);
+                act_out[b + oc] = act;
+                head[b + oc] += act;
+            }
+        }
+    }
+}
+
 /// Evaluates the 16-tap 3-to-1 A2-Lite Conv1d head stage across `n_tiles12` 12-frame tiles
 /// (`tone-3000/nam-a2-engine` T=12 x O=1, J=1 schedule).
 #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]

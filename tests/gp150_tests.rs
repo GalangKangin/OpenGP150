@@ -16678,6 +16678,112 @@ fn loop1_ogp_offsets_midi_crc_exp_defer_and_looper_bar_sync() {
     assert_eq!(node.looper.state, LooperState::Recording);
 }
 
+#[test]
+fn a2lite_tap_outer_kernel_matches_reference_parity() {
+    use opengp150_core::simd_arm::a2lite_conv_lrelu_head_tap_outer;
+
+    for &n_taps in &[6usize, 15usize] {
+        let nf = 64usize;
+        let n_quads = nf / 4;
+        let rb_cols = 200usize;
+        let mut rb = vec![0.0f32; rb_cols * 3];
+        for (i, v) in rb.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.137).sin() * 0.5;
+        }
+        let mut w_conv = vec![0.0f32; n_taps * 9];
+        for (i, v) in w_conv.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.271).cos() * 0.25;
+        }
+        let cb = [0.05f32, -0.03, 0.02];
+        let mx = [0.11f32, -0.07, 0.19];
+        let mut cond = vec![0.0f32; nf];
+        for (i, v) in cond.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.19).sin() * 0.4;
+        }
+        let tap_offs: Vec<u32> = (0..n_taps).map(|k| ((k * 7 * 3) * 4) as u32).collect();
+
+        let mut head_init = vec![0.0f32; nf * 3];
+        for (i, v) in head_init.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.07).cos() * 0.1;
+        }
+        let mut head_got = head_init.clone();
+        let mut act_got = vec![0.0f32; nf * 3];
+        let mut acc_buf = vec![0.0f32; nf * 3];
+
+        a2lite_conv_lrelu_head_tap_outer(
+            &w_conv, &cb, &mx, &rb, &tap_offs, &cond, &mut head_got, &mut act_got, &mut acc_buf, n_quads,
+        );
+
+        let mut max_err = 0.0f32;
+        for f in 0..nf {
+            let mut z = cb;
+            for (k, &boff) in tap_offs.iter().enumerate() {
+                let base = (boff as usize) / 4 + f * 3;
+                for ic in 0..3 {
+                    let x = rb[base + ic];
+                    for oc in 0..3 {
+                        z[oc] += w_conv[k * 9 + ic * 3 + oc] * x;
+                    }
+                }
+            }
+            for oc in 0..3 {
+                let v = z[oc] + mx[oc] * cond[f];
+                let act = v.max(0.01 * v);
+                let h = head_init[f * 3 + oc] + act;
+                max_err = max_err.max((act_got[f * 3 + oc] - act).abs());
+                max_err = max_err.max((head_got[f * 3 + oc] - h).abs());
+            }
+        }
+        assert!(max_err <= 1.0e-5, "tap_outer K={n_taps} max_err={max_err}");
+    }
+}
+
+#[test]
+fn full_factory_reset_clears_globals_presets_scenes_setlists_and_assets() {
+    use opengp150_core::fw_node::FwNode;
+
+    let mut node = FwNode::new();
+    node.init_defaults();
+    node.global.output_vol = 42;
+    node.global.input_level_db = -9;
+    node.global.preset_spillover = true;
+    node.dsp.whitebox.spec.enabled = true;
+    node.set_slot_power(9, true);
+    let default_song_count = opengp150_core::setlist::SetlistBank::defaults().lists[0].song_count;
+    if let Some(sb) = node.setlist_bank_mut_opt() {
+        sb.lists[0].song_count = 9;
+    }
+
+    // Scope 0: Global only
+    node.perform_factory_reset(0);
+    assert_eq!(node.global.output_vol, opengp150_core::GlobalSettings::defaults().output_vol);
+    assert_eq!(node.global.input_level_db, opengp150_core::GlobalSettings::defaults().input_level_db);
+    assert_eq!(node.setlist_bank_ref().unwrap().lists[0].song_count, 9);
+    assert_eq!(node.dirty_factory_reset, Some(0));
+
+    // Scope 1: Patches / scenes / MIDI / setlists
+    node.global.output_vol = 33;
+    node.perform_factory_reset(1);
+    assert_eq!(node.global.output_vol, 33, "Scope 1 must keep global settings");
+    assert_eq!(node.setlist_bank_ref().unwrap().lists[0].song_count, default_song_count);
+    assert!(!node.preset_dirty());
+    assert_eq!(node.dirty_factory_reset, Some(1));
+
+    // Scope 2: Full Factory Reset
+    node.global.output_vol = 17;
+    node.dsp.whitebox.spec.enabled = true;
+    if let Some(sb) = node.setlist_bank_mut_opt() {
+        sb.lists[0].song_count = 7;
+    }
+    node.nam_slots_mut()[0].name = *b"TestNAM         ";
+    node.perform_factory_reset(2);
+    assert_eq!(node.global.output_vol, opengp150_core::GlobalSettings::defaults().output_vol);
+    assert!(!node.dsp.whitebox.spec.enabled);
+    assert_eq!(node.setlist_bank_ref().unwrap().lists[0].song_count, default_song_count);
+    assert_eq!(node.nam_slots_mut()[0].name, [0u8; 16]);
+    assert_eq!(node.dirty_factory_reset, Some(2));
+}
+
 
 
 

@@ -1399,12 +1399,16 @@ mod bare_metal {
         let Some(scope) = node.dirty_factory_reset.take() else {
             return;
         };
+        unsafe { begin_preset_switch(node) };
         unsafe { persist_globals(node) };
         *pending_bank_save = None;
         *global_save_due_ms = None;
         if scope >= 1 {
             for slot in (opengp150_core::PRESET_SLOT_MIN as usize)..=(opengp150_core::PRESET_SLOT_MAX as usize) {
                 let _ = unsafe { flexspi::erase_preset_sector_if_present(slot) };
+            }
+            for idx in 0..opengp150_core::SETLIST_COUNT {
+                let _ = unsafe { flexspi::erase_setlist_sector_if_present(idx) };
             }
             let _ = unsafe { persist_active_bank(node) };
         }
@@ -1415,9 +1419,19 @@ mod bare_metal {
             for idx in 0..opengp150_core::NAM_BANK {
                 let _ = unsafe { flexspi::erase_nam_slot_if_present(idx) };
             }
+            unsafe {
+                SDRAM_LOOPER_BUF_L.borrow_mut().fill(0);
+                SDRAM_LOOPER_UNDO_L.borrow_mut().fill(0);
+            }
         }
+        DRUM_TONE_ATOM.store(node.global.drum_tone, Ordering::Relaxed);
+        DRUM_PHONES_ONLY_ATOM.store(node.global.drum_phones_only, Ordering::Relaxed);
+        unsafe { lpspi::set_backlight_brightness(node.global.lcd_brightness) };
         node.flash_diag = unsafe { flexspi::flash_diag_bytes() };
-        unsafe { resync_sai1_after_flash() };
+        unsafe {
+            resync_sai1_after_flash();
+            finish_switch_fade_in(node);
+        }
     }
 
     #[inline(never)]
@@ -1745,6 +1759,7 @@ mod bare_metal {
         save_cursor: u8,
         auto_trim_until_ms: u32,
         auto_trim_peak: f32,
+        factory_reset_arm: bool,
     }
 
     fn sync_panel_param_menu_eid(panel: &mut PanelUiState, eid: u32, was_editing_model: bool) {
@@ -2235,6 +2250,7 @@ mod bare_metal {
                 panel.auto_trim_peak,
                 ui_global.input_level_db,
             ),
+            factory_reset_arm: panel.factory_reset_arm,
         };
         unsafe { lpspi::lcd_render_status(&ui, full_clear) };
     }
@@ -2792,6 +2808,7 @@ mod bare_metal {
                 save_cursor: 0,
                 auto_trim_until_ms: 0,
                 auto_trim_peak: 0.0,
+                factory_reset_arm: false,
             };
             render_ui(
                 node,
@@ -3660,6 +3677,7 @@ mod bare_metal {
                                         global_save_due_ms = Some(now_ms.wrapping_add(800));
                                     }
                                 } else {
+                                    panel.factory_reset_arm = false;
                                     panel.global_cursor =
                                         ((panel.global_cursor as i16 + d_para_menu as i16)
                                             .rem_euclid(lpspi::GLOBAL_MENU_ITEMS as i16))
@@ -4590,6 +4608,23 @@ mod bare_metal {
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 }
+                                                28 => {
+                                                    if !panel.factory_reset_arm {
+                                                        panel.factory_reset_arm = true;
+                                                    } else {
+                                                        panel.factory_reset_arm = false;
+                                                        with_irq_off(|| node.perform_factory_reset(2));
+                                                        handle_dirty_factory_reset(
+                                                            node,
+                                                            &mut pending_bank_save,
+                                                            &mut global_save_due_ms,
+                                                        );
+                                                        panel.page = lpspi::UiPage::Home;
+                                                        panel.selected_block = 0;
+                                                        panel.param_editing = false;
+                                                        full_clear_next = true;
+                                                    }
+                                                }
                                                 _ => {
                                                     panel.param_editing = !panel.param_editing;
                                                 }
@@ -4702,11 +4737,14 @@ mod bare_metal {
                                         panel.stomp_help_open = false;
                                         panel.param_editing = false;
                                         full_clear_next = true;
+                                    } else if panel.page == lpspi::UiPage::GlobalMenu && panel.factory_reset_arm {
+                                        panel.factory_reset_arm = false;
                                     } else if panel.page != lpspi::UiPage::Home {
                                         panel.page = lpspi::UiPage::Home;
                                         panel.stomp_help_open = false;
                                         panel.param_editing = false;
                                         panel.exp_cal_step = 0;
+                                        panel.factory_reset_arm = false;
                                         full_clear_next = true;
                                     }
                                     ui_dirty = true;
@@ -4769,6 +4807,28 @@ mod bare_metal {
                                                 full_clear_next = true;
                                             } else if cur == 26 {
                                                 usb1::request_bootloader_reboot();
+                                            } else if cur == 27 {
+                                                panel.page = lpspi::UiPage::AutoTrimWizard;
+                                                panel.auto_trim_until_ms = now_ms.wrapping_add(5000);
+                                                panel.auto_trim_peak = 0.0;
+                                                panel.param_editing = false;
+                                                full_clear_next = true;
+                                            } else if cur == 28 {
+                                                if !panel.factory_reset_arm {
+                                                    panel.factory_reset_arm = true;
+                                                } else {
+                                                    panel.factory_reset_arm = false;
+                                                    with_irq_off(|| node.perform_factory_reset(2));
+                                                    handle_dirty_factory_reset(
+                                                        node,
+                                                        &mut pending_bank_save,
+                                                        &mut global_save_due_ms,
+                                                    );
+                                                    panel.page = lpspi::UiPage::Home;
+                                                    panel.selected_block = 0;
+                                                    panel.param_editing = false;
+                                                    full_clear_next = true;
+                                                }
                                             } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23) {
                                                 let (_, should_persist) = apply_global_panel_step(
                                                     node, &mut panel, bt, cur, 1,

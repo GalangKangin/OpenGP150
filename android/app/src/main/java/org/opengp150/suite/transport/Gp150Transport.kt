@@ -46,6 +46,7 @@ interface Gp150Transport {
     suspend fun setGlobal(g: GlobalSettings): GlobalSettings?
     suspend fun getCtrlMap(): org.opengp150.suite.protocol.PresetControlMap? = null
     suspend fun setCtrlMap(m: org.opengp150.suite.protocol.PresetControlMap): org.opengp150.suite.protocol.PresetControlMap? = null
+    suspend fun factoryReset(scope: Int): Boolean = false
     suspend fun getTuner(): TunerState?
     suspend fun setTuner(t: TunerState): TunerState?
     suspend fun getDrum(): org.opengp150.suite.protocol.DrumState? = null
@@ -220,6 +221,21 @@ class DemoTransport : Gp150Transport {
         val song = sl.songs[songIdx.coerceIn(0, sl.songCount - 1)]
         activeSlot = song.presetIdx.coerceIn(1, 99)
         global = global.copy(activeSetlistIdx = listIdx.coerceIn(0, 7), activeSongIdx = songIdx.coerceIn(0, sl.songCount - 1))
+        return true
+    }
+
+    override suspend fun factoryReset(scope: Int): Boolean {
+        val sc = scope.coerceIn(0, 2)
+        if (sc == 0 || sc >= 2) {
+            global = GlobalSettings()
+        }
+        if (sc >= 1) {
+            activeSlot = 1
+            midiCfg = PresetMidiConfig()
+            for (i in 0 until 8) {
+                demoSetlists[i] = org.opengp150.suite.protocol.Setlist()
+            }
+        }
         return true
     }
 

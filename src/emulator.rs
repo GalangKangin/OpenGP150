@@ -278,6 +278,7 @@ fn render_node_to_fb(
         auto_trim_rem_ms: 2800,
         auto_trim_peak: 0.65,
         auto_trim_rec_db: opengp150_core::recommend_input_trim_db(0.65, node.global.input_level_db),
+        factory_reset_arm: false,
     };
     render_ui_frame(fb, cache, &ui, full_clear);
 }

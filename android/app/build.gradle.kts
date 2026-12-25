@@ -29,8 +29,8 @@ android {
             val out = proc.inputStream.bufferedReader().readText().trim().lowercase()
             if (proc.waitFor() == 0 && out.matches(Regex("[0-9a-f]{7,}"))) out else ""
         }.getOrDefault("")).take(8)
-        versionCode = propVersionCode ?: 14
-        versionName = propVersionName?.takeIf { it.isNotBlank() } ?: "0.5.3-hotfix.1" // x-release-please-version
+        versionCode = propVersionCode ?: 15
+        versionName = propVersionName?.takeIf { it.isNotBlank() } ?: "0.5.3-hotfix.2" // x-release-please-version
         buildConfigField("long", "SUITE_BUILD_ID", "${resolvedBuildId}L")
         buildConfigField("String", "SUITE_GIT_HASH", "\"$resolvedGitHash\"")
     }

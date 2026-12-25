@@ -1670,6 +1670,99 @@ impl FwNode {
         need_asset_sync
     }
 
+    /// Performs a scoped factory reset (`0` = globals, `1` = patches/scenes/MIDI/setlists, `2` = full).
+    pub fn perform_factory_reset(&mut self, scope: u8) {
+        let scope = scope.min(2);
+        match scope {
+            0 => {
+                self.global = GlobalSettings::defaults();
+                self.dsp.no_cab_left = self.global.no_cab_left;
+                self.dsp.no_cab_right = self.global.no_cab_right;
+                let taps = crate::ir_res_index_to_taps(self.global.ir_taps_pref as f32);
+                self.dsp.set_ir_taps(taps);
+                self.dsp.spillover_enabled = self.global.preset_spillover;
+            }
+            1 => {
+                self.dsp.reset_defaults();
+                self.loaded_nam_slot = None;
+                self.loaded_nam_b_slot = None;
+                self.loaded_cab_slot = None;
+                self.ctrl_map = PresetControlMap::default();
+                for cm in self.bank_ctrl_maps_mut().iter_mut() {
+                    *cm = PresetControlMap::default();
+                }
+                self.midi_cfg = PresetMidiConfig::defaults();
+                for cfg in self.bank_midi_cfgs_mut().iter_mut() {
+                    *cfg = PresetMidiConfig::defaults();
+                }
+                if let Some(sb) = self.setlist_bank_mut_opt() {
+                    *sb = crate::SetlistBank::defaults();
+                }
+                self.invalidate_scene_nam_cache();
+                self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
+                let base_scenes = PresetScenes::from_preset_bytes(&self.active_preset);
+                self.active_scenes = base_scenes;
+                let active_copy = self.active_preset;
+                let bank_presets = self.bank_presets_mut();
+                for i in (PRESET_SLOT_MIN as usize)..=(PRESET_SLOT_MAX as usize) {
+                    let mut tmp = active_copy;
+                    tmp[4..6].copy_from_slice(&(i as u16).to_le_bytes());
+                    if i != PRESET_SLOT_MIN as usize {
+                        tmp[0x2c..0x3c].fill(0);
+                        let label = b"OpenGP150 Bank";
+                        tmp[0x2c..0x2c + label.len()].copy_from_slice(label);
+                    }
+                    bank_presets[i] = tmp;
+                }
+                for bs in self.bank_scenes_mut().iter_mut() {
+                    *bs = base_scenes;
+                }
+                self.sync_dsp_from_active();
+                self.mark_preset_saved();
+            }
+            _ => {
+                self.init_defaults();
+                if let Some(sb) = self.setlist_bank_mut_opt() {
+                    *sb = crate::SetlistBank::defaults();
+                }
+                self.dsp.whitebox.spec = crate::whitebox::WhiteboxSpec::default();
+                self.dsp.clear_fx_states();
+                self.clear_asset_banks();
+            }
+        }
+        self.dirty_factory_reset = Some(scope);
+    }
+
+    /// Clears all in-memory user NAM and Cab IR bank buffers (used during full factory reset).
+    pub fn clear_asset_banks(&mut self) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            for slot in (*SDRAM_NAM_BANK.0.get()).iter_mut() {
+                slot.fill(0);
+            }
+            for slot in (*SDRAM_CAB_IR_BANK.0.get()).iter_mut() {
+                slot.fill(0);
+            }
+            for slot in (*SDRAM_CAB_IR_BANK_R.0.get()).iter_mut() {
+                slot.fill(0);
+            }
+            (*SDRAM_CAB_NAM_OPNM.0.get()).fill(0);
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            for slot in self.nam_bank.iter_mut() {
+                slot.fill(0);
+            }
+            for slot in self.cab_ir_bank.iter_mut() {
+                slot.fill(0);
+            }
+            for slot in self.cab_ir_bank_r.iter_mut() {
+                slot.fill(0);
+            }
+            self.cab_nam_opnm = None;
+        }
+    }
+
     /// Attaches the external `.sdram_bss` `SetlistBank` storage on bare-metal firmware.
     #[cfg(target_os = "none")]
     pub unsafe fn attach_setlist_bank(&mut self, bank: &mut crate::SetlistBank) {
@@ -4652,42 +4745,7 @@ impl FwNode {
             }
             CMD_CUSTOM_FACTORY_RESET => {
                 let scope = body.first().copied().unwrap_or(2);
-                match scope {
-                    0 => {
-                        self.global = GlobalSettings::defaults();
-                        self.dsp.no_cab_left = self.global.no_cab_left;
-                        self.dsp.no_cab_right = self.global.no_cab_right;
-                    }
-                    1 => {
-                        self.dsp.reset_defaults();
-                        self.loaded_nam_slot = None;
-                        self.loaded_nam_b_slot = None;
-                        self.loaded_cab_slot = None;
-                        self.ctrl_map = PresetControlMap::default();
-                        for cm in self.bank_ctrl_maps_mut().iter_mut() {
-                            *cm = PresetControlMap::default();
-                        }
-                        self.midi_cfg = PresetMidiConfig::defaults();
-                        for cfg in self.bank_midi_cfgs_mut().iter_mut() {
-                            *cfg = PresetMidiConfig::defaults();
-                        }
-                        self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
-                        let active_copy = self.active_preset;
-                        let bank_presets = self.bank_presets_mut();
-                        for i in (PRESET_SLOT_MIN as usize)..=(PRESET_SLOT_MAX as usize) {
-                            let mut tmp = active_copy;
-                            tmp[4..6].copy_from_slice(&(i as u16).to_le_bytes());
-                            if i != PRESET_SLOT_MIN as usize {
-                                tmp[0x2c..0x3c].fill(0);
-                                let label = b"OpenGP150 Bank";
-                                tmp[0x2c..0x2c + label.len()].copy_from_slice(label);
-                            }
-                            bank_presets[i] = tmp;
-                        }
-                    }
-                    _ => self.init_defaults(),
-                }
-                self.dirty_factory_reset = Some(scope);
+                self.perform_factory_reset(scope);
                 emit_ack(tag, true, &mut emit_sysex);
             }
             CMD_CUSTOM_FW_STATUS => {

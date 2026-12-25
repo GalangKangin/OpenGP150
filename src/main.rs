@@ -1311,6 +1311,37 @@ fn main() {
                 print_help();
                 0
             }
+            "--factory-reset" => {
+                let scope_arg = args.get(1).map(|s| s.to_ascii_lowercase());
+                let scope = match scope_arg.as_deref() {
+                    Some("global") => 0u8,
+                    Some("patches") => 1u8,
+                    Some("all") => 2u8,
+                    _ => {
+                        eprintln!("Usage: opengp150 --factory-reset <global|patches|all>");
+                        process::exit(2);
+                    }
+                };
+                match cli_connect() {
+                    Ok(l) => {
+                        let mut link = TargetLink::Hardware(l);
+                        match link.factory_reset(scope) {
+                            Ok(()) => {
+                                println!("Factory reset ({}) complete.", scope_arg.as_deref().unwrap_or("all"));
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("Factory reset failed: {e}");
+                                1
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to connect to GP-150: {e}");
+                        1
+                    }
+                }
+            }
             "--emu-snapshot" => {
                 let Some(screen) = args.get(1) else {
                     eprintln!("Usage: opengp150 --emu-snapshot <stomp|setlist|rhythm|autotrim> <out.png>");

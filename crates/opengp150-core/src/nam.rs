@@ -2,7 +2,7 @@
 // OpenGP150-Core — Official NAM A2-Lite (23L x 3ch WaveNet) & OPNM v1/v2/v3 neural amp DSP engine.
 
 use crate::simd_arm::{
-    a2lite_conv_lrelu_head_tiles8, a2lite_head_k16_tile12, a2lite_res3x3_tiles8, fma_f32,
+    a2lite_conv_lrelu_head_tap_outer, a2lite_head_k16_tile12, a2lite_res3x3_tiles8, fma_f32,
     nam_conv1d_ch4_2out_block, nam_conv1d_ch8_4out_acc_block, nam_conv1d_ch8_4out_init_block,
     nam_res1x1_ch4_4out_block, nam_res1x1_ch8_4out_block, nam_tanh_skip_ch4_block,
     nam_tanh_skip_ch8_4ch_block,
@@ -40,6 +40,27 @@ pub const A2_LITE_KERNELS: [u8; A2_LITE_LAYERS] = [
 /// Cache-line (32-byte) aligned stack scratch buffer for Cortex-M7F L1 D-Cache & DMA/DSP bursts.
 #[repr(C, align(32))]
 struct AlignedBuf<const N: usize>([f32; N]);
+
+/// Zero-wait-state 792 MHz DTCM mirror of the active A2-Lite weights (`7,484 B` in default `.bss`).
+#[cfg(target_os = "none")]
+#[repr(C, align(32))]
+struct DtcmA2Weights {
+    weights: [f32; A2_LITE_WEIGHT_COUNT],
+}
+#[cfg(target_os = "none")]
+struct DtcmA2Mirror {
+    key: core::cell::UnsafeCell<[u32; 4]>,
+    data: core::cell::UnsafeCell<DtcmA2Weights>,
+}
+#[cfg(target_os = "none")]
+unsafe impl Sync for DtcmA2Mirror {}
+#[cfg(target_os = "none")]
+static DTCM_A2_MIRROR: DtcmA2Mirror = DtcmA2Mirror {
+    key: core::cell::UnsafeCell::new([0; 4]),
+    data: core::cell::UnsafeCell::new(DtcmA2Weights {
+        weights: [0.0; A2_LITE_WEIGHT_COUNT],
+    }),
+};
 
 const fn build_a2_lookbacks() -> [usize; A2_LITE_LAYERS] {
     let mut out = [0usize; A2_LITE_LAYERS];
@@ -1170,10 +1191,34 @@ impl NamA2LiteEngine {
             unsafe { *cond.0.get_unchecked_mut(s) = x_raw * in_scale };
         }
 
+        // Sync active A2-Lite weights into 0-wait-state DTCM mirror once per model swap.
+        #[cfg(target_os = "none")]
+        let active_weights: &[f32; A2_LITE_WEIGHT_COUNT] = unsafe {
+            let key = [
+                self.weight_crc32,
+                self.a2_weights[0].to_bits(),
+                self.a2_weights[A2_HEAD_SCALE_OFF].to_bits(),
+                (self as *const Self) as u32,
+            ];
+            let k_ptr = DTCM_A2_MIRROR.key.get();
+            let d_ptr = &mut (*DTCM_A2_MIRROR.data.get()).weights;
+            if *k_ptr != key {
+                core::ptr::copy_nonoverlapping(
+                    self.a2_weights.as_ptr(),
+                    d_ptr.as_mut_ptr(),
+                    A2_LITE_WEIGHT_COUNT,
+                );
+                *k_ptr = key;
+            }
+            d_ptr
+        };
+        #[cfg(not(target_os = "none"))]
+        let active_weights: &[f32; A2_LITE_WEIGHT_COUNT] = &self.a2_weights;
+
         // Rechannel 1 -> 3 directly into layer 0's mirror ring buffer starting at wp0.
-        let rw0 = self.a2_weights[0];
-        let rw1 = self.a2_weights[1];
-        let rw2 = self.a2_weights[2];
+        let rw0 = active_weights[0];
+        let rw1 = active_weights[1];
+        let rw2 = active_weights[2];
         let cols0 = A2_RB_COLS[0];
         let off0 = A2_RB_OFFSETS[0];
         let mut col0 = self.a2_wp[0] as usize;
@@ -1206,13 +1251,12 @@ impl NamA2LiteEngine {
             }
         }
 
-        // Zero head accumulator region (`hbuf[hist_f..hist_f + nf*3]`) while keeping `(15 * hd)` history columns.
+        // Accumulate all 23 layers' skip outputs in DTCM stack `head_cur`, then copy once into `a2_hbuf`.
         let hd = (self.head_dilation as usize).clamp(1, A2_LITE_MAX_HEAD_DILATION);
         let hist_f = (A2_LITE_HEAD_K - 1) * hd * A2_LITE_CHANNELS;
-        // Safety: `hist_f <= 15 * 8 * 3 = 360` and `nf * 3 <= 192`, so `hist_f + nf * 3 <= A2_HBUF_FLOATS`.
-        unsafe {
-            core::ptr::write_bytes(self.a2_hbuf.as_mut_ptr().add(hist_f), 0, nf * 3);
-        }
+        let mut head_cur = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
+        let mut acc_buf = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
+        let mut act_buf = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
 
         for l_idx in 0..A2_LITE_LAYERS {
             // Safety: `l_idx < A2_LITE_LAYERS`, and all table offsets fit `ring_buf`/`a2_weights`.
@@ -1247,9 +1291,9 @@ impl NamA2LiteEngine {
                     (unsafe { self.ring_buf.get_unchecked(in_start..in_start + in_len) }, None)
                 };
 
-            let w_slice = unsafe { self.a2_weights.get_unchecked(w_off..) };
+            let w_slice = unsafe { active_weights.get_unchecked(w_off..) };
             let cond_slice = unsafe { cond.0.get_unchecked(..nf) };
-            let head_slice = unsafe { self.a2_hbuf.get_unchecked_mut(hist_f..hist_f + nf * 3) };
+            let head_slice = unsafe { head_cur.0.get_unchecked_mut(..nf * 3) };
             if unsafe { *A2_LITE_KERNELS.get_unchecked(l_idx) } == 15 {
                 a2lite_layer_run::<15>(
                     w_slice,
@@ -1259,6 +1303,8 @@ impl NamA2LiteEngine {
                     dil,
                     cond_slice,
                     head_slice,
+                    &mut act_buf.0[..nf * 3],
+                    &mut acc_buf.0[..nf * 3],
                     out_rb_cols,
                     nf,
                 );
@@ -1271,6 +1317,8 @@ impl NamA2LiteEngine {
                     dil,
                     cond_slice,
                     head_slice,
+                    &mut act_buf.0[..nf * 3],
+                    &mut acc_buf.0[..nf * 3],
                     out_rb_cols,
                     nf,
                 );
@@ -1282,9 +1330,18 @@ impl NamA2LiteEngine {
             }
         }
 
+        // Copy DTCM skip accumulator once into history buffer before Conv1d head.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                head_cur.0.as_ptr(),
+                self.a2_hbuf.as_mut_ptr().add(hist_f),
+                nf * 3,
+            );
+        }
+
         // Multi-tap Conv1d head (`k=16`, dilation `hd`) directly into `chunk[..nf]` (#312 zero-copy) + slide history.
-        let head_w = unsafe { self.a2_weights.get_unchecked(A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48) };
-        let head_b = unsafe { *self.a2_weights.get_unchecked(A2_HEAD_B_OFF) };
+        let head_w = unsafe { active_weights.get_unchecked(A2_HEAD_W_OFF..A2_HEAD_W_OFF + 48) };
+        let head_b = unsafe { *active_weights.get_unchecked(A2_HEAD_B_OFF) };
         let chunk_out = unsafe { chunk.get_unchecked_mut(..nf) };
         if hd == 1 {
             a2lite_head_k16(head_w, head_b, &self.a2_hbuf, chunk_out);
@@ -1296,7 +1353,7 @@ impl NamA2LiteEngine {
             core::ptr::copy(self.a2_hbuf.as_ptr().add(nf * 3), self.a2_hbuf.as_mut_ptr(), hist_f);
         }
 
-        let hs = unsafe { *self.a2_weights.get_unchecked(A2_HEAD_SCALE_OFF) } * out_scale;
+        let hs = unsafe { *active_weights.get_unchecked(A2_HEAD_SCALE_OFF) } * out_scale;
         if !apply_dc_and_clamp {
             for s in 0..nf {
                 // Safety: `s < nf <= chunk.len().min(NAM_BLOCK_MAX)`.
@@ -1308,22 +1365,25 @@ impl NamA2LiteEngine {
             return;
         }
 
-        // Post-NAM 5 Hz 1-pole DC blocker (`R = 1 / (1 + 2*pi*5/48000)`) + DC offset monitor for telemetry.
+        // Post-NAM 5 Hz 1-pole DC blocker (`R = 1 / (1 + 2*pi*5/48000)`) with hoisted registers.
         const DC_R: f32 = 0.999_345_95;
+        let mut dc_x = self.dc_block_x;
+        let mut dc_y = self.dc_block_y;
+        let mut dc_est_acc = self.dc_offset_estimate;
         for s in 0..nf {
             // Safety: `s < nf <= chunk.len().min(NAM_BLOCK_MAX)`.
             let raw = unsafe { *chunk.get_unchecked(s) } * hs;
-            let hp = raw - self.dc_block_x + DC_R * self.dc_block_y;
-            self.dc_block_x = raw;
-            self.dc_block_y = if hp.is_finite() && hp.abs() >= 1e-20 { hp } else { 0.0 };
-            let dc_est = raw - self.dc_block_y;
-            if dc_est.is_finite() {
-                self.dc_offset_estimate = self.dc_offset_estimate * 0.999 + dc_est * 0.001;
-            }
+            let hp = fma_f32(DC_R, dc_y, raw - dc_x);
+            dc_x = raw;
+            dc_y = hp;
+            dc_est_acc = fma_f32(0.001, raw - hp, dc_est_acc * 0.999);
             unsafe {
-                *chunk.get_unchecked_mut(s) = self.dc_block_y;
+                *chunk.get_unchecked_mut(s) = hp;
             }
         }
+        self.dc_block_x = if dc_x.is_finite() { dc_x } else { 0.0 };
+        self.dc_block_y = if dc_y.is_finite() && dc_y.abs() >= 1e-20 { dc_y } else { 0.0 };
+        self.dc_offset_estimate = if dc_est_acc.is_finite() { dc_est_acc } else { 0.0 };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1606,6 +1666,8 @@ fn a2lite_layer_run<const K: usize>(
     dil: usize,
     cond: &[f32],
     head: &mut [f32],
+    act_buf: &mut [f32],
+    acc_buf: &mut [f32],
     mut out_opt: Option<(&mut [f32], usize, usize)>,
     nf: usize,
 ) {
@@ -1670,9 +1732,8 @@ fn a2lite_layer_run<const K: usize>(
                 *tap_byte_offs.get_unchecked_mut(k) = (*tap_col.get_unchecked(k) * 12) as u32;
             }
         }
-        let mut act_buf = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
         let w_conv = unsafe { w.get_unchecked(..K * 9) };
-        a2lite_conv_lrelu_head_tiles8(
+        a2lite_conv_lrelu_head_tap_outer(
             w_conv,
             &cb,
             &mx,
@@ -1680,8 +1741,9 @@ fn a2lite_layer_run<const K: usize>(
             &tap_byte_offs,
             cond,
             head,
-            &mut act_buf.0[..n_floats],
-            n_tiles,
+            &mut act_buf[..n_floats],
+            &mut acc_buf[..n_floats],
+            n_tiles * 2,
         );
         if let Some((out_rb, out_cols, out_wp)) = out_opt.as_mut() {
             let ocols = *out_cols;
@@ -1694,7 +1756,7 @@ fn a2lite_layer_run<const K: usize>(
                         let (left_half, right_half) = out_rb.split_at_mut((ocols + wp0) * 3);
                         a2lite_res3x3_tiles8(
                             rb_in,
-                            &act_buf.0[..n_floats],
+                            &act_buf[..n_floats],
                             lw,
                             &lb,
                             &mut left_half[wp0 * 3..(wp0 + n_frames) * 3],
@@ -1704,7 +1766,7 @@ fn a2lite_layer_run<const K: usize>(
                     } else if wp0 >= NAM_BLOCK_MAX {
                         a2lite_res3x3_tiles8(
                             rb_in,
-                            &act_buf.0[..n_floats],
+                            &act_buf[..n_floats],
                             lw,
                             &lb,
                             &mut out_rb[wp0 * 3..(wp0 + n_frames) * 3],
@@ -1715,7 +1777,7 @@ fn a2lite_layer_run<const K: usize>(
                         let live_slice = &mut out_rb[wp0 * 3..(wp0 + n_frames) * 3];
                         a2lite_res3x3_tiles8(
                             rb_in,
-                            &act_buf.0[..n_floats],
+                            &act_buf[..n_floats],
                             lw,
                             &lb,
                             live_slice,
@@ -1732,13 +1794,12 @@ fn a2lite_layer_run<const K: usize>(
                         }
                     }
                 } else {
-                    let mut res_buf = AlignedBuf([0.0f32; NAM_BLOCK_MAX * 3]);
                     a2lite_res3x3_tiles8(
                         rb_in,
-                        &act_buf.0[..n_floats],
+                        &act_buf[..n_floats],
                         lw,
                         &lb,
-                        &mut res_buf.0[..n_floats],
+                        &mut acc_buf[..n_floats],
                         None,
                         n_tiles,
                     );
@@ -1746,26 +1807,26 @@ fn a2lite_layer_run<const K: usize>(
                     let rem = n_frames - first;
                     unsafe {
                         core::ptr::copy_nonoverlapping(
-                            res_buf.0.as_ptr(),
+                            acc_buf.as_ptr(),
                             out_rb.as_mut_ptr().add(wp0 * 3),
                             first * 3,
                         );
                         core::ptr::copy_nonoverlapping(
-                            res_buf.0.as_ptr().add(first * 3),
+                            acc_buf.as_ptr().add(first * 3),
                             out_rb.as_mut_ptr(),
                             rem * 3,
                         );
                         if wp0 < NAM_BLOCK_MAX {
                             let m1 = first.min(NAM_BLOCK_MAX - wp0);
                             core::ptr::copy_nonoverlapping(
-                                res_buf.0.as_ptr(),
+                                acc_buf.as_ptr(),
                                 out_rb.as_mut_ptr().add((ocols + wp0) * 3),
                                 m1 * 3,
                             );
                         }
                         let m2 = rem.min(NAM_BLOCK_MAX);
                         core::ptr::copy_nonoverlapping(
-                            res_buf.0.as_ptr().add(first * 3),
+                            acc_buf.as_ptr().add(first * 3),
                             out_rb.as_mut_ptr().add(ocols * 3),
                             m2 * 3,
                         );

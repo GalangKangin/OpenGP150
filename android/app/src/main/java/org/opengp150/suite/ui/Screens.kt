@@ -2926,6 +2926,60 @@ fun SettingsTunerScreen(
             border = BorderStroke(1.dp, StudioColors.Border),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            var pendingResetScope by remember { mutableStateOf<Int?>(null) }
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("FACTORY RESET", fontWeight = FontWeight.Bold, color = StudioColors.Red)
+                Text(
+                    "Reset globals, presets/scenes/MIDI/setlists, or perform a complete wipe of OpenGP150 data.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioColors.Muted,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { pendingResetScope = 0 }) { Text("Reset Global") }
+                    OutlinedButton(onClick = { pendingResetScope = 1 }) { Text("Reset Patches") }
+                    Button(
+                        onClick = { pendingResetScope = 2 },
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Red),
+                    ) { Text("Full Factory Reset", color = StudioColors.Text) }
+                }
+            }
+            pendingResetScope?.let { scope ->
+                val title = when (scope) {
+                    0 -> "Reset Global Settings?"
+                    1 -> "Reset Patches & Setlists?"
+                    else -> "Full Factory Reset?"
+                }
+                val body = when (scope) {
+                    0 -> "All Global Settings will return to defaults."
+                    1 -> "All presets, scenes, MIDI/stomp maps, and setlists will be erased and reset."
+                    else -> "This erases ALL globals, presets, scenes, MIDI/stomp maps, setlists, NAM captures, and Cab IRs on OpenGP150."
+                }
+                AlertDialog(
+                    onDismissRequest = { pendingResetScope = null },
+                    title = { Text(title) },
+                    text = { Text(body) },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                pendingResetScope = null
+                                vm.factoryReset(scope)
+                            },
+                            colors = if (scope == 2) ButtonDefaults.buttonColors(containerColor = StudioColors.Red) else ButtonDefaults.buttonColors(),
+                        ) { Text("Confirm Reset") }
+                    },
+                    dismissButton = {
+                        OutlinedButton(onClick = { pendingResetScope = null }) { Text("Cancel") }
+                    },
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+            border = BorderStroke(1.dp, StudioColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             val clipboard = LocalClipboardManager.current
             var shareText by remember { mutableStateOf("") }
             var shareStatus by remember { mutableStateOf("") }

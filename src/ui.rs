@@ -510,6 +510,7 @@ pub struct OpenGp150App {
     auto_trim_until: Option<std::time::Instant>,
     auto_trim_peak: f32,
     auto_trim_msg: String,
+    pending_factory_reset_scope: Option<u8>,
     setlist_bank: opengp150_core::setlist::SetlistBank,
     setlist_edit_idx: usize,
     setlist_name_draft: String,
@@ -671,6 +672,7 @@ impl Default for OpenGp150App {
             auto_trim_until: None,
             auto_trim_peak: 0.0,
             auto_trim_msg: String::new(),
+            pending_factory_reset_scope: None,
             setlist_bank: opengp150_core::setlist::SetlistBank::empty(),
             setlist_edit_idx: 0,
             setlist_name_draft: String::new(),
@@ -9681,8 +9683,27 @@ impl OpenGp150App {
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (scope, lbl) in [(0u8, "Reset Global"), (1, "Reset Patches"), (2, "Factory Reset All")] {
-                            if ui.button(lbl).clicked() {
+                        for (scope, lbl) in [(0u8, "Reset Global"), (1, "Reset Patches"), (2, "Full Factory Reset")] {
+                            let btn = if scope == 2 {
+                                egui::Button::new(egui::RichText::new(lbl).color(egui::Color32::from_rgb(255, 110, 110)))
+                            } else {
+                                egui::Button::new(lbl)
+                            };
+                            if ui.add(btn).clicked() {
+                                self.pending_factory_reset_scope = Some(scope);
+                            }
+                        }
+                    });
+                    if let Some(scope) = self.pending_factory_reset_scope {
+                        let desc = match scope {
+                            0 => "Reset all Global Settings to defaults?",
+                            1 => "Reset all presets, scenes, MIDI/stomp maps & setlists?",
+                            _ => "FULL FACTORY RESET: erase all globals, presets, scenes, MIDI/stomp maps, setlists, NAMs & IRs?",
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(egui::Color32::from_rgb(255, 140, 80), desc);
+                            if ui.button(egui::RichText::new("Confirm Reset").color(egui::Color32::from_rgb(255, 95, 95))).clicked() {
+                                self.pending_factory_reset_scope = None;
                                 if let Some(link) = self.link.as_mut() {
                                     match link.factory_reset(scope) {
                                         Ok(()) => {
@@ -9692,17 +9713,41 @@ impl OpenGp150App {
                                             if let Ok(p) = link.read_preset(None) {
                                                 self.preset = p;
                                             }
-                                            self.status_msg = format!("{lbl} complete.");
+                                            if let Ok(sc) = link.get_scenes() {
+                                                self.scenes = sc;
+                                            }
+                                            if let Ok(cm) = link.get_ctrl_map() {
+                                                self.ctrl_map = cm;
+                                            }
+                                            if let Ok(d) = link.get_drum() {
+                                                self.drum = d;
+                                            }
+                                            if scope >= 1 {
+                                                self.setlist_bank = opengp150_core::setlist::SetlistBank::defaults();
+                                            }
+                                            if scope >= 2 {
+                                                self.nam_slot_names = vec![(false, String::new()); opengp150_core::NAM_BANK];
+                                                self.cab_slot_names = vec![(false, String::new()); opengp150_core::CAB_IR_BANK];
+                                            }
+                                            self.status_msg = format!("Factory reset (scope {scope}) complete.");
                                         }
-                                        Err(e) => self.status_msg = format!("{lbl} error: {e}"),
+                                        Err(e) => self.status_msg = format!("Factory reset error: {e}"),
                                     }
                                 } else {
-                                    self.global = GlobalSettings::defaults();
-                                    self.status_msg = format!("{lbl} (Demo).");
+                                    if scope == 0 || scope >= 2 {
+                                        self.global = GlobalSettings::defaults();
+                                    }
+                                    if scope >= 1 {
+                                        self.setlist_bank = opengp150_core::setlist::SetlistBank::defaults();
+                                    }
+                                    self.status_msg = format!("Factory reset (scope {scope}) (Demo).");
                                 }
                             }
-                        }
-                    });
+                            if ui.button("Cancel").clicked() {
+                                self.pending_factory_reset_scope = None;
+                            }
+                        });
+                    }
                 });
         });
         if changed {

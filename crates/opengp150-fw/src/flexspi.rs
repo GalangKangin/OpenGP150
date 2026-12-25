@@ -1274,6 +1274,19 @@ pub unsafe fn erase_nam_slot_if_present(bank_idx: usize) -> bool {
     }
 }
 
+/// Erases persisted Setlist sector `0..SETLIST_COUNT` ONLY if it carries `OGS1` magic (safe inside save region).
+pub unsafe fn erase_setlist_sector_if_present(idx: usize) -> bool {
+    let Some(sec_addr) = opengp150_core::setlist_flash_addr(idx) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if unsafe { ip_read(sec_addr, &mut magic) } && magic == *b"OGS1" {
+        unsafe { erase_sector_4k(sec_addr) }
+    } else {
+        true
+    }
+}
+
 /// Persists a single `Setlist` record (`OGS1` magic + CRC32) at `0x00FA_4000 + idx * 0x1000`.
 pub unsafe fn save_setlist_to_flash(idx: usize, sl: &opengp150_core::Setlist) -> bool {
     let Some(sec_addr) = opengp150_core::setlist_flash_addr(idx) else {

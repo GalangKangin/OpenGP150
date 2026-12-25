@@ -194,7 +194,7 @@ pub enum UiPage {
     AutoTrimWizard,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 28;
+pub const GLOBAL_MENU_ITEMS: usize = 29;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const EXP_MENU_ITEMS: usize = 15;
 pub const DRUM_MENU_ITEMS: usize = 6;
@@ -283,6 +283,7 @@ pub struct LcdUiState<'a> {
     pub auto_trim_rem_ms: u16,
     pub auto_trim_peak: f32,
     pub auto_trim_rec_db: i8,
+    pub factory_reset_arm: bool,
 }
 
 /// Dims an RGB565 color to ~37% brightness for bypassed block styling.
@@ -496,6 +497,7 @@ struct CachedUiState {
     tap_tempo_active: bool,
     tap_blink_on: bool,
     exp1_b_active: bool,
+    factory_reset_arm: bool,
 }
 
 fn stomp_cfg_digest(cfg: &crate::midi::PresetMidiConfig) -> u16 {
@@ -1134,6 +1136,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         tap_tempo_active: state.tap_tempo_active,
         tap_blink_on: state.tap_blink_on,
         exp1_b_active: state.exp1_b_active,
+        factory_reset_arm: state.factory_reset_arm,
     };
 
     unsafe {
@@ -2602,7 +2605,15 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         24 => (b"Looper    ", *b"OPEN >  "),
                         25 => (b"Help Guide", *b"OPEN >  "),
                         26 => (b"DFU Mode  ", *b"REBOOT >"),
-                        _ => (b"Auto Trim ", *b"RUN 5s >"),
+                        27 => (b"Auto Trim ", *b"RUN 5s >"),
+                        _ => (
+                            b"FactoryRst",
+                            if state.factory_reset_arm {
+                                *b"CONFIRM!"
+                            } else {
+                                *b"FULL RST"
+                            },
+                        ),
                     };
 
                     if row_bg_changed {
@@ -2626,11 +2637,15 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
 
                     let val_changed = if idx == 7 {
                         state.bt_active != prev.bt_active
+                    } else if idx == 28 {
+                        state.factory_reset_arm != prev.factory_reset_arm
                     } else {
                         !global_item_eq(idx, g, &prev.global)
                     };
                     if row_bg_changed || val_changed {
-                        let val_col = if matches!(idx, 12 | 13) || idx >= 21 {
+                        let val_col = if idx == 28 && state.factory_reset_arm {
+                            RED
+                        } else if matches!(idx, 12 | 13) || idx >= 21 {
                             AMBER
                         } else if is_cur {
                             CYAN

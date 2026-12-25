@@ -3485,18 +3485,21 @@ impl DspEngine {
         let copy_pk_r = slot_route == 0 && route == 1;
         let mut pk_l = 0.0f32;
         let mut pk_r = 0.0f32;
-        for i in 0..n {
-            let al = left[i].abs();
+        for &v in &left[..n] {
+            let al = v.abs();
             if al > pk_l {
                 pk_l = al;
-            }
-            let ar = right[i].abs();
-            if ar > pk_r {
-                pk_r = ar;
             }
         }
         if copy_pk_r {
             pk_r = pk_l;
+        } else if route != 1 {
+            for &v in &right[..n] {
+                let ar = v.abs();
+                if ar > pk_r {
+                    pk_r = ar;
+                }
+            }
         }
         self.nam_peak_l = pk_l.max(self.nam_peak_l * 0.96);
         self.nam_peak_r = pk_r.max(self.nam_peak_r * 0.96);
@@ -3512,8 +3515,30 @@ impl DspEngine {
     #[inline]
     fn apply_nam_ood_guard(env: &mut f32, buf: &mut [f32], in_scale: f32, is_a2_lite: bool) {
         const REL: f32 = 0.999_537; // ~45 ms @ 48 kHz
+        const REL_64: f32 = 0.970_801_2; // REL^64
         let thr = if is_a2_lite { 0.38f32 } else { 1.0f32 };
         let mut e = if (*env).is_finite() { *env } else { 0.0 };
+        if e <= thr && buf.len() == 64 && in_scale.is_finite() {
+            let mut blk_pk = 0.0f32;
+            let mut all_fin = true;
+            for &s in buf.iter() {
+                if !s.is_finite() {
+                    all_fin = false;
+                    break;
+                }
+                let a = s.abs();
+                if a > blk_pk {
+                    blk_pk = a;
+                }
+            }
+            if all_fin && blk_pk * in_scale.abs() <= thr {
+                for s in buf.iter_mut() {
+                    *s *= in_scale;
+                }
+                *env = flush_denorm(e * REL_64);
+                return;
+            }
+        }
         for s in buf.iter_mut() {
             let x_raw = *s * in_scale;
             let x = if x_raw.is_finite() { x_raw } else { 0.0 };
@@ -3576,35 +3601,64 @@ impl DspEngine {
             } else {
                 target_pre
             };
-            let mut e = if self.nam_ood_env[env_idx].is_finite() { self.nam_ood_env[env_idx] } else { 0.0 };
-            let mut pre_sum = 0.0f32;
-            for s in buf.iter_mut() {
-                cur_pre += (target_pre - cur_pre) * SMOOTH;
-                let g = if target_pre == 0.0 && cur_pre < 1e-5 { 0.0 } else { cur_pre };
-                pre_sum += g;
-                let x_raw = *s * in_cal * g;
-                let x = if x_raw.is_finite() { x_raw } else { 0.0 };
-                let a = x.abs();
-                e = flush_denorm(if a > e { a } else { e * REL });
-                *s = if e > thr { x * (thr / e) } else { x };
-            }
-            if target_pre == 0.0 && cur_pre < 1e-5 {
-                cur_pre = 0.0;
-            }
-            self.nam_ood_env[env_idx] = e;
-            if use_b {
-                self.nam_b_pre_smooth = flush_denorm(cur_pre);
-                self.nam_b_post_smooth = 1.0;
-                self.hot_lines.get_mut().nam_b.process_block_with_scale(buf, 1.0);
+            if (target_pre - cur_pre).abs() < 1e-6 {
+                cur_pre = target_pre;
+                if use_b {
+                    self.nam_b_pre_smooth = cur_pre;
+                    self.nam_b_post_smooth = 1.0;
+                } else {
+                    self.nam_pre_smooth = cur_pre;
+                    self.nam_post_smooth = 1.0;
+                }
+                if target_pre == 0.0 {
+                    buf.fill(0.0);
+                    if use_b {
+                        self.hot_lines.get_mut().nam_b.process_block_with_scale(buf, 1.0);
+                    } else {
+                        self.active_nam_mut().process_block_with_scale(buf, 1.0);
+                    }
+                    buf.fill(0.0);
+                    true
+                } else {
+                    Self::apply_nam_ood_guard(&mut self.nam_ood_env[env_idx], buf, in_cal * cur_pre, is_a2);
+                    if use_b {
+                        self.hot_lines.get_mut().nam_b.process_block_with_scale(buf, 1.0);
+                    } else {
+                        self.active_nam_mut().process_block_with_scale(buf, 1.0);
+                    }
+                    false
+                }
             } else {
-                self.nam_pre_smooth = flush_denorm(cur_pre);
-                self.nam_post_smooth = 1.0;
-                self.active_nam_mut().process_block_with_scale(buf, 1.0);
+                let mut e = if self.nam_ood_env[env_idx].is_finite() { self.nam_ood_env[env_idx] } else { 0.0 };
+                let mut pre_sum = 0.0f32;
+                for s in buf.iter_mut() {
+                    cur_pre += (target_pre - cur_pre) * SMOOTH;
+                    let g = if target_pre == 0.0 && cur_pre < 1e-5 { 0.0 } else { cur_pre };
+                    pre_sum += g;
+                    let x_raw = *s * in_cal * g;
+                    let x = if x_raw.is_finite() { x_raw } else { 0.0 };
+                    let a = x.abs();
+                    e = flush_denorm(if a > e { a } else { e * REL });
+                    *s = if e > thr { x * (thr / e) } else { x };
+                }
+                if target_pre == 0.0 && cur_pre < 1e-5 {
+                    cur_pre = 0.0;
+                }
+                self.nam_ood_env[env_idx] = e;
+                if use_b {
+                    self.nam_b_pre_smooth = flush_denorm(cur_pre);
+                    self.nam_b_post_smooth = 1.0;
+                    self.hot_lines.get_mut().nam_b.process_block_with_scale(buf, 1.0);
+                } else {
+                    self.nam_pre_smooth = flush_denorm(cur_pre);
+                    self.nam_post_smooth = 1.0;
+                    self.active_nam_mut().process_block_with_scale(buf, 1.0);
+                }
+                if target_pre == 0.0 && pre_sum == 0.0 {
+                    buf.fill(0.0);
+                }
+                target_pre == 0.0 && cur_pre == 0.0
             }
-            if target_pre == 0.0 && pre_sum == 0.0 {
-                buf.fill(0.0);
-            }
-            target_pre == 0.0 && cur_pre == 0.0
         };
         if eq_on {
             self.apply_nam_tonestack_ch(buf, ts_ch, [p[2], p[3], p[4]]);

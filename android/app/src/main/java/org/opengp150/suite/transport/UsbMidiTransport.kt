@@ -533,6 +533,9 @@ class UsbMidiTransport private constructor(
     override suspend fun selectSetlistSong(listIdx: Int, songIdx: Int): Boolean =
         exchange(3, ProtocolConst.CMD_CUSTOM_SETLIST, byteArrayOf(2, listIdx.coerceIn(0, 7).toByte(), songIdx.coerceIn(0, 31).toByte())) != null
 
+    override suspend fun factoryReset(scope: Int): Boolean =
+        exchange(3, ProtocolConst.CMD_CUSTOM_FACTORY_RESET, byteArrayOf(scope.coerceIn(0, 2).toByte())) != null
+
     private fun decodeStompReply(body: ByteArray): Pair<Int, List<StompAssign>>? {
         if (body.size < 1 + 12 * StompAssign.WIRE_LEN) return null
         val fm = (body[0].toInt() and 0xFF).coerceIn(0, 4)

@@ -61,12 +61,12 @@ Compiler flags: `-std=c++20 -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -O3 
 
 ## 3. Verified Memory Maps (Zero-Overlap Contract)
 
-### A. On-Chip & External RAM (Verified from `opengp150-fw` v0.5.3-hotfix.1 ELF)
+### A. On-Chip & External RAM (Verified from `opengp150-fw` v0.5.3-hotfix.2 ELF)
 
 | Region | Base Address | Used | Limit | Free | Contents |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `.vector_table + .itcm` | `0x0000_0000` | `185,056 B` | `229,376 B` | `44,320 B` | ISR vectors, hottest DSP kernels (`UPOLS FFT`, `DST`, `Whitebox` block passes, `NAM A2-Lite tile8`) |
-| `DTCM (.data + .bss)` | `0x2000_0000` | `500 B` | `16,384 B` | `15,884 B` | Tiny IRQ-hot counters/pointers only |
+| `.vector_table + .itcm` | `0x0000_0000` | `185,688 B` | `229,376 B` | `43,688 B` | ISR vectors, hottest DSP kernels (`UPOLS FFT`, `DST`, `Whitebox`, `NAM A2-Lite tap-outer`) |
+| `DTCM (.data + .bss)` | `0x2000_0000` | `8,044 B` | `16,384 B` | `8,340 B` | IRQ counters/pointers + 0-wait `DTCM_A2_MIRROR` active A2-Lite weights (`7,488 B`) |
 | `.ocram_dma` | `0x2020_0000` | `14,816 B` | `16,384 B` | `1,568 B` | 32-byte-aligned non-cacheable `SAI1`/USB/SPI DMA descriptors & rings |
 | `.ocram_bss` | `0x2020_39E0` | `506,752 B` | `507,904 B` | `1,152 B` | Active DSP scratch, FFT workbuffers, `DspEngine` core state (`+nam_ts_cache`) |
 | `.sdram_bss` | `0x8040_0000` | `27,576,704 B` | `29,360,128 B` | `1,783,424 B` | 3-Min Looper (`~16.5 MiB`), 4-Scene NAM Cache, `FxLineMemory` (`MicroDoublerBuf` `32 KiB`, `SpilloverBuf` `128 KiB`, `AcousticSimState`), `SetlistBank` (`5.3 KiB`) |
