@@ -140,10 +140,21 @@ struct SimState {
 
 static mut SIM: Option<Box<SimState>> = None;
 
+fn apply_web_welcome_preset(node: &mut FwNode) {
+    node.active_preset[0x2c..0x3c].fill(0);
+    let label = b"Welcome";
+    node.active_preset[0x2c..0x2c + label.len()].copy_from_slice(label);
+    let active_copy = node.active_preset;
+    node.bank_presets_mut()[0] = active_copy;
+    node.sync_dsp_from_active();
+    node.mark_preset_saved();
+}
+
 fn box_fw_node() -> Box<FwNode> {
     let mut node = Box::new(FwNode::new());
-    node.seed_opening_preset = true;
+    node.seed_opening_preset = false;
     node.init_defaults();
+    apply_web_welcome_preset(&mut node);
     node.setlist_bank = SetlistBank::defaults();
     node.global.footswitch_mode = 0;
     node.dsp.tempo_bpm = 124;
@@ -499,7 +510,7 @@ impl SimState {
             now_ms: 0,
             page: UiPage::Home,
             save_prev_page: UiPage::Home,
-            selected_block: 4, // AMP MIX (Brit Stack 800 + Dual Tread Ch3 on Punky)
+            selected_block: 4, // AMP slot on Welcome preset
             param_cursor: 0,
             param_scroll: 0,
             param_editing: false,
@@ -1023,6 +1034,7 @@ impl SimState {
                         } else {
                             self.factory_reset_arm = false;
                             self.node.perform_factory_reset(2);
+                            apply_web_welcome_preset(&mut self.node);
                             self.node.setlist_bank = SetlistBank::defaults();
                             self.page = UiPage::Home;
                             self.global_subpage = None;

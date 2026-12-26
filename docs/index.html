@@ -402,7 +402,7 @@
           <!-- 1-Click Firmware Screen Jump Tabs -->
           <div class="px-4 sm:px-6 py-3 border-b border-hairline bg-obsidian/45 overflow-x-auto">
             <div id="sim-screen-tabs" role="tablist" aria-label="Jump to firmware LCD screen" class="flex items-center gap-1.5 min-w-max">
-              <button type="button" role="tab" data-screen-id="0" aria-selected="true" class="segmented-btn">Home (Punky)</button>
+              <button type="button" role="tab" data-screen-id="0" aria-selected="true" class="segmented-btn">Home (Welcome)</button>
               <button type="button" role="tab" data-screen-id="1" aria-selected="false" class="segmented-btn">Stomp Deck</button>
               <button type="button" role="tab" data-screen-id="2" aria-selected="false" class="segmented-btn">Block Params</button>
               <button type="button" role="tab" data-screen-id="3" aria-selected="false" class="segmented-btn">Chain Editor</button>
@@ -423,7 +423,11 @@
               <div class="w-full max-w-[640px] rounded-2xl border-2 border-[#2D3542] bg-[#06080B] p-2.5 sm:p-3.5 shadow-2xl">
                 <div class="relative w-full aspect-[4/3] bg-black rounded-lg overflow-hidden">
                   <canvas id="fw-sim-canvas" width="640" height="480" tabindex="0" class="w-full h-full block lcd-pixelated focus:outline-none" aria-label="Live interactive OpenGP150 320x240 firmware LCD rendered by compiled Rust WebAssembly"></canvas>
-                  <img id="fw-sim-fallback-img" src="images/lcd_home.png" alt="GP-150 LCD fallback preview" width="640" height="480" class="hidden w-full h-full object-contain lcd-pixelated">
+                  <img id="fw-sim-fallback-img" src="images/lcd_home.png?v=0.6.0-web2" alt="GP-150 LCD fallback preview" width="640" height="480" class="hidden w-full h-full object-contain lcd-pixelated">
+                  <div id="fw-sim-loading" class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06080B]/95 text-silver ui-text">
+                    <span class="w-2.5 h-2.5 rounded-full bg-vermilion animate-pulse" aria-hidden="true"></span>
+                    <span>Loading live Rust firmware…</span>
+                  </div>
                 </div>
                 <!-- Under-Screen K1 / K2 / K3 Quick-Adjust Knobs Strip -->
                 <div class="mt-3 pt-2.5 border-t border-[#1D222B] grid grid-cols-3 gap-2 sm:gap-3">
@@ -845,9 +849,9 @@
                 </p>
               </div>
               <div class="grid grid-cols-3 gap-1.5 pt-1">
-                <img src="images/lcd_home.png" alt="GP-150 Home LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
-                <img src="images/lcd_autotrim.png" alt="GP-150 5-second Gain Calibration LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
-                <img src="images/lcd_global.png" alt="GP-150 Global Settings LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_home.png?v=0.6.0-web2" alt="GP-150 Home LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_autotrim.png?v=0.6.0-web2" alt="GP-150 5-second Gain Calibration LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_global.png?v=0.6.0-web2" alt="GP-150 Global Settings LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
               </div>
             </div>
           </div>
@@ -881,7 +885,7 @@ opengp150 --emu-snapshot global ./lcd_global.png</pre>
           <div class="lg:col-span-8 p-5 sm:p-7 flex flex-col justify-between gap-6">
             <div class="rounded-2xl border border-hairline bg-obsidian p-4 sm:p-6 flex flex-col items-center">
               <div class="w-full max-w-[640px] rounded-xl border-2 border-[#2E3642] bg-[#06080A] p-2.5 sm:p-3 shadow-2xl">
-                <img id="lcd-preview-img" src="images/lcd_home.png" alt="GP-150 Home Rig View LCD screenshot" width="640" height="480" class="w-full h-auto rounded lcd-pixelated block">
+                <img id="lcd-preview-img" src="images/lcd_home.png?v=0.6.0-web2" alt="GP-150 Home Rig View LCD screenshot" width="640" height="480" class="w-full h-auto rounded lcd-pixelated block">
               </div>
               <div class="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 ui-text text-silver tabular">
                 <span>320×240 RGB565 · TE VSync SDRAM LCD_FB</span>
@@ -893,7 +897,7 @@ opengp150 --emu-snapshot global ./lcd_global.png</pre>
               <div class="sm:col-span-8 space-y-3">
                 <h3 id="lcd-preview-title" class="font-display font-semibold text-2xl text-alabaster">Home Rig View</h3>
                 <p id="lcd-preview-desc" class="ui-text text-silver leading-relaxed">
-                  Displays active preset (P001 Punky for new users), scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.
+                  Displays active preset (P001 Welcome), scene (S1–S4), 12-block signal chain strip, CPU/battery status bar, live input meter, and K1–K3 quick-adjust knobs.
                 </p>
                 <button id="lcd-open-live-btn" type="button" class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-vermilion/60 bg-obsidian hover:bg-vermilion/15 text-alabaster ui-text font-medium hw-transition">
                   <span>Try this screen live in WASM Simulator ↑</span>
@@ -1157,9 +1161,9 @@ opengp150 --classify-fx 0 mod</pre>
               </p>
             </div>
             <div class="md:col-span-5 py-8 md:pl-10">
-              <h3 class="font-display font-semibold text-xl text-alabaster">Rebalanced Whitebox Amps, Cab Physics &amp; Punky Opening Preset</h3>
+              <h3 class="font-display font-semibold text-xl text-alabaster">Rebalanced Whitebox Amps &amp; Dual-Mic Cab Physics</h3>
               <p class="body-text mt-3">
-                Recalibrated Whitebox amp gain staging, speaker cone physics, and dual-mic blending ship alongside the new parallel dual-amp <span class="text-alabaster">Punky</span> opening preset on <span class="tabular">P001</span> (seeded for fresh installs and factory resets only—existing users' saved <span class="tabular">P001</span> presets are always preserved).
+                Recalibrated Whitebox amp gain staging, speaker cone physics, and dual-mic blending deliver tight studio response across all built-in amp and cabinet voicings with clean headroom from <span class="tabular">P001</span> onward.
               </p>
             </div>
           </div>
@@ -1273,7 +1277,7 @@ opengp150 --classify-fx 0 mod</pre>
     </div>
   </footer>
 
-  <script src="wasm/fw-sim.js"></script>
+  <script src="wasm/fw-sim.js?v=0.6.0-web2"></script>
   <script>
     (function () {
       'use strict';
@@ -1348,8 +1352,10 @@ opengp150 --classify-fx 0 mod</pre>
       /* ---------------------------------------------------------------
          3. Live Compiled Rust-to-WASM Firmware Simulator
       --------------------------------------------------------------- */
+      const ASSET_VER = '?v=0.6.0-web2';
       const simCanvas = document.getElementById('fw-sim-canvas');
       const simFallbackImg = document.getElementById('fw-sim-fallback-img');
+      const simLoading = document.getElementById('fw-sim-loading');
       const simLiveDot = document.getElementById('sim-live-dot');
       const simEngineBadge = document.getElementById('sim-engine-badge');
       const simCpuReadout = document.getElementById('sim-cpu-readout');
@@ -1369,11 +1375,18 @@ opengp150 --classify-fx 0 mod</pre>
         7: 'images/lcd_looper.png',
         8: 'images/lcd_tuner.png',
         9: 'images/lcd_autotrim.png',
-        10: 'images/lcd_params.png'
+        10: 'images/lcd_usbloop.png'
       };
+      const fallbackScreenCount = 11;
 
       let wasmSim = null;
       let simFallbackActive = false;
+      let pendingScreenId = 0;
+      let fallbackScreenId = 0;
+
+      function hideSimLoading() {
+        if (simLoading) simLoading.classList.add('hidden');
+      }
 
       function syncScreenTabs(screenId) {
         document.querySelectorAll('#sim-screen-tabs [role="tab"]').forEach(function (tab) {
@@ -1394,19 +1407,30 @@ opengp150 --classify-fx 0 mod</pre>
       }
 
       function jumpSimulatorScreen(screenId) {
-        syncScreenTabs(screenId);
+        const clamped = ((screenId % fallbackScreenCount) + fallbackScreenCount) % fallbackScreenCount;
+        pendingScreenId = clamped;
+        fallbackScreenId = clamped;
+        syncScreenTabs(clamped);
         if (wasmSim) {
-          wasmSim.jumpScreen(screenId, simCanvas);
+          wasmSim.jumpScreen(clamped, simCanvas);
           updateSimTelemetry();
         } else if (simFallbackActive) {
-          simFallbackImg.src = fallbackScreenImages[screenId] || 'images/lcd_home.png';
+          simFallbackImg.src = (fallbackScreenImages[clamped] || 'images/lcd_home.png') + ASSET_VER;
         }
+      }
+
+      function stepFallbackScreen(delta) {
+        if (!simFallbackActive) return;
+        jumpSimulatorScreen(fallbackScreenId + delta);
       }
 
       function enableSimFallback(reason) {
         simFallbackActive = true;
+        hideSimLoading();
         simCanvas.classList.add('hidden');
         simFallbackImg.classList.remove('hidden');
+        simFallbackImg.src = (fallbackScreenImages[pendingScreenId] || 'images/lcd_home.png') + ASSET_VER;
+        fallbackScreenId = pendingScreenId;
         simLiveDot.classList.remove('bg-emerald-400');
         simLiveDot.classList.add('bg-amber-400');
         if (simEngineBadge) {
@@ -1415,7 +1439,7 @@ opengp150 --classify-fx 0 mod</pre>
           simEngineBadge.classList.add('text-amber-300');
         }
         simStatusHint.textContent =
-          'Static PNG fallback active (' + reason + '). Serve over HTTP/HTTPS or view on GitHub Pages to run the live WebAssembly firmware.';
+          'Static PNG preview active (' + reason + '). Use tabs or PARA/FS buttons to browse screens. Serve over HTTP/HTTPS for live WebAssembly DSP.';
       }
 
       function resizeCanvas(canvas) {
@@ -1438,68 +1462,68 @@ opengp150 --classify-fx 0 mod</pre>
       });
 
       document.getElementById('sim-para-dec').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { stepFallbackScreen(-1); return; }
         wasmSim.turnPara(-1, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-para-inc').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { stepFallbackScreen(1); return; }
         wasmSim.turnPara(1, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-para-push').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(2); return; }
         wasmSim.pressPara(simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-btn-back').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(fallbackScreenId === 0 ? 1 : 0); return; }
         wasmSim.pressBack(simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-btn-global').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(4); return; }
         wasmSim.pressGlobal(simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-fs-a').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { stepFallbackScreen(-1); return; }
         wasmSim.pressFs(0, false, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-fs-b').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { stepFallbackScreen(1); return; }
         wasmSim.pressFs(1, false, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-fs-a-hold').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(6); return; }
         wasmSim.pressFs(0, true, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-fs-b-hold').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(1); return; }
         wasmSim.pressFs(1, true, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-fs-ab').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(8); return; }
         wasmSim.pressFs(2, false, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-fs-ab-hold').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { jumpSimulatorScreen(7); return; }
         wasmSim.pressFs(2, true, simCanvas);
         updateSimTelemetry();
       });
       document.getElementById('sim-strum-btn').addEventListener('click', function () {
-        if (!wasmSim) return;
+        if (!wasmSim) { return; }
         wasmSim.strum(simCanvas);
         updateSimTelemetry();
       });
       document.querySelectorAll('[data-sim-knob]').forEach(function (btn) {
         btn.addEventListener('click', function () {
-          if (!wasmSim) return;
+          if (!wasmSim) { return; }
           const idx = parseInt(btn.getAttribute('data-sim-knob'), 10);
           const delta = parseInt(btn.getAttribute('data-sim-delta'), 10);
           wasmSim.turnKnob(idx, delta, simCanvas);
@@ -1536,24 +1560,28 @@ opengp150 --classify-fx 0 mod</pre>
           return;
         }
         try {
-          wasmSim = await window.OpenGP150WasmSim.load('wasm/opengp150_fw_sim.wasm');
-          wasmSim.render(simCanvas);
+          wasmSim = await window.OpenGP150WasmSim.load('wasm/opengp150_fw_sim.wasm' + ASSET_VER);
+          hideSimLoading();
+          if (pendingScreenId !== 0) {
+            wasmSim.jumpScreen(pendingScreenId, simCanvas);
+          } else {
+            wasmSim.render(simCanvas);
+          }
           updateSimTelemetry();
 
-          if (!prefersReducedMotion) {
-            let lastTs = null;
-            function simLoop(ts) {
-              if (lastTs === null) lastTs = ts;
-              const dt = Math.min(80, Math.max(16, Math.round(ts - lastTs)));
-              if (dt >= 32) {
-                lastTs = ts;
-                wasmSim.tick(dt, simCanvas);
-                updateSimTelemetry();
-              }
-              window.requestAnimationFrame(simLoop);
+          const frameIntervalMs = prefersReducedMotion ? 66 : 32;
+          let lastTs = null;
+          function simLoop(ts) {
+            if (lastTs === null) lastTs = ts;
+            const dt = Math.min(80, Math.max(0, Math.round(ts - lastTs)));
+            if (dt >= frameIntervalMs) {
+              lastTs = ts;
+              wasmSim.tick(dt, simCanvas);
+              updateSimTelemetry();
             }
             window.requestAnimationFrame(simLoop);
           }
+          window.requestAnimationFrame(simLoop);
         } catch (_err) {
           enableSimFallback('local file:// CORS or offline fetch');
         }
@@ -2064,12 +2092,12 @@ opengp150 --classify-fx 0 mod</pre>
         return {
           firmware: {
             title: 'GP-150 Bare-Metal Firmware',
-            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Adds External USB FX Loop Co-Host (6-in/4-out UAC2 + OGH USB-MIDI), TRRS Headset Mic routing, 6-Block Canonical 2×3 Global Grid, TE VSync SDRAM framebuffer (LCD_FB), and rebalanced Whitebox amps with the Punky opening preset.',
+            summary: 'Zero-heap no_std Rust DSP firmware built for NXP i.MX RT1062 Cortex-M7F. Adds External USB FX Loop Co-Host (6-in/4-out UAC2 + OGH USB-MIDI), TRRS Headset Mic routing, 6-Block Canonical 2×3 Global Grid, TE VSync SDRAM framebuffer (LCD_FB), and rebalanced Whitebox amps with dual-mic cab physics.',
             bullets: [
               'External USB FX Loop Co-Host: 6-in/4-out UAC2 + OGH host control for DAWs & Linux/Pi mod-host',
               'TRRS Headset Mic Input: On/Off, Volume & Phone/Camera, Monitor Live, or USB Ch 3–4 Only routing',
               'Composited 320×240 SDRAM LCD_FB with TE VSync, smooth boot splash & 2×3 Canonical Global Grid',
-              'Rebalanced Whitebox amps & cab physics, Punky P001 preset (new users), NAM A2-Lite & .ogfx FX'
+              'Rebalanced Whitebox amps & dual-mic cab physics, NAM A2-Lite & .ogfx FX'
             ],
             transport: 'USB-C 6-in/4-out UAC2 + OGH MIDI, flashing, Bluetooth BLE, 6.35 mm TRS MIDI',
             artifact: 'OpenGP150-FW-' + cleanVer + '.bin',
@@ -2303,8 +2331,8 @@ opengp150 --classify-fx 0 mod</pre>
       --------------------------------------------------------------- */
       const lcdScreens = [
         {
-          id: 'home', simId: 0, label: 'Home Rig View (Punky)', file: 'images/lcd_home.png',
-          desc: 'Displays active preset (new users open on P001 Punky, parallel dual-amp tone), scene (S1–S4), 12-block chain strip, CPU/battery bar, live input meter, and K1–K3 quick knobs via TE VSync SDRAM LCD_FB.',
+          id: 'home', simId: 0, label: 'Home Rig View (Welcome)', file: 'images/lcd_home.png',
+          desc: 'Displays active preset (P001 Welcome), scene (S1–S4), 12-block chain strip, CPU/battery bar, live input meter, and K1–K3 quick knobs via TE VSync SDRAM LCD_FB.',
           controls: ['Push PARA: edit block params', 'BACK: open Stomp Deck', 'K1–K3: quick-adjust knobs']
         },
         {
@@ -2353,7 +2381,7 @@ opengp150 --classify-fx 0 mod</pre>
           controls: ['Strum hard for 5 seconds', 'Push PARA: apply recommended trim', 'BACK: cancel without changes']
         },
         {
-          id: 'usbloop', simId: 10, label: 'USB FX Loop Co-Host', file: 'images/lcd_params.png',
+          id: 'usbloop', simId: 10, label: 'USB FX Loop Co-Host', file: 'images/lcd_usbloop.png',
           desc: 'High-Speed 6-in/4-out UAC2 external FX loop + OGH USB-MIDI host panel. Browse host .nam files, check JACK/mod-host DSP load, and tweak up to 5 live host parameters from the GP-150 LCD.',
           controls: ['Turn PARA: select Model / Control', 'Turn K1: browse models or adjust %', 'Push PARA: load selected model']
         }
@@ -2372,7 +2400,7 @@ opengp150 --classify-fx 0 mod</pre>
         const s = lcdScreens.find(function (x) { return x.id === id; });
         if (!s) return;
         currentLcdSimId = s.simId;
-        lcdPreviewImg.src = s.file;
+        lcdPreviewImg.src = s.file + ASSET_VER;
         lcdPreviewImg.alt = 'GP-150 ' + s.label + ' LCD screenshot';
         lcdPreviewFile.textContent = 'docs/' + s.file;
         lcdPreviewTitle.textContent = s.label;
@@ -2411,6 +2439,12 @@ opengp150 --classify-fx 0 mod</pre>
         lcdTabList.appendChild(btn);
       });
       selectLcdScreen('home');
+
+      /* Preload tiny deflated LCD guide PNGs so tab switching never pauses */
+      lcdScreens.forEach(function (s) {
+        const img = new Image();
+        img.src = s.file + ASSET_VER;
+      });
 
       function updatePlatformPanel(key) {
         activePlatform = key;

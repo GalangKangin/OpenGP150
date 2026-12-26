@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import re
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -157,6 +159,39 @@ def sync_files(version: str, build_id: str) -> None:
     print(f"Synced docs and manifests to v{version} (Build #{build_id}).")
 
 
+def compress_png(path: Path) -> None:
+    """Re-pack PNG IDAT chunks using zlib level 9 so emulator snapshots stay tiny."""
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return
+    pos = 8
+    chunks: list[tuple[bytes, bytes]] = []
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[pos : pos + 8])
+        payload = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IDAT":
+            idat.extend(payload)
+        else:
+            chunks.append((kind, payload))
+    if not idat:
+        return
+    compressed = zlib.compress(zlib.decompress(bytes(idat)), level=9)
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    for kind, payload in chunks:
+        if kind == b"IEND":
+            crc = zlib.crc32(b"IDAT" + compressed) & 0xFFFFFFFF
+            out.extend(struct.pack(">I4s", len(compressed), b"IDAT"))
+            out.extend(compressed)
+            out.extend(struct.pack(">I", crc))
+        crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        out.extend(struct.pack(">I4s", len(payload), kind))
+        out.extend(payload)
+        out.extend(struct.pack(">I", crc))
+    path.write_bytes(bytes(out))
+
+
 def regen_screenshots() -> None:
     if not CLI_BIN.is_file():
         raise RuntimeError(f"CLI binary not found: {CLI_BIN} (build with cargo build --release --bin opengp150)")
@@ -167,6 +202,7 @@ def regen_screenshots() -> None:
             [str(CLI_BIN), "--emu-snapshot", screen, str(out_path)],
             check=True,
         )
+        compress_png(out_path)
     print(f"Regenerated {len(GUIDE_SCREENS)} emulator LCD screenshots in {IMAGES_DIR}.")
 
 

@@ -535,6 +535,39 @@ mod bare_metal {
     static USB_LOOP_OUTPUT: StaticCell<UsbLoopOutput> = StaticCell::new(UsbLoopOutput::new());
     static TRRS_MIC: StaticCell<opengp150_core::dsp::TrrsMicProcessor> =
         StaticCell::new(opengp150_core::dsp::TrrsMicProcessor::new());
+
+    #[repr(C, align(32))]
+    struct DmaIsrScratch {
+        dry_l: [f32; AUDIO_BLOCK_SAMPLES],
+        bt_l: [f32; AUDIO_BLOCK_SAMPLES],
+        bt_r: [f32; AUDIO_BLOCK_SAMPLES],
+        usb_playback: [[f32; AUDIO_BLOCK_SAMPLES]; 2],
+        mic_l: [f32; AUDIO_BLOCK_SAMPLES],
+        mic_r: [f32; AUDIO_BLOCK_SAMPLES],
+        l_blk: [f32; AUDIO_BLOCK_SAMPLES],
+        r_blk: [f32; AUDIO_BLOCK_SAMPLES],
+        loop_send: [[f32; AUDIO_BLOCK_SAMPLES]; 2],
+    }
+
+    impl DmaIsrScratch {
+        const fn new() -> Self {
+            Self {
+                dry_l: [0.0; AUDIO_BLOCK_SAMPLES],
+                bt_l: [0.0; AUDIO_BLOCK_SAMPLES],
+                bt_r: [0.0; AUDIO_BLOCK_SAMPLES],
+                usb_playback: [[0.0; AUDIO_BLOCK_SAMPLES]; 2],
+                mic_l: [0.0; AUDIO_BLOCK_SAMPLES],
+                mic_r: [0.0; AUDIO_BLOCK_SAMPLES],
+                l_blk: [0.0; AUDIO_BLOCK_SAMPLES],
+                r_blk: [0.0; AUDIO_BLOCK_SAMPLES],
+                loop_send: [[0.0; AUDIO_BLOCK_SAMPLES]; 2],
+            }
+        }
+    }
+
+    // Audio DMA ISR is non-reentrant and is the sole owner of these DTCM scratch buffers.
+    static DMA_ISR_SCRATCH: StaticCell<DmaIsrScratch> = StaticCell::new(DmaIsrScratch::new());
+
     static OUT_TRIM_BITS: AtomicU32 = AtomicU32::new(0x3D99_999A); // 0.075f32 (vol=6/80)
 
     struct UsbLoopOutput {
@@ -921,10 +954,18 @@ mod bare_metal {
 
             let node = FW_NODE.borrow_mut();
             let bt_aligner = BT_ALIGNER.borrow_mut();
+            let DmaIsrScratch {
+                dry_l,
+                bt_l,
+                bt_r,
+                usb_playback,
+                mic_l,
+                mic_r,
+                l_blk,
+                r_blk,
+                loop_send,
+            } = DMA_ISR_SCRATCH.borrow_mut();
 
-            let mut dry_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let mut bt_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let mut bt_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
             let usb_mode = node.global.usb_mode;
             let loop_mode = usb_mode == opengp150_core::USB_MODE_FX_LOOP;
             let loop_output = USB_LOOP_OUTPUT.borrow_mut();
@@ -932,8 +973,9 @@ mod bare_metal {
                 usb1::uac2_reset_loop_queues();
                 loop_output.settled_blocks = 0;
             }
-            let mut usb_playback = [[0.0f32; AUDIO_BLOCK_SAMPLES]; 2];
-            let [usb_pb_l, usb_pb_r] = &mut usb_playback;
+            usb_playback[0].fill(0.0);
+            usb_playback[1].fill(0.0);
+            let [usb_pb_l, usb_pb_r] = usb_playback;
             let usb_out_on = usb1::uac2_out_active();
             let (usb_popped, return_ready) = if loop_mode {
                 (0, usb1::uac2_pop_loop_return(usb_pb_l, usb_pb_r))
@@ -948,7 +990,7 @@ mod bare_metal {
             let mut bt_blk_pk = 0.0f32;
             let mut aux_blk_pk = 0.0f32;
             if !bt_active && !read_aux_pk {
-                adc.process_block_sai6(&rx[rx_half..rx_half + AUDIO_BLOCK_SAMPLES * 6], &mut dry_l);
+                adc.process_block_sai6(&rx[rx_half..rx_half + AUDIO_BLOCK_SAMPLES * 6], dry_l);
             } else {
                 adc.raw_adc_block_peak = 0.0;
                 for i in 0..AUDIO_BLOCK_SAMPLES {
@@ -973,7 +1015,7 @@ mod bare_metal {
                 }
             }
             if bt_active {
-                let (corr, corr_valid) = bt_aligner.process_block(&mut bt_l, &mut bt_r);
+                let (corr, corr_valid) = bt_aligner.process_block(bt_l, bt_r);
                 BT_CORR_PACKED.store(
                     u32::from_le_bytes([
                         corr[0] as u8,
@@ -990,18 +1032,18 @@ mod bare_metal {
             let trrs_active = node.global.trrs_mic_enabled
                 && node.global.hp_mode == 1
                 && HP_PLUGGED_STATE.load(Ordering::Relaxed);
-            let mut mic_l = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let mut mic_r = [0.0f32; AUDIO_BLOCK_SAMPLES];
+            if !trrs_active {
+                mic_l.fill(0.0);
+                mic_r.fill(0.0);
+            }
             let mic_has_audio = TRRS_MIC.borrow_mut().process_block_sai6(
                 &rx[rx_half..rx_half + AUDIO_BLOCK_SAMPLES * 6],
-                &mut mic_l,
-                &mut mic_r,
+                mic_l,
+                mic_r,
                 trrs_active,
                 node.global.trrs_mic_vol,
             );
 
-            let mut l_blk = [0.0f32; AUDIO_BLOCK_SAMPLES];
-            let mut r_blk = [0.0f32; AUDIO_BLOCK_SAMPLES];
             if usb_mode == 2 {
                 // Re-Amp mode (`usb_mode == 2`): feed USB host playback into DSP chain.
                 // When DAW playback is stopped, mute input unless dry monitoring is enabled.
@@ -1009,12 +1051,15 @@ mod bare_metal {
                     l_blk.copy_from_slice(usb_pb_l);
                     r_blk.copy_from_slice(usb_pb_r);
                 } else if node.global.reamp_dry_monitor {
-                    l_blk.copy_from_slice(&dry_l);
-                    r_blk.copy_from_slice(&dry_l);
+                    l_blk.copy_from_slice(dry_l);
+                    r_blk.copy_from_slice(dry_l);
+                } else {
+                    l_blk.fill(0.0);
+                    r_blk.fill(0.0);
                 }
             } else {
-                l_blk.copy_from_slice(&dry_l);
-                r_blk.copy_from_slice(&dry_l);
+                l_blk.copy_from_slice(dry_l);
+                r_blk.copy_from_slice(dry_l);
             }
 
             let pend_sc = PENDING_SCENE_IDX.swap(0xFF, Ordering::AcqRel);
@@ -1025,8 +1070,9 @@ mod bare_metal {
                 }
                 SCENE_UI_DIRTY.store(true, Ordering::Release);
             }
-            let mut loop_send = [[0.0f32; AUDIO_BLOCK_SAMPLES]; 2];
             if loop_mode {
+                loop_send[0].fill(0.0);
+                loop_send[1].fill(0.0);
                 // Allow old PCM already queued on the host to drain while the new send starts.
                 const SETTLING_BLOCKS: u8 = 8;
                 let epoch = usb1::uac2_audio_epoch();
@@ -1038,10 +1084,10 @@ mod bare_metal {
                 let return_ready = return_ready && same_stream;
                 let ready = return_ready && loop_output.settled_blocks >= SETTLING_BLOCKS;
                 let mut insert = opengp150_core::dsp::UsbFxLoopBlock::new(
-                    &mut loop_send,
-                    ready.then_some(&usb_playback),
+                    loop_send,
+                    ready.then_some(&*usb_playback),
                 );
-                node.service_stereo_audio_block_with_usb_loop(&mut l_blk, &mut r_blk, Some(&mut insert));
+                node.service_stereo_audio_block_with_usb_loop(l_blk, r_blk, Some(&mut insert));
                 let status = if !insert.visited() {
                     loop_output.settled_blocks = 0;
                     0
@@ -1063,11 +1109,11 @@ mod bare_metal {
                 } else {
                     loop_output.settled_blocks = 0;
                 }
-                loop_output.render(status, &mut l_blk, &mut r_blk);
+                loop_output.render(status, l_blk, r_blk);
             } else {
-                node.service_stereo_audio_block(&mut l_blk, &mut r_blk);
+                node.service_stereo_audio_block(l_blk, r_blk);
                 if loop_output.status != 0 {
-                    loop_output.render(0, &mut l_blk, &mut r_blk);
+                    loop_output.render(0, l_blk, r_blk);
                 }
             }
             node.dsp.raw_adc_peak = opengp150_core::dsp::sanitize_meter_peak(adc.raw_adc_peak);
@@ -1140,21 +1186,21 @@ mod bare_metal {
                 &drum_cfg,
                 tx,
                 tx_half,
-                &dry_l,
-                &l_blk,
-                &r_blk,
-                &bt_l,
-                &bt_r,
+                dry_l,
+                l_blk,
+                r_blk,
+                bt_l,
+                bt_r,
                 &usb_playback[0],
                 &usb_playback[1],
                 mic_has_audio,
-                &mic_l,
-                &mic_r,
+                mic_l,
+                mic_r,
                 bt_gain,
                 usb_pb_gain,
                 out_trim,
                 usb_mode,
-                loop_mode.then_some(&loop_send),
+                loop_mode.then_some(&*loop_send),
             );
 
             let blk_pk = opengp150_core::dsp::sanitize_meter_peak(
