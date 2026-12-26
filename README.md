@@ -1,114 +1,100 @@
+<div align="center">
+
 # OpenGP150
+
+Open-source bare-metal firmware, real-time guitar DSP engine, NAM A2-Lite / Whitebox / UPOLS IR processor, and cross-platform controller suite for the **Valeton GP-150** (NXP i.MX RT1062 Cortex-M7F).
 
 [![Release](https://img.shields.io/badge/Release-v0.6.0--hotfix.2-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
+[![Live Web Simulator](https://img.shields.io/badge/Live_Sim-Rust_WASM-2ea44f.svg?style=flat-square)](https://galangkangin.github.io/OpenGP150/)
+![Platforms](https://img.shields.io/badge/Suite-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20Qt6%20%C2%B7%20Android-4c566a.svg?style=flat-square)
 
 **Status:** Release `0.6.0-hotfix.2` (`Build #2026122606`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
-Open-source (**GPL-3.0-only**), clean-room bare-metal firmware, real-time guitar DSP engine, desktop controller suite, IR/NAM librarian, whitebox circuit modeler, and `HTFW` package builder/verifier for the **Valeton GP-150** multi-effects processor (NXP i.MX RT1062 Cortex-M7F @ `528–792 MHz` `AUTO` DVFS & `864 MHz` `EXTREME` mode).
+[Website & Live Web Sim](https://galangkangin.github.io/OpenGP150/) · [Releases](https://github.com/GalangKangin/OpenGP150/releases) · [Hardware Safety](docs/HARDWARE_SAFETY.md) · [Changelog](CHANGELOG.md) · [Custom FX SDK](docs/CUSTOM_FX_SDK.md) · [External USB Host](docs/EXTERNAL_HOST.md)
 
-> **Read [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) before flashing physical hardware.**  
-> Always validate images with `opengp150 --verify-fw <bin>` and confirm `SAFE FOR PHYSICAL GP-150 HARDWARE` prior to flashing.
-
----
-
-## Workspace Architecture
-
-| Crate | Target | Role |
-| :--- | :--- | :--- |
-| **`crates/opengp150-core`** | `#![no_std]` | Shared firmware core: CRC-8 (`0x31`), `DataXfer` (`0xEFFE`) SPI1 framing, 12-slot stereo DSP engine (`48 kHz`, `64`-sample blocks), Official NAM A2-Lite WaveNet engine, UPOLS FFT cabinet IR engine, 8 built-in whitebox schematic amp models + custom `OWBX` v1 `.amp` loader, nibble-encoded USB-MIDI SysEx (`0x33011`..`0x330FF`), CH641 PMU / Jieli BT protocol, UAC2 USB audio, and FCB/FLASH layout definitions. |
-| **`crates/opengp150-fw`** | `thumbv7em-none-eabihf` | Bare-metal Cortex-M7F firmware targeting the GP-150 memory map (`ITCM @ 0x00000000`, `DTCM @ 0x20000000`, `OCRAM @ 0x20200000`, `XIP/SDRAM @ 0x80000000`) and peripherals (`FlexSPI1`, `SAI1` + `eDMA`, `LPSPI1` BT/PMU, `LPSPI4` TFT LCD, `USB1`, `IOMUXC`, `ADC`/`PWM`). |
-| **`crates/opengp150-recover`** | `thumbv7em-none-eabihf` | OCRAM recovery & RAM flash-loader payloads loaded via NXP ROM Serial Downloader Protocol (`SDP`, VID `0x1FC9` / PID `0x0135`) for Sector 0 FCB recovery and SPI NOR status diagnostics. |
-| **`opengp150`** (`src/`) | Host (`macOS` / `Linux` / `Windows`) | Desktop controller GUI (`gp150-suite`, `eframe`/`egui`), console CLI (`opengp150`), LZO1X-1 compressor, `HTFW` v1 `.bin` builder/verifier (`--pack-fw` / `--verify-fw`), Mode 2 firmware flasher (`--flash-fw`), SDP recovery tools, `.wav` IR & `.nam` A2-Lite preparer, and `OpenGP150-FW (Virtual)` host testbed. |
-| **`android/`** | Android (`minSdk 26`, `targetSdk 35`) | Native Kotlin + Jetpack Compose companion app (`OpenGP150 Companion`) supporting USB-C OTG Bulk EP3, **USB-C OTG Firmware Updater**, Bluetooth LE MIDI, **BT MIDI Controller Bridge**, Demo simulator, Rig Editor, **Visual MIDI & Stomp Deck**, MIDI CC Mapper & Learn, NAM/IR Vault, Factory Reset, and Tuner/Global Settings. |
-| **`linux-qt/`** | Linux (`x64`, `Qt6 Widgets`) | Native C++17 + Qt6 GUI wrapper (`opengp150-qt`) styled in dark Studio Graphite, exposing Diagnostics, Scenes/Looper/MIDI, **Custom C/C++ FX (`.ogfx`)**, verify-gated Firmware Updater, 10-screen Emulator & Guide Capture previews, Factory Reset, and XDG/udev packaging (`84ef:0186`, `84ef:0187`, `1fc9:0135`). |
-| **`crates/opengp150-wasm`** | `wasm32-unknown-unknown` | Standalone zero-dependency Rust-to-WASM firmware UI & DSP simulator (`docs/wasm/opengp150_fw_sim.wasm`) powering the live interactive `320×240` TFT simulator on `docs/index.html` using the real `opengp150-core` `FwNode`, `DspEngine`, and `lcd_ui` renderer. |
-| **`sdk/` & `examples/custom_fx/`** | C / C++ (`thumbv7em-none-eabihf`) | OpenGP150 **`.ogfx` Custom Effect Plugin SDK** (`opengp150_fx.h`, `opengp150_fx.ld`, `Makefile`, `CMakeLists.txt`) + compilable C/C++ examples (`warm_fuzz_dst.cpp` as `DST`, `stereo_tremolo_mod.c` as `MOD`). |
+</div>
 
 ---
 
-## Key Features
+| ![Home Rig View](docs/images/lcd_home.png) | ![Full-Screen Stomp Deck](docs/images/lcd_stomp.png) | ![2×3 Global Settings](docs/images/lcd_global.png) |
+| :---: | :---: | :---: |
+| **Home Rig View** | **Full-Screen Stomp Deck** | **2×3 Global Settings** |
+
+<div align="center">
+
+Try the real compiled `opengp150-core` firmware UI & DSP engine directly in your browser (Rust-to-WASM, zero mockups): **[OpenGP150 Live Web Simulator](https://galangkangin.github.io/OpenGP150/)**
+
+</div>
+
+> **Hardware Safety:** Read [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) before flashing physical hardware.  
+> Always run `opengp150 --verify-fw <bin>` and confirm `SAFE FOR PHYSICAL GP-150 HARDWARE` prior to flashing.
+
+---
+
+<details>
+<summary><strong>✨ Key Features & DSP Engine</strong></summary>
 
 - **12-Block Real-Time Stereo DSP Engine (`48 kHz`, `64`-sample block):**
   - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, **`Poly Drop`** polyphonic down-tuning pitch shifter (`-1..-12 st` & `Oct+Dry`), BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **4 Gapless Scenes (`S1..S4`) with SDRAM NAM pre-staging**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
   - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`), and stock-matched `Main Out` (`Stereo | Mono Sum (L+R) | Left Only`) headroom.
-- **USB FX Loop (High Speed, 48 kHz):** Insert a stereo USB host between any two effects to run an external amp model or DSP.
-  See [USB FX Loop setup](#usb-fx-loop-setup) for routing and recording.
-- **TRRS Headset Mic Input (`SAI1_RX_DATA02`):** Built-in 80 Hz DC-blocking HPF, click-free 8 ms volume ramp, and soft-clip protection with **`TRRS Mic`** On/Off, **`Mic Vol`** (`0–100%`), and 3 routing modes (**`Phone / Camera`** stock OTG default, **`Monitor Live`**, and **`USB Ch 3–4 Only`** isolated DAW mic) across LCD, Desktop, and Android. See [TRRS Headset Mic setup](#trrs-headset-mic-setup).
-- **Live Browser Firmware Simulator (Rust-to-WASM):** Try the real compiled `opengp150-core` LCD UI and DSP engine directly in your browser on the [OpenGP150 Website](https://galangkangin.github.io/OpenGP150/) (`docs/wasm/opengp150_fw_sim.wasm`, zero fake JS mocks).
-  - **Lossless DTCM-Accelerated `NAM A2-Lite`:** ARMv7E-M tap-outer single-stream kernel (`a2lite_conv_lrelu_head_tap_outer`) with zero-wait `792 MHz` DTCM weight mirror (`7,488 B`) cutting NAM compute by **`-18.3%`** (`283,964 cyc`) at exact **`<= 1e-5` `f32` parity**.
-  - **Live Stage Suite (Phase 2A–2D):** **Setlist & Song Mode** (8 setlists × 32 songs in QSPI tail + SDRAM), **5-second "Strum Hard" Gain Calibration**, **USB Re-Amp routing**, **4-target EXP Morph + Auto-Engage**, **portable `.ogp` preset bundles**, **Delay/Reverb Spillover**, **Micro-Pitch & Acoustic Sim**, **CC0/CC-BY Acoustic Drum Machine** (including `5/4` & `7/8` grooves), and **Full Factory Reset** (`global | patches | all`, 2-step LCD arm/confirm, zero downgrade).
-  - **Custom C/C++ Effect Plugin Hook (`.ogfx`):** Load up to **8 persistent user-authored C/C++ DSP plugins** (`32 KiB` PIC Thumb-2 code/rodata + `32 KiB` zero-init SDRAM state each, QSPI `0x00FA_C000..0x00FE_C000`) with Cortex-M7F D/I-cache flush, `550k`-cycle × `3` watchdog auto-bypass, `NaN`/Inf output clamp, and **live user category classification** (`PRE | WAH | DST | AMP | NR | CAB | EQ | MOD | DLY | RVB | VOL | OTHER`). See [docs/CUSTOM_FX_SDK.md](docs/CUSTOM_FX_SDK.md).
-- **On-Pedal Ergonomics, Tuner Mute/Bypass, Stomp Deck & 1:1 Hardware Emulator:**
-  - `Hold FS B >= 500 ms` cycles **`PRESET -> STOMP -> SCENE`** (plus **`SETLIST`** when enabled in cycle), `Hold FS A >= 500 ms` enters **`Tap Tempo`** (`2.5 s` timeout, BPM-flashing LED), `Tap A+B` opens Tuner (**`[A] MUTE/BYP  [B] EXIT`** with bold `MUTED`/`BYPASS` badge), and `Hold A+B >= 600 ms` opens the 3-Min Looper (Home) or cycles all FS modes (Stomp Deck).
-  - Full-screen high-contrast **2×4 Stomp Deck LCD View**, **Setlist Deck**, **Gain Calibration**, and on-pedal **`CAB -> IR Res (512 | 1024 | 2048)`** selector.
-  - **1:1 Desktop Hardware Emulator** (`opengp150 --emulator`, `--headless-screenshot <png>`, `--emu-snapshot <screen> <png>`) rendering all 13 `UiPage` screens with exact firmware control logic, live DSP/meter/tuner/auto-trim/looper ticking, `Strum Input` synth toggle, virtual `FS A`/`FS B`/`A+B`/`K1–K3`/`PARA`/`EXP`/`Toe 1-A/1-B`, PNG export, and frame recording.
-- **Unified Multi-Action MIDI Engine, `Factory CC Map` & Visual Stomp GUI:**
-  - Simultaneous `USB-MIDI`, RFC 7612 **MMA `BLE MIDI`**, and **`TRS MIDI`** (`LPUART1` on `EXP/FS` jack mode `2`), plus a Desktop & Android **BT MIDI Controller Bridge** for wireless BLE MIDI pedals.
-  - Toggle **`MIDI CC Profile: Factory CC Map | Custom`** (default `Factory CC Map` matching the factory `CC#48..59`, `CC#61` Tuner, `CC#75` Tap Tempo, Looper & Drum table), with custom stomps and `MIDI Learn` layering cleanly on top.
-  - Multi-action switch & MIDI CC assignments: **Multi-Block Toggle** (e.g. `DLY + RVB`), **Exclusive A/B Block Swap** (`AMP ↔ NAM` with click-free `5 ms` crossfade), **Tuner Toggle**, 4-tap running-average **Tap Tempo** (`2.5 s` timeout), **Scenes (`S1..S4`, `Scene+`, `Scene-`)**, **Looper (`Rec/Play`, `Stop`, `Undo/Clear`, `Level`)**, **`Toggle on Press | Follow CC | Momentary`** trigger modes, 1-click **`4-Switch MIDI (A-D)`** quick setup template, and **Visual | List** GUI mode with a 2x6 FX Icon Grid + one-tap **`MIDI Learn`**.
-- **Whitebox Schematic Circuit Modeling (`OWBX` v1 / `.amp`):**
-  - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads.
-  - Supports user-editable whitebox `.amp` circuit netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
-- **Whitebox Cab Simulation, Dual Studio Mics & Room Mic (`IR Slot = 0`) + `Mono | Stereo` Mode:**
-  - Includes **`Matched Cab`** (automatically tracks the active built-in AMP + `Cab Load`) alongside 7 physical enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), dual blendable studio close-mic characters (`Dyn 57`, `Rib 121`, `Cond 87`, `Dyn 421`) with continuous `Position`, `Distance`, `45° Off-Axis`, & `180° Phase` modeling, **`Mono | Stereo`** cab processing toggle (active for both Whitebox Cab and User IRs), and stereo **Room Mic** depth across built-in Whitebox Cabs.
-- **Neural Amp Modeler (NAM) & Impulse Response (CAB IR) Support (Gateway v1.1 / v0.6.1 Parity):**
-  - Full `.nam`/`.namb` (`0.5.x..0.7.0`) `WaveNet` and `SlimmableContainer` (`8-ch` A2-Lite & `3-ch` A2-Nano) import (`OPNM` wire format), **`Sequential` full-rig unpacking**, and mono/stereo **`Linear` `.nam`** & `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
-- **Multi-Platform Controller Suite (USB + Wireless BLE-MIDI) & Virtual Firmware Engine:**
-  - Connects to a physical GP-150 over USB-MIDI / USB OTG or wirelessly via **Bluetooth LE MIDI (`GP-150 BLE`)** for wireless preset editing, MIDI control, and NAM/IR uploads — or runs against the built-in Virtual simulator with zero hardware attached.
-  - Supports standard Valeton preset/FX/IR/NAM commands plus `OpenGP150` custom diagnostics (`0x330EA..0x330FF`).
-- **Safe Single-Region `HTFW` Packaging, Mode 2 & Android USB-C OTG Flashing:**
-  - Packages `thumbv7em-none-eabihf` ELF images into LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages (`OpenGP150-FW-<version>.bin`), writing only the Region `0x62` app slice (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact.
-  - Flash directly from Desktop CLI/Suite OR the **Android USB-C OTG Firmware Updater** (supports App Mode bulk transfer, Mode 2 USB Bootloader `0x0187`, GitHub Release downloads, local `.bin` picker, and full pre-flash safety verification).
+- **Lossless DTCM-Accelerated `NAM A2-Lite`:** ARMv7E-M tap-outer single-stream kernel (`a2lite_conv_lrelu_head_tap_outer`) with zero-wait `792 MHz` DTCM weight mirror (`7,488 B`) cutting NAM compute by **`-18.3%`** (`283,964 cyc`) at exact **`<= 1e-5` `f32` parity**.
+- **Whitebox Schematic Amps & Dual-Mic Cab (`OWBX` v1 / `.amp`):**
+  - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads. Supports user-editable `.amp` netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
+  - **`Matched Cab`** plus 7 enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), dual blendable studio mics (`Dyn 57`, `Rib 121`, `Cond 87`, `Dyn 421`) with `Position`, `Distance`, `45° Off-Axis`, & `180° Phase`, **`Mono | Stereo`** cab mode, and stereo **Room Mic** depth.
+- **Gateway v1.1 / v0.6.1 `.nam` & UPOLS FFT IR:** Full `.nam`/`.namb` (`0.5.x..0.7.0`) `WaveNet` and `SlimmableContainer` (`8-ch` A2-Lite & `3-ch` A2-Nano) import (`OPNM` wire format), **`Sequential` full-rig unpacking**, and mono/stereo **`Linear` `.nam`** & `.wav` IR resampling/UPOLS FFT convolution (up to 2048 taps).
+- **USB FX Loop (High Speed, `48 kHz`):** Insert a stereo USB host between any two effects to run an external amp model or DSP. See [USB FX Loop & TRRS Headset Mic Setup](#usb-fx-loop-setup).
+- **TRRS Headset Mic Input (`SAI1_RX_DATA02`):** Built-in 80 Hz DC-blocking HPF, click-free 8 ms volume ramp, and soft-clip protection with **`TRRS Mic`** On/Off, **`Mic Vol`** (`0–100%`), and 3 routing modes (**`Phone / Camera`** stock OTG default, **`Monitor Live`**, and **`USB Ch 3–4 Only`**). See [TRRS Headset Mic Setup](#trrs-headset-mic-setup).
+- **Live Stage Suite (Phase 2A–2D):** **Setlist & Song Mode** (8 setlists × 32 songs in QSPI tail + SDRAM), **5-second "Strum Hard" Gain Calibration**, **USB Re-Amp routing**, **4-target EXP Morph + Auto-Engage**, **portable `.ogp` preset bundles**, **Delay/Reverb Spillover**, **Micro-Pitch & Acoustic Sim**, **CC0/CC-BY Acoustic Drum Machine** (including `5/4` & `7/8` grooves), and **Full Factory Reset** (`global | patches | all`, 2-step LCD arm/confirm, zero downgrade).
+- **Custom LCD GUI Maker (`Rig View` / `Simplified` / `Custom`):** Switch default startup view under `SYSTEM`, preserve the classic **`Rig View`**, run the clean 3-parameter dock **`Simplified`** view, or design custom layouts (`15` widget kinds, 4 factory templates) synced directly to the GP-150 LCD.
+- **Custom C/C++ Effect Plugin Hook (`.ogfx`):** Load up to **8 persistent user-authored C/C++ DSP plugins** (`32 KiB` PIC Thumb-2 code/rodata + `32 KiB` zero-init SDRAM state each, QSPI `0x00FA_C000..0x00FE_C000`) with Cortex-M7F D/I-cache flush, `550k`-cycle × `3` watchdog auto-bypass, `NaN`/Inf output clamp, and live category classification (`PRE | WAH | DST | AMP | NR | CAB | EQ | MOD | DLY | RVB | VOL | OTHER`). See [docs/CUSTOM_FX_SDK.md](docs/CUSTOM_FX_SDK.md).
+- **On-Pedal Ergonomics & 1:1 Hardware Emulator:** `Hold FS B >= 500 ms` cycles **`PRESET -> STOMP -> SCENE`** (`+ SETLIST`), `Hold FS A >= 500 ms` enters **`Tap Tempo`**, `Tap A+B` opens Tuner (**`[A] MUTE/BYP  [B] EXIT`**), full-screen **2×4 Stomp Deck**, **Setlist Deck**, **Gain Calibration**, on-pedal **`CAB -> IR Res (512 | 1024 | 2048)`**, and `opengp150 --emulator` for hardware-free testing and PNG/sequence capture.
+- **Unified Multi-Action MIDI Engine, `Factory CC Map` & Visual Stomp GUI:** Simultaneous `USB-MIDI`, RFC 7612 **MMA `BLE MIDI`**, and **`TRS MIDI`** (`LPUART1` on `EXP/FS` jack mode `2`), BT MIDI Controller Bridge, default `Factory CC Map` (`CC#48..59`, `CC#61` Tuner, `CC#75` Tap Tempo, Looper & Drum), Multi-Block Toggle, Exclusive A/B Swap, Scenes, Looper, 1-click `4-Switch MIDI (A-D)` template, and **Visual | List** GUI with `MIDI Learn`.
+- **Safe Single-Region `HTFW` Packaging, Mode 2 & Android USB-C OTG Flashing:** LZO1X-1 compressed, CRC-16/MODBUS signed `HTFW` v1 packages writing only Region `0x62` (`0x0003_8000`) while leaving the stock bootloader and FCB Sector 0 intact. Supports Desktop CLI/Suite and **Android USB-C OTG / BLE OTA** firmware updates plus the built-in Virtual testbed.
 
----
+</details>
 
-## USB FX Loop setup
+<details>
+<summary><strong>🖥️ Visual LCD Screen Guide (All 11 Emulator Screens) & 1:1 Emulator</strong></summary>
 
-1. On the pedal, open **Global → Audio → USB Mode** and select **FX Loop**. Insert one **USB FX Loop** block after your pre-effects and before the
-   cab and post-effects. Turn off any internal amp block that the host will replace.
-2. On the connected USB host, open the GP-150 at **48 kHz over High-Speed USB**. Route only inputs **1–2** through your DSP graph and back
-   to outputs **1–2**. Start with stereo pass-through at low output volume. For a GP-150 cab block, use an amp-only capture or disable
-   the host's cab. For a mono plugin, explicitly configure the desired stereo return on the host.
-3. If recording, capture **5–6** on that same host, with monitoring disabled for those tracks. Never route the wet recording pair back to
-   outputs **1–2**: that creates a feedback loop. Stop the host routing before switching the pedal back to Normal, Dry, or Reamp.
+Test all firmware screens, Stomp Deck, Tuner Mute/Bypass, Setlist Deck, Gain Calibration, `Poly Drop`, `Factory CC Map`, and capture crisp documentation screenshots with zero physical hardware attached:
 
-In the Android Suite, select **Setup → Audio → USB Mode → FX Loop**. In **Rig**, select the slot you want
-to replace, open its effect menu, and choose **Load USB FX Loop**. These options appear when the connected GP-150 reports support. Use
-BLE MIDI to edit from Android while a separate USB host handles the audio.
-Android checks the pedal's USB mode after a change. If settings cannot be confirmed, use **Setup → Retry** before editing them again.
+```bash
+# Interactive 1:1 emulator window (1x / 2x / 3x scaling + Strum Input + K1-K3 + PARA + Frame Recorder)
+opengp150 --emulator
 
-| Host channels | FX Loop mode |
-| --- | --- |
-| Inputs 1–2 | Insert send; silent if the block is bypassed, suspended, or absent |
-| Inputs 3–4 | Dry guitar DI |
-| Inputs 5–6 | Post-cab/post-FX guitar, before the USB/BT/drum monitor mix |
-| Outputs 1–2 | Insert return only; no direct USB monitor path |
-| Outputs 3–4 | Ignored in FX Loop mode |
+# Headless crisp 640x480 Stomp Deck PNG capture
+opengp150 --emulator --headless-screenshot ./stomp_deck.png
 
-The block's LCD page shows return status, playback underruns, and dropped playback frames. An enabled block mutes the guitar if the host
-stops sending usable audio frames; bypass it for local audio. A host streaming digital silence is still connected. The pedal's USB Rec
-setting scales DI and wet recording, not the send. The USB host mixer can still attenuate or mute the send and return.
+# Headless capture of any guide screen:
+# home | stomp | params | chain | global | setlist | rhythm | looper | tuner | autotrim
+opengp150 --emu-snapshot setlist ./lcd_setlist.png
+```
 
-For headless model browsing and parameter control, see the [external DSP host guide](docs/EXTERNAL_HOST.md). The USB descriptors
-are unchanged, and recording shares the same connected host. Round-trip latency depends on the host, audio buffers, and model.
-Switch to **Normal** and remove the loop block from presets before downgrading firmware: older versions do not recognize the block or mode.
+- **Shortcuts:** `A` = `FS A`, `B` = `FS B` (hold `≥ 500 ms` works!), `Space` = `FS A+B` (Tuner), `←` / `→` = `PARA` encoder, `Enter` = `PARA` click, `Esc` = `BACK`.
+- Click **`Save PNG`** for a single frame or **`Record`** to capture a 15 FPS PNG sequence for guides/GIFs.
 
-## TRRS Headset Mic setup
+| Screen | Purpose & Controls |
+| :---: | :--- |
+| ![Home Screen](docs/images/lcd_home.png) | **Home Rig View:** Active preset, scene (`S1–S4`), signal chain strip, CPU/battery bar, live input meter, and `K1–K3` quick-adjust knobs. Push `PARA` to edit block parameters; press `BACK` to open Stomp Deck. |
+| ![Stomp Deck](docs/images/lcd_stomp.png) | **Full-Screen Stomp Deck:** High-contrast 2×4 pedalboard grid for stage use. Bright borders & glowing LEDs show active stomps (`FS A`, `FS B`, `M3–M8`). Push `PARA` for help overlay; hold `FS A+B` to cycle FS modes. |
+| ![Block Params](docs/images/lcd_params.png) | **Block Parameters (CAB Showcase):** Scroll with `PARA`, push to edit (`Norm 1.0` / `Fine 0.1`), or adjust `IR Res` (`512 \| 1024 \| 2048`), `Out Mode` (`Mono \| Stereo`), and Dual Studio Mics live on the pedal. |
+| ![Chain Editor](docs/images/lcd_chain.png) | **Signal Chain Editor:** Browse the 12-slot chain with `PARA`. Push `PARA` to grab the highlighted block and turn `PARA` left/right to reorder routing live. |
+| ![Global Settings](docs/images/lcd_global.png) | **Global Settings & Factory Reset:** Browse all 32 settings organized into a 2×3 category tile grid (`AUDIO`, `CALIB`, `MIDI/EXP`, `ENGINE`, `LOOPER`, `SYSTEM` — including `USB Mode`, `TRRS Mic`, **`Gain Calib`**, and 2-step armed **`FactoryRst`**). |
+| ![Setlist Deck](docs/images/lcd_setlist.png) | **Setlist & Song Mode:** Displays active setlist, song position, BPM, target preset/scene pills, and next-song preview. Tap `FS A` / `FS B` for Prev/Next song; hold `FS B` to switch FS mode. |
+| ![Rhythm / Drum](docs/images/lcd_rhythm.png) | **Acoustic Drum Machine:** Toggle playback, select styles including **`Odd 5/4`** and **`Prog 7/8`**, adjust BPM/division/level, and enable tempo sync (`K1–K3` map directly to Style/BPM/Level). |
+| ![3-Min Looper](docs/images/lcd_looper.png) | **3-Minute SDRAM Looper:** `FS A` cycles Rec/Play/Overdub, `FS B` stops (hold `FS B` to clear), and `PARA` push undoes the last overdub (`Pre-FX \| Post-FX` routing). |
+| ![Chromatic Tuner](docs/images/lcd_tuner.png) | **Chromatic Tuner:** Shows note, octave, cents needle, and bold `MUTED` / `BYPASS` badge. Tap `FS A` to toggle Mute vs Bypass; tap `FS B` to exit. |
+| ![Gain Calibration](docs/images/lcd_autotrim.png) | **Gain Calibration:** 5-second "Strum Hard" calibration measuring live raw guitar ADC peak on a dB-scaled meter against the `-6 dBFS` target marker. Push `PARA` to apply recommended gain, or `BACK` to cancel. |
+| ![USB FX Loop](docs/images/lcd_usbloop.png) | **USB FX Loop Status:** Shows High-Speed `48 kHz` insert send/return state, playback underruns, and dropped frame counters for external USB host DSP routing. |
 
-Plug a 4-pole **TRRS headset** into the GP-150 headphone jack and enable **`TRRS Mic`** in **Global → Audio** (GP-150 LCD), **Global Settings → Audio → TRRS MIC INPUT** (Desktop Suite), or **Setup → Audio → TRRS MIC INPUT** (Android Suite). Turning **`TRRS Mic`** ON automatically switches **`HP Out Mode`** to **`TRRS`** so the jack switch and headset mic stream engage immediately.
+</details>
 
-| **`Mic Out` Mode** | Live Headphones / Main Out | USB Capture Ch 1–2 | USB Capture Ch 3–4 | USB Capture Ch 5–6 |
-| :--- | :--- | :--- | :--- | :--- |
-| **`Phone / Camera`** *(default)* | No mic (zero feedback) | Guitar + Mic *(Loop Send untouched in FX Loop)* | Dry Guitar DI | Loopback / Wet + Mic |
-| **`Monitor Live`** | Guitar + Mic *(follows MASTER)* | Guitar + Mic *(Loop Send untouched in FX Loop)* | Dry Guitar DI | Loopback / Wet + Mic |
-| **`USB Ch 3–4 Only`** | No mic (zero feedback) | Guitar only *(or Loop Send)* | **TRRS Mic (isolated)** | Loopback / Wet only |
-
----
-
-## User Guide & Feature Instructions
+<details>
+<summary><strong>🎛️ User Guide — Footswitches, Scenes, Poly Drop, MIDI CC Map & Custom FX</strong></summary>
 
 ### 1. On-Pedal Footswitch & Quick-Hold Controls
+
 | Gesture | Action |
 | :--- | :--- |
 | **Hold `FS B` (`≥ 500 ms`)** | Cycles quick mode: **`PRESET` → `STOMP` → `SCENE` → `PRESET`** (displays a 1-second mode banner & flashes `FS B` LED) |
@@ -162,43 +148,13 @@ Toggle **`Global → CC Profile`** between **`Factory CC Map`** (default, works 
 | `CC#75` | **Tap Tempo** | `≥ 64` |
 | `CC#93` / `CC#95` / `CC#96` | Drum Play/Stop / Style / Volume | `0..127` |
 
-### 7. Desktop GP-150 1:1 Hardware Emulator & Visual LCD User Guide
-Test all 13 firmware screens, Stomp Deck, Tuner Mute/Bypass, Setlist Deck, Gain Calibration, `Poly Drop`, `Factory CC Map`, and capture crisp documentation screenshots with zero physical hardware attached:
-```bash
-# Interactive 1:1 emulator window (1x / 2x / 3x scaling + Strum Input + K1-K3 + PARA + Frame Recorder)
-opengp150 --emulator
-
-# Headless crisp 640x480 Stomp Deck PNG capture
-opengp150 --emulator --headless-screenshot ./stomp_deck.png
-
-# Headless capture of any guide screen:
-# home | stomp | params | chain | global | setlist | rhythm | looper | tuner | autotrim
-opengp150 --emu-snapshot setlist ./lcd_setlist.png
-```
-- **Shortcuts:** `A` = `FS A`, `B` = `FS B` (hold `≥ 500 ms` works!), `Space` = `FS A+B` (Tuner), `←` / `→` = `PARA` encoder, `Enter` = `PARA` click, `Esc` = `BACK`.
-- Click **`Save PNG`** for a single frame or **`Record`** to capture a 15 FPS PNG sequence for guides/GIFs.
-
-#### Visual LCD Screen Guide (Captured from 1:1 Emulator)
-
-| Screen | Purpose & Controls |
-| :---: | :--- |
-| ![Home Screen](docs/images/lcd_home.png) | **Home Rig View:** Shows active preset, scene (`S1–S4`), signal chain strip, CPU/battery bar, live input meter, and `K1–K3` quick-adjust knobs. Push `PARA` to edit block parameters; press `BACK` to open Stomp Deck. |
-| ![Stomp Deck](docs/images/lcd_stomp.png) | **Full-Screen Stomp Deck:** High-contrast 2×4 pedalboard grid for stage use. Bright borders & glowing LEDs show active stomps (`FS A`, `FS B`, `M3–M8`). Push `PARA` for help overlay; hold `FS A+B` to cycle FS modes. |
-| ![Block Params](docs/images/lcd_params.png) | **Block Parameters (CAB Showcase):** Scroll with `PARA`, push to edit (`Norm 1.0` / `Fine 0.1`), or adjust `IR Res` (`512 \| 1024 \| 2048`), `Out Mode` (`Mono \| Stereo`), and Dual Studio Mics live on the pedal. |
-| ![Chain Editor](docs/images/lcd_chain.png) | **Signal Chain Editor:** Browse the 12-slot chain with `PARA`. Push `PARA` to grab the highlighted block and turn `PARA` left/right to reorder routing live. |
-| ![Global Settings](docs/images/lcd_global.png) | **Global Settings & Factory Reset:** Browse all 32 settings organized into a 2×3 category tile grid (`AUDIO`, `CALIB`, `MIDI/EXP`, `ENGINE`, `LOOPER`, `SYSTEM` — including `USB Mode`, `TRRS Mic`, **`Gain Calib`**, and 2-step armed **`FactoryRst`**). |
-| ![Setlist Deck](docs/images/lcd_setlist.png) | **Setlist & Song Mode:** Displays active setlist, song position, BPM, target preset/scene pills, and next-song preview. Tap `FS A` / `FS B` for Prev/Next song; hold `FS B` to switch FS mode. |
-| ![Rhythm / Drum](docs/images/lcd_rhythm.png) | **Acoustic Drum Machine:** Toggle playback, select styles including **`Odd 5/4`** and **`Prog 7/8`**, adjust BPM/division/level, and enable tempo sync (`K1–K3` map directly to Style/BPM/Level). |
-| ![3-Min Looper](docs/images/lcd_looper.png) | **3-Minute SDRAM Looper:** `FS A` cycles Rec/Play/Overdub, `FS B` stops (hold `FS B` to clear), and `PARA` push undoes the last overdub (`Pre-FX \| Post-FX` routing). |
-| ![Chromatic Tuner](docs/images/lcd_tuner.png) | **Chromatic Tuner:** Shows note, octave, cents needle, and bold `MUTED` / `BYPASS` badge. Tap `FS A` to toggle Mute vs Bypass; tap `FS B` to exit. |
-| ![Gain Calibration](docs/images/lcd_autotrim.png) | **Gain Calibration:** 5-second "Strum Hard" calibration measuring live raw guitar ADC peak on a dB-scaled meter against the `-6 dBFS` target marker. Push `PARA` to apply recommended gain, or `BACK` to cancel. |
-
-### 8. Firmware Flashing (Desktop & Android USB-C OTG / BLE OTA)
+### 7. Firmware Flashing (Desktop & Android USB-C OTG / BLE OTA)
 - **Desktop CLI:** `opengp150 --verify-fw OpenGP150-FW-<ver>.bin` (confirm `SAFE FOR PHYSICAL GP-150 HARDWARE`), then `opengp150 --flash-fw OpenGP150-FW-<ver>.bin`.
 - **Android Companion:** Open **`Setup → Firmware Update`**, pick **`USB-C OTG (Fast)`** (supports App Mode and Mode 2 Bootloader) or **`BLE OTA`**, then download the latest GitHub Release or pick a local `.bin` file.
 
-### 9. Custom C/C++ Effect Plugins (`.ogfx` SDK & Live Classification)
-Write your own DSP effects in C or C++ using `sdk/opengp150_fx.h`, pack them into CRC-protected `.ogfx` plugins, **classify them** as `pre | wah | dst | amp | nr | cab | eq | mod | dly | rvb | vol | other`, and upload over USB-C or BLE-MIDI across CLI, Desktop Suite, Linux Qt6, and Android:
+### 8. Custom C/C++ Effect Plugins (`.ogfx` SDK & Live Classification)
+Write your own DSP effects in C or C++ using `sdk/opengp150_fx.h`, pack them into CRC-protected `.ogfx` plugins, classify them as `pre | wah | dst | amp | nr | cab | eq | mod | dly | rvb | vol | other`, and upload over USB-C or BLE-MIDI across CLI, Desktop Suite, Linux Qt6, and Android:
+
 ```bash
 cd opengp150
 # Compile both reference plugins (C++ Warm Fuzz [DST] & C Stereo Tremolo [MOD])
@@ -214,11 +170,49 @@ cd opengp150
 ./target/release/opengp150 --list-fx
 ./target/release/opengp150 --classify-fx 0 mod
 ```
+
 Full ABI reference, compiler flags (`clang`/`rust-lld` or `arm-none-eabi-gcc`), UI walkthroughs, and watchdog troubleshooting: **[docs/CUSTOM_FX_SDK.md](docs/CUSTOM_FX_SDK.md)**.
 
----
+</details>
 
-## Latency & Performance Tests
+<a id="usb-fx-loop-setup"></a><a id="trrs-headset-mic-setup"></a>
+<details>
+<summary><strong>🔌 USB FX Loop & TRRS Headset Mic Setup</strong></summary>
+
+### USB FX Loop Setup
+
+1. On the pedal, open **Global → Audio → USB Mode** and select **FX Loop**. Insert one **USB FX Loop** block after your pre-effects and before the cab and post-effects. Turn off any internal amp block that the host will replace.
+2. On the connected USB host, open the GP-150 at **48 kHz over High-Speed USB**. Route only inputs **1–2** through your DSP graph and back to outputs **1–2**. Start with stereo pass-through at low output volume. For a GP-150 cab block, use an amp-only capture or disable the host's cab. For a mono plugin, explicitly configure the desired stereo return on the host.
+3. If recording, capture **5–6** on that same host, with monitoring disabled for those tracks. Never route the wet recording pair back to outputs **1–2**: that creates a feedback loop. Stop the host routing before switching the pedal back to Normal, Dry, or Reamp.
+
+In the Android Suite, select **Setup → Audio → USB Mode → FX Loop**. In **Rig**, select the slot you want to replace, open its effect menu, and choose **Load USB FX Loop**. These options appear when the connected GP-150 reports support. Use BLE MIDI to edit from Android while a separate USB host handles the audio. Android checks the pedal's USB mode after a change. If settings cannot be confirmed, use **Setup → Retry** before editing them again.
+
+| Host channels | FX Loop mode |
+| :--- | :--- |
+| Inputs 1–2 | Insert send; silent if the block is bypassed, suspended, or absent |
+| Inputs 3–4 | Dry guitar DI |
+| Inputs 5–6 | Post-cab/post-FX guitar, before the USB/BT/drum monitor mix |
+| Outputs 1–2 | Insert return only; no direct USB monitor path |
+| Outputs 3–4 | Ignored in FX Loop mode |
+
+The block's LCD page shows return status, playback underruns, and dropped playback frames. An enabled block mutes the guitar if the host stops sending usable audio frames; bypass it for local audio. A host streaming digital silence is still connected. The pedal's USB Rec setting scales DI and wet recording, not the send. The USB host mixer can still attenuate or mute the send and return.
+
+For headless model browsing and parameter control, see the [external DSP host guide](docs/EXTERNAL_HOST.md). The USB descriptors are unchanged, and recording shares the same connected host. Round-trip latency depends on the host, audio buffers, and model. Switch to **Normal** and remove the loop block from presets before downgrading firmware: older versions do not recognize the block or mode.
+
+### TRRS Headset Mic Setup
+
+Plug a 4-pole **TRRS headset** into the GP-150 headphone jack and enable **`TRRS Mic`** in **Global → Audio** (GP-150 LCD), **Global Settings → Audio → TRRS MIC INPUT** (Desktop Suite), or **Setup → Audio → TRRS MIC INPUT** (Android Suite). Turning **`TRRS Mic`** ON automatically switches **`HP Out Mode`** to **`TRRS`** so the jack switch and headset mic stream engage immediately.
+
+| **`Mic Out` Mode** | Live Headphones / Main Out | USB Capture Ch 1–2 | USB Capture Ch 3–4 | USB Capture Ch 5–6 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`Phone / Camera`** *(default)* | No mic (zero feedback) | Guitar + Mic *(Loop Send untouched in FX Loop)* | Dry Guitar DI | Loopback / Wet + Mic |
+| **`Monitor Live`** | Guitar + Mic *(follows MASTER)* | Guitar + Mic *(Loop Send untouched in FX Loop)* | Dry Guitar DI | Loopback / Wet + Mic |
+| **`USB Ch 3–4 Only`** | No mic (zero feedback) | Guitar only *(or Loop Send)* | **TRRS Mic (isolated)** | Loopback / Wet only |
+
+</details>
+
+<details>
+<summary><strong>⚡ Latency & Live Hardware Performance Benchmarks</strong></summary>
 
 ### Hardware Audio Path Budget (`48 kHz`, `64`-Sample eDMA)
 
@@ -266,9 +260,10 @@ cargo test -p opengp150 --release --test gp150_tests dsp_algorithmic_latency_all
 cargo test -p opengp150 --release --features hw-tests --test gp150_tests live_hw_midi_and_dsp_latency_benchmark -- --exact --nocapture --test-threads=1
 ```
 
----
+</details>
 
-## Release Downloads & Verification
+<details>
+<summary><strong>📦 Release Downloads & Platform Installation (FW, macOS, Windows, Linux Qt6, Android)</strong></summary>
 
 Download prebuilt binaries from [GitHub Releases](https://github.com/GalangKangin/OpenGP150/releases). Each tagged release publishes five platform assets alongside a unified `SHA256SUMS.txt`:
 
@@ -289,11 +284,25 @@ Download prebuilt binaries from [GitHub Releases](https://github.com/GalangKangi
 5. **Linux (Qt6 Suite):** Extract `OpenGP150-Suite-<ver>-linux-x64-qt.tar.gz`, then run `sudo ./install-linux.sh` to install `opengp150-qt`, `opengp150`, `gp150-suite`, desktop entry, and `udev` rules (`84ef:0186`, `84ef:0187`, `1fc9:0135` for non-root USB-C access). See [linux-qt/README.md](linux-qt/README.md) to build from source (`cmake`, `g++`, `qt6-base-dev`).
 6. **Android:** Install `OpenGP150-Suite-<ver>-android.apk` and connect the GP-150 via a USB-C OTG cable (USB Bulk EP3) or Bluetooth LE MIDI (or test offline with Demo mode).
 
----
+</details>
 
-## Prerequisites & Building from Source
+<details>
+<summary><strong>🛠️ Workspace Architecture & Building from Source</strong></summary>
 
-Install Rust (`rustup`) with the Cortex-M7F hard-float embedded target:
+### Workspace Architecture
+
+| Crate | Target | Role |
+| :--- | :--- | :--- |
+| **`crates/opengp150-core`** | `#![no_std]` | Shared firmware core: CRC-8 (`0x31`), `DataXfer` (`0xEFFE`) SPI1 framing, 12-slot stereo DSP engine (`48 kHz`, `64`-sample blocks), Official NAM A2-Lite WaveNet engine, UPOLS FFT cabinet IR engine, 8 built-in whitebox schematic amp models + custom `OWBX` v1 `.amp` loader, nibble-encoded USB-MIDI SysEx (`0x33011`..`0x330FF`), CH641 PMU / Jieli BT protocol, UAC2 USB audio, and FCB/FLASH layout definitions. |
+| **`crates/opengp150-fw`** | `thumbv7em-none-eabihf` | Bare-metal Cortex-M7F firmware targeting the GP-150 memory map (`ITCM @ 0x00000000`, `DTCM @ 0x20000000`, `OCRAM @ 0x20200000`, `XIP/SDRAM @ 0x80000000`) and peripherals (`FlexSPI1`, `SAI1` + `eDMA`, `LPSPI1` BT/PMU, `LPSPI4` TFT LCD, `USB1`, `IOMUXC`, `ADC`/`PWM`). |
+| **`crates/opengp150-recover`** | `thumbv7em-none-eabihf` | OCRAM recovery & RAM flash-loader payloads loaded via NXP ROM Serial Downloader Protocol (`SDP`, VID `0x1FC9` / PID `0x0135`) for Sector 0 FCB recovery and SPI NOR status diagnostics. |
+| **`opengp150`** (`src/`) | Host (`macOS` / `Linux` / `Windows`) | Desktop controller GUI (`gp150-suite`, `eframe`/`egui`), console CLI (`opengp150`), LZO1X-1 compressor, `HTFW` v1 `.bin` builder/verifier (`--pack-fw` / `--verify-fw`), Mode 2 firmware flasher (`--flash-fw`), SDP recovery tools, `.wav` IR & `.nam` A2-Lite preparer, and `OpenGP150-FW (Virtual)` host testbed. |
+| **`android/`** | Android (`minSdk 26`, `targetSdk 35`) | Native Kotlin + Jetpack Compose companion app (`OpenGP150 Companion`) supporting USB-C OTG Bulk EP3, **USB-C OTG Firmware Updater**, Bluetooth LE MIDI, **BT MIDI Controller Bridge**, Demo simulator, Rig Editor, **Visual MIDI & Stomp Deck**, MIDI CC Mapper & Learn, NAM/IR Vault, Factory Reset, and Tuner/Global Settings. |
+| **`linux-qt/`** | Linux (`x64`, `Qt6 Widgets`) | Native C++17 + Qt6 GUI wrapper (`opengp150-qt`) styled in dark Studio Graphite, exposing Diagnostics, Scenes/Looper/MIDI, **Custom C/C++ FX (`.ogfx`)**, verify-gated Firmware Updater, 10-screen Emulator & Guide Capture previews, Factory Reset, and XDG/udev packaging (`84ef:0186`, `84ef:0187`, `1fc9:0135`). |
+| **`crates/opengp150-wasm`** | `wasm32-unknown-unknown` | Standalone zero-dependency Rust-to-WASM firmware UI & DSP simulator (`docs/wasm/opengp150_fw_sim.wasm`) powering the live interactive `320×240` TFT simulator on `docs/index.html` using the real `opengp150-core` `FwNode`, `DspEngine`, and `lcd_ui` renderer. |
+| **`sdk/` & `examples/custom_fx/`** | C / C++ (`thumbv7em-none-eabihf`) | OpenGP150 **`.ogfx` Custom Effect Plugin SDK** (`opengp150_fx.h`, `opengp150_fx.ld`, `Makefile`, `CMakeLists.txt`) + compilable C/C++ examples (`warm_fuzz_dst.cpp` as `DST`, `stereo_tremolo_mod.c` as `MOD`). |
+
+### Prerequisites
 
 ```bash
 rustup target add thumbv7em-none-eabihf
@@ -354,9 +363,10 @@ cd opengp150/android
 ./target/release/gp150-suite
 ```
 
----
+</details>
 
-## CLI Reference
+<details>
+<summary><strong>💻 Full CLI Reference</strong></summary>
 
 | Command | Description |
 | :--- | :--- |
@@ -393,24 +403,18 @@ cd opengp150/android
 | `opengp150 --recover-fcb [elf\|bin]` | Recover Sector 0 FCB via NXP ROM SDP (`0x1FC9:0x0135`) |
 | `opengp150 --sdp-flash-inspect [elf\|bin]` | Inspect SPI NOR JEDEC & SR1–SR3 via SDP RAM flashloader |
 
----
+</details>
 
-## Hardware Safety & Contributing
-
-- **Safety invariants:** See [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) (SPI NOR status register rules, `IOMUXC_GPR1[19]`, DTCM/OCRAM DMA 16 KiB caps, `.ocram_bss` zero-init, and `.itcm` `reset_init`).
-- **Contributing guidelines:** See [CONTRIBUTING.md](CONTRIBUTING.md). Do not submit proprietary firmware dumps, personal `.nam`/`.wav` captures, or binary build outputs.
-
----
-
-## Credits & Open-Source Acknowledgments
+<details>
+<summary><strong>🙏 Credits & Open-Source Acknowledgments</strong></summary>
 
 - **Neural Amp Modeling:** Compatible with **NeuralAmpModelerCore** ([sdatkinson/NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), MIT License) and **Neural Amp Modeler** ([sdatkinson/neural-amp-modeler](https://github.com/sdatkinson/neural-amp-modeler), MIT License) for `.nam` WaveNet, LSTM, Linear, `SlimmableContainer`, and `Sequential` architectures.
 - **NAM A2 Engine Optimizations:** Cortex-M7F `T=6`/`T=12` A2-Lite ITCM kernels, `.namb` binary container parsing, and A2-Lite/A2-Full reference verification informed by **NAM A2 Engine** ([tone-3000/nam-a2-engine](https://github.com/tone-3000/nam-a2-engine), MIT License, Tone 3000 & contributors).
 - **Audio Samples:** Built-in acoustic drum kit samples are sourced from **Virtuosity Drums** ([Versilian Studios](https://vis.versilstudios.com) & Austin McMahon, auxiliary percussion by VSCO 2 / Karoryfer, **CC0 1.0 Universal**) and **Salamander Drumkit** (Alexander Holm / Rytmenpinne, kick sample, **CC-BY 3.0**).
 - **Desktop, Linux Qt6 & Android Libraries:** Powered by `eframe`/`egui`, `wgpu`, `midir`, `btleplug`, `rfd`, `serde`, `tokio`, `ureq`, **Qt6 Widgets** (`LGPL-3.0 / GPL-3.0`), Kotlin, and AndroidX Jetpack Compose. See [CREDITS.md](CREDITS.md) for full details and licenses.
 
+</details>
+
 ---
 
-## License
-
-Licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`). See [LICENSE](LICENSE).
+[Hardware Safety](docs/HARDWARE_SAFETY.md) · [Contributing](CONTRIBUTING.md) · [Credits](CREDITS.md) · [Changelog](CHANGELOG.md) · Licensed under **GNU General Public License v3.0 only** (`GPL-3.0-only`) — see [LICENSE](LICENSE).
