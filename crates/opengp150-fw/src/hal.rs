@@ -286,6 +286,7 @@ pub unsafe fn system_init(vtor_addr: u32) {
         // Mask SysTick and clear stale bootloader PendSV/SysTick/fault flags before bringup.
         SYST_CSR.modify(|csr| csr & !1);
         mmio_write32(0xE000_ED04, (1 << 27) | (1 << 25)); // ICSR: PENDSVCLR | PENDSTCLR
+        SCB_SHCSR.modify(|v| v & !(0xF << 12)); // Clear stale SVCALLPENDED/MEM/BUS/USGFAULTPENDED from warm bootloader jumps
         mmio_write32(0xE000_ED28, 0xFFFF_FFFF); // CFSR W1C
         mmio_write32(0xE000_ED2C, 0xFFFF_FFFF); // HFSR W1C
 

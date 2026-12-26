@@ -1184,7 +1184,7 @@ fn mode2_firmware_update_packets_encode_and_reassemble() {
 
 #[test]
 fn global_hp_mode_trs_trrs_wire_roundtrip() {
-    assert_eq!(GlobalSettings::WIRE_LEN, 80);
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
     let mut g = GlobalSettings::default();
     assert_eq!(g.hp_mode, 0);
     assert_eq!(g.usb_charge, 0);
@@ -7074,7 +7074,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
         ..GlobalSettings::defaults()
     };
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
-    assert_eq!(GlobalSettings::WIRE_LEN, 80);
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
     g.encode(&mut wire);
 
     let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
@@ -7937,7 +7937,7 @@ fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
 #[test]
 fn global_settings_legacy_34b_migration_and_40b_roundtrip() {
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 80);
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
     assert_eq!(g.midi_in_source, 3);
     assert_eq!(g.ext_jack_mode, 0);
     assert_eq!(g.footswitch_mode, 0);
@@ -9642,7 +9642,7 @@ fn pass1_global_parametric_eq_response() {
     use opengp150_core::GlobalSettings;
 
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 80);
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
     g.eq_enabled = true;
     g.eq_post = false; // Pre-EQ path tested via apply_global_pre_eq_stereo
     g.eq_low_cut_hz = 120;
@@ -17239,7 +17239,7 @@ fn trrs_mic_global_settings_wire_roundtrip_and_legacy_compat() {
         TRRS_MIC_ROUTE_USB_34,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 80);
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
 
     // 1. Defaults match specification.
     let def = GlobalSettings::defaults();
@@ -17487,4 +17487,336 @@ fn trrs_mic_processor_dc_block_smooth_gain_soft_clip_and_routing() {
         assert_eq!(c34_r, mic_r);
         assert_eq!(c56_l, [0.2; 4]);
     }
+}
+
+#[test]
+fn scene_switch_updates_telemetry_push_event_and_preset_read() {
+    use opengp150::protocol::{Packet, Parser, RxEvent};
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::midi::{MidiMessage, MidiTransport};
+    use opengp150_core::{
+        BLOCK_COUNT, CMD_CUSTOM_SCENE_SYNC, CMD_PRESET_READ, CustomTelemetry, PRESET_LEN,
+        SceneSyncEvent, preset_param_offset,
+    };
+
+    fn decode_sysex_frames(frames: &[Vec<u8>]) -> Packet {
+        let mut parser = Parser::default();
+        for f in frames {
+            if let Some(RxEvent::Packet(pkt)) = parser.receive(f).expect("parse SysEx frame") {
+                return pkt;
+            }
+        }
+        panic!("no complete Packet decoded from {} SysEx frames", frames.len());
+    }
+
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let mut node = FwNode::default();
+
+            // Configure distinct bypass masks & param overrides for S1 (0), S2 (1), S3 (2).
+            let m0: u16 = 0b0000_0001_1101; // slots 0, 2, 3, 4 enabled
+            let m1: u16 = 0b0000_1100_1011; // slots 0, 1, 3, 6, 7 enabled
+            let m2: u16 = 0b0000_0111_0000; // slots 4, 5, 6 enabled
+            node.active_scenes.scenes[0].bypass_mask = m0;
+            node.active_scenes.scenes[1].bypass_mask = m1;
+            node.active_scenes.scenes[2].bypass_mask = m2;
+            node.active_scenes.scenes[1].set_param_override(2, 0, 72.5);
+            node.active_scenes.scenes[2].set_param_override(4, 1, 35.0);
+
+            for (scene_idx, expected_mask) in [(0u8, m0), (1u8, m1), (2u8, m2)] {
+                let _ = node.select_scene_rt(scene_idx);
+                assert!(
+                    node.has_pending_scene_sync(),
+                    "select_scene_rt({scene_idx}) must arm scene_sync_pending"
+                );
+
+                // 1. CustomTelemetry carries authoritative active_scene + active_blocks_mask.
+                let tel = node.telemetry();
+                assert_eq!(tel.active_scene, scene_idx);
+                assert!(tel.scene_valid);
+                assert_eq!(tel.active_blocks_mask, expected_mask);
+
+                let mut tel_wire = [0u8; CustomTelemetry::WIRE_LEN];
+                assert_eq!(CustomTelemetry::WIRE_LEN, 40);
+                tel.encode(&mut tel_wire);
+                assert_eq!(tel_wire[38], scene_idx);
+                assert_eq!(tel_wire[39], 1);
+                let tel_dec = CustomTelemetry::decode(&tel_wire).expect("decode v40 telemetry");
+                assert_eq!(tel_dec.active_scene, scene_idx);
+                assert!(tel_dec.scene_valid);
+                assert_eq!(tel_dec.active_blocks_mask, expected_mask);
+
+                // Legacy 38-byte telemetry decode still succeeds cleanly with scene_valid=false.
+                let legacy_tel =
+                    CustomTelemetry::decode(&tel_wire[..38]).expect("decode legacy 38-byte telemetry");
+                assert_eq!(legacy_tel.active_scene, 0);
+                assert!(!legacy_tel.scene_valid);
+                assert_eq!(legacy_tel.active_blocks_mask, expected_mask);
+
+                // 2. Unsolicited CMD_CUSTOM_SCENE_SYNC push frame fits in a single USB/BLE SysEx frame.
+                let mut pushed_frames: Vec<Vec<u8>> = Vec::new();
+                assert!(node.flush_pending_scene_sync(|syx| pushed_frames.push(syx.to_vec())));
+                assert!(!node.has_pending_scene_sync(), "pending flag must clear after flush");
+                assert_eq!(pushed_frames.len(), 1, "SceneSyncEvent must fit in 1 SysEx frame");
+                assert!(
+                    pushed_frames[0].len() <= 250,
+                    "Single-frame SysEx must stay <= 250 B for BLE/USB, got {}",
+                    pushed_frames[0].len()
+                );
+                let pkt = decode_sysex_frames(&pushed_frames);
+                assert_eq!(pkt.sub, 3);
+                assert_eq!(pkt.cmd, CMD_CUSTOM_SCENE_SYNC);
+                let ev = SceneSyncEvent::decode(&pkt.body).expect("decode SceneSyncEvent");
+                assert_eq!(ev.active_scene, scene_idx);
+                assert_eq!(ev.active_slot, node.active_slot);
+                assert_eq!(ev.bypass_mask, expected_mask);
+                if scene_idx == 1 {
+                    assert_eq!(ev.override_count, 1);
+                    assert_eq!(ev.overrides[0].slot_idx, 2);
+                    assert_eq!(ev.overrides[0].param_idx, 0);
+                    assert_eq!(ev.overrides[0].value_tenths, 725);
+                } else if scene_idx == 2 {
+                    assert_eq!(ev.override_count, 1);
+                    assert_eq!(ev.overrides[0].slot_idx, 4);
+                    assert_eq!(ev.overrides[0].param_idx, 1);
+                    assert_eq!(ev.overrides[0].value_tenths, 350);
+                } else {
+                    assert_eq!(ev.override_count, 0);
+                }
+
+                // 3. CMD_PRESET_READ reflects live effective scene bypasses & overrides without corrupting base preset.
+                let mut read_frames: Vec<Vec<u8>> = Vec::new();
+                node.handle_command(3, CMD_PRESET_READ, &[], 0, |syx| read_frames.push(syx.to_vec()));
+                let read_pkt = decode_sysex_frames(&read_frames);
+                assert_eq!(read_pkt.body.len(), PRESET_LEN);
+                let mut read_mask = 0u16;
+                for s in 0..BLOCK_COUNT {
+                    if read_pkt.body[0x84 + s * 0x44] != 0 {
+                        read_mask |= 1u16 << s;
+                    }
+                }
+                assert_eq!(
+                    read_mask, expected_mask,
+                    "CMD_PRESET_READ bypass mask must match active scene S{}",
+                    scene_idx + 1
+                );
+                if scene_idx == 1 {
+                    let off = preset_param_offset(2, 0);
+                    let v = f32::from_le_bytes([
+                        read_pkt.body[off],
+                        read_pkt.body[off + 1],
+                        read_pkt.body[off + 2],
+                        read_pkt.body[off + 3],
+                    ]);
+                    assert!((v - 72.5).abs() < 1e-3);
+                }
+            }
+
+            // 4. MIDI CC#69 scene switch also arms scene_sync_pending and updates mask.
+            let _ = node.process_midi_message(
+                MidiTransport::Trs,
+                MidiMessage::ControlChange { ch: 0, cc: 69, val: 1 },
+                1_000,
+            );
+            assert_eq!(node.active_scenes.active_scene, 1);
+            assert!(node.has_pending_scene_sync());
+            let ev = node.take_pending_scene_sync().expect("MIDI CC#69 scene sync");
+            assert_eq!(ev.active_scene, 1);
+            assert_eq!(ev.bypass_mask, m1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn global_settings_startup_view_wire_roundtrip_and_legacy_compat() {
+    use opengp150_core::{
+        DEFAULT_FSSD_QUICK_KNOBS, DEFAULT_HOME_QUICK_KNOBS, GlobalSettings, QK_AMP_BASS,
+        QK_BLOCK_P6, QK_BPM, QK_DLY_MIX, QK_PVOL, QK_RVB_MIX, QUICK_KNOB_NAMES,
+        QUICK_KNOB_SHORT_LABELS, QUICK_KNOB_TARGET_COUNT, STARTUP_VIEW_RIG_VIEW,
+        STARTUP_VIEW_SIMPLIFIED,
+    };
+
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(QUICK_KNOB_TARGET_COUNT, 20);
+    assert_eq!(QUICK_KNOB_SHORT_LABELS.len(), 20);
+    assert_eq!(QUICK_KNOB_NAMES.len(), 20);
+    assert_eq!(STARTUP_VIEW_RIG_VIEW, 0);
+    assert_eq!(STARTUP_VIEW_SIMPLIFIED, 1);
+
+    let def = GlobalSettings::defaults();
+    assert_eq!(def.startup_view, STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(def.fssd_quick_knobs, DEFAULT_FSSD_QUICK_KNOBS);
+    assert_eq!(def.home_quick_knobs, DEFAULT_HOME_QUICK_KNOBS);
+    let zero = GlobalSettings::zeroed();
+    assert_eq!(zero.startup_view, STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(zero.fssd_quick_knobs, DEFAULT_FSSD_QUICK_KNOBS);
+    assert_eq!(zero.home_quick_knobs, DEFAULT_HOME_QUICK_KNOBS);
+
+    let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+    for view in [STARTUP_VIEW_RIG_VIEW, STARTUP_VIEW_SIMPLIFIED] {
+        let g = GlobalSettings {
+            startup_view: view,
+            fssd_quick_knobs: [QK_PVOL, QK_DLY_MIX, QK_BLOCK_P6],
+            home_quick_knobs: [QK_AMP_BASS, QK_RVB_MIX, QK_BPM],
+            ..GlobalSettings::defaults()
+        };
+        g.encode(&mut wire);
+        assert_eq!(wire[80], view);
+        assert_eq!(&wire[81..84], &[QK_PVOL + 1, QK_DLY_MIX + 1, QK_BLOCK_P6 + 1]);
+        assert_eq!(&wire[84..87], &[QK_AMP_BASS + 1, QK_RVB_MIX + 1, QK_BPM + 1]);
+        let dec = GlobalSettings::decode(&wire).expect("decode 87-byte GlobalSettings");
+        assert_eq!(dec.startup_view, view);
+        assert_eq!(dec.fssd_quick_knobs, [QK_PVOL, QK_DLY_MIX, QK_BLOCK_P6]);
+        assert_eq!(dec.home_quick_knobs, [QK_AMP_BASS, QK_RVB_MIX, QK_BPM]);
+    }
+
+    // Legacy 80-byte and 81-byte payloads default cleanly to Rig View (0) + default quick knobs.
+    let legacy80 = GlobalSettings::decode(&wire[..80]).expect("decode legacy 80-byte GlobalSettings");
+    assert_eq!(legacy80.startup_view, STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(legacy80.fssd_quick_knobs, DEFAULT_FSSD_QUICK_KNOBS);
+    assert_eq!(legacy80.home_quick_knobs, DEFAULT_HOME_QUICK_KNOBS);
+
+    wire[80] = STARTUP_VIEW_SIMPLIFIED;
+    let legacy81 = GlobalSettings::decode(&wire[..81]).expect("decode legacy 81-byte GlobalSettings");
+    assert_eq!(legacy81.startup_view, STARTUP_VIEW_SIMPLIFIED);
+    assert_eq!(legacy81.fssd_quick_knobs, DEFAULT_FSSD_QUICK_KNOBS);
+    assert_eq!(legacy81.home_quick_knobs, DEFAULT_HOME_QUICK_KNOBS);
+
+    // Zero bytes at 81..87 fall back cleanly to defaults, while out-of-range values clamp cleanly.
+    wire[81..87].fill(0);
+    let zero_qk = GlobalSettings::decode(&wire).expect("decode zeroed quick knob bytes");
+    assert_eq!(zero_qk.fssd_quick_knobs, DEFAULT_FSSD_QUICK_KNOBS);
+    assert_eq!(zero_qk.home_quick_knobs, DEFAULT_HOME_QUICK_KNOBS);
+
+    wire[80] = 99;
+    wire[81..87].fill(250);
+    let clamped = GlobalSettings::decode(&wire).expect("decode clamped startup_view & quick knobs");
+    assert_eq!(clamped.startup_view, opengp150_core::STARTUP_VIEW_CUSTOM);
+    assert_eq!(clamped.fssd_quick_knobs, [opengp150_core::QK_DIRECT_MAX; 3]);
+    assert_eq!(clamped.home_quick_knobs, [opengp150_core::QK_DIRECT_MAX; 3]);
+}
+
+#[test]
+fn direct_quick_knobs_and_custom_lcd_layout_protocol_roundtrip() {
+    use opengp150::protocol::{Packet, Parser, RxEvent};
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::{
+        BLOCK_COUNT, CMD_CUSTOM_LCD_LAYOUT, CUSTOM_LCD_MAGIC, CUSTOM_LCD_MAX_WIDGETS,
+        CUSTOM_LCD_TEMPLATE_COUNT, CUSTOM_LCD_WIRE_LEN, CustomLcdLayout, GlobalSettings, LcdWidget,
+        LcdWidgetKind, MAX_SLOT_PARAMS, QK_DIRECT_BASE, QK_DIRECT_MAX, STARTUP_VIEW_CUSTOM,
+        qk_decode_slot_param, qk_encode_slot_param, qk_is_valid,
+    };
+
+    fn decode_frames(frames: &[Vec<u8>]) -> Packet {
+        let mut p = Parser::default();
+        for f in frames {
+            if let Some(RxEvent::Packet(pkt)) = p.receive(f).expect("parse SysEx") {
+                return pkt;
+            }
+        }
+        panic!("no packet decoded");
+    }
+
+    // 1. Direct slot+param encoding/decoding across all 12x18 = 216 pairs.
+    assert_eq!(QK_DIRECT_BASE, 20);
+    assert_eq!(QK_DIRECT_MAX, 235);
+    assert_eq!(qk_decode_slot_param(0), None);
+    assert_eq!(qk_decode_slot_param(19), None);
+    assert_eq!(qk_decode_slot_param(236), None);
+    assert!(qk_is_valid(0) && qk_is_valid(235) && !qk_is_valid(236));
+    for s in 0..BLOCK_COUNT {
+        for p in 0..MAX_SLOT_PARAMS {
+            let id = qk_encode_slot_param(s, p);
+            assert!((QK_DIRECT_BASE..=QK_DIRECT_MAX).contains(&id));
+            assert_eq!(qk_decode_slot_param(id), Some((s, p)));
+        }
+    }
+
+    // 2. GlobalSettings startup_view = 2 (Custom) and direct knob IDs round-trip in 87 B.
+    let mut gwire = [0u8; GlobalSettings::WIRE_LEN];
+    let g = GlobalSettings {
+        startup_view: STARTUP_VIEW_CUSTOM,
+        fssd_quick_knobs: [
+            qk_encode_slot_param(0, 0),
+            qk_encode_slot_param(4, 2),
+            qk_encode_slot_param(11, 17),
+        ],
+        home_quick_knobs: [
+            qk_encode_slot_param(3, 1),
+            qk_encode_slot_param(9, 4),
+            qk_encode_slot_param(10, 0),
+        ],
+        ..GlobalSettings::defaults()
+    };
+    g.encode(&mut gwire);
+    assert_eq!(gwire[80], STARTUP_VIEW_CUSTOM);
+    let gdec = GlobalSettings::decode(&gwire).expect("decode GlobalSettings with direct knobs");
+    assert_eq!(gdec.startup_view, STARTUP_VIEW_CUSTOM);
+    assert_eq!(gdec.fssd_quick_knobs, g.fssd_quick_knobs);
+    assert_eq!(gdec.home_quick_knobs, g.home_quick_knobs);
+
+    // 3. CustomLcdLayout encode/decode/CRC validation + all 4 factory templates.
+    assert_eq!(CUSTOM_LCD_WIRE_LEN, 223);
+    let mut lwire = [0u8; CUSTOM_LCD_WIRE_LEN];
+    for t in 0..CUSTOM_LCD_TEMPLATE_COUNT as u8 {
+        let tpl = CustomLcdLayout::factory_template(t);
+        assert!(tpl.widget_count > 0 && (tpl.widget_count as usize) <= CUSTOM_LCD_MAX_WIDGETS);
+        tpl.encode(&mut lwire);
+        assert_eq!(&lwire[0..4], &CUSTOM_LCD_MAGIC);
+        assert_eq!(lwire[4], 1);
+        let dec = CustomLcdLayout::decode(&lwire).expect("decode factory template");
+        assert_eq!(dec, tpl);
+        assert_eq!(dec.content_hash(), tpl.content_hash());
+        // Corrupt CRC must reject cleanly.
+        let mut bad = lwire;
+        bad[221] ^= 0x55;
+        assert!(CustomLcdLayout::decode(&bad).is_none());
+    }
+
+    // 4. CMD_CUSTOM_LCD_LAYOUT (0x330E0) SysEx round-trip (sub 0 get, sub 1 set, sub 2 reset_template).
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let mut node = FwNode::default();
+            assert_eq!(node.custom_lcd, CustomLcdLayout::factory_template(1));
+            assert!(!node.pending_lcd_layout_save);
+
+            // sub 0 = get
+            let mut frames = Vec::new();
+            node.handle_command(3, CMD_CUSTOM_LCD_LAYOUT, &[0], 1, |s| frames.push(s.to_vec()));
+            let pkt = decode_frames(&frames);
+            assert_eq!(pkt.cmd, CMD_CUSTOM_LCD_LAYOUT);
+            assert_eq!(CustomLcdLayout::decode(&pkt.body), Some(CustomLcdLayout::factory_template(1)));
+
+            // sub 1 = set custom layout with direct knob target & SingleParam widget
+            let mut custom = CustomLcdLayout::factory_template(3);
+            custom.knob_targets[0] = qk_encode_slot_param(4, 0);
+            custom.widgets[0] = LcdWidget::new(LcdWidgetKind::CustomText, 4, 8, 200, 22, 2, 0x80);
+            let mut set_body = Vec::with_capacity(1 + CUSTOM_LCD_WIRE_LEN);
+            set_body.push(1);
+            let mut enc = [0u8; CUSTOM_LCD_WIRE_LEN];
+            custom.encode(&mut enc);
+            set_body.extend_from_slice(&enc);
+            frames.clear();
+            node.handle_command(3, CMD_CUSTOM_LCD_LAYOUT, &set_body, 2, |s| frames.push(s.to_vec()));
+            let pkt_set = decode_frames(&frames);
+            assert_eq!(CustomLcdLayout::decode(&pkt_set.body), Some(custom));
+            assert_eq!(node.custom_lcd, custom);
+            assert!(node.pending_lcd_layout_save);
+
+            // sub 2 = reset_template(2 = Big Stage)
+            node.pending_lcd_layout_save = false;
+            frames.clear();
+            node.handle_command(3, CMD_CUSTOM_LCD_LAYOUT, &[2, 2], 3, |s| frames.push(s.to_vec()));
+            let pkt_rst = decode_frames(&frames);
+            assert_eq!(CustomLcdLayout::decode(&pkt_rst.body), Some(CustomLcdLayout::factory_template(2)));
+            assert_eq!(node.custom_lcd, CustomLcdLayout::factory_template(2));
+            assert!(node.pending_lcd_layout_save);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

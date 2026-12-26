@@ -69,6 +69,114 @@ pub const TRRS_MIC_ROUTE_PHONE_CAM: u8 = 0;
 pub const TRRS_MIC_ROUTE_MONITOR_LIVE: u8 = 1;
 /// TRRS headset mic route: USB Ch 3–4 Only (isolated onto USB Capture Ch 3–4; zero live feedback or Ch 1–2 / Ch 5–6 bleed).
 pub const TRRS_MIC_ROUTE_USB_34: u8 = 2;
+/// Startup LCD screen: Home Rig View (2x6 chain view, default).
+pub const STARTUP_VIEW_RIG_VIEW: u8 = 0;
+/// Startup LCD screen: Simplified / Full-Screen Stomp Deck view.
+pub const STARTUP_VIEW_SIMPLIFIED: u8 = 1;
+/// Startup LCD screen: User-customized layout (`CustomLcdLayout`).
+pub const STARTUP_VIEW_CUSTOM: u8 = 2;
+
+/// Number of built-in Quick Knob targets (`0..=19`).
+pub const QUICK_KNOB_TARGET_COUNT: usize = 20;
+/// First direct `(slot, param_idx)` Quick Knob ID (`20 + slot * 18 + param_idx`).
+pub const QK_DIRECT_BASE: u8 = 20;
+/// Last valid direct `(slot, param_idx)` Quick Knob ID (`20 + 12 * 18 - 1 = 235`).
+pub const QK_DIRECT_MAX: u8 = 235;
+
+/// Encodes a specific chain `(slot 0..12, param_idx 0..18)` as a direct Quick Knob ID (`20..=235`).
+#[inline]
+pub const fn qk_encode_slot_param(slot: usize, param_idx: usize) -> u8 {
+    let s = if slot >= BLOCK_COUNT { BLOCK_COUNT - 1 } else { slot };
+    let p = if param_idx >= MAX_SLOT_PARAMS { MAX_SLOT_PARAMS - 1 } else { param_idx };
+    QK_DIRECT_BASE + (s * MAX_SLOT_PARAMS + p) as u8
+}
+
+/// Decodes a direct Quick Knob ID (`20..=235`) into `Some((slot, param_idx))`, or `None` for built-ins/invalid.
+#[inline]
+pub const fn qk_decode_slot_param(id: u8) -> Option<(usize, usize)> {
+    if id < QK_DIRECT_BASE || id > QK_DIRECT_MAX {
+        return None;
+    }
+    let rel = (id - QK_DIRECT_BASE) as usize;
+    Some((rel / MAX_SLOT_PARAMS, rel % MAX_SLOT_PARAMS))
+}
+
+/// Returns `true` for any valid Quick Knob ID (`0..=235`).
+#[inline]
+pub const fn qk_is_valid(id: u8) -> bool {
+    id <= QK_DIRECT_MAX
+}
+pub const QK_PVOL: u8 = 0;
+pub const QK_BPM: u8 = 1;
+pub const QK_GAIN: u8 = 2;
+pub const QK_INPUT_DB: u8 = 3;
+pub const QK_AMP_VOL: u8 = 4;
+pub const QK_AMP_BASS: u8 = 5;
+pub const QK_AMP_MID: u8 = 6;
+pub const QK_AMP_TREBLE: u8 = 7;
+pub const QK_CAB_VOL: u8 = 8;
+pub const QK_DLY_MIX: u8 = 9;
+pub const QK_DLY_TIME: u8 = 10;
+pub const QK_RVB_MIX: u8 = 11;
+pub const QK_MOD_MIX: u8 = 12;
+pub const QK_NR_THRESH: u8 = 13;
+pub const QK_BLOCK_P1: u8 = 14;
+pub const QK_BLOCK_P2: u8 = 15;
+pub const QK_BLOCK_P3: u8 = 16;
+pub const QK_BLOCK_P4: u8 = 17;
+pub const QK_BLOCK_P5: u8 = 18;
+pub const QK_BLOCK_P6: u8 = 19;
+
+pub const DEFAULT_FSSD_QUICK_KNOBS: [u8; 3] = [QK_PVOL, QK_BPM, QK_GAIN];
+pub const DEFAULT_HOME_QUICK_KNOBS: [u8; 3] = [QK_BLOCK_P1, QK_BLOCK_P2, QK_BLOCK_P3];
+
+/// Fixed 8-byte ASCII labels for the GP-150 LCD quick-knob picker & bar dock (`0..20`).
+pub const QUICK_KNOB_SHORT_LABELS: [&[u8; 8]; QUICK_KNOB_TARGET_COUNT] = [
+    b"P-VOL   ",
+    b"BPM     ",
+    b"Gain    ",
+    b"In dB   ",
+    b"Amp Vol ",
+    b"Bass    ",
+    b"Mid     ",
+    b"Treble  ",
+    b"Cab Vol ",
+    b"Dly Mix ",
+    b"DlyTime ",
+    b"Rvb Mix ",
+    b"Mod Mix ",
+    b"NR Thr  ",
+    b"Blk P1  ",
+    b"Blk P2  ",
+    b"Blk P3  ",
+    b"Blk P4  ",
+    b"Blk P5  ",
+    b"Blk P6  ",
+];
+
+/// Clean trademark-free display names for Desktop and Android Suites (`0..20`).
+pub const QUICK_KNOB_NAMES: [&str; QUICK_KNOB_TARGET_COUNT] = [
+    "Preset Vol",
+    "Global BPM",
+    "Amp/Drive Gain",
+    "Input Trim (dB)",
+    "Amp Volume",
+    "Amp Bass",
+    "Amp Mid",
+    "Amp Treble",
+    "Cab Level",
+    "Delay Mix",
+    "Delay Time",
+    "Reverb Mix",
+    "Mod Mix",
+    "Gate Thresh",
+    "Block Param 1",
+    "Block Param 2",
+    "Block Param 3",
+    "Block Param 4",
+    "Block Param 5",
+    "Block Param 6",
+];
 pub const MAX_SLOT_PARAMS: usize = 18;
 pub const MODEL_SELECT_PARAM_IDX: usize = 18;
 pub const PRESET_EXT_PARAMS_OFFSET: usize = 0x3B4;
@@ -138,6 +246,8 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+pub const CMD_CUSTOM_LCD_LAYOUT: u32 = 0x330E0;
+pub const CMD_CUSTOM_SCENE_SYNC: u32 = 0x330E1;
 pub const CMD_CUSTOM_USER_FX: u32 = 0x330E2;
 pub const CMD_CUSTOM_SETLIST: u32 = 0x330E3;
 pub const CMD_CUSTOM_LOOPER: u32 = 0x330E4;
@@ -534,10 +644,14 @@ pub struct CustomTelemetry {
     pub output_clip: bool,
     /// True when virtual expression pedal `EXP 1-B` is engaged via heavy toe-press.
     pub exp1_b_active: bool,
+    /// Active scene index (`0..=3`: `S1..S4`; `0` on legacy `< 39`-byte firmware replies).
+    pub active_scene: u8,
+    /// True when `active_scene` was populated by firmware (`bytes[39] & 0x01 != 0`).
+    pub scene_valid: bool,
 }
 
 impl CustomTelemetry {
-    pub const WIRE_LEN: usize = 38;
+    pub const WIRE_LEN: usize = 40;
 
     pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {
         out[0..4].copy_from_slice(&self.sai_blocks.to_le_bytes());
@@ -564,6 +678,8 @@ impl CustomTelemetry {
         out[36] = self.battery_pct;
         let gr_mag = if self.gr_db.is_finite() { (-self.gr_db).clamp(0.0, 30.0) } else { 0.0 };
         out[37] = ((gr_mag * 8.0) + 0.5).min(240.0) as u8;
+        out[38] = self.active_scene.min((SCENE_COUNT - 1) as u8);
+        out[39] = u8::from(self.scene_valid);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -584,6 +700,8 @@ impl CustomTelemetry {
         let exp1_b_active = (flags & 0x40) != 0;
         let gr_raw = bytes.get(37).copied().unwrap_or(0).min(240);
         let gr_db = -(gr_raw as f32) * 0.125;
+        let active_scene = bytes.get(38).copied().unwrap_or(0).min((SCENE_COUNT - 1) as u8);
+        let scene_valid = (bytes.get(39).copied().unwrap_or(0) & 0x01) != 0;
         let raw_in = f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
         let raw_out = f32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
         let input_peak = if raw_in.is_finite() { raw_in.clamp(0.0, 4.0) } else { 0.0 };
@@ -610,6 +728,8 @@ impl CustomTelemetry {
             preset_dirty,
             output_clip,
             exp1_b_active,
+            active_scene,
+            scene_valid,
         })
     }
 }
@@ -1327,6 +1447,422 @@ impl PresetScenes {
     }
 }
 
+/// Unsolicited scene-change push event emitted via `CMD_CUSTOM_SCENE_SYNC` (`0x330E1`, `sub = 3`, `tag = 0`).
+/// Always fits in a single SysEx frame (`<= 170` bytes) over both USB-MIDI and BLE-MIDI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneSyncEvent {
+    pub active_scene: u8,
+    pub active_slot: u16,
+    pub bypass_mask: u16,
+    pub has_model_overrides: bool,
+    pub preset_dirty: bool,
+    pub override_count: u8,
+    pub overrides: [SceneParamOverride; SCENE_MAX_OVERRIDES],
+}
+
+impl Default for SceneSyncEvent {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl SceneSyncEvent {
+    pub const VERSION: u8 = 1;
+    pub const MIN_WIRE_LEN: usize = 8;
+    pub const MAX_WIRE_LEN: usize = 8 + SCENE_MAX_OVERRIDES * 4;
+
+    pub const fn zeroed() -> Self {
+        Self {
+            active_scene: 0,
+            active_slot: PRESET_SLOT_MIN,
+            bypass_mask: 0,
+            has_model_overrides: false,
+            preset_dirty: false,
+            override_count: 0,
+            overrides: [SceneParamOverride::empty(); SCENE_MAX_OVERRIDES],
+        }
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> usize {
+        let cnt = (self.override_count as usize).min(SCENE_MAX_OVERRIDES);
+        let len = Self::MIN_WIRE_LEN + cnt * 4;
+        if out.len() < len {
+            return 0;
+        }
+        out[0] = Self::VERSION;
+        out[1] = self.active_scene.min((SCENE_COUNT - 1) as u8);
+        out[2..4].copy_from_slice(&normalize_preset_slot(self.active_slot).to_le_bytes());
+        out[4..6].copy_from_slice(&(self.bypass_mask & 0x0FFF).to_le_bytes());
+        out[6] = u8::from(self.has_model_overrides) | (u8::from(self.preset_dirty) << 1);
+        out[7] = cnt as u8;
+        let mut off = 8usize;
+        for ov in &self.overrides[..cnt] {
+            out[off] = ov.slot_idx;
+            out[off + 1] = ov.param_idx;
+            out[off + 2..off + 4].copy_from_slice(&ov.value_tenths.to_le_bytes());
+            off += 4;
+        }
+        len
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::MIN_WIRE_LEN || bytes[0] != Self::VERSION {
+            return None;
+        }
+        let cnt = (bytes[7] as usize).min(SCENE_MAX_OVERRIDES);
+        let need = Self::MIN_WIRE_LEN + cnt * 4;
+        if bytes.len() < need {
+            return None;
+        }
+        let mut overrides = [SceneParamOverride::empty(); SCENE_MAX_OVERRIDES];
+        let mut off = 8usize;
+        for dst in overrides.iter_mut().take(cnt) {
+            *dst = SceneParamOverride {
+                slot_idx: bytes[off],
+                param_idx: bytes[off + 1],
+                value_tenths: i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]),
+            };
+            off += 4;
+        }
+        let flags = bytes[6];
+        Some(Self {
+            active_scene: bytes[1].min((SCENE_COUNT - 1) as u8),
+            active_slot: normalize_preset_slot(u16::from_le_bytes([bytes[2], bytes[3]])),
+            bypass_mask: u16::from_le_bytes([bytes[4], bytes[5]]) & 0x0FFF,
+            has_model_overrides: (flags & 0x01) != 0,
+            preset_dirty: (flags & 0x02) != 0,
+            override_count: cnt as u8,
+            overrides,
+        })
+    }
+}
+
+pub const CUSTOM_LCD_MAGIC: [u8; 4] = *b"OGL1";
+pub const CUSTOM_LCD_VERSION: u8 = 1;
+pub const CUSTOM_LCD_MAX_WIDGETS: usize = 16;
+pub const CUSTOM_LCD_WIRE_LEN: usize = 223;
+pub const CUSTOM_LCD_TEMPLATE_COUNT: usize = 4;
+
+pub const CUSTOM_LCD_TEMPLATE_NAMES: [&str; CUSTOM_LCD_TEMPLATE_COUNT] = [
+    "Classic Rig",
+    "Simplified Stage",
+    "Big Stage",
+    "Tone Dashboard",
+];
+
+/// Widget kinds supported by the Custom LCD GUI Maker (`0..=14`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LcdWidgetKind {
+    TopMeter = 0,
+    BodyMeter = 1,
+    PresetTitle = 2,
+    StatusIcons = 3,
+    ScenePills = 4,
+    SignalChain = 5,
+    StompTiles = 6,
+    QuickKnobDock = 7,
+    SingleParam = 8,
+    BpmBadge = 9,
+    ExpVolBadge = 10,
+    ActiveModel = 11,
+    FooterHints = 12,
+    TunerStrip = 13,
+    CustomText = 14,
+}
+
+impl LcdWidgetKind {
+    pub const COUNT: usize = 15;
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::TopMeter),
+            1 => Some(Self::BodyMeter),
+            2 => Some(Self::PresetTitle),
+            3 => Some(Self::StatusIcons),
+            4 => Some(Self::ScenePills),
+            5 => Some(Self::SignalChain),
+            6 => Some(Self::StompTiles),
+            7 => Some(Self::QuickKnobDock),
+            8 => Some(Self::SingleParam),
+            9 => Some(Self::BpmBadge),
+            10 => Some(Self::ExpVolBadge),
+            11 => Some(Self::ActiveModel),
+            12 => Some(Self::FooterHints),
+            13 => Some(Self::TunerStrip),
+            14 => Some(Self::CustomText),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TopMeter => "Top Edge Meter",
+            Self::BodyMeter => "Body Level Meter",
+            Self::PresetTitle => "Preset Title",
+            Self::StatusIcons => "Status & Battery",
+            Self::ScenePills => "Scene Pills",
+            Self::SignalChain => "Signal Chain 2x6",
+            Self::StompTiles => "Stomp Deck Tiles",
+            Self::QuickKnobDock => "Quick Knob Dock",
+            Self::SingleParam => "Single Parameter",
+            Self::BpmBadge => "BPM Badge",
+            Self::ExpVolBadge => "EXP / Vol Badge",
+            Self::ActiveModel => "Active Amp / NAM",
+            Self::FooterHints => "Footer Hints",
+            Self::TunerStrip => "Mini Tuner Strip",
+            Self::CustomText => "Custom Banner Text",
+        }
+    }
+}
+
+/// One placed widget inside a `CustomLcdLayout` (12 bytes on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LcdWidget {
+    pub kind: u8,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    /// Kind-specific primary arg (e.g. `PresetTitle` scale 1..3, `QuickKnobDock` 0=bars/1=text, `SingleParam` quick-knob ID `0..=235`).
+    pub arg0: u8,
+    /// Style flags: `bits 0..3` palette color index `0..=7`, `bit 7` = draw 1px border.
+    pub arg1: u8,
+}
+
+impl LcdWidget {
+    pub const WIRE_LEN: usize = 12;
+
+    pub const fn empty() -> Self {
+        Self { kind: 0, x: 0, y: 0, w: 0, h: 0, arg0: 0, arg1: 0 }
+    }
+
+    pub const fn new(
+        kind: LcdWidgetKind,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        arg0: u8,
+        arg1: u8,
+    ) -> Self {
+        Self { kind: kind as u8, x, y, w, h, arg0, arg1 }
+    }
+}
+
+/// User-customizable `320×240` GP-150 main screen layout (`CMD_CUSTOM_LCD_LAYOUT = 0x330E0`, `223 B` wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomLcdLayout {
+    pub bg_rgb565: u16,
+    pub accent_rgb565: u16,
+    pub knob_targets: [u8; 3],
+    pub custom_banner: [u8; 16],
+    pub widget_count: u8,
+    pub widgets: [LcdWidget; CUSTOM_LCD_MAX_WIDGETS],
+}
+
+impl Default for CustomLcdLayout {
+    fn default() -> Self {
+        Self::factory_template(1)
+    }
+}
+
+impl CustomLcdLayout {
+    pub const WIRE_LEN: usize = CUSTOM_LCD_WIRE_LEN;
+
+    /// All-zero `const` constructor so bare-metal `FW_NODE` stays cleanly in `.sdram_bss`.
+    pub const fn zeroed() -> Self {
+        Self {
+            bg_rgb565: 0,
+            accent_rgb565: 0,
+            knob_targets: [0; 3],
+            custom_banner: [0; 16],
+            widget_count: 0,
+            widgets: [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS],
+        }
+    }
+
+    /// Returns one of 4 crisp non-overlapping `320×240` factory templates:
+    /// `0 = Classic Rig`, `1 = Simplified Stage` (default), `2 = Big Stage`, `3 = Tone Dashboard`.
+    pub fn factory_template(idx: u8) -> Self {
+        const BG_DARK: u16 = 0x0842; // #0B0D12
+        const ACCENT_CYAN: u16 = 0x053D; // #0EA5E9
+        const ACCENT_ORANGE: u16 = 0xF2A3; // #F2541B
+        let mut banner = [0u8; 16];
+        let b = b"OPENGP150 LIVE";
+        banner[..b.len()].copy_from_slice(b);
+
+        let mut layout = Self {
+            bg_rgb565: BG_DARK,
+            accent_rgb565: ACCENT_CYAN,
+            knob_targets: DEFAULT_FSSD_QUICK_KNOBS,
+            custom_banner: banner,
+            widget_count: 0,
+            widgets: [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS],
+        };
+        let push = |l: &mut Self, w: LcdWidget| {
+            let i = l.widget_count as usize;
+            if i < CUSTOM_LCD_MAX_WIDGETS {
+                l.widgets[i] = w;
+                l.widget_count += 1;
+            }
+        };
+        match idx {
+            0 => {
+                // 0: Classic Rig
+                layout.knob_targets = DEFAULT_HOME_QUICK_KNOBS;
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 4, 212, 24, 2, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 218, 4, 98, 24, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::BodyMeter, 4, 30, 312, 16, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ExpVolBadge, 4, 48, 312, 16, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SignalChain, 4, 66, 312, 92, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 162, 320, 56, 1, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::FooterHints, 0, 222, 320, 18, 0, 0));
+            }
+            2 => {
+                // 2: Big Stage
+                layout.accent_rgb565 = ACCENT_ORANGE;
+                layout.knob_targets = [QK_PVOL, QK_BPM, QK_GAIN];
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::BpmBadge, 4, 8, 100, 22, 0, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 216, 8, 100, 22, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 36, 312, 56, 3, 0x80));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ScenePills, 4, 98, 312, 28, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ActiveModel, 4, 132, 312, 38, 0, 0x82));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
+            }
+            3 => {
+                // 3: Tone Dashboard
+                layout.knob_targets = [QK_GAIN, QK_AMP_MID, QK_DLY_MIX];
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 8, 212, 24, 2, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 218, 8, 98, 24, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ActiveModel, 4, 36, 196, 24, 0, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::BpmBadge, 204, 36, 112, 24, 0, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 4, 64, 100, 48, QK_GAIN, 0x82));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 110, 64, 100, 48, QK_AMP_BASS, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 216, 64, 100, 48, QK_AMP_MID, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 4, 116, 100, 48, QK_AMP_TREBLE, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 110, 116, 100, 48, QK_DLY_MIX, 0x84));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 216, 116, 100, 48, QK_RVB_MIX, 0x85));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
+            }
+            _ => {
+                // 1: Simplified Stage (default)
+                layout.knob_targets = DEFAULT_FSSD_QUICK_KNOBS;
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 8, 212, 26, 2, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 218, 8, 98, 26, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ScenePills, 4, 38, 312, 20, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StompTiles, 4, 62, 312, 110, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
+            }
+        }
+        layout
+    }
+
+    pub fn encode(&self, out: &mut [u8; CUSTOM_LCD_WIRE_LEN]) {
+        out.fill(0);
+        out[0..4].copy_from_slice(&CUSTOM_LCD_MAGIC);
+        out[4] = CUSTOM_LCD_VERSION;
+        out[5..7].copy_from_slice(&self.bg_rgb565.to_le_bytes());
+        out[7..9].copy_from_slice(&self.accent_rgb565.to_le_bytes());
+        for i in 0..3 {
+            out[9 + i] = self.knob_targets[i].min(QK_DIRECT_MAX);
+        }
+        out[12..28].copy_from_slice(&self.custom_banner);
+        let cnt = (self.widget_count as usize).min(CUSTOM_LCD_MAX_WIDGETS);
+        out[28] = cnt as u8;
+        for i in 0..CUSTOM_LCD_MAX_WIDGETS {
+            let base = 29 + i * LcdWidget::WIRE_LEN;
+            let w = if i < cnt { self.widgets[i] } else { LcdWidget::empty() };
+            out[base] = w.kind.min((LcdWidgetKind::COUNT - 1) as u8);
+            out[base + 1..base + 3].copy_from_slice(&w.x.to_le_bytes());
+            out[base + 3..base + 5].copy_from_slice(&w.y.to_le_bytes());
+            out[base + 5..base + 7].copy_from_slice(&w.w.to_le_bytes());
+            out[base + 7..base + 9].copy_from_slice(&w.h.to_le_bytes());
+            out[base + 9] = w.arg0;
+            out[base + 10] = w.arg1;
+            out[base + 11] = 0;
+        }
+        let crc = crc16_modbus(&out[0..221]);
+        out[221..223].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < CUSTOM_LCD_WIRE_LEN
+            || bytes[0..4] != CUSTOM_LCD_MAGIC
+            || bytes[4] != CUSTOM_LCD_VERSION
+        {
+            return None;
+        }
+        let expected_crc = u16::from_le_bytes([bytes[221], bytes[222]]);
+        if crc16_modbus(&bytes[0..221]) != expected_crc {
+            return None;
+        }
+        let cnt = bytes[28] as usize;
+        if cnt > CUSTOM_LCD_MAX_WIDGETS {
+            return None;
+        }
+        let mut custom_banner = [0u8; 16];
+        custom_banner.copy_from_slice(&bytes[12..28]);
+        let mut widgets = [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS];
+        for (i, dst) in widgets.iter_mut().enumerate().take(cnt) {
+            let base = 29 + i * LcdWidget::WIRE_LEN;
+            let kind = bytes[base];
+            LcdWidgetKind::from_u8(kind)?;
+            *dst = LcdWidget {
+                kind,
+                x: u16::from_le_bytes([bytes[base + 1], bytes[base + 2]]),
+                y: u16::from_le_bytes([bytes[base + 3], bytes[base + 4]]),
+                w: u16::from_le_bytes([bytes[base + 5], bytes[base + 6]]),
+                h: u16::from_le_bytes([bytes[base + 7], bytes[base + 8]]),
+                arg0: bytes[base + 9],
+                arg1: bytes[base + 10],
+            };
+        }
+        Some(Self {
+            bg_rgb565: u16::from_le_bytes([bytes[5], bytes[6]]),
+            accent_rgb565: u16::from_le_bytes([bytes[7], bytes[8]]),
+            knob_targets: [
+                bytes[9].min(QK_DIRECT_MAX),
+                bytes[10].min(QK_DIRECT_MAX),
+                bytes[11].min(QK_DIRECT_MAX),
+            ],
+            custom_banner,
+            widget_count: cnt as u8,
+            widgets,
+        })
+    }
+
+    /// Lightweight 32-bit digest for LCD dirty tracking without copying 223 B onto the stack.
+    pub fn content_hash(&self) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        let mix = |h: &mut u32, b: u8| {
+            *h ^= b as u32;
+            *h = h.wrapping_mul(0x0100_0193);
+        };
+        for b in self.bg_rgb565.to_le_bytes() { mix(&mut h, b); }
+        for b in self.accent_rgb565.to_le_bytes() { mix(&mut h, b); }
+        for b in self.knob_targets { mix(&mut h, b); }
+        for b in self.custom_banner { mix(&mut h, b); }
+        let cnt = (self.widget_count as usize).min(CUSTOM_LCD_MAX_WIDGETS);
+        mix(&mut h, cnt as u8);
+        for w in &self.widgets[..cnt] {
+            mix(&mut h, w.kind);
+            for b in w.x.to_le_bytes() { mix(&mut h, b); }
+            for b in w.y.to_le_bytes() { mix(&mut h, b); }
+            for b in w.w.to_le_bytes() { mix(&mut h, b); }
+            for b in w.h.to_le_bytes() { mix(&mut h, b); }
+            mix(&mut h, w.arg0);
+            mix(&mut h, w.arg1);
+        }
+        h
+    }
+}
+
 /// One band of the 4-band global parametric equalizer (`freq_hz`, `gain_db10`, `q_x10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalEqBand {
@@ -1413,6 +1949,9 @@ pub struct GlobalSettings {
     pub trrs_mic_enabled: bool,  // Enable TRRS headset mic input (SAI1 RX DATA02)
     pub trrs_mic_vol: u8,        // 0..=100 TRRS headset mic volume (default 80)
     pub trrs_mic_route: u8,      // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
+    pub startup_view: u8,        // 0=Rig View (default), 1=Simplified (FSSD), 2=Custom
+    pub fssd_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Simplified (FSSD) screen (`0..=235`)
+    pub home_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Home Rig View screen (`0..=235`)
 }
 
 impl Default for GlobalSettings {
@@ -1496,7 +2035,7 @@ pub fn recommend_input_trim_db(peak_linear: f32, current_trim_db: i8) -> i8 {
 }
 
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 80;
+    pub const WIRE_LEN: usize = 87;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -1561,6 +2100,9 @@ impl GlobalSettings {
             trrs_mic_enabled: false,
             trrs_mic_vol: 0,
             trrs_mic_route: TRRS_MIC_ROUTE_PHONE_CAM,
+            startup_view: STARTUP_VIEW_RIG_VIEW,
+            fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
+            home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
         }
     }
 
@@ -1627,6 +2169,9 @@ impl GlobalSettings {
             trrs_mic_enabled: false,
             trrs_mic_vol: 80,
             trrs_mic_route: TRRS_MIC_ROUTE_PHONE_CAM,
+            startup_view: STARTUP_VIEW_RIG_VIEW,
+            fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
+            home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
         }
     }
 
@@ -1713,6 +2258,11 @@ impl GlobalSettings {
         out[77] = u8::from(self.trrs_mic_enabled);
         out[78] = self.trrs_mic_vol.min(100) + 1;
         out[79] = self.trrs_mic_route.min(TRRS_MIC_ROUTE_USB_34);
+        out[80] = self.startup_view.min(STARTUP_VIEW_CUSTOM);
+        for i in 0..3 {
+            out[81 + i] = self.fssd_quick_knobs[i].min(QK_DIRECT_MAX) + 1;
+            out[84 + i] = self.home_quick_knobs[i].min(QK_DIRECT_MAX) + 1;
+        }
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -1876,7 +2426,33 @@ impl GlobalSettings {
                 .copied()
                 .unwrap_or(TRRS_MIC_ROUTE_PHONE_CAM)
                 .min(TRRS_MIC_ROUTE_USB_34),
+            startup_view: bytes
+                .get(80)
+                .copied()
+                .unwrap_or(STARTUP_VIEW_RIG_VIEW)
+                .min(STARTUP_VIEW_CUSTOM),
+            fssd_quick_knobs: [
+                decode_quick_knob(bytes.get(81).copied(), DEFAULT_FSSD_QUICK_KNOBS[0]),
+                decode_quick_knob(bytes.get(82).copied(), DEFAULT_FSSD_QUICK_KNOBS[1]),
+                decode_quick_knob(bytes.get(83).copied(), DEFAULT_FSSD_QUICK_KNOBS[2]),
+            ],
+            home_quick_knobs: [
+                decode_quick_knob(bytes.get(84).copied(), DEFAULT_HOME_QUICK_KNOBS[0]),
+                decode_quick_knob(bytes.get(85).copied(), DEFAULT_HOME_QUICK_KNOBS[1]),
+                decode_quick_knob(bytes.get(86).copied(), DEFAULT_HOME_QUICK_KNOBS[2]),
+            ],
         })
+    }
+}
+
+#[inline]
+const fn decode_quick_knob(raw: Option<u8>, fallback: u8) -> u8 {
+    match raw {
+        None | Some(0) => fallback,
+        Some(v) => {
+            let dec = v - 1;
+            if dec > QK_DIRECT_MAX { QK_DIRECT_MAX } else { dec }
+        }
     }
 }
 

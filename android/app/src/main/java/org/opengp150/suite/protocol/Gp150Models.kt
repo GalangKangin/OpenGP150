@@ -81,6 +81,9 @@ data class GlobalSettings(
     val trrsMicEnabled: Boolean = false,
     val trrsMicVol: Int = 80,           // 0..100
     val trrsMicRoute: Int = TRRS_MIC_ROUTE_PHONE_CAM, // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
+    val startupView: Int = STARTUP_VIEW_RIG_VIEW, // 0=Rig View (default), 1=Simplified (FSSD), 2=Custom
+    val fssdQuickKnobs: List<Int> = DEFAULT_FSSD_QUICK_KNOBS,
+    val homeQuickKnobs: List<Int> = DEFAULT_HOME_QUICK_KNOBS,
 ) {
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
@@ -174,15 +177,50 @@ data class GlobalSettings(
         out[77] = if (trrsMicEnabled) 1 else 0
         out[78] = (trrsMicVol.coerceIn(0, 100) + 1).toByte()
         out[79] = trrsMicRoute.coerceIn(0, 2).toByte()
+        out[80] = startupView.coerceIn(0, STARTUP_VIEW_CUSTOM).toByte()
+        for (i in 0 until 3) {
+            val f = fssdQuickKnobs.getOrElse(i) { DEFAULT_FSSD_QUICK_KNOBS[i] }.coerceIn(0, QK_DIRECT_MAX)
+            val h = homeQuickKnobs.getOrElse(i) { DEFAULT_HOME_QUICK_KNOBS[i] }.coerceIn(0, QK_DIRECT_MAX)
+            out[81 + i] = (f + 1).toByte()
+            out[84 + i] = (h + 1).toByte()
+        }
         return out
     }
 
     companion object {
-        const val WIRE_LEN = 80
+        const val WIRE_LEN = 87
         const val USB_MODE_FX_LOOP = 3
         const val TRRS_MIC_ROUTE_PHONE_CAM = 0
         const val TRRS_MIC_ROUTE_MONITOR_LIVE = 1
         const val TRRS_MIC_ROUTE_USB_34 = 2
+        const val STARTUP_VIEW_RIG_VIEW = 0
+        const val STARTUP_VIEW_SIMPLIFIED = 1
+        const val STARTUP_VIEW_CUSTOM = 2
+        const val QUICK_KNOB_TARGET_COUNT = 20
+        const val QK_DIRECT_BASE = 20
+        const val QK_DIRECT_MAX = 235
+        val DEFAULT_FSSD_QUICK_KNOBS: List<Int> = listOf(0, 1, 2)
+        val DEFAULT_HOME_QUICK_KNOBS: List<Int> = listOf(14, 15, 16)
+        val QUICK_KNOB_NAMES: List<String> = listOf(
+            "P-VOL", "BPM", "Gain", "In dB", "Amp Vol",
+            "Bass", "Mid", "Treble", "Cab Vol", "Dly Mix",
+            "DlyTime", "Rvb Mix", "Mod Mix", "NR Thr",
+            "Blk P1", "Blk P2", "Blk P3", "Blk P4", "Blk P5", "Blk P6",
+        )
+
+        fun encodeSlotParam(slot: Int, paramIdx: Int): Int {
+            val s = slot.coerceIn(0, 11)
+            val p = paramIdx.coerceIn(0, 17)
+            return QK_DIRECT_BASE + s * 18 + p
+        }
+
+        fun decodeSlotParam(id: Int): Pair<Int, Int>? {
+            if (id !in QK_DIRECT_BASE..QK_DIRECT_MAX) return null
+            val off = id - QK_DIRECT_BASE
+            return (off / 18) to (off % 18)
+        }
+
+        fun isValidQuickKnobId(id: Int): Boolean = id in 0..QK_DIRECT_MAX
 
         /** Recommends hardware input trim (`-20..+12 dB`) targeting `-6.0 dBFS` peak headroom. */
         fun recommendInputTrimDb(peakLinear: Float, currentTrimDb: Int): Int {
@@ -337,6 +375,17 @@ data class GlobalSettings(
                     if (v == 0) 80 else (v - 1).coerceIn(0, 100)
                 },
                 trrsMicRoute = if (bytes.size > 79) (bytes[79].toInt() and 0xFF).coerceIn(0, 2) else TRRS_MIC_ROUTE_PHONE_CAM,
+                startupView = if (bytes.size > 80) (bytes[80].toInt() and 0xFF).coerceIn(0, STARTUP_VIEW_CUSTOM) else STARTUP_VIEW_RIG_VIEW,
+                fssdQuickKnobs = List(3) { i ->
+                    val idx = 81 + i
+                    val raw = if (bytes.size > idx) (bytes[idx].toInt() and 0xFF) else 0
+                    if (raw == 0) DEFAULT_FSSD_QUICK_KNOBS[i] else (raw - 1).coerceIn(0, QK_DIRECT_MAX)
+                },
+                homeQuickKnobs = List(3) { i ->
+                    val idx = 84 + i
+                    val raw = if (bytes.size > idx) (bytes[idx].toInt() and 0xFF) else 0
+                    if (raw == 0) DEFAULT_HOME_QUICK_KNOBS[i] else (raw - 1).coerceIn(0, QK_DIRECT_MAX)
+                },
             )
         }
     }
@@ -843,6 +892,269 @@ data class ExtDiagSnapshot(
     }
 }
 
+enum class LcdWidgetKind(val code: Int, val label: String) {
+    TopMeter(0, "Top Meter"),
+    BodyMeter(1, "Body Meter"),
+    PresetTitle(2, "Preset Title"),
+    StatusIcons(3, "Status Icons"),
+    ScenePills(4, "Scene Pills"),
+    SignalChain(5, "Signal Chain"),
+    StompTiles(6, "Stomp Tiles"),
+    QuickKnobDock(7, "Knob Dock"),
+    SingleParam(8, "Single Param"),
+    BpmBadge(9, "BPM Badge"),
+    ExpVolBadge(10, "EXP/VOL Badge"),
+    ActiveModel(11, "Active Model"),
+    FooterHints(12, "Footer Hints"),
+    TunerStrip(13, "Tuner Strip"),
+    CustomText(14, "Custom Text");
+
+    companion object {
+        fun fromCode(code: Int): LcdWidgetKind =
+            entries.firstOrNull { it.code == code } ?: PresetTitle
+    }
+}
+
+data class LcdWidget(
+    val kind: LcdWidgetKind = LcdWidgetKind.PresetTitle,
+    val x: Int = 0,
+    val y: Int = 0,
+    val w: Int = 100,
+    val h: Int = 24,
+    val arg0: Int = 0,
+    val arg1: Int = 0,
+) {
+    val colorIdx: Int get() = arg1 and 0x07
+    val hasBorder: Boolean get() = (arg1 and 0x80) != 0
+
+    fun withStyle(colorIdx: Int = this.colorIdx, border: Boolean = this.hasBorder): LcdWidget {
+        val nextArg1 = (colorIdx.coerceIn(0, 7)) or (if (border) 0x80 else 0)
+        return copy(arg1 = nextArg1)
+    }
+
+    fun encodeTo(out: ByteArray, off: Int) {
+        val cx = x.coerceIn(0, 320)
+        val cy = y.coerceIn(0, 240)
+        val cw = w.coerceIn(4, 320)
+        val ch = h.coerceIn(2, 240)
+        out[off] = kind.code.toByte()
+        out[off + 1] = (cx and 0xFF).toByte()
+        out[off + 2] = ((cx ushr 8) and 0xFF).toByte()
+        out[off + 3] = (cy and 0xFF).toByte()
+        out[off + 4] = ((cy ushr 8) and 0xFF).toByte()
+        out[off + 5] = (cw and 0xFF).toByte()
+        out[off + 6] = ((cw ushr 8) and 0xFF).toByte()
+        out[off + 7] = (ch and 0xFF).toByte()
+        out[off + 8] = ((ch ushr 8) and 0xFF).toByte()
+        out[off + 9] = (arg0 and 0xFF).toByte()
+        out[off + 10] = (arg1 and 0xFF).toByte()
+        out[off + 11] = 0
+    }
+
+    companion object {
+        const val WIRE_LEN = 12
+        fun decode(bytes: ByteArray, off: Int): LcdWidget = LcdWidget(
+            kind = LcdWidgetKind.fromCode(bytes[off].toInt() and 0xFF),
+            x = leU16(bytes, off + 1).coerceIn(0, 320),
+            y = leU16(bytes, off + 3).coerceIn(0, 240),
+            w = leU16(bytes, off + 5).coerceIn(4, 320),
+            h = leU16(bytes, off + 7).coerceIn(2, 240),
+            arg0 = bytes[off + 9].toInt() and 0xFF,
+            arg1 = bytes[off + 10].toInt() and 0xFF,
+        )
+    }
+}
+
+data class CustomLcdLayout(
+    val bgRgb565: Int = 0x0842,
+    val accentRgb565: Int = 0x053D,
+    val knobTargets: List<Int> = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+    val customBanner: String = "",
+    val widgets: List<LcdWidget> = emptyList(),
+) {
+    fun encode(): ByteArray {
+        val out = ByteArray(WIRE_LEN)
+        out[0] = 'O'.code.toByte(); out[1] = 'G'.code.toByte(); out[2] = 'L'.code.toByte(); out[3] = '1'.code.toByte()
+        out[4] = 1
+        val bg = bgRgb565 and 0xFFFF
+        val ac = accentRgb565 and 0xFFFF
+        out[5] = (bg and 0xFF).toByte()
+        out[6] = ((bg ushr 8) and 0xFF).toByte()
+        out[7] = (ac and 0xFF).toByte()
+        out[8] = ((ac ushr 8) and 0xFF).toByte()
+        for (i in 0 until 3) {
+            val k = knobTargets.getOrElse(i) { GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS[i] }
+                .coerceIn(0, GlobalSettings.QK_DIRECT_MAX)
+            out[9 + i] = k.toByte()
+        }
+        val bannerBytes = customBanner.take(16).toByteArray(Charsets.US_ASCII)
+        System.arraycopy(bannerBytes, 0, out, 12, bannerBytes.size.coerceAtMost(16))
+        val wc = widgets.size.coerceAtMost(MAX_WIDGETS)
+        out[28] = wc.toByte()
+        for (i in 0 until wc) {
+            widgets[i].encodeTo(out, 29 + i * LcdWidget.WIRE_LEN)
+        }
+        val crc = Crc.crc16Modbus(out, 0, WIRE_LEN - 2)
+        out[WIRE_LEN - 2] = (crc and 0xFF).toByte()
+        out[WIRE_LEN - 1] = ((crc ushr 8) and 0xFF).toByte()
+        return out
+    }
+
+    companion object {
+        const val WIRE_LEN = 223
+        const val MAX_WIDGETS = 16
+        val TEMPLATE_NAMES = listOf("Classic Rig", "Simplified Stage", "Big Stage", "Tone Dashboard")
+
+        fun decode(bytes: ByteArray): CustomLcdLayout? {
+            if (bytes.size < WIRE_LEN) return null
+            if (bytes[0] != 'O'.code.toByte() || bytes[1] != 'G'.code.toByte() || bytes[2] != 'L'.code.toByte() || bytes[3] != '1'.code.toByte()) {
+                return null
+            }
+            if ((bytes[4].toInt() and 0xFF) != 1) return null
+            val expectedCrc = leU16(bytes, WIRE_LEN - 2)
+            if (Crc.crc16Modbus(bytes, 0, WIRE_LEN - 2) != expectedCrc) return null
+            val wc = bytes[28].toInt() and 0xFF
+            if (wc > MAX_WIDGETS) return null
+            val bg = leU16(bytes, 5)
+            val ac = leU16(bytes, 7)
+            val knobs = List(3) { i -> (bytes[9 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) }
+            val rawBanner = bytes.copyOfRange(12, 28)
+            val nul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
+            val banner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim()
+            val widgets = List(wc) { i -> LcdWidget.decode(bytes, 29 + i * LcdWidget.WIRE_LEN) }
+            return CustomLcdLayout(
+                bgRgb565 = bg,
+                accentRgb565 = ac,
+                knobTargets = knobs,
+                customBanner = banner,
+                widgets = widgets,
+            )
+        }
+
+        fun factoryTemplate(idx: Int): CustomLcdLayout = when (idx.coerceIn(0, 3)) {
+            0 -> CustomLcdLayout(
+                bgRgb565 = 0x0000,
+                accentRgb565 = 0x053D,
+                knobTargets = GlobalSettings.DEFAULT_HOME_QUICK_KNOBS,
+                customBanner = "",
+                widgets = listOf(
+                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 6, 204, 24, arg0 = 2, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.StatusIcons, 218, 6, 94, 22, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.BodyMeter, 8, 34, 210, 14, arg0 = 0, arg1 = 0x80),
+                    LcdWidget(LcdWidgetKind.ExpVolBadge, 224, 34, 88, 16, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.SignalChain, 8, 56, 304, 110, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 174, 320, 44, arg0 = 1, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.FooterHints, 0, 222, 320, 18, arg0 = 0, arg1 = 0),
+                ),
+            )
+            1 -> CustomLcdLayout(
+                bgRgb565 = 0x0842,
+                accentRgb565 = 0x053D,
+                knobTargets = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+                customBanner = "",
+                widgets = listOf(
+                    LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 10, 210, 26, arg0 = 2, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.StatusIcons, 222, 10, 90, 22, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.ScenePills, 8, 40, 220, 22, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.BpmBadge, 236, 40, 76, 22, arg0 = 0, arg1 = 0x83),
+                    LcdWidget(LcdWidgetKind.StompTiles, 8, 68, 304, 102, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 177, 320, 62, arg0 = 0, arg1 = 0),
+                ),
+            )
+            2 -> CustomLcdLayout(
+                bgRgb565 = 0x0000,
+                accentRgb565 = 0xF2A0,
+                knobTargets = listOf(0, 1, 2),
+                customBanner = "LIVE STAGE",
+                widgets = listOf(
+                    LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 6, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.CustomText, 8, 10, 140, 16, arg0 = 1, arg1 = 3),
+                    LcdWidget(LcdWidgetKind.StatusIcons, 216, 10, 96, 18, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 34, 304, 42, arg0 = 3, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.ScenePills, 8, 86, 304, 36, arg0 = 0, arg1 = 0x83),
+                    LcdWidget(LcdWidgetKind.TunerStrip, 8, 132, 304, 30, arg0 = 0, arg1 = 0x80),
+                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 176, 320, 64, arg0 = 0, arg1 = 0),
+                ),
+            )
+            else -> CustomLcdLayout(
+                bgRgb565 = 0x0842,
+                accentRgb565 = 0x2673,
+                knobTargets = listOf(2, 9, 11),
+                customBanner = "TONE DASH",
+                widgets = listOf(
+                    LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, arg0 = 0, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 10, 200, 22, arg0 = 2, arg1 = 0),
+                    LcdWidget(LcdWidgetKind.ActiveModel, 212, 10, 100, 22, arg0 = 0, arg1 = 0x86),
+                    LcdWidget(LcdWidgetKind.SingleParam, 8, 40, 98, 60, arg0 = 2, arg1 = 0x83),
+                    LcdWidget(LcdWidgetKind.SingleParam, 111, 40, 98, 60, arg0 = 4, arg1 = 0x84),
+                    LcdWidget(LcdWidgetKind.SingleParam, 214, 40, 98, 60, arg0 = 9, arg1 = 0x82),
+                    LcdWidget(LcdWidgetKind.SingleParam, 8, 108, 98, 60, arg0 = 11, arg1 = 0x85),
+                    LcdWidget(LcdWidgetKind.BpmBadge, 111, 108, 98, 60, arg0 = 0, arg1 = 0x81),
+                    LcdWidget(LcdWidgetKind.ExpVolBadge, 214, 108, 98, 60, arg0 = 0, arg1 = 0x86),
+                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 177, 320, 62, arg0 = 0, arg1 = 0),
+                ),
+            )
+        }
+    }
+}
+
+data class SceneParamOverride(
+    val slot: Int,
+    val param: Int,
+    val valueTenths: Int,
+) {
+    val value: Float get() = valueTenths * 0.1f
+}
+
+data class SceneSyncEvent(
+    val version: Int = 1,
+    val activeScene: Int = 0,
+    val activeSlot: Int = 1,
+    val bypassMask: Int = 0,
+    val hasModelOverrides: Boolean = false,
+    val presetDirty: Boolean = false,
+    val overrides: List<SceneParamOverride> = emptyList(),
+) {
+    companion object {
+        const val MIN_WIRE_LEN = 8
+        const val MAX_WIRE_LEN = 72
+
+        fun decode(bytes: ByteArray): SceneSyncEvent? {
+            if (bytes.size < MIN_WIRE_LEN) return null
+            val version = bytes[0].toInt() and 0xFF
+            if (version != 1) return null
+            val activeScene = (bytes[1].toInt() and 0xFF).coerceIn(0, 3)
+            val activeSlot = leU16(bytes, 2).coerceIn(1, 99)
+            val bypassMask = leU16(bytes, 4) and 0x0FFF
+            val flags = bytes[6].toInt() and 0xFF
+            val count = (bytes[7].toInt() and 0xFF).coerceAtMost(16)
+            val need = MIN_WIRE_LEN + count * 4
+            if (bytes.size < need) return null
+            val overrides = List(count) { i ->
+                val off = MIN_WIRE_LEN + i * 4
+                val lo = bytes[off + 2].toInt() and 0xFF
+                val hi = bytes[off + 3].toInt()
+                val raw = (hi shl 8) or lo
+                SceneParamOverride(
+                    slot = (bytes[off].toInt() and 0xFF).coerceIn(0, 11),
+                    param = bytes[off + 1].toInt() and 0xFF,
+                    valueTenths = raw,
+                )
+            }
+            return SceneSyncEvent(
+                version = version,
+                activeScene = activeScene,
+                activeSlot = activeSlot,
+                bypassMask = bypassMask,
+                hasModelOverrides = (flags and 0x01) != 0,
+                presetDirty = (flags and 0x02) != 0,
+                overrides = overrides,
+            )
+        }
+    }
+}
+
 data class TelemetrySnapshot(
     val activeSlot: Int = 1,
     val activeBlocksMask: Int = 0,
@@ -855,6 +1167,8 @@ data class TelemetrySnapshot(
     val batteryPct: Int = 255,
     val batteryCharging: Boolean = false,
     val exp1BActive: Boolean = false,
+    val activeScene: Int = 0,
+    val sceneValid: Boolean = false,
 ) {
     companion object {
         private fun cleanPeak(v: Float): Float = if (v.isFinite()) v.coerceIn(0f, 4f) else 0f
@@ -865,6 +1179,8 @@ data class TelemetrySnapshot(
             val batteryPct = if (bytes.size >= 37) (bytes[36].toInt() and 0xFF) else 255
             val batteryCharging = bytes.size >= 37 && (flags and 0x08) != 0
             val grRaw = if (bytes.size >= 38) (bytes[37].toInt() and 0xFF).coerceAtMost(240) else 0
+            val activeScene = if (bytes.size >= 39) (bytes[38].toInt() and 0xFF).coerceIn(0, 3) else 0
+            val sceneValid = bytes.size >= 40 && (bytes[39].toInt() and 0x01) != 0
             return TelemetrySnapshot(
                 activeSlot = leU16(bytes, 20).coerceIn(1, 99),
                 activeBlocksMask = leU16(bytes, 22),
@@ -877,6 +1193,8 @@ data class TelemetrySnapshot(
                 batteryPct = batteryPct,
                 batteryCharging = batteryCharging,
                 exp1BActive = (flags and 0x40) != 0,
+                activeScene = activeScene,
+                sceneValid = sceneValid,
             )
         }
 

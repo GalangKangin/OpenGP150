@@ -491,7 +491,7 @@ unsafe fn lcd_cmd_data(cmd: u8, payload: &[u8]) {
     }
 }
 
-/// Initializes ST7789V 320x240 display over `LPSPI4` (66 MHz), `GPIO2[7]` reset, `GPIO2[1]` DC & `GPIO1[9]` TE (`FUN_0002fa68` + `FUN_0002fbf0`).
+/// Initializes ST7789V 320x240 display over `LPSPI4` (44 MHz), `GPIO2[7]` reset, `GPIO2[1]` DC & `GPIO1[9]` TE (`FUN_0002fa68` + `FUN_0002fbf0`).
 pub unsafe fn init_st7789v_display() {
     // ROM gamma & porch tables from `0x0003_37B0`
     const PORCH_B2: [u8; 5] = [0x0C, 0x0C, 0x00, 0x33, 0x33];
@@ -503,7 +503,7 @@ pub unsafe fn init_st7789v_display() {
     ];
 
     unsafe {
-        lpspi_init(LPSPI4_BASE, true, 66_000_000, 8, false, false);
+        lpspi_init(LPSPI4_BASE, true, 44_000_000, 8, false, false);
         edma::route_channel(LPSPI4_RX_CH, LPSPI4_DMAMUX_RX, false);
         edma::route_channel(LPSPI4_TX_CH, LPSPI4_DMAMUX_TX, false);
 
@@ -519,8 +519,10 @@ pub unsafe fn init_st7789v_display() {
         gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, true);
         delay_ms(125);
 
+        lcd_cmd(0x01); // SWRESET (clears warm-boot residual panel state)
+        delay_ms(125);
         lcd_cmd(0x11); // SLPOUT
-        delay_ms(10);
+        delay_ms(125); // ST7789V datasheet >= 120 ms Sleep-Out recovery
         lcd_cmd(0x38); // IDMOFF
         lcd_cmd(0x13); // NORON
         lcd_cmd(0x21); // INVON
@@ -546,7 +548,7 @@ pub unsafe fn init_st7789v_display() {
 
         lcd_fill_solid(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, rgb565(11, 13, 16));
         LCD_FB.get_mut().fill(rgb565(11, 13, 16).swap_bytes());
-        delay_ms(50);
+        delay_ms(20);
         lcd_cmd(0x29); // DISPON
     }
 }
@@ -622,6 +624,8 @@ pub unsafe fn init_backlight_pwm(duty_percent: u8) {
     const SM0_DISMAP1: usize = FLEXPWM2_BASE + 0x2E;
     const OUTEN: usize = FLEXPWM2_BASE + 0x180;
     const MASK: usize = FLEXPWM2_BASE + 0x182;
+    const SWCOUT: usize = FLEXPWM2_BASE + 0x184;
+    const DTSRCSEL: usize = FLEXPWM2_BASE + 0x186;
     const MCTRL: usize = FLEXPWM2_BASE + 0x188;
     const FSTS: usize = FLEXPWM2_BASE + 0x18E;
 
@@ -631,6 +635,12 @@ pub unsafe fn init_backlight_pwm(duty_percent: u8) {
 
     unsafe {
         mmio_modify16(MCTRL, |m| (m & !0x0100) | (1 << 4)); // Stop RUN(0), set CLDOK(0)
+        // Clear warm-boot residual software output-force / dead-time source / fault-disable state.
+        mmio_write16(SWCOUT, 0);
+        mmio_write16(DTSRCSEL, 0);
+        mmio_write16(SM0_DISMAP0, 0);
+        mmio_write16(SM0_DISMAP1, 0);
+        mmio_write16(SM0_OCTRL, 0);
         mmio_write16(FSTS, 0x000F); // clear any warm-boot latched PWM fault flags (W1C)
         mmio_write16(SM0_STS, 0x3FFF);
         mmio_write16(MASK, (mmio_read16(MASK) & !(1 << 8)) | (1 << 12)); // unmask PWMA(0), UPDATE_MASK(0)
@@ -969,8 +979,10 @@ pub unsafe fn lcd_draw_boot_progress(pct: u8) {
 
 pub use opengp150_core::lcd_ui::{
     DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_CATEGORY_COUNT, GLOBAL_EQ_MENU_ITEMS,
-    HELP_GUIDE_PAGES, LcdSink, LcdUiState, UiPage, UiRenderCache, global_category_items,
+    HELP_GUIDE_PAGES, LcdNavState, LcdSink, LcdUiState, QUICK_KNOB_MENU_ITEMS, QuickKnobTarget,
+    QuickKnobView, UiPage, UiRenderCache, build_custom_quick_knobs, global_category_items,
     global_subpage_item_idx, global_subpage_item_scroll, render_ui_frame,
+    resolve_quick_knob_target, step_valid_quick_knob_target,
 };
 
 static LCD_TE_COUNT: AtomicU32 = AtomicU32::new(0);

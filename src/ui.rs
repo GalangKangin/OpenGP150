@@ -40,6 +40,10 @@ use crate::protocol::{
     WhiteboxTopology, build_chain_order, build_fx_param, build_fx_power, build_fx_select, frames,
     to_sysex,
 };
+use opengp150_core::{
+    CustomLcdLayout, LcdWidget, LcdWidgetKind, SceneSyncEvent, qk_decode_slot_param,
+    qk_encode_slot_param,
+};
 
 enum FwFlashEvent {
     Progress(f32, String),
@@ -568,6 +572,7 @@ pub struct OpenGp150App {
     cab_mic_tab: u8,
     peq_band_tab: u8,
     cab_drag_mic: Option<u8>,
+    custom_lcd: CustomLcdLayout,
 }
 
 impl Default for OpenGp150App {
@@ -735,6 +740,7 @@ impl Default for OpenGp150App {
             cab_mic_tab: 0,
             peq_band_tab: 0,
             cab_drag_mic: None,
+            custom_lcd: CustomLcdLayout::factory_template(1),
             ble_devices: Vec::new(),
             selected_ble: None,
             ble_scan_rx: None,
@@ -1024,6 +1030,9 @@ impl OpenGp150App {
             }
             if let Ok(lp) = target.get_looper_status() {
                 self.looper = lp;
+            }
+            if let Ok(layout) = target.get_custom_lcd_layout() {
+                self.custom_lcd = layout;
             }
         } else {
             self.custom_telemetry = None;
@@ -1466,12 +1475,28 @@ impl OpenGp150App {
             .fold(0u16, |acc, (i, m)| if m.enabled { acc | (1 << i) } else { acc });
         let cur_slot = self.preset.slot;
         let mut info_became_available = false;
+        let mut scene_sync_applied = false;
+        let mut need_preset_refresh = false;
+        let mut need_scenes_refresh = false;
+        let recent_local_edit = self
+            .last_ui_edit_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(600));
 
         if let Some(link) = self.link.as_mut() {
             let is_ble = link.is_ble();
             if self.custom_info.is_none() {
                 self.custom_info = link.custom_info().ok();
                 info_became_available = self.custom_info.is_some();
+            }
+            for ev in link.drain_scene_sync_events() {
+                let (applied, refresh_preset) = Self::apply_remote_scene_sync_to(
+                    &mut self.scenes,
+                    &mut self.preset,
+                    &mut self.preset_dirty,
+                    &ev,
+                );
+                scene_sync_applied |= applied;
+                need_preset_refresh |= refresh_preset;
             }
             let telem = match link.custom_telemetry_with_gr_timeout(
                 edit_gr_slot,
@@ -1495,7 +1520,11 @@ impl OpenGp150App {
             };
             let hw_state_changed = telem
                 .as_ref()
-                .is_some_and(|t| t.active_slot != cur_slot || t.active_blocks_mask != cur_mask);
+                .is_some_and(|t| {
+                    t.active_slot != cur_slot
+                        || t.active_blocks_mask != cur_mask
+                        || (t.scene_valid && t.active_scene != self.scenes.active_scene)
+                });
             if let Some(mut t) = telem {
                 t.input_peak = opengp150_core::dsp::sanitize_meter_peak(t.input_peak);
                 t.output_peak = opengp150_core::dsp::sanitize_meter_peak(t.output_peak);
@@ -1511,7 +1540,22 @@ impl OpenGp150App {
                 if !ui_busy {
                     self.preset_dirty = t.preset_dirty;
                 }
+                let telem_applied = Self::apply_remote_telemetry_scene_to(
+                    &mut self.scenes,
+                    &mut self.preset,
+                    &t,
+                    recent_local_edit,
+                );
+                scene_sync_applied |= telem_applied;
+                if t.scene_valid && t.active_scene != self.scenes.active_scene {
+                    need_scenes_refresh = true;
+                } else if !t.scene_valid && hw_state_changed {
+                    need_scenes_refresh = true;
+                }
                 self.custom_telemetry = Some(t);
+            }
+            if scene_sync_applied {
+                ctx.request_repaint();
             }
 
             let mut midi_activity_refresh = false;
@@ -1560,10 +1604,12 @@ impl OpenGp150App {
                     self.midi_diag = md;
                 }
             }
-            if !ui_busy && (hw_state_changed || midi_activity_refresh || (self.sync_tick % 4 == 0)) {
+            if (!ui_busy && (hw_state_changed || midi_activity_refresh || (self.sync_tick % 4 == 0)))
+                || need_preset_refresh
+            {
                 if let Ok(p) = link.read_preset(None) {
                     let slot_changed = p.slot != self.preset.slot;
-                    if slot_changed || midi_activity_refresh {
+                    if slot_changed || midi_activity_refresh || need_scenes_refresh {
                         if slot_changed {
                             self.target_slot = p.slot;
                             self.preset_dirty = false;
@@ -1576,6 +1622,11 @@ impl OpenGp150App {
                             }
                         }
                         if self.custom_info.is_some() {
+                            if (slot_changed || need_scenes_refresh)
+                                && let Ok(sc) = link.get_scenes()
+                            {
+                                self.scenes = sc;
+                            }
                             if let Ok((fs_mode, stomps)) = link.get_stomp_config() {
                                 self.global.footswitch_mode = fs_mode;
                                 self.midi_cfg.stomps = stomps;
@@ -1596,6 +1647,7 @@ impl OpenGp150App {
                         self.cached_preset_names[cs] = Some(p.name.clone());
                     }
                     self.preset = p;
+                    ctx.request_repaint();
                 }
             }
             if self.custom_info.is_some() {
@@ -1761,6 +1813,96 @@ impl OpenGp150App {
                 ""
             }
         );
+    }
+
+    /// Applies an unsolicited `CMD_CUSTOM_SCENE_SYNC` push event from hardware without ever
+    /// echoing commands back to the pedal. Returns `(ui_changed, needs_preset_refresh)`.
+    fn apply_remote_scene_sync_to(
+        scenes: &mut PresetScenes,
+        preset: &mut Preset,
+        preset_dirty: &mut bool,
+        ev: &SceneSyncEvent,
+    ) -> (bool, bool) {
+        let next_scene = ev.active_scene.min((SCENE_COUNT - 1) as u8);
+        let mut ui_changed = scenes.active_scene != next_scene;
+        scenes.active_scene = next_scene;
+
+        let same_slot = normalize_preset_slot(ev.active_slot) == normalize_preset_slot(preset.slot);
+        if same_slot {
+            let mask = ev.bypass_mask & 0x0FFF;
+            for (s, m) in preset.modules.iter_mut().enumerate() {
+                let en = ((mask >> s) & 1) != 0;
+                if m.enabled != en {
+                    m.enabled = en;
+                    ui_changed = true;
+                }
+            }
+            let cnt = (ev.override_count as usize).min(ev.overrides.len());
+            for ov in &ev.overrides[..cnt] {
+                let si = ov.slot_idx as usize;
+                let pi = ov.param_idx as usize;
+                if let Some(m) = preset.modules.get_mut(si)
+                    && let Some(p) = m.params.get_mut(pi)
+                {
+                    let next_v = ov.value_tenths as f32 * 0.1;
+                    if (*p - next_v).abs() > 1e-4 {
+                        *p = next_v;
+                        ui_changed = true;
+                    }
+                }
+            }
+            *preset_dirty = ev.preset_dirty;
+        }
+        let needs_preset_refresh = !same_slot || ev.has_model_overrides;
+        (ui_changed, needs_preset_refresh)
+    }
+
+    #[cfg(test)]
+    fn apply_remote_scene_sync(&mut self, ev: &SceneSyncEvent) -> (bool, bool) {
+        Self::apply_remote_scene_sync_to(
+            &mut self.scenes,
+            &mut self.preset,
+            &mut self.preset_dirty,
+            ev,
+        )
+    }
+
+    /// Applies authoritative `active_scene` + live 12-bit `active_blocks_mask` from
+    /// `CustomTelemetry` without ever echoing commands back to the pedal.
+    fn apply_remote_telemetry_scene_to(
+        scenes: &mut PresetScenes,
+        preset: &mut Preset,
+        tel: &CustomTelemetry,
+        recent_local_edit: bool,
+    ) -> bool {
+        let mut ui_changed = false;
+        let scene_changed = tel.scene_valid && tel.active_scene != scenes.active_scene;
+        if scene_changed {
+            scenes.active_scene = tel.active_scene.min((SCENE_COUNT - 1) as u8);
+            ui_changed = true;
+        }
+        let same_slot =
+            normalize_preset_slot(tel.active_slot) == normalize_preset_slot(preset.slot);
+        if same_slot && (scene_changed || !recent_local_edit) {
+            let mask = tel.active_blocks_mask & 0x0FFF;
+            for (s, m) in preset.modules.iter_mut().enumerate() {
+                let en = ((mask >> s) & 1) != 0;
+                if m.enabled != en {
+                    m.enabled = en;
+                    ui_changed = true;
+                }
+            }
+        }
+        ui_changed
+    }
+
+    #[cfg(test)]
+    fn apply_remote_telemetry_scene(
+        &mut self,
+        tel: &CustomTelemetry,
+        recent_local_edit: bool,
+    ) -> bool {
+        Self::apply_remote_telemetry_scene_to(&mut self.scenes, &mut self.preset, tel, recent_local_edit)
     }
 
     fn send_fx_power(&mut self, slot_idx: usize, enabled: bool) {
@@ -2257,6 +2399,8 @@ impl eframe::App for OpenGp150App {
                         });
                 }
             });
+        self.render_param_picker_window(ctx, pal);
+        self.render_custom_lcd_maker_window(ctx, pal);
     }
 }
 
@@ -3345,7 +3489,52 @@ impl OpenGp150App {
                             }
                         });
                     }
+                    let hw_popup_id = egui::Id::new("opengp150_hw_knobs_popup_open");
+                    let mut hw_open = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(hw_popup_id).unwrap_or(false));
+                    let hw_resp = ui
+                        .selectable_label(hw_open, RichText::new("HW Knobs / LCD Maker").small().strong())
+                        .on_hover_text("Customize K1 / K2 / K3 quick knobs & open Custom LCD GUI Maker");
+                    if hw_resp.clicked() {
+                        hw_open = !hw_open;
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(hw_popup_id, hw_open));
                 });
+                let hw_popup_id = egui::Id::new("opengp150_hw_knobs_popup_open");
+                let mut hw_open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(hw_popup_id).unwrap_or(false));
+                if hw_open {
+                    let mut qk_changed = false;
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal.card)
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("DISPLAY & HARDWARE KNOBS")
+                                        .small()
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        hw_open = false;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            qk_changed |= self.render_hw_knobs_controls(ui, "rig_popup_qk", pal);
+                        });
+                    if qk_changed {
+                        self.sync_global();
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(hw_popup_id, hw_open));
+                }
                 if let Some((a, b)) = header_swap {
                     self.push_undo();
                     self.preset.order.swap(a, b);
@@ -10892,6 +11081,123 @@ impl OpenGp150App {
         changed
     }
 
+    fn render_hw_knobs_controls(&mut self, ui: &mut Ui, id_prefix: &str, pal: Palette) -> bool {
+        let mut changed = false;
+        let _ = id_prefix;
+
+        Self::global_setting_row(ui, "Default View", pal, |ui| {
+            for (val, lbl) in [
+                (opengp150_core::STARTUP_VIEW_RIG_VIEW, "Rig View"),
+                (opengp150_core::STARTUP_VIEW_SIMPLIFIED, "Simplified"),
+                (opengp150_core::STARTUP_VIEW_CUSTOM, "Custom"),
+            ] {
+                if ui
+                    .selectable_label(self.global.startup_view == val, lbl)
+                    .on_hover_text("Default GP-150 LCD boot screen (0=Rig View, 1=Simplified, 2=Custom)")
+                    .clicked()
+                {
+                    self.global.startup_view = val;
+                    changed = true;
+                }
+            }
+            if ui.small_button("Open LCD GUI Maker >").clicked() {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("opengp150_lcd_maker_open"), true);
+                });
+            }
+        });
+
+        Self::global_setting_row(ui, "Edit / Rig Knobs", pal, |ui| {
+            for i in 0..3usize {
+                let id = self.global.home_quick_knobs[i];
+                let (nm, val_s) = self.resolve_qk_display(id);
+                let lbl = format!("K{}: {nm} · {val_s}", i + 1);
+                let btn = egui::Button::new(RichText::new(lbl).small().color(pal.text))
+                    .fill(pal.card_alt)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Click to choose any Global, Follow-Selected, or Slot parameter")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("opengp150_param_picker_target"),
+                            Some(ParamPickerTarget::HomeKnob(i)),
+                        );
+                    });
+                }
+            }
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset Rig View quick knobs to Selected Param 1 / 2 / 3")
+                .clicked()
+            {
+                self.global.home_quick_knobs = opengp150_core::DEFAULT_HOME_QUICK_KNOBS;
+                changed = true;
+            }
+        });
+
+        Self::global_setting_row(ui, "Simplified Knobs", pal, |ui| {
+            for i in 0..3usize {
+                let id = self.global.fssd_quick_knobs[i];
+                let (nm, val_s) = self.resolve_qk_display(id);
+                let lbl = format!("K{}: {nm} · {val_s}", i + 1);
+                let btn = egui::Button::new(RichText::new(lbl).small().color(pal.text))
+                    .fill(pal.card_alt)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Click to choose any Global, Follow-Selected, or Slot parameter")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("opengp150_param_picker_target"),
+                            Some(ParamPickerTarget::FssdKnob(i)),
+                        );
+                    });
+                }
+            }
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset Simplified View quick knobs to P-VOL / BPM / Gain")
+                .clicked()
+            {
+                self.global.fssd_quick_knobs = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                changed = true;
+            }
+        });
+
+        Self::global_setting_row(ui, "Custom View Knobs", pal, |ui| {
+            for i in 0..3usize {
+                let id = self.custom_lcd.knob_targets[i];
+                let (nm, val_s) = self.resolve_qk_display(id);
+                let lbl = format!("K{}: {nm} · {val_s}", i + 1);
+                let btn = egui::Button::new(RichText::new(lbl).small().color(pal.text))
+                    .fill(pal.card_alt)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Click to choose Custom View knob target")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("opengp150_param_picker_target"),
+                            Some(ParamPickerTarget::CustomKnob(i)),
+                        );
+                    });
+                }
+            }
+        });
+
+        changed
+    }
+
     fn render_global_card_device(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
         let mut changed = false;
         let fw_badge = format!("v{}", opengp150_core::FW_VERSION_STR);
@@ -10998,6 +11304,10 @@ impl OpenGp150App {
                     &ui.add(egui::Slider::new(&mut self.global.bt_vol, 0..=100).suffix("%")),
                 );
             });
+
+            // --- DISPLAY & HARDWARE KNOBS ---
+            Self::global_sub_header(ui, "DISPLAY & HARDWARE KNOBS", pal);
+            changed |= self.render_hw_knobs_controls(ui, "g_dev_qk", pal);
 
             // --- FIRMWARE & UPDATES ---
             Self::global_sub_header(ui, "FIRMWARE & UPDATES", pal);
@@ -14149,4 +14459,874 @@ fn render_cab_dual_mic_panel(
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamPickerTarget {
+    HomeKnob(usize),
+    FssdKnob(usize),
+    CustomKnob(usize),
+    WidgetSingleParam(usize),
+}
+
+struct UiLcdPreviewSink {
+    pixels: Vec<u16>,
+}
+
+impl UiLcdPreviewSink {
+    fn new() -> Self {
+        Self { pixels: vec![0u16; (opengp150_core::lcd_ui::LCD_WIDTH as usize) * (opengp150_core::lcd_ui::LCD_HEIGHT as usize)] }
+    }
+
+    fn to_color_image(&self) -> egui::ColorImage {
+        let w = opengp150_core::lcd_ui::LCD_WIDTH as usize;
+        let h = opengp150_core::lcd_ui::LCD_HEIGHT as usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        for (i, &px) in self.pixels.iter().enumerate() {
+            let r = (((px >> 11) & 0x1F) * 255 / 31) as u8;
+            let g = (((px >> 5) & 0x3F) * 255 / 63) as u8;
+            let b = ((px & 0x1F) * 255 / 31) as u8;
+            rgba[i * 4] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = 255;
+        }
+        egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba)
+    }
+}
+
+impl opengp150_core::lcd_ui::LcdSink for UiLcdPreviewSink {
+    fn fill_solid(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
+        let w = opengp150_core::lcd_ui::LCD_WIDTH as usize;
+        let h = opengp150_core::lcd_ui::LCD_HEIGHT as usize;
+        let max_x = (x1 as usize).min(w - 1);
+        let max_y = (y1 as usize).min(h - 1);
+        let min_x = (x0 as usize).min(max_x);
+        let min_y = (y0 as usize).min(max_y);
+        for y in min_y..=max_y {
+            let row = y * w;
+            for x in min_x..=max_x {
+                self.pixels[row + x] = color;
+            }
+        }
+    }
+}
+
+impl OpenGp150App {
+    fn format_slot_param_val(&self, slot: usize, param_idx: usize) -> (String, String) {
+        let m = &self.preset.modules[slot.min(11)];
+        let short = SLOT_SHORT_NAMES[slot.min(11)];
+        if opengp150_core::is_effect_empty(m.effect_id) {
+            return (format!("{short}: Empty"), "--".to_string());
+        }
+        let cat = effect_category_from_id(m.effect_id, slot);
+        let descs = opengp150_core::effect_param_descs(m.effect_id, cat);
+        if let Some(d) = descs.get(param_idx) {
+            let raw = m.params.get(d.param_idx as usize).copied().unwrap_or(d.default);
+            let val_s = match d.unit {
+                ParamUnit::Percent | ParamUnit::Db | ParamUnit::Ms | ParamUnit::Hz => {
+                    format!("{raw:.0}")
+                }
+                _ => format!("{raw:.1}"),
+            };
+            let cat_short = CATEGORY_SHORT_NAMES.get(cat).copied().unwrap_or(short);
+            (format!("{cat_short}: {}", d.name), val_s)
+        } else {
+            (format!("{short}: P{}", param_idx + 1), "--".to_string())
+        }
+    }
+
+    fn resolve_qk_display(&self, id: u8) -> (String, String) {
+        if let Some((slot, pi)) = qk_decode_slot_param(id) {
+            return self.format_slot_param_val(slot, pi);
+        }
+        match id {
+            opengp150_core::QK_PVOL => ("Preset Vol".to_string(), format!("{}%", self.global.output_vol)),
+            opengp150_core::QK_BPM => ("Global BPM".to_string(), format!("{}", self.drum.bpm)),
+            opengp150_core::QK_INPUT_DB => ("Input Trim".to_string(), format!("{:+} dB", self.global.input_level_db)),
+            opengp150_core::QK_GAIN => {
+                if let Some((s, _)) = self.preset.modules.iter().enumerate().find(|(si, m)| {
+                    !opengp150_core::is_effect_empty(m.effect_id)
+                        && matches!(effect_category_from_id(m.effect_id, *si), 3 | 4 | 2)
+                }) {
+                    let (nm, v) = self.format_slot_param_val(s, 0);
+                    (format!("Gain ({nm})"), v)
+                } else {
+                    ("Gain (In dB)".to_string(), format!("{:+} dB", self.global.input_level_db))
+                }
+            }
+            14..=19 => {
+                let pi = (id - 14) as usize;
+                let s = self.selected_slot_idx.min(11);
+                let (nm, v) = self.format_slot_param_val(s, pi);
+                (format!("Selected: {}", nm.split(": ").nth(1).unwrap_or(&nm)), v)
+            }
+            _ => {
+                let idx = (id as usize).min(opengp150_core::QUICK_KNOB_NAMES.len() - 1);
+                (opengp150_core::QUICK_KNOB_NAMES[idx].to_string(), "Live".to_string())
+            }
+        }
+    }
+
+    fn apply_param_picker_selection(&mut self, target: ParamPickerTarget, id: u8) {
+        match target {
+            ParamPickerTarget::HomeKnob(i) => {
+                self.global.home_quick_knobs[i.min(2)] = id;
+                self.sync_global();
+            }
+            ParamPickerTarget::FssdKnob(i) => {
+                self.global.fssd_quick_knobs[i.min(2)] = id;
+                self.sync_global();
+            }
+            ParamPickerTarget::CustomKnob(i) => {
+                self.custom_lcd.knob_targets[i.min(2)] = id;
+            }
+            ParamPickerTarget::WidgetSingleParam(wi) => {
+                if wi < (self.custom_lcd.widget_count as usize).min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS) {
+                    self.custom_lcd.widgets[wi].arg0 = id;
+                }
+            }
+        }
+    }
+
+    fn render_param_picker_window(&mut self, ctx: &egui::Context, pal: Palette) {
+        let tgt_id = egui::Id::new("opengp150_param_picker_target");
+        let search_id = egui::Id::new("opengp150_param_picker_search");
+        let Some(target) = ctx.data(|d| d.get_temp::<Option<ParamPickerTarget>>(tgt_id).flatten()) else {
+            return;
+        };
+        let mut search = ctx.data(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+        let mut open = true;
+        let mut chosen: Option<u8> = None;
+
+        egui::Window::new("Select Parameter")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(420.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Filter:").small().color(pal.muted));
+                    ui.add(egui::TextEdit::singleline(&mut search).desired_width(240.0).hint_text("Type name (Gain, Mix, BPM, ...)") );
+                    if !search.is_empty() && ui.small_button("Clear").clicked() {
+                        search.clear();
+                    }
+                });
+                ui.separator();
+                let q = search.trim().to_ascii_lowercase();
+                let matches = |s: &str| q.is_empty() || s.to_ascii_lowercase().contains(&q);
+
+                egui::ScrollArea::vertical().id_salt("param_picker_scroll").show(ui, |ui| {
+                    // 1) Global
+                    Self::global_sub_header(ui, "GLOBAL", pal);
+                    ui.horizontal_wrapped(|ui| {
+                        for id in 0..=13u8 {
+                            let (nm, v) = self.resolve_qk_display(id);
+                            if !matches(&nm) {
+                                continue;
+                            }
+                            if ui.selectable_label(false, format!("{nm} ({v})")).clicked() {
+                                chosen = Some(id);
+                            }
+                        }
+                    });
+
+                    // 2) Follow Selected Block
+                    Self::global_sub_header(ui, "FOLLOW SELECTED BLOCK", pal);
+                    ui.horizontal_wrapped(|ui| {
+                        for id in 14..=19u8 {
+                            let (nm, v) = self.resolve_qk_display(id);
+                            if !matches(&nm) {
+                                continue;
+                            }
+                            if ui.selectable_label(false, format!("{nm} ({v})")).clicked() {
+                                chosen = Some(id);
+                            }
+                        }
+                    });
+
+                    // 3) Specific Block in Current Rig (Slots 1-12)
+                    Self::global_sub_header(ui, "SPECIFIC BLOCK IN CURRENT RIG (SLOTS 1–12)", pal);
+                    for s in 0..12usize {
+                        let m = &self.preset.modules[s];
+                        if opengp150_core::is_effect_empty(m.effect_id) {
+                            continue;
+                        }
+                        let cat = effect_category_from_id(m.effect_id, s);
+                        let cat_short = CATEGORY_SHORT_NAMES.get(cat).copied().unwrap_or("BLK");
+                        let descs = opengp150_core::effect_param_descs(m.effect_id, cat);
+                        let items: Vec<(u8, String)> = descs
+                            .iter()
+                            .enumerate()
+                            .take(opengp150_core::MAX_SLOT_PARAMS)
+                            .filter_map(|(pi, d)| {
+                                if d.unit == ParamUnit::ModelIndex {
+                                    return None;
+                                }
+                                let (nm, v) = self.format_slot_param_val(s, pi);
+                                let full = format!("S{} {nm} ({v})", s + 1);
+                                matches(&full).then_some((qk_encode_slot_param(s, pi), full))
+                            })
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        ui.label(
+                            RichText::new(format!("Slot {} · {cat_short}", s + 1))
+                                .small()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, label) in items {
+                                if ui.small_button(label).clicked() {
+                                    chosen = Some(id);
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+
+        if let Some(id) = chosen {
+            self.apply_param_picker_selection(target, id);
+            open = false;
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(search_id, search);
+            d.insert_temp(tgt_id, if open { Some(target) } else { None });
+        });
+    }
+
+    fn render_custom_lcd_preview_texture(&self, ctx: &egui::Context) -> egui::TextureHandle {
+        let mut sink = UiLcdPreviewSink::new();
+        let mut cache = opengp150_core::lcd_ui::UiRenderCache::new();
+        let mut active_mask = 0u16;
+        let mut empty_mask = 0u16;
+        let mut amp_mix_mask = 0u16;
+        let mut block_categories = [0u8; 12];
+        let mut custom_eids = [0u32; 12];
+        let mut custom_params = [[0.0f32; opengp150_core::MAX_SLOT_PARAMS]; 12];
+        for (i, m) in self.preset.modules.iter().enumerate() {
+            custom_eids[i] = m.effect_id;
+            custom_params[i] = m.params;
+            if opengp150_core::is_effect_empty(m.effect_id) {
+                empty_mask |= 1 << i;
+            } else {
+                if m.enabled {
+                    active_mask |= 1 << i;
+                }
+                let cat = effect_category_from_id(m.effect_id, i);
+                block_categories[i] = cat as u8;
+                if cat == opengp150_core::CAT_AMP_MIX {
+                    amp_mix_mask |= 1 << i;
+                }
+            }
+        }
+        let sel = self.selected_slot_idx.min(11);
+        let sel_m = &self.preset.modules[sel];
+        let mut model_lbl = [b' '; 24];
+        let mn = self.slot_display_name(sel);
+        let mbytes = mn.as_bytes();
+        let mlen = mbytes.len().min(24);
+        model_lbl[..mlen].copy_from_slice(&mbytes[..mlen]);
+
+        let knobs = opengp150_core::lcd_ui::build_custom_quick_knobs(
+            self.custom_lcd.knob_targets,
+            self.global.output_vol,
+            self.drum.bpm as u16,
+            self.global.input_level_db,
+            &custom_eids,
+            &custom_params,
+            sel,
+            0xFF,
+        );
+        let p_name = self.preset.name.as_bytes();
+        let save_name = [b' '; 16];
+        let state = opengp150_core::lcd_ui::LcdUiState {
+            slot: self.preset.slot,
+            preset_name: p_name,
+            active_mask,
+            empty_mask,
+            amp_mix_mask,
+            amp_mix_active: amp_mix_mask != 0,
+            order: &self.preset.order,
+            block_categories: &block_categories,
+            block_routes: &self.preset.routes,
+            sample_rate: self.audio_cfg.sample_rate,
+            usb_configured: self.link.is_some(),
+            cpu_pct: self.custom_telemetry.map(|t| t.dsp_load_pct as u8).unwrap_or(42),
+            dsp_warn: 0,
+            tuner_enabled: self.tuner.enabled,
+            tuner_mode: self.tuner.mode,
+            tuner_midi_note: self.tuner.note_idx,
+            tuner_octave: self.tuner.octave,
+            tuner_cents: self.tuner.cents,
+            drum_enabled: self.drum.enabled,
+            drum_bpm: self.drum.bpm.clamp(40, 250) as u8,
+            drum_style: self.drum.style,
+            drum_subdivision: self.drum.subdivision,
+            drum_volume: self.drum.volume,
+            drum_sync: self.drum.sync,
+            drum_cursor: 0,
+            bootloader_mode: false,
+            page: opengp150_core::lcd_ui::UiPage::CustomMain,
+            selected_block: sel as u8,
+            selected_effect_id: sel_m.effect_id,
+            selected_model_label: &model_lbl,
+            block_params: &sel_m.params,
+            param_cursor: 0,
+            param_scroll: 0,
+            param_editing: false,
+            global: &self.global,
+            usb_loop_status: 0,
+            usb_loop_diag: (0, 0),
+            ext_host: opengp150_core::ext_host::HostView::EMPTY,
+            ext_host_cursor: 0,
+            global_subpage: None,
+            global_cursor: 0,
+            global_eq_cursor: 0,
+            exp_cursor: 0,
+            exp_pct: 50,
+            exp_raw: 2048,
+            exp2_pct: 0,
+            exp2_raw: 0,
+            exp_cal_step: 0,
+            exp_cal_target: 0,
+            exp_draft_dirty: false,
+            save_banner: false,
+            bt_active: self.bt_enabled,
+            save_name: &save_name,
+            save_cursor: 0,
+            meter_level: 14,
+            meter_clip: false,
+            input_meter_level: 10,
+            input_meter_peak: 14,
+            input_meter_clip: false,
+            output_meter_peak: 18,
+            fssd_knobs: knobs,
+            active_knob_flash: 0xFF,
+            custom_lcd: &self.custom_lcd,
+            custom_eids: Some(&custom_eids),
+            custom_params: Some(&custom_params),
+            preset_dirty: self.preset_dirty,
+            gr_db_x10: 0,
+            battery_pct: self.custom_telemetry.map(|t| t.battery_pct).unwrap_or(86),
+            battery_charging: self.custom_telemetry.is_some_and(|t| t.battery_charging),
+            stomp_active_mask: self.midi_diag.stomp_active_mask,
+            midi_learn_active: false,
+            clock_bpm: self.drum.bpm,
+            midi_cfg: &self.midi_cfg,
+            ota_pct: None,
+            active_scene: self.scenes.active_scene,
+            looper: self.looper,
+            cpu_guard_banner: false,
+            stomp_help_open: false,
+            help_page: 0,
+            mode_toast: None,
+            tap_tempo_active: false,
+            tap_blink_on: false,
+            exp1_b_active: self.custom_telemetry.is_some_and(|t| t.exp1_b_active),
+            setlist_name: b"MAIN",
+            setlist_song_idx: 0,
+            setlist_song_count: 1,
+            setlist_now_name: b"SONG 1",
+            setlist_next_name: b"",
+            setlist_preset_idx: self.preset.slot,
+            setlist_scene_idx: self.scenes.active_scene,
+            auto_trim_rem_ms: 0,
+            auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
+            auto_trim_rec_db: 0,
+            factory_reset_arm: false,
+        };
+        opengp150_core::lcd_ui::render_ui_frame(&mut sink, &mut cache, &state, true);
+        let img = sink.to_color_image();
+        ctx.load_texture("opengp150_custom_lcd_preview", img, egui::TextureOptions::NEAREST)
+    }
+
+    fn render_custom_lcd_maker_window(&mut self, ctx: &egui::Context, pal: Palette) {
+        let open_id = egui::Id::new("opengp150_lcd_maker_open");
+        let sel_id = egui::Id::new("opengp150_lcd_maker_sel");
+        let drag_mode_id = egui::Id::new("opengp150_lcd_maker_drag_resize");
+        let mut open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        if !open {
+            return;
+        }
+        let mut sel_idx = ctx.data(|d| d.get_temp::<usize>(sel_id).unwrap_or(0));
+        let mut drag_resize = ctx.data(|d| d.get_temp::<bool>(drag_mode_id).unwrap_or(false));
+        let tex = self.render_custom_lcd_preview_texture(ctx);
+
+        let mut close_now = false;
+        egui::Window::new("Custom LCD GUI Maker (320×240)")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(1020.0)
+            .default_height(600.0)
+            .show(ctx, |ui| {
+                // Top template & Default View strip
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Templates:").small().strong().color(pal.muted));
+                    for (idx, &tname) in opengp150_core::CUSTOM_LCD_TEMPLATE_NAMES.iter().enumerate() {
+                        if ui.small_button(tname).clicked() {
+                            self.custom_lcd = CustomLcdLayout::factory_template(idx as u8);
+                            sel_idx = 0;
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Default View:").small().strong().color(pal.muted));
+                    for (v, lbl) in [
+                        (opengp150_core::STARTUP_VIEW_RIG_VIEW, "Rig View"),
+                        (opengp150_core::STARTUP_VIEW_SIMPLIFIED, "Simplified"),
+                        (opengp150_core::STARTUP_VIEW_CUSTOM, "Custom"),
+                    ] {
+                        if ui.selectable_label(self.global.startup_view == v, lbl).clicked() {
+                            self.global.startup_view = v;
+                            self.sync_global();
+                        }
+                    }
+                });
+                ui.separator();
+
+                let count = (self.custom_lcd.widget_count as usize).min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
+                if sel_idx >= count && count > 0 {
+                    sel_idx = count - 1;
+                }
+
+                ui.horizontal_top(|ui| {
+                    // Left: live 640x480 interactive canvas (2x pixel-exact 320x240)
+                    ui.vertical(|ui| {
+                        let scale = 2.0_f32;
+                        let canvas_sz = Vec2::new(320.0 * scale, 240.0 * scale);
+                        let (rect, resp) = ui.allocate_exact_size(canvas_sz, Sense::click_and_drag());
+                        ui.painter().image(
+                            tex.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            0.0,
+                            Stroke::new(1.5_f32, pal.border),
+                            egui::StrokeKind::Outside,
+                        );
+
+                        // Widget outlines & selected resize handle
+                        for i in 0..count {
+                            let w = self.custom_lcd.widgets[i];
+                            let wr = Rect::from_min_size(
+                                Pos2::new(rect.left() + w.x as f32 * scale, rect.top() + w.y as f32 * scale),
+                                Vec2::new(w.w as f32 * scale, w.h as f32 * scale),
+                            );
+                            if i == sel_idx {
+                                ui.painter().rect_stroke(
+                                    wr,
+                                    0.0,
+                                    Stroke::new(2.0_f32, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let hr = Rect::from_center_size(wr.right_bottom(), Vec2::splat(10.0));
+                                ui.painter().rect_filled(hr, 2.0, pal.accent);
+                            }
+                        }
+
+                        if resp.clicked() || resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 319.0);
+                                let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 239.0);
+                                // Check resize handle of currently selected widget first
+                                drag_resize = false;
+                                if sel_idx < count {
+                                    let sw = self.custom_lcd.widgets[sel_idx];
+                                    let rx = (sw.x + sw.w) as f32;
+                                    let ry = (sw.y + sw.h) as f32;
+                                    if (lx - rx).abs() <= 8.0 && (ly - ry).abs() <= 8.0 {
+                                        drag_resize = true;
+                                    }
+                                }
+                                if !drag_resize {
+                                    // Hit-test topmost widget first
+                                    for i in (0..count).rev() {
+                                        let w = self.custom_lcd.widgets[i];
+                                        if lx >= w.x as f32
+                                            && lx <= (w.x + w.w) as f32
+                                            && ly >= w.y as f32
+                                            && ly <= (w.y + w.h) as f32
+                                        {
+                                            sel_idx = i;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if resp.dragged() && sel_idx < count {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 320.0);
+                                let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 240.0);
+                                let snap = |v: f32| (((v / 4.0).round() * 4.0).max(0.0)) as u16;
+                                let w = &mut self.custom_lcd.widgets[sel_idx];
+                                if drag_resize {
+                                    w.w = snap(lx - w.x as f32).clamp(16, 320u16.saturating_sub(w.x));
+                                    w.h = snap(ly - w.y as f32).clamp(4, 240u16.saturating_sub(w.y));
+                                } else {
+                                    let max_x = 320u16.saturating_sub(w.w);
+                                    let max_y = 240u16.saturating_sub(w.h);
+                                    w.x = snap(lx - w.w as f32 * 0.5).min(max_x);
+                                    w.y = snap(ly - w.h as f32 * 0.5).min(max_y);
+                                }
+                            }
+                        }
+                        ui.label(
+                            RichText::new("Click widget to select · Drag body to move (4 px snap) · Drag corner square to resize")
+                                .small()
+                                .color(pal.muted),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Right: Widget list, Add menu, Property inspector, Custom Knobs
+                    egui::ScrollArea::vertical().id_salt("lcd_maker_inspector").show(ui, |ui| {
+                        ui.set_min_width(310.0);
+                        Self::global_sub_header(ui, "CUSTOM VIEW QUICK KNOBS", pal);
+                        for i in 0..3usize {
+                            let id = self.custom_lcd.knob_targets[i];
+                            let (nm, v) = self.resolve_qk_display(id);
+                            if ui.button(format!("K{}: {nm} · {v}", i + 1)).clicked() {
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new("opengp150_param_picker_target"),
+                                        Some(ParamPickerTarget::CustomKnob(i)),
+                                    );
+                                });
+                            }
+                        }
+
+                        Self::global_sub_header(ui, "WIDGETS", pal);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.menu_button("+ Add Widget", |ui| {
+                                for ki in 0..LcdWidgetKind::COUNT {
+                                    if let Some(kind) = LcdWidgetKind::from_u8(ki as u8) {
+                                        if ui
+                                            .add_enabled(
+                                                count < opengp150_core::CUSTOM_LCD_MAX_WIDGETS,
+                                                egui::Button::new(kind.name()),
+                                            )
+                                            .clicked()
+                                        {
+                                            let wi = self.custom_lcd.widget_count as usize;
+                                            if wi < opengp150_core::CUSTOM_LCD_MAX_WIDGETS {
+                                                self.custom_lcd.widgets[wi] =
+                                                    LcdWidget::new(kind, 16, 40, 140, 28, 0, 0x80);
+                                                self.custom_lcd.widget_count += 1;
+                                                sel_idx = wi;
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                            });
+                            if ui.small_button("Reset to Factory").clicked() {
+                                self.custom_lcd = CustomLcdLayout::factory_template(1);
+                                sel_idx = 0;
+                            }
+                        });
+
+                        let count_now = (self.custom_lcd.widget_count as usize)
+                            .min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
+                        ui.horizontal_wrapped(|ui| {
+                            for i in 0..count_now {
+                                let kname = LcdWidgetKind::from_u8(self.custom_lcd.widgets[i].kind)
+                                    .map(|k| k.name())
+                                    .unwrap_or("Widget");
+                                if ui.selectable_label(i == sel_idx, format!("{i}: {kname}")).clicked() {
+                                    sel_idx = i;
+                                }
+                            }
+                        });
+
+                        if sel_idx < count_now {
+                            Self::global_sub_header(ui, "SELECTED WIDGET INSPECTOR", pal);
+                            let mut del_req = false;
+                            let mut move_delta: i32 = 0;
+                            let w = &mut self.custom_lcd.widgets[sel_idx];
+                            ui.horizontal(|ui| {
+                                ui.label("Kind:");
+                                let cur_k = LcdWidgetKind::from_u8(w.kind).unwrap_or(LcdWidgetKind::CustomText);
+                                egui::ComboBox::from_id_salt("lcd_w_kind")
+                                    .selected_text(cur_k.name())
+                                    .show_ui(ui, |ui| {
+                                        for ki in 0..LcdWidgetKind::COUNT {
+                                            if let Some(k) = LcdWidgetKind::from_u8(ki as u8) {
+                                                ui.selectable_value(&mut w.kind, k as u8, k.name());
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("X:");
+                                ui.add(egui::DragValue::new(&mut w.x).range(0..=316).speed(1.0));
+                                ui.label("Y:");
+                                ui.add(egui::DragValue::new(&mut w.y).range(0..=236).speed(1.0));
+                                ui.label("W:");
+                                ui.add(egui::DragValue::new(&mut w.w).range(8..=320).speed(1.0));
+                                ui.label("H:");
+                                ui.add(egui::DragValue::new(&mut w.h).range(4..=240).speed(1.0));
+                            });
+                            ui.horizontal(|ui| {
+                                let mut color_idx = w.arg1 & 0x07;
+                                ui.label("Color:");
+                                ui.add(egui::DragValue::new(&mut color_idx).range(0..=7));
+                                let mut border = (w.arg1 & 0x80) != 0;
+                                ui.checkbox(&mut border, "Border");
+                                w.arg1 = (color_idx & 0x07) | if border { 0x80 } else { 0 };
+                            });
+                            match LcdWidgetKind::from_u8(w.kind) {
+                                Some(LcdWidgetKind::PresetTitle) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Scale:");
+                                        ui.add(egui::DragValue::new(&mut w.arg0).range(1..=3));
+                                    });
+                                }
+                                Some(LcdWidgetKind::QuickKnobDock) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Style:");
+                                        ui.selectable_value(&mut w.arg0, 0, "Bars");
+                                        ui.selectable_value(&mut w.arg0, 1, "Text");
+                                    });
+                                }
+                                Some(LcdWidgetKind::SingleParam) => {
+                                    let p_id = w.arg0;
+                                    let (nm, v) = self.resolve_qk_display(p_id);
+                                    if ui.button(format!("Target: {nm} · {v}")).clicked() {
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(
+                                                egui::Id::new("opengp150_param_picker_target"),
+                                                Some(ParamPickerTarget::WidgetSingleParam(sel_idx)),
+                                            );
+                                        });
+                                    }
+                                }
+                                Some(LcdWidgetKind::CustomText) => {
+                                    let mut banner = String::from_utf8_lossy(&self.custom_lcd.custom_banner)
+                                        .trim_end_matches('\0')
+                                        .to_string();
+                                    ui.horizontal(|ui| {
+                                        ui.label("Banner:");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut banner)
+                                                    .char_limit(16)
+                                                    .desired_width(170.0),
+                                            )
+                                            .changed()
+                                        {
+                                            let mut buf = [0u8; 16];
+                                            let b = banner.as_bytes();
+                                            let n = b.len().min(16);
+                                            buf[..n].copy_from_slice(&b[..n]);
+                                            self.custom_lcd.custom_banner = buf;
+                                        }
+                                    });
+                                }
+                                _ => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("arg0:");
+                                        ui.add(egui::DragValue::new(&mut w.arg0).range(0..=255));
+                                    });
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(sel_idx > 0, egui::Button::new("Move Down")).clicked() {
+                                    move_delta = -1;
+                                }
+                                if ui.add_enabled(sel_idx + 1 < count_now, egui::Button::new("Move Up")).clicked() {
+                                    move_delta = 1;
+                                }
+                                if ui.button(RichText::new("Delete").color(pal.danger)).clicked() {
+                                    del_req = true;
+                                }
+                            });
+                            if move_delta == -1 && sel_idx > 0 {
+                                self.custom_lcd.widgets.swap(sel_idx, sel_idx - 1);
+                                sel_idx -= 1;
+                            } else if move_delta == 1 && sel_idx + 1 < count_now {
+                                self.custom_lcd.widgets.swap(sel_idx, sel_idx + 1);
+                                sel_idx += 1;
+                            } else if del_req {
+                                for j in sel_idx..count_now.saturating_sub(1) {
+                                    self.custom_lcd.widgets[j] = self.custom_lcd.widgets[j + 1];
+                                }
+                                self.custom_lcd.widgets[count_now.saturating_sub(1)] = LcdWidget::empty();
+                                self.custom_lcd.widget_count = count_now.saturating_sub(1) as u8;
+                                sel_idx = sel_idx.min(self.custom_lcd.widget_count.saturating_sub(1) as usize);
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(RichText::new("Apply & Save to GP-150").strong().color(pal.accent))
+                                .clicked()
+                            {
+                                if let Some(link) = self.link.as_mut() {
+                                    match link.set_custom_lcd_layout(&self.custom_lcd) {
+                                        Ok(ack) => {
+                                            self.custom_lcd = ack;
+                                            self.status_msg = "Saved Custom LCD layout to GP-150 flash.".to_string();
+                                        }
+                                        Err(e) => self.status_msg = format!("LCD layout save failed: {e}"),
+                                    }
+                                } else {
+                                    self.status_msg = "Staged Custom LCD layout locally (Demo mode).".to_string();
+                                }
+                                self.sync_global();
+                            }
+                            if ui.button("Reload from Pedal").clicked() {
+                                if let Some(link) = self.link.as_mut() {
+                                    match link.get_custom_lcd_layout() {
+                                        Ok(l) => {
+                                            self.custom_lcd = l;
+                                            self.status_msg = "Reloaded Custom LCD layout from GP-150.".to_string();
+                                        }
+                                        Err(e) => self.status_msg = format!("LCD layout reload failed: {e}"),
+                                    }
+                                }
+                            }
+                            if ui.button("Close").clicked() {
+                                close_now = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if close_now {
+            open = false;
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(open_id, open);
+            d.insert_temp(sel_id, sel_idx);
+            d.insert_temp(drag_mode_id, drag_resize);
+        });
+    }
+}
+
+#[cfg(test)]
+mod scene_sync_tests {
+    use super::*;
+    use opengp150_core::SceneParamOverride;
+
+    fn make_test_app() -> OpenGp150App {
+        let mut app = OpenGp150App::default();
+        app.preset.slot = 1;
+        for (i, m) in app.preset.modules.iter_mut().enumerate() {
+            m.enabled = (i % 2) == 0;
+            m.params[0] = 50.0;
+        }
+        app.scenes.active_scene = 0;
+        app
+    }
+
+    #[test]
+    fn remote_scene_sync_s1_s2_s3_updates_blocks_and_never_echoes() {
+        let mut app = make_test_app();
+        // Keep link None so any attempted echo write would panic or mutate status_msg/undo_stack.
+        app.link = None;
+        app.status_msg.clear();
+        let initial_undo = app.undo_stack.len();
+
+        let cases: [(u8, u16, u8, u8, i16); 3] = [
+            (0, 0b0000_0001_0101, 4, 0, 325), // S1: slots 0,2,4 ON, param 32.5
+            (1, 0b0000_1100_1010, 4, 0, 680), // S2: slots 1,3,6,7 ON, param 68.0
+            (2, 0b0010_0011_0001, 4, 0, 815), // S3: slots 0,4,5,9 ON, param 81.5
+        ];
+
+        for (scene_idx, mask, slot_idx, param_idx, value_tenths) in cases {
+            let mut ev = SceneSyncEvent::zeroed();
+            ev.active_scene = scene_idx;
+            ev.active_slot = 1;
+            ev.bypass_mask = mask;
+            ev.override_count = 1;
+            ev.overrides[0] = SceneParamOverride {
+                slot_idx,
+                param_idx,
+                value_tenths,
+            };
+
+            let (ui_changed, refresh_preset) = app.apply_remote_scene_sync(&ev);
+            assert!(ui_changed, "scene S{} should report UI change", scene_idx + 1);
+            assert!(!refresh_preset, "no model override or slot change");
+            assert_eq!(app.scenes.active_scene, scene_idx);
+            for s in 0..12 {
+                let expected = ((mask >> s) & 1) != 0;
+                assert_eq!(
+                    app.preset.modules[s].enabled, expected,
+                    "S{} slot {} enabled mismatch",
+                    scene_idx + 1,
+                    s
+                );
+            }
+            assert!(
+                (app.preset.modules[slot_idx as usize].params[param_idx as usize]
+                    - (value_tenths as f32 * 0.1))
+                    .abs()
+                    < 1e-3
+            );
+            // Zero echo-back side effects (no undo push, no status/TX write).
+            assert_eq!(app.undo_stack.len(), initial_undo);
+            assert!(app.status_msg.is_empty());
+        }
+    }
+
+    #[test]
+    fn telemetry_v40_updates_scene_and_bypass_mask_without_echo() {
+        let mut app = make_test_app();
+        let initial_undo = app.undo_stack.len();
+        let mut tel = CustomTelemetry::default();
+        tel.active_slot = 1;
+        tel.active_scene = 2;
+        tel.scene_valid = true;
+        tel.active_blocks_mask = 0b0101_0101_0101;
+
+        // Even during a recent local edit window, an authoritative scene change applies immediately.
+        assert!(app.apply_remote_telemetry_scene(&tel, true));
+        assert_eq!(app.scenes.active_scene, 2);
+        for s in 0..12 {
+            assert_eq!(app.preset.modules[s].enabled, (s % 2) == 0);
+        }
+
+        // Same scene, local edit in progress: do NOT clobber user toggle inside 600ms window.
+        tel.active_blocks_mask = 0b1010_1010_1010;
+        assert!(!app.apply_remote_telemetry_scene(&tel, true));
+        assert!(app.preset.modules[0].enabled);
+
+        // Once idle, authoritative mask applies cleanly.
+        assert!(app.apply_remote_telemetry_scene(&tel, false));
+        assert!(!app.preset.modules[0].enabled);
+        assert!(app.preset.modules[1].enabled);
+        assert_eq!(app.undo_stack.len(), initial_undo);
+    }
+
+    #[test]
+    fn virtual_firmware_scene_switch_emits_scene_sync_event() {
+        let mut vfw = VirtualFirmware::default();
+        let mut scenes = vfw.node.active_scenes;
+        scenes.scenes[0].bypass_mask = 0b0000_0000_0011;
+        scenes.scenes[1].bypass_mask = 0b0000_0000_1100;
+        scenes.scenes[2].bypass_mask = 0b0000_0011_0000;
+        vfw.node.active_scenes = scenes;
+
+        for (sc, expected_mask) in [(0u8, 0x003u16), (1, 0x00C), (2, 0x030)] {
+            vfw.node.select_scene_rt(sc);
+            let evs = vfw.drain_scene_sync_events();
+            assert!(!evs.is_empty(), "expected SceneSyncEvent for S{}", sc + 1);
+            let last = evs.last().unwrap();
+            assert_eq!(last.active_scene, sc);
+            assert_eq!(last.bypass_mask & 0x003F, expected_mask);
+        }
+    }
 }

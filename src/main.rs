@@ -666,7 +666,7 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                     "--%".to_string()
                 };
                 println!(
-                    "Telemetry: sai_blocks={} (+{} in 200ms) | spi_tx={} spi_rx={} | in_pk={:.4} out_pk={:.4} | cpu={:.1}% | bypass={} | bat={bat_str} chg={}",
+                    "Telemetry: sai_blocks={} (+{} in 200ms) | spi_tx={} spi_rx={} | in_pk={:.4} out_pk={:.4} | cpu={:.1}% | bypass={} | scene={} (valid={}) mask=0x{:03x} | bat={bat_str} chg={}",
                     t2.sai_blocks,
                     t2.sai_blocks.wrapping_sub(t1.sai_blocks),
                     t2.spi_tx_frames,
@@ -675,6 +675,9 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                     t2.output_peak,
                     t2.dsp_load_pct,
                     t2.global_bypass,
+                    t2.active_scene + 1,
+                    t2.scene_valid,
+                    t2.active_blocks_mask & 0x0FFF,
                     t2.battery_charging
                 );
             }

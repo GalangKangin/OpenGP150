@@ -15,8 +15,10 @@ use opengp150_core::fs_ctrl::{
 use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
 use opengp150_core::lcd_ui::{
     DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_CATEGORY_COUNT, GLOBAL_EQ_MENU_ITEMS,
-    HELP_GUIDE_PAGES, LCD_HEIGHT, LCD_WIDTH, LcdSink, LcdUiState, UiPage, UiRenderCache,
-    global_category_items, global_subpage_item_idx, render_ui_frame,
+    HELP_GUIDE_PAGES, LCD_HEIGHT, LCD_WIDTH, LcdNavState, LcdSink, LcdUiState,
+    QUICK_KNOB_MENU_ITEMS, QuickKnobTarget, QuickKnobView, UiPage, UiRenderCache,
+    build_custom_quick_knobs, global_category_items, global_subpage_item_idx, render_ui_frame,
+    resolve_quick_knob_target, step_valid_quick_knob_target,
 };
 use opengp150_core::looper::{LOOPER_MAX_SAMPLES, LooperState};
 use opengp150_core::midi::{MidiMessage, MidiTransport};
@@ -192,6 +194,9 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
             g.trrs_mic_vol = (g.trrs_mic_vol as i32 + d * step).clamp(0, 100) as u8;
         }
         31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
+        32 => {
+            g.startup_view = (g.startup_view as i32 + d).rem_euclid(3) as u8;
+        }
         _ => return false,
     }
     true
@@ -518,6 +523,18 @@ fn render_node_to_fb(
         b""
     };
 
+    let mut eids = [0u32; BLOCK_COUNT];
+    let mut params = [[0.0f32; opengp150_core::MAX_SLOT_PARAMS]; BLOCK_COUNT];
+    let need_all_slots = matches!(
+        rs.page,
+        UiPage::StompGig | UiPage::Home | UiPage::CustomMain | UiPage::QuickKnobMenu
+    );
+    if need_all_slots {
+        for i in 0..BLOCK_COUNT {
+            eids[i] = node.dsp.slots[i].effect_id;
+            params[i] = node.dsp.slots[i].params;
+        }
+    }
     let ui = LcdUiState {
         slot: node.active_slot,
         preset_name: &node.active_preset[0x2c..0x3c],
@@ -575,6 +592,37 @@ fn render_node_to_fb(
         save_cursor: rs.save_cursor,
         meter_level: rs.meter_level,
         meter_clip: rs.meter_clip,
+        input_meter_level: (rs.meter_level as u16 * 82 / 100) as u8,
+        input_meter_peak: ((rs.meter_level as u16 * 82 / 100) + 6).min(100) as u8,
+        input_meter_clip: rs.meter_clip,
+        output_meter_peak: (rs.meter_level + 5).min(100),
+        fssd_knobs: if need_all_slots {
+            let targets = match rs.page {
+                UiPage::StompGig => node.global.fssd_quick_knobs,
+                UiPage::CustomMain => node.custom_lcd.knob_targets,
+                _ => node.global.home_quick_knobs,
+            };
+            build_custom_quick_knobs(
+                targets,
+                node.global.output_vol,
+                node.dsp.tempo_bpm,
+                node.global.input_level_db,
+                &eids,
+                &params,
+                (rs.selected_block as usize).min(BLOCK_COUNT - 1),
+                0xFF,
+            )
+        } else {
+            [QuickKnobView::EMPTY; 3]
+        },
+        active_knob_flash: 0xFF,
+        custom_lcd: &node.custom_lcd,
+        custom_eids: if matches!(rs.page, UiPage::CustomMain | UiPage::QuickKnobMenu) {
+            Some(&eids)
+        } else {
+            None
+        },
+        custom_params: if rs.page == UiPage::CustomMain { Some(&params) } else { None },
         preset_dirty: rs.preset_dirty,
         gr_db_x10: rs.gr_db_x10,
         battery_pct: node.battery_pct,
@@ -739,6 +787,17 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             node.tuner.freq_hz = 82.41;
             meter_level = 52;
         }
+        "custom" | "custom_dashboard" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+            node.custom_lcd = opengp150_core::CustomLcdLayout::factory_template(3);
+            page = UiPage::CustomMain;
+            meter_level = 68;
+        }
+        "quickknobs" | "quick_knobs" => {
+            node.global.home_quick_knobs[0] = opengp150_core::qk_encode_slot_param(4, 0);
+            node.global.fssd_quick_knobs[2] = opengp150_core::qk_encode_slot_param(9, 0);
+            page = UiPage::QuickKnobMenu;
+        }
         "autotrim" | "trim" => {
             page = UiPage::AutoTrimWizard;
             auto_trim_rem_ms = 2800;
@@ -831,6 +890,7 @@ struct EmulatorApp {
     start_instant: Instant,
     last_tick_ms: u32,
     page: UiPage,
+    nav: LcdNavState,
     save_prev_page: UiPage,
     selected_block: u8,
     param_cursor: u8,
@@ -881,6 +941,7 @@ struct EmulatorApp {
 impl EmulatorApp {
     fn new() -> Self {
         let node = build_demo_node();
+        let boot_nav = LcdNavState::new(node.global.startup_view);
         let mut exp_draft = ExpMenuDraft::new();
         exp_draft.begin(&node.global);
         let save_name = copy_preset_name_for_edit(&node.active_preset[0x2c..0x3c]);
@@ -893,8 +954,9 @@ impl EmulatorApp {
             exp_draft,
             start_instant: Instant::now(),
             last_tick_ms: 0,
-            page: UiPage::StompGig,
-            save_prev_page: UiPage::StompGig,
+            page: boot_nav.main_view,
+            nav: boot_nav,
+            save_prev_page: boot_nav.main_view,
             selected_block: 4,
             param_cursor: 0,
             param_scroll: 0,
@@ -1070,10 +1132,18 @@ impl EmulatorApp {
             return;
         }
         match self.page {
-            UiPage::Home | UiPage::StompGig => {
+            UiPage::Home => {
                 self.selected_block =
                     step_selected_in_order(&self.node.dsp.order, self.selected_block, delta);
                 self.clamp_param_menu(false);
+            }
+            UiPage::StompGig | UiPage::CustomMain => {
+                // Dedicated PARA turn on FSSD / Custom: browse presets directly — never move Home block cursor!
+                let cur = self.node.active_slot as i32;
+                let next = ((cur - 1 + delta as i32).rem_euclid(99) + 1) as u16;
+                self.node.switch_preset(next);
+                self.preset_dirty = false;
+                self.dirty_full = true;
             }
             UiPage::EditChain => {
                 if self.param_editing {
@@ -1130,8 +1200,12 @@ impl EmulatorApp {
                         let cur = global_subpage_item_idx(cat, self.global_cursor);
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
-                        } else {
-                            let _ = adjust_global_item(&mut self.node, cur, delta);
+                        } else if adjust_global_item(&mut self.node, cur, delta) && cur == 32 {
+                            self.nav.set_main_view(match self.node.global.startup_view {
+                                opengp150_core::STARTUP_VIEW_SIMPLIFIED => UiPage::StompGig,
+                                opengp150_core::STARTUP_VIEW_CUSTOM => UiPage::CustomMain,
+                                _ => UiPage::Home,
+                            });
                         }
                     } else {
                         self.factory_reset_arm = false;
@@ -1147,6 +1221,40 @@ impl EmulatorApp {
                 } else {
                     self.global_eq_cursor = ((self.global_eq_cursor as i16 + delta as i16)
                         .rem_euclid(GLOBAL_EQ_MENU_ITEMS as i16))
+                        as u8;
+                }
+            }
+            UiPage::QuickKnobMenu => {
+                if self.param_editing {
+                    let row = self.global_eq_cursor as usize;
+                    let mut eids = [0u32; BLOCK_COUNT];
+                    for i in 0..BLOCK_COUNT {
+                        eids[i] = self.node.dsp.slots[i].effect_id;
+                    }
+                    if row < 3 {
+                        self.node.global.home_quick_knobs[row] = step_valid_quick_knob_target(
+                            self.node.global.home_quick_knobs[row],
+                            delta,
+                            &eids,
+                        );
+                    } else if row < 6 {
+                        let i = row - 3;
+                        self.node.global.fssd_quick_knobs[i] = step_valid_quick_knob_target(
+                            self.node.global.fssd_quick_knobs[i],
+                            delta,
+                            &eids,
+                        );
+                    } else if row < 9 {
+                        let i = row - 6;
+                        self.node.custom_lcd.knob_targets[i] = step_valid_quick_knob_target(
+                            self.node.custom_lcd.knob_targets[i],
+                            delta,
+                            &eids,
+                        );
+                    }
+                } else {
+                    self.global_eq_cursor = ((self.global_eq_cursor as i16 + delta as i16)
+                        .rem_euclid(QUICK_KNOB_MENU_ITEMS as i16))
                         as u8;
                 }
             }
@@ -1222,6 +1330,23 @@ impl EmulatorApp {
             UiPage::BlockParams | UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
                 self.param_editing = !self.param_editing;
             }
+            UiPage::QuickKnobMenu => match self.global_eq_cursor as usize {
+                9 => {
+                    self.node.global.home_quick_knobs = opengp150_core::DEFAULT_HOME_QUICK_KNOBS;
+                    self.status_msg = "Reset Rig Quick Knobs to defaults".to_string();
+                }
+                10 => {
+                    self.node.global.fssd_quick_knobs = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                    self.status_msg = "Reset Simplified Quick Knobs to defaults".to_string();
+                }
+                11 => {
+                    self.node.custom_lcd.knob_targets = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                    self.status_msg = "Reset Custom Quick Knobs to defaults".to_string();
+                }
+                _ => {
+                    self.param_editing = !self.param_editing;
+                }
+            },
             UiPage::GlobalMenu => match self.global_subpage {
                 None => {
                     let cat = self.global_cursor.min((GLOBAL_CATEGORY_COUNT - 1) as u8);
@@ -1234,6 +1359,12 @@ impl EmulatorApp {
                 Some(cat) => match global_subpage_item_idx(cat, self.global_cursor) {
                     12 => {
                         self.page = UiPage::GlobalEqMenu;
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
+                    33 => {
+                        self.page = UiPage::QuickKnobMenu;
+                        self.global_eq_cursor = 0;
                         self.param_editing = false;
                         self.dirty_full = true;
                     }
@@ -1282,11 +1413,15 @@ impl EmulatorApp {
                             self.status_msg = "Factory Reset complete (simulated)".to_string();
                         }
                     }
-                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31) => {
+                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32) => {
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
-                        } else {
-                            let _ = adjust_global_item(&mut self.node, cur, 1);
+                        } else if adjust_global_item(&mut self.node, cur, 1) && cur == 32 {
+                            self.nav.set_main_view(match self.node.global.startup_view {
+                                opengp150_core::STARTUP_VIEW_SIMPLIFIED => UiPage::StompGig,
+                                opengp150_core::STARTUP_VIEW_CUSTOM => UiPage::CustomMain,
+                                _ => UiPage::Home,
+                            });
                         }
                     }
                     _ => {
@@ -1335,8 +1470,18 @@ impl EmulatorApp {
                 self.help_page = (self.help_page + 1) % HELP_GUIDE_PAGES;
                 self.dirty_full = true;
             }
+            UiPage::CustomMain => {
+                self.nav.record_enter_overlay(UiPage::CustomMain);
+                self.page = UiPage::Home;
+                self.dirty_full = true;
+            }
             UiPage::StompGig => {
-                self.stomp_help_open = !self.stomp_help_open;
+                if self.stomp_help_open {
+                    self.stomp_help_open = false;
+                } else {
+                    self.nav.record_enter_overlay(UiPage::StompGig);
+                    self.page = UiPage::Home;
+                }
                 self.dirty_full = true;
             }
         }
@@ -1345,6 +1490,8 @@ impl EmulatorApp {
     fn apply_back(&mut self) {
         if self.node.tuner.enabled {
             self.node.tuner.enabled = false;
+            self.page = self.nav.pop_tuner_return();
+            self.dirty_full = true;
         } else if self.page == UiPage::StompGig && self.stomp_help_open {
             self.stomp_help_open = false;
             self.dirty_full = true;
@@ -1370,15 +1517,26 @@ impl EmulatorApp {
         } else if self.page == UiPage::SavePrompt {
             self.page = self.save_prev_page;
             self.dirty_full = true;
+        } else if self.page == UiPage::QuickKnobMenu && self.param_editing {
+            self.param_editing = false;
+        } else if self.page == UiPage::QuickKnobMenu {
+            self.page = UiPage::GlobalMenu;
+            self.global_subpage = Some(5);
+            self.param_editing = false;
+            self.dirty_full = true;
         } else if self.page == UiPage::GlobalEqMenu || self.page == UiPage::ExpMenu || self.page == UiPage::HelpGuide {
             self.page = UiPage::GlobalMenu;
             self.param_editing = false;
             self.dirty_full = true;
         } else if self.page == UiPage::Home {
-            self.page = UiPage::StompGig;
-            self.dirty_full = true;
+            if matches!(self.nav.main_view, UiPage::StompGig | UiPage::CustomMain) {
+                self.page = self.nav.main_view;
+                self.dirty_full = true;
+            }
+        } else if self.page == UiPage::StompGig || self.page == UiPage::CustomMain {
+            // Stay on Stomp Deck / Custom Main
         } else {
-            self.page = UiPage::Home;
+            self.page = self.nav.pop_return_screen();
             self.param_editing = false;
             self.dirty_full = true;
         }
@@ -1389,9 +1547,43 @@ impl EmulatorApp {
             return;
         }
         match self.page {
-            UiPage::Home | UiPage::BlockParams => {
+            UiPage::StompGig | UiPage::Home | UiPage::CustomMain => {
+                let target_id = match self.page {
+                    UiPage::StompGig => self.node.global.fssd_quick_knobs[idx.min(2)],
+                    UiPage::CustomMain => self.node.custom_lcd.knob_targets[idx.min(2)],
+                    _ => self.node.global.home_quick_knobs[idx.min(2)],
+                };
+                let mut eids = [0u32; BLOCK_COUNT];
+                for i in 0..BLOCK_COUNT {
+                    eids[i] = self.node.dsp.slots[i].effect_id;
+                }
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
-                let row = if self.page == UiPage::Home { idx } else { self.param_cursor as usize };
+                match resolve_quick_knob_target(target_id, &eids, sel) {
+                    QuickKnobTarget::OutputVol => {
+                        self.node.global.output_vol =
+                            (self.node.global.output_vol as i32 + delta as i32).clamp(0, 100) as u8;
+                    }
+                    QuickKnobTarget::Bpm => {
+                        let bpm = (self.node.dsp.tempo_bpm.clamp(40, 240) as i32 + delta as i32)
+                            .clamp(40, 240) as u16;
+                        self.node.set_drum_bpm(bpm);
+                        self.node.dsp.tempo_bpm = bpm;
+                    }
+                    QuickKnobTarget::InputDb => {
+                        self.node.global.input_level_db =
+                            (self.node.global.input_level_db as i32 + delta as i32)
+                                .clamp(-20, 20) as i8;
+                    }
+                    QuickKnobTarget::SlotParam { slot, desc_idx } => {
+                        adjust_block_param(&mut self.node, slot, desc_idx, delta);
+                        self.preset_dirty = true;
+                    }
+                    QuickKnobTarget::Absent => {}
+                }
+            }
+            UiPage::BlockParams => {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let row = self.param_cursor as usize;
                 adjust_block_param(&mut self.node, sel, row, delta);
                 self.preset_dirty = true;
             }
@@ -1406,6 +1598,36 @@ impl EmulatorApp {
                         .rem_euclid(items.len() as i16)) as u8;
                 }
             },
+            UiPage::QuickKnobMenu => {
+                let cur = (self.global_eq_cursor as usize).min(QUICK_KNOB_MENU_ITEMS - 1);
+                let scroll = cur.saturating_sub(4);
+                let row = scroll + idx;
+                let mut eids = [0u32; BLOCK_COUNT];
+                for i in 0..BLOCK_COUNT {
+                    eids[i] = self.node.dsp.slots[i].effect_id;
+                }
+                if row < 3 {
+                    self.node.global.home_quick_knobs[row] = step_valid_quick_knob_target(
+                        self.node.global.home_quick_knobs[row],
+                        delta,
+                        &eids,
+                    );
+                } else if row < 6 {
+                    let i = row - 3;
+                    self.node.global.fssd_quick_knobs[i] = step_valid_quick_knob_target(
+                        self.node.global.fssd_quick_knobs[i],
+                        delta,
+                        &eids,
+                    );
+                } else if row < 9 {
+                    let i = row - 6;
+                    self.node.custom_lcd.knob_targets[i] = step_valid_quick_knob_target(
+                        self.node.custom_lcd.knob_targets[i],
+                        delta,
+                        &eids,
+                    );
+                }
+            }
             UiPage::SavePrompt => {
                 if idx == 0 {
                     self.save_cursor = ((self.save_cursor as i16 + delta as i16).rem_euclid(16)) as u8;
@@ -1590,7 +1812,7 @@ impl eframe::App for EmulatorApp {
         let sw_b = self.fs_b_down || kb_b || self.fs_ab_down || kb_ab;
         let mask = (u8::from(sw_a) * FS_BIT_A) | (u8::from(sw_b) * FS_BIT_B);
         let fctx = match self.page {
-            UiPage::StompGig => FsContext::StompDeck,
+            UiPage::StompGig | UiPage::CustomMain => FsContext::StompDeck,
             UiPage::Looper => FsContext::Looper,
             UiPage::DrumMenu => FsContext::Drum,
             _ => FsContext::Normal,
@@ -1747,14 +1969,17 @@ impl eframe::App for EmulatorApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("HOME").clicked() {
+                        self.nav.set_main_view(UiPage::Home);
                         self.page = UiPage::Home;
                         self.dirty_full = true;
                     }
                     if ui.button("STOMP").clicked() {
+                        self.nav.set_main_view(UiPage::StompGig);
                         self.page = UiPage::StompGig;
                         self.dirty_full = true;
                     }
                     if ui.button("CHAIN").clicked() {
+                        self.nav.record_enter_overlay(self.page);
                         self.page = UiPage::EditChain;
                         self.param_editing = false;
                         self.dirty_full = true;
@@ -1762,13 +1987,19 @@ impl eframe::App for EmulatorApp {
                     if ui.button("EDIT").clicked() {
                         if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
                             self.apply_para_push(now_ms);
+                        } else if self.page == UiPage::StompGig {
+                            self.nav.record_enter_overlay(UiPage::StompGig);
+                            self.page = UiPage::Home;
+                            self.dirty_full = true;
                         } else {
+                            self.nav.record_enter_overlay(self.page);
                             self.page = UiPage::BlockParams;
                             self.clamp_param_menu(false);
                             self.dirty_full = true;
                         }
                     }
                     if ui.button("GLOBAL").clicked() {
+                        self.nav.record_enter_overlay(self.page);
                         self.page = UiPage::GlobalMenu;
                         self.global_subpage = None;
                         self.global_cursor = 0;
@@ -1777,15 +2008,18 @@ impl eframe::App for EmulatorApp {
                         self.dirty_full = true;
                     }
                     if ui.button("DRUM").clicked() {
+                        self.nav.record_enter_overlay(self.page);
                         self.page = UiPage::DrumMenu;
                         self.param_editing = false;
                         self.dirty_full = true;
                     }
                     if ui.button("LOOPER").clicked() {
+                        self.nav.record_enter_overlay(self.page);
                         self.page = UiPage::Looper;
                         self.dirty_full = true;
                     }
                     if ui.button("SETLIST").clicked() {
+                        self.nav.record_enter_overlay(self.page);
                         self.node.global.footswitch_mode = 4;
                         self.page = UiPage::SetlistDeck;
                         self.dirty_full = true;

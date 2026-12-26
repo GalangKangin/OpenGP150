@@ -30,7 +30,7 @@ class ProtocolTest {
             trrsMicRoute = GlobalSettings.TRRS_MIC_ROUTE_USB_34,
         )
         val w0 = g0.encode()
-        assertEquals(80, w0.size)
+        assertEquals(87, w0.size)
         assertEquals(1, w0[77].toInt() and 0xFF)
         assertEquals(1, w0[78].toInt() and 0xFF)
         assertEquals(2, w0[79].toInt() and 0xFF)
@@ -64,6 +64,138 @@ class ProtocolTest {
         assertFalse(dTrunc!!.trrsMicEnabled)
         assertEquals(80, dTrunc.trrsMicVol)
         assertEquals(GlobalSettings.TRRS_MIC_ROUTE_PHONE_CAM, dTrunc.trrsMicRoute)
+        assertEquals(GlobalSettings.STARTUP_VIEW_RIG_VIEW, dTrunc.startupView)
+        assertEquals(GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS, dTrunc.fssdQuickKnobs)
+        assertEquals(GlobalSettings.DEFAULT_HOME_QUICK_KNOBS, dTrunc.homeQuickKnobs)
+    }
+
+    @Test
+    fun startupViewTelemetrySceneAndSceneSyncEventContract() {
+        // Default startup_view = 0 (Rig View); 1 = Simplified; WIRE_LEN = 87
+        assertEquals(0, GlobalSettings.STARTUP_VIEW_RIG_VIEW)
+        assertEquals(1, GlobalSettings.STARTUP_VIEW_SIMPLIFIED)
+        assertEquals(20, GlobalSettings.QUICK_KNOB_NAMES.size)
+        val simp = GlobalSettings(
+            startupView = GlobalSettings.STARTUP_VIEW_SIMPLIFIED,
+            fssdQuickKnobs = listOf(4, 9, 11),
+            homeQuickKnobs = listOf(17, 18, 19),
+        )
+        val wire87 = simp.encode()
+        assertEquals(87, wire87.size)
+        assertEquals(1, wire87[80].toInt() and 0xFF)
+        assertEquals(listOf(5, 10, 12), listOf(wire87[81].toInt(), wire87[82].toInt(), wire87[83].toInt()))
+        assertEquals(listOf(18, 19, 20), listOf(wire87[84].toInt(), wire87[85].toInt(), wire87[86].toInt()))
+        val dec87 = GlobalSettings.decode(wire87)!!
+        assertEquals(GlobalSettings.STARTUP_VIEW_SIMPLIFIED, dec87.startupView)
+        assertEquals(listOf(4, 9, 11), dec87.fssdQuickKnobs)
+        assertEquals(listOf(17, 18, 19), dec87.homeQuickKnobs)
+
+        // Legacy 80 B payload defaults startup_view to 0 (Rig View) and knobs to defaults
+        val dec80 = GlobalSettings.decode(wire87.copyOfRange(0, 80))!!
+        assertEquals(GlobalSettings.STARTUP_VIEW_RIG_VIEW, dec80.startupView)
+        assertEquals(GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS, dec80.fssdQuickKnobs)
+        assertEquals(GlobalSettings.DEFAULT_HOME_QUICK_KNOBS, dec80.homeQuickKnobs)
+
+        // Legacy 81 B payload keeps startup_view and defaults quick knobs
+        val dec81 = GlobalSettings.decode(wire87.copyOfRange(0, 81))!!
+        assertEquals(GlobalSettings.STARTUP_VIEW_SIMPLIFIED, dec81.startupView)
+        assertEquals(GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS, dec81.fssdQuickKnobs)
+        assertEquals(GlobalSettings.DEFAULT_HOME_QUICK_KNOBS, dec81.homeQuickKnobs)
+
+        // CustomTelemetry 40-byte extension carries active_scene + scene_valid
+        val tel40 = ByteArray(40)
+        tel40[20] = 5; tel40[21] = 0 // activeSlot = 5
+        tel40[22] = 0b0101_0101; tel40[23] = 0x03 // 12-bit mask = 0x0355
+        tel40[27] = 100 // 50.0% DSP
+        tel40[38] = 2 // activeScene = S3 (idx 2)
+        tel40[39] = 1 // sceneValid = true
+        val dec40 = TelemetrySnapshot.decode(tel40)
+        assertNotNull(dec40)
+        assertEquals(5, dec40!!.activeSlot)
+        assertEquals(0x0355, dec40.activeBlocksMask)
+        assertEquals(2, dec40.activeScene)
+        assertTrue(dec40.sceneValid)
+
+        val dec38 = TelemetrySnapshot.decode(tel40.copyOfRange(0, 38))
+        assertNotNull(dec38)
+        assertEquals(0, dec38!!.activeScene)
+        assertFalse(dec38.sceneValid)
+
+        // Unsolicited SceneSyncEvent (CMD_CUSTOM_SCENE_SYNC = 0x330E1)
+        assertEquals(0x330E1, ProtocolConst.CMD_CUSTOM_SCENE_SYNC)
+        val evBytes = byteArrayOf(
+            1, // version
+            2, // active_scene (S3)
+            7, 0, // active_slot = 7
+            0x25, 0x02, // bypass_mask = 0x0225
+            0x03, // flags: hasModelOverrides + presetDirty
+            1, // override_count = 1
+            4, 2, 0x64, 0x01, // slot=4, param=2, value_tenths=356 (35.6)
+        )
+        val ev = SceneSyncEvent.decode(evBytes)
+        assertNotNull(ev)
+        assertEquals(2, ev!!.activeScene)
+        assertEquals(7, ev.activeSlot)
+        assertEquals(0x0225, ev.bypassMask)
+        assertTrue(ev.hasModelOverrides)
+        assertTrue(ev.presetDirty)
+        assertEquals(1, ev.overrides.size)
+        assertEquals(4, ev.overrides[0].slot)
+        assertEquals(2, ev.overrides[0].param)
+        assertEquals(35.6f, ev.overrides[0].value, 1e-4f)
+    }
+
+    @Test
+    fun directQuickKnobIdsAndCustomLcdLayout223ByteContract() {
+        // Direct slot+param encoding/decoding (20..235)
+        assertEquals(20, GlobalSettings.QK_DIRECT_BASE)
+        assertEquals(235, GlobalSettings.QK_DIRECT_MAX)
+        assertEquals(2, GlobalSettings.STARTUP_VIEW_CUSTOM)
+        assertEquals(0x330E0, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT)
+
+        for (slot in 0 until 12) {
+            for (p in 0 until 18) {
+                val id = GlobalSettings.encodeSlotParam(slot, p)
+                assertTrue(GlobalSettings.isValidQuickKnobId(id))
+                assertEquals(slot to p, GlobalSettings.decodeSlotParam(id))
+            }
+        }
+        assertEquals(null, GlobalSettings.decodeSlotParam(19))
+        assertEquals(null, GlobalSettings.decodeSlotParam(236))
+
+        // GlobalSettings round-trip with startupView=2 (Custom) and direct knob IDs
+        val g = GlobalSettings(
+            startupView = GlobalSettings.STARTUP_VIEW_CUSTOM,
+            fssdQuickKnobs = listOf(GlobalSettings.encodeSlotParam(4, 1), 2, GlobalSettings.encodeSlotParam(9, 0)),
+            homeQuickKnobs = listOf(GlobalSettings.encodeSlotParam(11, 17), 0, 14),
+        )
+        val wire = g.encode()
+        assertEquals(87, wire.size)
+        val dec = GlobalSettings.decode(wire)!!
+        assertEquals(GlobalSettings.STARTUP_VIEW_CUSTOM, dec.startupView)
+        assertEquals(g.fssdQuickKnobs, dec.fssdQuickKnobs)
+        assertEquals(g.homeQuickKnobs, dec.homeQuickKnobs)
+
+        // CustomLcdLayout 223 B encode/decode/CRC validation + all 4 factory templates
+        assertEquals(223, CustomLcdLayout.WIRE_LEN)
+        assertEquals(15, LcdWidgetKind.entries.size)
+        for (tIdx in 0 until 4) {
+            val tmpl = CustomLcdLayout.factoryTemplate(tIdx)
+            val bytes = tmpl.encode()
+            assertEquals(223, bytes.size)
+            assertEquals('O'.code.toByte(), bytes[0])
+            assertEquals('G'.code.toByte(), bytes[1])
+            assertEquals('L'.code.toByte(), bytes[2])
+            assertEquals('1'.code.toByte(), bytes[3])
+            val decoded = CustomLcdLayout.decode(bytes)
+            assertNotNull(decoded)
+            assertEquals(tmpl, decoded)
+
+            // Corrupted CRC must be rejected
+            val bad = bytes.copyOf()
+            bad[10] = (bad[10].toInt() xor 0xFF).toByte()
+            assertEquals(null, CustomLcdLayout.decode(bad))
+        }
     }
 
     @Test
@@ -94,7 +226,7 @@ class ProtocolTest {
             globalCcStompMode = 85,
         )
         val wire = g.encode()
-        assertEquals(80, wire.size)
+        assertEquals(87, wire.size)
         assertEquals(1, wire[61].toInt() and 0xFF)
         assertEquals(1, wire[62].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
@@ -890,7 +1022,7 @@ class ProtocolTest {
             sceneLedColors = listOf(1, 4, 5, 6),
         )
         val wire = g.encode()
-        assertEquals(80, wire.size)
+        assertEquals(87, wire.size)
         val dec = GlobalSettings.decode(wire)
         assertNotNull(dec)
         assertEquals(75, dec!!.exp1ToeThresh)

@@ -359,6 +359,39 @@ fun RigScreen(vm: MainViewModel) {
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.height(28.dp),
                     ) { Text("Learn Scn", style = MaterialTheme.typography.labelSmall) }
+                    var showHwKnobsDialog by remember { mutableStateOf(false) }
+                    var showLcdMakerDialog by remember { mutableStateOf(false) }
+                    OutlinedButton(
+                        onClick = { showHwKnobsDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) { Text("HW Knobs / LCD Maker", style = MaterialTheme.typography.labelSmall) }
+                    if (showHwKnobsDialog) {
+                        val pal = LocalStudioColors.current
+                        AlertDialog(
+                            onDismissRequest = { showHwKnobsDialog = false },
+                            containerColor = pal.surfaceDark,
+                            title = { Text("Hardware Quick Knobs", color = pal.accentOrange, fontWeight = FontWeight.Bold) },
+                            text = {
+                                HardwareKnobsEditorContent(
+                                    vm = vm,
+                                    onOpenLcdMaker = {
+                                        showHwKnobsDialog = false
+                                        showLcdMakerDialog = true
+                                    },
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = { showHwKnobsDialog = false },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text("Done", color = pal.accent, fontWeight = FontWeight.Bold) }
+                            },
+                        )
+                    }
+                    if (showLcdMakerDialog) {
+                        CustomLcdMakerDialog(vm = vm, onDismiss = { showLcdMakerDialog = false })
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 val lp = vm.looper

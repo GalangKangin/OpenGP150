@@ -812,7 +812,7 @@ impl SimState {
             return;
         }
         match self.page {
-            UiPage::Home | UiPage::StompGig => {
+            UiPage::Home | UiPage::StompGig | UiPage::CustomMain => {
                 self.selected_block =
                     step_selected_in_order(&self.node.dsp.order, self.selected_block, delta);
                 self.clamp_param_menu(false);
@@ -902,6 +902,43 @@ impl SimState {
                         as u8;
                 }
             }
+            UiPage::QuickKnobMenu => {
+                if self.param_editing {
+                    let row = self.global_eq_cursor as usize;
+                    let mut eids = [0u32; BLOCK_COUNT];
+                    for i in 0..BLOCK_COUNT {
+                        eids[i] = self.node.dsp.slots[i].effect_id;
+                    }
+                    if row < 3 {
+                        self.node.global.home_quick_knobs[row] =
+                            opengp150_core::lcd_ui::step_valid_quick_knob_target(
+                                self.node.global.home_quick_knobs[row],
+                                delta,
+                                &eids,
+                            );
+                    } else if row < 6 {
+                        let i = row - 3;
+                        self.node.global.fssd_quick_knobs[i] =
+                            opengp150_core::lcd_ui::step_valid_quick_knob_target(
+                                self.node.global.fssd_quick_knobs[i],
+                                delta,
+                                &eids,
+                            );
+                    } else if row < 9 {
+                        let i = row - 6;
+                        self.node.custom_lcd.knob_targets[i] =
+                            opengp150_core::lcd_ui::step_valid_quick_knob_target(
+                                self.node.custom_lcd.knob_targets[i],
+                                delta,
+                                &eids,
+                            );
+                    }
+                } else {
+                    self.global_eq_cursor = ((self.global_eq_cursor as i16 + delta as i16)
+                        .rem_euclid(opengp150_core::lcd_ui::QUICK_KNOB_MENU_ITEMS as i16))
+                        as u8;
+                }
+            }
             UiPage::ExpMenu => {
                 if self.exp_cal_step == 0 {
                     if self.param_editing {
@@ -988,6 +1025,20 @@ impl SimState {
             UiPage::BlockParams | UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
                 self.param_editing = !self.param_editing;
             }
+            UiPage::QuickKnobMenu => match self.global_eq_cursor as usize {
+                9 => {
+                    self.node.global.home_quick_knobs = opengp150_core::DEFAULT_HOME_QUICK_KNOBS;
+                }
+                10 => {
+                    self.node.global.fssd_quick_knobs = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                }
+                11 => {
+                    self.node.custom_lcd.knob_targets = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                }
+                _ => {
+                    self.param_editing = !self.param_editing;
+                }
+            },
             UiPage::GlobalMenu => match self.global_subpage {
                 None => {
                     let cat = self.global_cursor.min((GLOBAL_CATEGORY_COUNT - 1) as u8);
@@ -1000,6 +1051,12 @@ impl SimState {
                 Some(cat) => match global_subpage_item_idx(cat, self.global_cursor) {
                     12 => {
                         self.page = UiPage::GlobalEqMenu;
+                        self.param_editing = false;
+                        self.dirty_full = true;
+                    }
+                    33 => {
+                        self.page = UiPage::QuickKnobMenu;
+                        self.global_eq_cursor = 0;
                         self.param_editing = false;
                         self.dirty_full = true;
                     }
@@ -1102,6 +1159,10 @@ impl SimState {
                 self.help_page = (self.help_page + 1) % HELP_GUIDE_PAGES;
                 self.dirty_full = true;
             }
+            UiPage::CustomMain => {
+                self.page = UiPage::Home;
+                self.dirty_full = true;
+            }
             UiPage::StompGig => {
                 self.stomp_help_open = !self.stomp_help_open;
                 self.dirty_full = true;
@@ -1150,7 +1211,7 @@ impl SimState {
             self.dirty_full = true;
         } else if matches!(
             self.page,
-            UiPage::GlobalEqMenu | UiPage::ExpMenu | UiPage::HelpGuide
+            UiPage::GlobalEqMenu | UiPage::QuickKnobMenu | UiPage::ExpMenu | UiPage::HelpGuide
         ) {
             self.page = UiPage::GlobalMenu;
             self.param_editing = false;
@@ -1330,6 +1391,10 @@ impl SimState {
 
         // Short tap on FS A (0) or FS B (1)
         match self.page {
+            UiPage::CustomMain => {
+                self.page = UiPage::Home;
+                self.dirty_full = true;
+            }
             UiPage::StompGig => {
                 let stomp_idx = if idx == 0 { 0 } else { 1 };
                 let _ = self
@@ -1485,11 +1550,12 @@ impl SimState {
             UiPage::StompGig => 1,
             UiPage::BlockParams => 2,
             UiPage::EditChain => 3,
-            UiPage::GlobalMenu | UiPage::GlobalEqMenu | UiPage::ExpMenu | UiPage::HelpGuide => 4,
+            UiPage::GlobalMenu | UiPage::GlobalEqMenu | UiPage::QuickKnobMenu | UiPage::ExpMenu | UiPage::HelpGuide => 4,
             UiPage::SetlistDeck => 5,
             UiPage::DrumMenu => 6,
             UiPage::Looper => 7,
             UiPage::AutoTrimWizard => 9,
+            UiPage::CustomMain => 10,
             UiPage::SavePrompt => 0,
         }
     }
@@ -1603,6 +1669,39 @@ impl SimState {
             save_cursor: self.save_cursor,
             meter_level: self.meter_level,
             meter_clip: self.meter_clip,
+            input_meter_level: (self.meter_level as u16 * 82 / 100) as u8,
+            input_meter_peak: ((self.meter_level as u16 * 82 / 100) + 6).min(100) as u8,
+            input_meter_clip: self.meter_clip,
+            output_meter_peak: (self.meter_level + 5).min(100),
+            fssd_knobs: if matches!(self.page, UiPage::StompGig | UiPage::Home) {
+                let mut eids = [0u32; BLOCK_COUNT];
+                let mut params = [[0.0f32; opengp150_core::MAX_SLOT_PARAMS]; BLOCK_COUNT];
+                for i in 0..BLOCK_COUNT {
+                    eids[i] = self.node.dsp.slots[i].effect_id;
+                    params[i] = self.node.dsp.slots[i].params;
+                }
+                let targets = if self.page == UiPage::StompGig {
+                    self.node.global.fssd_quick_knobs
+                } else {
+                    self.node.global.home_quick_knobs
+                };
+                opengp150_core::lcd_ui::build_custom_quick_knobs(
+                    targets,
+                    self.node.global.output_vol,
+                    self.node.dsp.tempo_bpm,
+                    self.node.global.input_level_db,
+                    &eids,
+                    &params,
+                    (self.selected_block as usize).min(BLOCK_COUNT - 1),
+                    0xFF,
+                )
+            } else {
+                [opengp150_core::lcd_ui::QuickKnobView::EMPTY; 3]
+            },
+            active_knob_flash: 0xFF,
+            custom_lcd: &self.node.custom_lcd,
+            custom_eids: None,
+            custom_params: None,
             preset_dirty: self.preset_dirty,
             gr_db_x10: self.gr_db_x10,
             battery_pct: self.node.battery_pct,

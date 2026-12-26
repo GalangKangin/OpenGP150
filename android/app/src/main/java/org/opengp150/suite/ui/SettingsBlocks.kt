@@ -33,6 +33,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +70,7 @@ import org.opengp150.suite.protocol.BlockCatalog
 import org.opengp150.suite.protocol.DrumState
 import org.opengp150.suite.protocol.ExpAssign
 import org.opengp150.suite.protocol.ExpMorphTarget
+import org.opengp150.suite.protocol.GlobalSettings
 import org.opengp150.suite.protocol.OtaCheckState
 import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.protocol.SongEntry
@@ -1566,6 +1570,123 @@ internal fun AppearanceUiBlock(
     }
 }
 
+@Composable
+private fun QuickKnobPickerRow(
+    title: String,
+    values: List<Int>,
+    defaults: List<Int>,
+    onChange: (List<Int>) -> Unit,
+) {
+    val pal = LocalStudioColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, style = MaterialTheme.typography.labelMedium, color = pal.text, fontWeight = FontWeight.SemiBold)
+            OutlinedButton(
+                onClick = { onChange(defaults) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("Reset", style = MaterialTheme.typography.labelSmall, color = pal.muted)
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (slot in 0 until 3) {
+                val cur = values.getOrElse(slot) { defaults[slot] }.coerceIn(0, GlobalSettings.QUICK_KNOB_TARGET_COUNT - 1)
+                var expanded by remember(title, slot) { mutableStateOf(false) }
+                Box(modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { expanded = true },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("K${slot + 1}", style = MaterialTheme.typography.labelSmall, color = pal.muted)
+                            Text(
+                                GlobalSettings.QUICK_KNOB_NAMES.getOrElse(cur) { "P-VOL" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = pal.accent,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = expanded,
+                        onDismissRequest = { expanded = false },
+                        modifier = Modifier.background(pal.surfaceDark),
+                    ) {
+                        GlobalSettings.QUICK_KNOB_NAMES.forEachIndexed { targetIdx, name ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        name,
+                                        color = if (targetIdx == cur) pal.amber else pal.text,
+                                        fontWeight = if (targetIdx == cur) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                onClick = {
+                                    expanded = false
+                                    val next = List(3) { i ->
+                                        if (i == slot) targetIdx else values.getOrElse(i) { defaults[i] }
+                                    }
+                                    onChange(next)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HardwareKnobsEditorContent(
+    vm: MainViewModel,
+    onOpenLcdMaker: (() -> Unit)? = null,
+) {
+    val g = vm.global
+    val customLcd by vm.customLcdLayout.collectAsState()
+    val pal = LocalStudioColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        LiveKnobTargetRow(
+            vm = vm,
+            title = "Edit / Rig Knobs (K1 / K2 / K3)",
+            values = g.homeQuickKnobs,
+            defaults = GlobalSettings.DEFAULT_HOME_QUICK_KNOBS,
+            onChange = { next -> vm.updateGlobal(g.copy(homeQuickKnobs = next)) },
+        )
+        LiveKnobTargetRow(
+            vm = vm,
+            title = "Simplified Knobs (K1 / K2 / K3)",
+            values = g.fssdQuickKnobs,
+            defaults = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+            onChange = { next -> vm.updateGlobal(g.copy(fssdQuickKnobs = next)) },
+        )
+        LiveKnobTargetRow(
+            vm = vm,
+            title = "Custom View Knobs (K1 / K2 / K3)",
+            values = customLcd.knobTargets,
+            defaults = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+            onChange = { next -> vm.saveCustomLcdLayout(customLcd.copy(knobTargets = next)) },
+        )
+        if (onOpenLcdMaker != null) {
+            OutlinedButton(
+                onClick = onOpenLcdMaker,
+                border = BorderStroke(1.dp, pal.accentOrange),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            ) {
+                Text("Open LCD GUI Maker >", color = pal.accentOrange, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DeviceFirmwareBlock(
@@ -1657,6 +1778,25 @@ internal fun DeviceFirmwareBlock(
             "Enable/disable Bluetooth radio from GP-150 Setup -> System menu.",
             style = MaterialTheme.typography.labelSmall,
             color = pal.muted,
+        )
+
+        SettingsSubHeader("DISPLAY & HARDWARE KNOBS", pal.accentOrange)
+
+        var showLcdMaker by remember { mutableStateOf(false) }
+        if (showLcdMaker) {
+            CustomLcdMakerDialog(vm = vm, onDismiss = { showLcdMaker = false })
+        }
+
+        Text("Default View", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        SettingsSegmented(
+            options = listOf("Rig View", "Simplified", "Custom"),
+            selectedIndex = g.startupView.coerceIn(0, GlobalSettings.STARTUP_VIEW_CUSTOM),
+            onSelect = { idx -> vm.updateGlobal(g.copy(startupView = idx)) },
+            accentColor = pal.accentOrange,
+        )
+        HardwareKnobsEditorContent(
+            vm = vm,
+            onOpenLcdMaker = { showLcdMaker = true },
         )
 
         SettingsSubHeader("FIRMWARE & UPDATES", pal.accent)

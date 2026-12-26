@@ -30,7 +30,7 @@ android {
             if (proc.waitFor() == 0 && out.matches(Regex("[0-9a-f]{7,}"))) out else ""
         }.getOrDefault("")).take(8)
         versionCode = propVersionCode ?: 18
-        versionName = propVersionName?.takeIf { it.isNotBlank() } ?: "0.6.0" // x-release-please-version
+        versionName = propVersionName?.takeIf { it.isNotBlank() } ?: "0.6.0-hotfix.1" // x-release-please-version
         buildConfigField("long", "SUITE_BUILD_ID", "${resolvedBuildId}L")
         buildConfigField("String", "SUITE_GIT_HASH", "\"$resolvedGitHash\"")
     }

@@ -113,6 +113,7 @@ mod bare_metal {
     static TICK_MS: AtomicU32 = AtomicU32::new(0);
     static TE_FRAMES: AtomicU32 = AtomicU32::new(0);
     static ATOMIC_METER_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+    static ATOMIC_INPUT_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
     static ATOMIC_BT_I2S_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
     static ATOMIC_AUX_I2S_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
     static ATOMIC_OUTPUT_CLIP: AtomicBool = AtomicBool::new(false);
@@ -1203,14 +1204,19 @@ mod bare_metal {
                 loop_mode.then_some(&*loop_send),
             );
 
-            let blk_pk = opengp150_core::dsp::sanitize_meter_peak(
-                node.dsp.input_peak.max(node.dsp.output_peak),
-            );
+            let blk_pk = opengp150_core::dsp::sanitize_meter_peak(node.dsp.output_peak);
             let prev_pk = opengp150_core::dsp::sanitize_meter_peak(f32::from_bits(
                 ATOMIC_METER_PEAK_BITS.load(Ordering::Relaxed),
             ));
             if blk_pk > prev_pk {
                 ATOMIC_METER_PEAK_BITS.store(blk_pk.to_bits(), Ordering::Relaxed);
+            }
+            let in_pk = opengp150_core::dsp::sanitize_meter_peak(adc_blk_pk);
+            let prev_in_pk = opengp150_core::dsp::sanitize_meter_peak(f32::from_bits(
+                ATOMIC_INPUT_PEAK_BITS.load(Ordering::Relaxed),
+            ));
+            if in_pk > prev_in_pk {
+                ATOMIC_INPUT_PEAK_BITS.store(in_pk.to_bits(), Ordering::Relaxed);
             }
             let bt_blk_pk_clean = opengp150_core::dsp::sanitize_meter_peak(bt_blk_pk);
             let prev_bt_pk = opengp150_core::dsp::sanitize_meter_peak(f32::from_bits(
@@ -1413,6 +1419,7 @@ mod bare_metal {
         }
     }
 
+    #[inline(never)]
     unsafe fn persist_globals(node: &FwNode) {
         let mut g_bytes = [0u8; GlobalSettings::WIRE_LEN];
         let mut g_flash = node.global;
@@ -1423,11 +1430,14 @@ mod bare_metal {
         g_flash.encode(&mut g_bytes);
         let mut wb_bytes = [0u8; opengp150_core::whitebox::OWBX_WIRE_LEN];
         node.dsp.whitebox.spec.encode(&mut wb_bytes);
+        let mut lcd_bytes = [0u8; opengp150_core::CUSTOM_LCD_WIRE_LEN];
+        node.custom_lcd.encode(&mut lcd_bytes);
         let _ = unsafe {
-            flexspi::save_globals_with_whitebox_to_flash(
+            flexspi::save_globals_full_to_flash(
                 node.active_slot,
                 &g_bytes,
                 Some(&wb_bytes),
+                Some(&lcd_bytes),
             )
         };
         unsafe { resync_sai1_after_flash() };
@@ -2019,9 +2029,17 @@ mod bare_metal {
     unsafe fn restore_from_nor_flash(node: &mut FwNode) -> u16 {
         let mut g_bytes = [0u8; GlobalSettings::WIRE_LEN];
         let mut wb_bytes = [0u8; opengp150_core::whitebox::OWBX_WIRE_LEN];
+        let mut lcd_bytes = [0u8; opengp150_core::CUSTOM_LCD_WIRE_LEN];
         let restored_slot = unsafe {
-            flexspi::load_globals_with_whitebox_from_flash(&mut g_bytes, Some(&mut wb_bytes))
+            flexspi::load_globals_full_from_flash(
+                &mut g_bytes,
+                Some(&mut wb_bytes),
+                Some(&mut lcd_bytes),
+            )
         };
+        if let Some(layout) = opengp150_core::CustomLcdLayout::decode(&lcd_bytes) {
+            node.custom_lcd = layout;
+        }
         let mut target_slot = opengp150_core::PRESET_SLOT_MIN;
         if let Some((slot, glen)) = restored_slot {
             if let Some(mut g) = GlobalSettings::decode(&g_bytes[..glen]) {
@@ -2312,9 +2330,16 @@ mod bare_metal {
 
     struct PanelUiState {
         page: lpspi::UiPage,
+        nav: lpspi::LcdNavState,
         ext_host: opengp150_core::ext_host::HostSession,
         ext_host_cursor: u8,
         selected_block: u8,
+        input_meter_level: u8,
+        input_meter_peak: u8,
+        input_meter_clip: bool,
+        output_meter_peak: u8,
+        active_knob_flash: u8,
+        active_knob_flash_until_ms: u32,
         param_cursor: u8,
         param_scroll: u8,
         param_editing: bool,
@@ -2494,6 +2519,112 @@ mod bare_metal {
             apply_headphone_jack_pins(hp_plugged, g.hp_mode);
             controls_uart::set_usb_charge_mode(g.usb_charge);
             lpspi::set_backlight_brightness(g.lcd_brightness);
+        }
+    }
+
+    #[unsafe(link_section = ".sdram_bss")]
+    static UI_FSSD_PARAMS: StaticCell<[[f32; opengp150_core::MAX_SLOT_PARAMS]; BLOCK_COUNT]> =
+        StaticCell::new([[0.0f32; opengp150_core::MAX_SLOT_PARAMS]; BLOCK_COUNT]);
+
+    #[inline(never)]
+    unsafe fn push_pending_scene_sync(node: &mut FwNode, bt: &mut BtLinkState) {
+        if let Some(ev) = unsafe { with_irq_off(|| node.take_pending_scene_sync()) } {
+            node.emit_scene_sync_event(&ev, |sysex| {
+                let _ = unsafe { usb1::send_midi_sysex(sysex) };
+                let _ = bt.queue_ble_midi_tx(sysex);
+            });
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn step_custom_quick_knobs(
+        node: &mut FwNode,
+        panel: &mut PanelUiState,
+        targets: [u8; 3],
+        knob_deltas: [i8; 3],
+        now_ms: u32,
+        pending_bank_save: &mut Option<(u16, u32)>,
+        global_save_due_ms: &mut Option<u32>,
+    ) {
+        let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+        for k in 0..3 {
+            let dk = knob_deltas[k];
+            if dk == 0 {
+                continue;
+            }
+            let target = unsafe {
+                with_irq_off(|| {
+                    let mut eids = [0u32; BLOCK_COUNT];
+                    for i in 0..BLOCK_COUNT {
+                        eids[i] = node.dsp.slots[i].effect_id;
+                    }
+                    lpspi::resolve_quick_knob_target(targets[k], &eids, sel)
+                })
+            };
+            match target {
+                lpspi::QuickKnobTarget::OutputVol => {
+                    let next_vol = unsafe {
+                        with_irq_off(|| {
+                            node.global.output_vol =
+                                (node.global.output_vol as i32 + dk as i32).clamp(0, 100) as u8;
+                            node.global.output_vol
+                        })
+                    };
+                    OUT_TRIM_BITS.store(((next_vol as f32) / 80.0).to_bits(), Ordering::Relaxed);
+                    *global_save_due_ms = Some(now_ms.wrapping_add(600));
+                }
+                lpspi::QuickKnobTarget::Bpm => {
+                    let packed = unsafe {
+                        with_irq_off(|| {
+                            let next_bpm = (node.dsp.tempo_bpm.clamp(40, 240) as i32 + dk as i32)
+                                .clamp(40, 240) as u16;
+                            node.set_drum_bpm(next_bpm);
+                            node.dsp.tempo_bpm = next_bpm;
+                            node.drum.pack_u32()
+                        })
+                    };
+                    DRUM_STATE_PACKED.store(packed, Ordering::Release);
+                }
+                lpspi::QuickKnobTarget::InputDb => {
+                    unsafe {
+                        with_irq_off(|| {
+                            node.global.input_level_db =
+                                (node.global.input_level_db as i32 + dk as i32).clamp(-20, 20) as i8;
+                        });
+                    }
+                    *global_save_due_ms = Some(now_ms.wrapping_add(600));
+                }
+                lpspi::QuickKnobTarget::SlotParam { slot, desc_idx } => {
+                    let old_eid = unsafe { with_irq_off(|| node.dsp.slots[slot].effect_id) };
+                    let p_idx = effect_param_descs(old_eid, slot)
+                        .get(desc_idx)
+                        .map(|d| d.param_idx as usize)
+                        .unwrap_or(usize::MAX);
+                    let needs_muted = param_needs_muted_switch(old_eid, slot, p_idx);
+                    if needs_muted {
+                        unsafe { begin_preset_switch(node) };
+                    }
+                    let mut apply_one = || {
+                        adjust_block_param(node, slot, desc_idx, dk);
+                        node.save_active_to_bank_if_auto();
+                        node.dsp.slots[slot].effect_id
+                    };
+                    let new_eid = if needs_muted {
+                        let e = apply_one();
+                        unsafe { finish_switch_fade_in(node) };
+                        e
+                    } else {
+                        unsafe { with_irq_off(apply_one) }
+                    };
+                    if new_eid != old_eid && slot == sel {
+                        sync_panel_param_menu_eid(panel, new_eid, false);
+                    }
+                    *pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                }
+                lpspi::QuickKnobTarget::Absent => continue,
+            }
+            panel.active_knob_flash = k as u8;
+            panel.active_knob_flash_until_ms = now_ms.wrapping_add(600);
         }
     }
 
@@ -2710,6 +2841,24 @@ mod bare_metal {
             global
         };
         let exp1_b_active = unsafe { with_irq_off(|| node.exp1_b_active) };
+        let need_all_slots = matches!(
+            panel.page,
+            lpspi::UiPage::StompGig
+                | lpspi::UiPage::Home
+                | lpspi::UiPage::CustomMain
+                | lpspi::UiPage::QuickKnobMenu
+        );
+        let mut ui_eids = [0u32; BLOCK_COUNT];
+        let ui_params = if need_all_slots {
+            let p = unsafe { UI_FSSD_PARAMS.borrow_mut() };
+            for i in 0..BLOCK_COUNT {
+                ui_eids[i] = node.dsp.slots[i].effect_id;
+                p[i] = node.dsp.slots[i].params;
+            }
+            Some(p as &[[f32; opengp150_core::MAX_SLOT_PARAMS]; BLOCK_COUNT])
+        } else {
+            None
+        };
         let ui = lpspi::LcdUiState {
             slot,
             preset_name: &mut name_copy,
@@ -2767,6 +2916,44 @@ mod bare_metal {
             save_cursor: panel.save_cursor,
             meter_level,
             meter_clip,
+            input_meter_level: panel.input_meter_level,
+            input_meter_peak: panel.input_meter_peak,
+            input_meter_clip: panel.input_meter_clip,
+            output_meter_peak: panel.output_meter_peak,
+            fssd_knobs: if let Some(params) = ui_params {
+                let targets = match panel.page {
+                    lpspi::UiPage::StompGig => global.fssd_quick_knobs,
+                    lpspi::UiPage::CustomMain => node.custom_lcd.knob_targets,
+                    _ => global.home_quick_knobs,
+                };
+                lpspi::build_custom_quick_knobs(
+                    targets,
+                    global.output_vol,
+                    node.dsp.tempo_bpm,
+                    global.input_level_db,
+                    &ui_eids,
+                    params,
+                    sel,
+                    panel.active_knob_flash,
+                )
+            } else {
+                [lpspi::QuickKnobView::EMPTY; 3]
+            },
+            active_knob_flash: panel.active_knob_flash,
+            custom_lcd: &node.custom_lcd,
+            custom_eids: if matches!(
+                panel.page,
+                lpspi::UiPage::CustomMain | lpspi::UiPage::QuickKnobMenu
+            ) {
+                Some(&ui_eids)
+            } else {
+                None
+            },
+            custom_params: if panel.page == lpspi::UiPage::CustomMain {
+                ui_params
+            } else {
+                None
+            },
             preset_dirty,
             gr_db_x10,
             battery_pct,
@@ -2978,9 +3165,85 @@ mod bare_metal {
                 g.trrs_mic_vol = (g.trrs_mic_vol as i32 + d * step).clamp(0, 100) as u8;
             }
             31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
+            32 => {
+                g.startup_view = (g.startup_view as i32 + d).rem_euclid(3) as u8;
+            }
             _ => return false,
         }
         true
+    }
+
+    #[inline(never)]
+    unsafe fn step_quick_knob_menu_row(
+        node: &mut FwNode,
+        row: usize,
+        delta: i8,
+        now_ms: u32,
+        global_save_due_ms: &mut Option<u32>,
+    ) {
+        if delta == 0 || row >= 9 {
+            return;
+        }
+        let is_custom = unsafe {
+            with_irq_off(|| {
+                let mut eids = [0u32; BLOCK_COUNT];
+                for i in 0..BLOCK_COUNT {
+                    eids[i] = node.dsp.slots[i].effect_id;
+                }
+                if row < 3 {
+                    let c = node.global.home_quick_knobs[row];
+                    node.global.home_quick_knobs[row] =
+                        lpspi::step_valid_quick_knob_target(c, delta, &eids);
+                    false
+                } else if row < 6 {
+                    let i = row - 3;
+                    let c = node.global.fssd_quick_knobs[i];
+                    node.global.fssd_quick_knobs[i] =
+                        lpspi::step_valid_quick_knob_target(c, delta, &eids);
+                    false
+                } else {
+                    let i = row - 6;
+                    let c = node.custom_lcd.knob_targets[i];
+                    node.custom_lcd.knob_targets[i] =
+                        lpspi::step_valid_quick_knob_target(c, delta, &eids);
+                    node.pending_lcd_layout_save = true;
+                    true
+                }
+            })
+        };
+        if !is_custom {
+            *global_save_due_ms = Some(now_ms.wrapping_add(800));
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn reset_quick_knob_menu_row(
+        node: &mut FwNode,
+        row: usize,
+        now_ms: u32,
+        global_save_due_ms: &mut Option<u32>,
+    ) {
+        let is_custom = unsafe {
+            with_irq_off(|| match row {
+                9 => {
+                    node.global.home_quick_knobs = opengp150_core::DEFAULT_HOME_QUICK_KNOBS;
+                    false
+                }
+                10 => {
+                    node.global.fssd_quick_knobs = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                    false
+                }
+                11 => {
+                    node.custom_lcd.knob_targets = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
+                    node.pending_lcd_layout_save = true;
+                    true
+                }
+                _ => true,
+            })
+        };
+        if !is_custom {
+            *global_save_due_ms = Some(now_ms.wrapping_add(800));
+        }
     }
 
     fn adjust_global_eq_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
@@ -3140,6 +3403,13 @@ mod bare_metal {
             bt.set_trrs_mic_active(
                 HP_PLUGGED_STATE.load(Ordering::Relaxed) && node.global.hp_mode == 1,
             );
+        }
+        if changed && item_idx == 32 {
+            panel.nav.set_main_view(match node.global.startup_view {
+                opengp150_core::STARTUP_VIEW_SIMPLIFIED => lpspi::UiPage::StompGig,
+                opengp150_core::STARTUP_VIEW_CUSTOM => lpspi::UiPage::CustomMain,
+                _ => lpspi::UiPage::Home,
+            });
         }
         (changed, changed)
     }
@@ -3373,11 +3643,19 @@ mod bare_metal {
             );
             BT_AUDIO_ACTIVE.store(false, Ordering::Release);
             controls_uart::set_panel_led(false);
+            let boot_nav = lpspi::LcdNavState::new(node.global.startup_view);
             let mut panel = PanelUiState {
-                page: lpspi::UiPage::Home,
+                page: boot_nav.main_view,
+                nav: boot_nav,
                 ext_host: opengp150_core::ext_host::HostSession::new(),
                 ext_host_cursor: 0,
                 selected_block: 3, // NAM default focus
+                input_meter_level: 0,
+                input_meter_peak: 0,
+                input_meter_clip: false,
+                output_meter_peak: 0,
+                active_knob_flash: 0xFF,
+                active_knob_flash_until_ms: 0,
                 param_cursor: 0,
                 param_scroll: 0,
                 param_editing: false,
@@ -3476,6 +3754,13 @@ mod bare_metal {
             let mut last_looper_ui_ms: u32 = 0;
             let mut last_gain_cal_ui_ms: u32 = 0;
             let mut meter_env: f32 = 0.0;
+            let mut in_meter_env: f32 = 0.0;
+            let mut in_peak_hold: u8 = 0;
+            let mut in_peak_hold_until_ms: u32 = 0;
+            let mut out_peak_hold: u8 = 0;
+            let mut out_peak_hold_until_ms: u32 = 0;
+            let mut in_clip_until_ms: u32 = 0;
+            let mut in_clip_latched = false;
             let mut meter_clip_until_ms: u32 = 0;
             let mut meter_clip_latched = false;
             let mut meter_level_pct: u8 = 0;
@@ -4128,6 +4413,22 @@ mod bare_metal {
                                         as u8;
                                 }
                             }
+                            lpspi::UiPage::QuickKnobMenu => {
+                                if panel.param_editing {
+                                    step_quick_knob_menu_row(
+                                        node,
+                                        panel.global_eq_cursor as usize,
+                                        d_para,
+                                        now_ms,
+                                        &mut global_save_due_ms,
+                                    );
+                                } else {
+                                    panel.global_eq_cursor = ((panel.global_eq_cursor as i16
+                                        + d_para_menu as i16)
+                                        .rem_euclid(lpspi::QUICK_KNOB_MENU_ITEMS as i16))
+                                        as u8;
+                                }
+                            }
                             lpspi::UiPage::ExpMenu => {
                                 if panel.exp_cal_step == 0 {
                                     if panel.param_editing {
@@ -4216,7 +4517,13 @@ mod bare_metal {
                                     as u8;
                                 full_clear_next = true;
                             }
-                            lpspi::UiPage::StompGig => {}
+                            lpspi::UiPage::StompGig | lpspi::UiPage::CustomMain => {
+                                // Dedicated PARA turn on FSSD / Custom: browse presets directly — NEVER touch selected_block!
+                                flush_pending_bank_save(node, &mut pending_bank_save);
+                                step_preset_glitch_free(node, d_para_menu);
+                                emit_pc_feedback_if_enabled(node, bt);
+                                global_save_due_ms = Some(now_ms.wrapping_add(500));
+                            }
                         }
                         ui_dirty = true;
                     }
@@ -4225,46 +4532,16 @@ mod bare_metal {
                     if knob_deltas != [0, 0, 0] {
                         match panel.page {
                             lpspi::UiPage::Home => {
-                                let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
-                                let old_eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
-                                if !opengp150_core::is_effect_empty(old_eid) {
-                                    let home_descs = effect_param_descs(old_eid, sel);
-                                    let needs_muted = knob_deltas.iter().enumerate().any(|(k, &dk)| {
-                                        dk != 0
-                                            && param_needs_muted_switch(
-                                                old_eid,
-                                                sel,
-                                                home_descs
-                                                    .get(k)
-                                                    .map(|d| d.param_idx as usize)
-                                                    .unwrap_or(usize::MAX),
-                                            )
-                                    });
-                                    if needs_muted {
-                                        begin_preset_switch(node);
-                                    }
-                                    let mut apply_knobs = || {
-                                        for (k, &dk) in knob_deltas.iter().enumerate() {
-                                            if dk != 0 {
-                                                adjust_block_param(node, sel, k, dk);
-                                            }
-                                        }
-                                        node.save_active_to_bank_if_auto();
-                                        node.dsp.slots[sel].effect_id
-                                    };
-                                    let new_eid = if needs_muted {
-                                        let e = apply_knobs();
-                                        finish_switch_fade_in(node);
-                                        e
-                                    } else {
-                                        with_irq_off(apply_knobs)
-                                    };
-                                    if new_eid != old_eid {
-                                        sync_panel_param_menu_eid(&mut panel, new_eid, false);
-                                    }
-                                    pending_bank_save =
-                                        Some((node.active_slot, now_ms.wrapping_add(600)));
-                                }
+                                let targets = with_irq_off(|| node.global.home_quick_knobs);
+                                step_custom_quick_knobs(
+                                    node,
+                                    &mut panel,
+                                    targets,
+                                    knob_deltas,
+                                    now_ms,
+                                    &mut pending_bank_save,
+                                    &mut global_save_due_ms,
+                                );
                             }
                             lpspi::UiPage::BlockParams if external_page => {
                                 if panel.ext_host_cursor == 0 {
@@ -4426,6 +4703,22 @@ mod bare_metal {
                                     }
                                 }
                             }
+                            lpspi::UiPage::QuickKnobMenu => {
+                                let cur = (panel.global_eq_cursor as usize)
+                                    .min(lpspi::QUICK_KNOB_MENU_ITEMS - 1);
+                                let scroll = cur.saturating_sub(4);
+                                for (k, &dk) in knob_deltas.iter().enumerate() {
+                                    if dk != 0 {
+                                        step_quick_knob_menu_row(
+                                            node,
+                                            scroll + k,
+                                            dk,
+                                            now_ms,
+                                            &mut global_save_due_ms,
+                                        );
+                                    }
+                                }
+                            }
                             lpspi::UiPage::ExpMenu => {
                                 if panel.exp_cal_step == 0 {
                                     let cur = (panel.exp_cursor as usize)
@@ -4511,7 +4804,30 @@ mod bare_metal {
                                     full_clear_next = true;
                                 }
                             }
-                            lpspi::UiPage::StompGig => {}
+                            lpspi::UiPage::CustomMain => {
+                                let targets = with_irq_off(|| node.custom_lcd.knob_targets);
+                                step_custom_quick_knobs(
+                                    node,
+                                    &mut panel,
+                                    targets,
+                                    knob_deltas,
+                                    now_ms,
+                                    &mut pending_bank_save,
+                                    &mut global_save_due_ms,
+                                );
+                            }
+                            lpspi::UiPage::StompGig => {
+                                let targets = with_irq_off(|| node.global.fssd_quick_knobs);
+                                step_custom_quick_knobs(
+                                    node,
+                                    &mut panel,
+                                    targets,
+                                    knob_deltas,
+                                    now_ms,
+                                    &mut pending_bank_save,
+                                    &mut global_save_due_ms,
+                                );
+                            }
                         }
                         ui_dirty = true;
                     }
@@ -4862,12 +5178,14 @@ mod bare_metal {
                                     panel.page,
                                     lpspi::UiPage::GlobalMenu
                                         | lpspi::UiPage::GlobalEqMenu
+                                        | lpspi::UiPage::QuickKnobMenu
                                         | lpspi::UiPage::ExpMenu
                                         | lpspi::UiPage::HelpGuide
                                 ) {
-                                    panel.page = lpspi::UiPage::Home;
+                                    panel.page = panel.nav.pop_return_screen();
                                     panel.global_subpage = None;
                                 } else {
+                                    panel.nav.record_enter_overlay(panel.page);
                                     panel.page = lpspi::UiPage::GlobalMenu;
                                     panel.global_subpage = None;
                                     panel.global_cursor = 0;
@@ -5033,6 +5351,12 @@ mod bare_metal {
                                                         panel.param_editing = false;
                                                         full_clear_next = true;
                                                     }
+                                                    33 => {
+                                                        panel.page = lpspi::UiPage::QuickKnobMenu;
+                                                        panel.global_eq_cursor = 0;
+                                                        panel.param_editing = false;
+                                                        full_clear_next = true;
+                                                    }
                                                     13 => {
                                                         panel.page = lpspi::UiPage::ExpMenu;
                                                         panel.exp_draft.begin(&with_irq_off(|| node.global));
@@ -5100,6 +5424,20 @@ mod bare_metal {
                                             panel.param_editing = !panel.param_editing;
                                             ui_dirty = true;
                                         }
+                                        lpspi::UiPage::QuickKnobMenu => {
+                                            let row = panel.global_eq_cursor as usize;
+                                            if row >= 9 {
+                                                reset_quick_knob_menu_row(
+                                                    node,
+                                                    row,
+                                                    now_ms,
+                                                    &mut global_save_due_ms,
+                                                );
+                                            } else {
+                                                panel.param_editing = !panel.param_editing;
+                                            }
+                                            ui_dirty = true;
+                                        }
                                         lpspi::UiPage::ExpMenu => {
                                             if handle_exp_confirm_button(
                                                 node,
@@ -5148,8 +5486,19 @@ mod bare_metal {
                                             full_clear_next = true;
                                             ui_dirty = true;
                                         }
+                                        lpspi::UiPage::CustomMain => {
+                                            panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
+                                            panel.page = lpspi::UiPage::Home;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
                                         lpspi::UiPage::StompGig => {
-                                            panel.stomp_help_open = !panel.stomp_help_open;
+                                            if panel.stomp_help_open {
+                                                panel.stomp_help_open = false;
+                                            } else {
+                                                panel.nav.record_enter_overlay(lpspi::UiPage::StompGig);
+                                                panel.page = lpspi::UiPage::Home;
+                                            }
                                             full_clear_next = true;
                                             ui_dirty = true;
                                         }
@@ -5160,6 +5509,11 @@ mod bare_metal {
                                         with_irq_off(|| {
                                             node.tuner.enabled = false;
                                         });
+                                        let ret = panel.nav.pop_tuner_return();
+                                        if panel.page != ret {
+                                            panel.page = ret;
+                                            full_clear_next = true;
+                                        }
                                     } else if panel.page == lpspi::UiPage::StompGig && panel.stomp_help_open {
                                         panel.stomp_help_open = false;
                                         full_clear_next = true;
@@ -5171,12 +5525,18 @@ mod bare_metal {
                                     } else if panel.page == lpspi::UiPage::ExpMenu && panel.param_editing {
                                         panel.exp_draft.cancel(&with_irq_off(|| node.global));
                                         panel.param_editing = false;
+                                    } else if panel.page == lpspi::UiPage::QuickKnobMenu && panel.param_editing {
+                                        panel.param_editing = false;
                                     } else if matches!(
                                         panel.page,
                                         lpspi::UiPage::ExpMenu
                                             | lpspi::UiPage::GlobalEqMenu
+                                            | lpspi::UiPage::QuickKnobMenu
                                             | lpspi::UiPage::HelpGuide
                                     ) {
+                                        if panel.page == lpspi::UiPage::QuickKnobMenu {
+                                            panel.global_subpage = Some(5);
+                                        }
                                         if panel.page == lpspi::UiPage::ExpMenu && panel.exp_draft.dirty {
                                             if commit_exp_panel_draft(
                                                 node,
@@ -5198,10 +5558,15 @@ mod bare_metal {
                                         panel.param_editing = false;
                                         full_clear_next = true;
                                     } else if panel.page == lpspi::UiPage::Home {
-                                        panel.page = lpspi::UiPage::StompGig;
-                                        panel.stomp_help_open = false;
-                                        panel.param_editing = false;
-                                        full_clear_next = true;
+                                        if matches!(
+                                            panel.nav.main_view,
+                                            lpspi::UiPage::StompGig | lpspi::UiPage::CustomMain
+                                        ) {
+                                            panel.page = panel.nav.main_view;
+                                            panel.stomp_help_open = false;
+                                            panel.param_editing = false;
+                                            full_clear_next = true;
+                                        }
                                     } else if panel.page == lpspi::UiPage::GlobalMenu && panel.factory_reset_arm {
                                         panel.factory_reset_arm = false;
                                     } else if panel.page == lpspi::UiPage::GlobalMenu && panel.param_editing {
@@ -5213,8 +5578,8 @@ mod bare_metal {
                                         panel.param_editing = false;
                                         panel.factory_reset_arm = false;
                                         full_clear_next = true;
-                                    } else if panel.page != lpspi::UiPage::Home {
-                                        panel.page = lpspi::UiPage::Home;
+                                    } else if panel.page != panel.nav.pop_return_screen() {
+                                        panel.page = panel.nav.pop_return_screen();
                                         panel.global_subpage = None;
                                         panel.stomp_help_open = false;
                                         panel.param_editing = false;
@@ -5226,12 +5591,27 @@ mod bare_metal {
                                 }
                                 if (rising & controls_uart::SW_PARA_PUSH) != 0 {
                                     match panel.page {
+                                        lpspi::UiPage::CustomMain => {
+                                            panel.stomp_help_open = false;
+                                            panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
+                                            panel.page = lpspi::UiPage::Home;
+                                            panel.param_editing = false;
+                                            full_clear_next = true;
+                                        }
                                         lpspi::UiPage::StompGig if panel.stomp_help_open => {
                                             panel.stomp_help_open = false;
                                             full_clear_next = true;
                                         }
-                                        lpspi::UiPage::Home | lpspi::UiPage::StompGig => {
+                                        lpspi::UiPage::StompGig => {
                                             panel.stomp_help_open = false;
+                                            panel.nav.record_enter_overlay(lpspi::UiPage::StompGig);
+                                            panel.page = lpspi::UiPage::Home;
+                                            panel.param_editing = false;
+                                            full_clear_next = true;
+                                        }
+                                        lpspi::UiPage::Home => {
+                                            panel.stomp_help_open = false;
+                                            panel.nav.record_enter_overlay(lpspi::UiPage::Home);
                                             panel.page = lpspi::UiPage::BlockParams;
                                             panel.param_cursor = 0;
                                             panel.param_scroll = 0;
@@ -5271,6 +5651,11 @@ mod bare_metal {
                                                 let cur = lpspi::global_subpage_item_idx(cat, panel.global_cursor);
                                                 if cur == 12 {
                                                     panel.page = lpspi::UiPage::GlobalEqMenu;
+                                                    panel.param_editing = false;
+                                                    full_clear_next = true;
+                                                } else if cur == 33 {
+                                                    panel.page = lpspi::UiPage::QuickKnobMenu;
+                                                    panel.global_eq_cursor = 0;
                                                     panel.param_editing = false;
                                                     full_clear_next = true;
                                                 } else if cur == 13 {
@@ -5316,7 +5701,7 @@ mod bare_metal {
                                                         panel.param_editing = false;
                                                         full_clear_next = true;
                                                     }
-                                                } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31) {
+                                                } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32) {
                                                     let (_, should_persist) = apply_global_panel_step(
                                                         node, &mut panel, bt, cur, 1,
                                                     );
@@ -5341,6 +5726,19 @@ mod bare_metal {
                                                 if with_irq_off(|| adjust_global_eq_item(node, cur, 1)) {
                                                     global_save_due_ms = Some(now_ms.wrapping_add(800));
                                                 }
+                                            } else {
+                                                panel.param_editing = !panel.param_editing;
+                                            }
+                                        }
+                                        lpspi::UiPage::QuickKnobMenu => {
+                                            let row = panel.global_eq_cursor as usize;
+                                            if row >= 9 {
+                                                reset_quick_knob_menu_row(
+                                                    node,
+                                                    row,
+                                                    now_ms,
+                                                    &mut global_save_due_ms,
+                                                );
                                             } else {
                                                 panel.param_editing = !panel.param_editing;
                                             }
@@ -5440,7 +5838,7 @@ mod bare_metal {
                     let fs_mask = (u8::from((stable_sw & controls_uart::SW_FS_A) != 0) * opengp150_core::fs_ctrl::FS_BIT_A)
                         | (u8::from((stable_sw & controls_uart::SW_FS_B) != 0) * opengp150_core::fs_ctrl::FS_BIT_B);
                     let fs_ctx = match panel.page {
-                        lpspi::UiPage::StompGig => opengp150_core::fs_ctrl::FsContext::StompDeck,
+                        lpspi::UiPage::StompGig | lpspi::UiPage::CustomMain => opengp150_core::fs_ctrl::FsContext::StompDeck,
                         lpspi::UiPage::Looper => opengp150_core::fs_ctrl::FsContext::Looper,
                         lpspi::UiPage::DrumMenu => opengp150_core::fs_ctrl::FsContext::Drum,
                         _ => opengp150_core::fs_ctrl::FsContext::Normal,
@@ -5463,14 +5861,24 @@ mod bare_metal {
                     match fs_act {
                         opengp150_core::fs_ctrl::FsAction::None => {}
                         opengp150_core::fs_ctrl::FsAction::TunerToggle => {
-                            with_irq_off(|| {
+                            let now_on = with_irq_off(|| {
                                 node.tuner.enabled = !node.tuner.enabled;
+                                node.tuner.enabled
                             });
-                            if node.tuner.enabled && panel.page != lpspi::UiPage::Home {
-                                panel.page = lpspi::UiPage::Home;
-                                panel.param_editing = false;
-                                panel.exp_cal_step = 0;
-                                full_clear_next = true;
+                            if now_on {
+                                panel.nav.record_enter_tuner(panel.page);
+                                if !lpspi::LcdNavState::is_main(panel.page) {
+                                    panel.page = panel.nav.main_view;
+                                    panel.param_editing = false;
+                                    panel.exp_cal_step = 0;
+                                    full_clear_next = true;
+                                }
+                            } else {
+                                let ret = panel.nav.pop_tuner_return();
+                                if panel.page != ret {
+                                    panel.page = ret;
+                                    full_clear_next = true;
+                                }
                             }
                             ui_dirty = true;
                         }
@@ -5484,6 +5892,11 @@ mod bare_metal {
                             with_irq_off(|| {
                                 node.tuner.enabled = false;
                             });
+                            let ret = panel.nav.pop_tuner_return();
+                            if panel.page != ret {
+                                panel.page = ret;
+                                full_clear_next = true;
+                            }
                             ui_dirty = true;
                         }
                         opengp150_core::fs_ctrl::FsAction::CycleQuickMode(next_mode) => {
@@ -5541,11 +5954,12 @@ mod bare_metal {
                             ui_dirty = true;
                         }
                         opengp150_core::fs_ctrl::FsAction::ToggleLooperPage => {
-                            panel.page = if panel.page == lpspi::UiPage::Looper {
-                                lpspi::UiPage::Home
+                            if panel.page == lpspi::UiPage::Looper {
+                                panel.page = panel.nav.pop_return_screen();
                             } else {
-                                lpspi::UiPage::Looper
-                            };
+                                panel.nav.record_enter_overlay(panel.page);
+                                panel.page = lpspi::UiPage::Looper;
+                            }
                             panel.param_editing = false;
                             full_clear_next = true;
                             ui_dirty = true;
@@ -5656,6 +6070,9 @@ mod bare_metal {
                         pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
                         ui_dirty = true;
                     }
+                    // Push unsolicited Scene-Sync event over USB-MIDI & BLE whenever scene changed
+                    // (footswitch, LCD, MIDI CC#69, Setlist, USB, BLE).
+                    push_pending_scene_sync(node, bt);
                     if node.pending_scene_asset_sync {
                         node.pending_scene_asset_sync = false;
                         with_irq_off(|| {
@@ -5825,6 +6242,15 @@ mod bare_metal {
                     }
 
                     if !node.bulk.is_active() && !node.bulk_commit_pending {
+                        let lcd_dirty = with_irq_off(|| {
+                            let d = node.pending_lcd_layout_save;
+                            node.pending_lcd_layout_save = false;
+                            d
+                        });
+                        if lcd_dirty {
+                            global_save_due_ms = Some(now_ms.wrapping_add(400));
+                            ui_dirty = true;
+                        }
                         if let Some(due) = global_save_due_ms
                             && now_ms.wrapping_sub(due) < 0x8000_0000
                         {
@@ -5868,37 +6294,93 @@ mod bare_metal {
                     };
                     node.set_lcd_gr_slot(lcd_gr_slot);
 
+                    if panel.active_knob_flash != 0xFF
+                        && now_ms.wrapping_sub(panel.active_knob_flash_until_ms) < 0x8000_0000
+                    {
+                        panel.active_knob_flash = 0xFF;
+                        passive_ui_dirty = true;
+                    }
+
                     if now_ms.wrapping_sub(last_meter_ms) >= 75 {
                         last_meter_ms = now_ms;
                         let meter_block_peak = opengp150_core::dsp::sanitize_meter_peak(
                             f32::from_bits(ATOMIC_METER_PEAK_BITS.swap(0, Ordering::AcqRel)),
                         );
+                        let in_block_peak = opengp150_core::dsp::sanitize_meter_peak(
+                            f32::from_bits(ATOMIC_INPUT_PEAK_BITS.swap(0, Ordering::AcqRel)),
+                        );
                         if ATOMIC_OUTPUT_CLIP.swap(false, Ordering::AcqRel) {
                             meter_clip_latched = true;
                             meter_clip_until_ms = now_ms.wrapping_add(1500);
                         }
+                        if in_block_peak >= 0.94 {
+                            in_clip_latched = true;
+                            in_clip_until_ms = now_ms.wrapping_add(1500);
+                        }
                         if !meter_env.is_finite() {
                             meter_env = 0.0;
                         }
+                        if !in_meter_env.is_finite() {
+                            in_meter_env = 0.0;
+                        }
                         meter_env = meter_block_peak.max(meter_env * 0.78).clamp(0.0, 4.0);
+                        in_meter_env = in_block_peak.max(in_meter_env * 0.78).clamp(0.0, 4.0);
                         if meter_env < 0.002 {
                             meter_env = 0.0;
                         }
+                        if in_meter_env < 0.002 {
+                            in_meter_env = 0.0;
+                        }
                         let prev_clip = meter_clip_latched;
+                        let prev_in_clip = in_clip_latched;
                         if meter_clip_latched && now_ms.wrapping_sub(meter_clip_until_ms) < 0x8000_0000 {
                             meter_clip_latched = false;
+                        }
+                        if in_clip_latched && now_ms.wrapping_sub(in_clip_until_ms) < 0x8000_0000 {
+                            in_clip_latched = false;
                         }
                         let next_pct = if meter_clip_latched {
                             100
                         } else {
                             peak_to_meter_pct(meter_env)
                         };
-                        if panel.page == lpspi::UiPage::Home
-                            && (next_pct != meter_level_pct || meter_clip_latched != prev_clip)
+                        let next_in_pct = if in_clip_latched {
+                            100
+                        } else {
+                            peak_to_meter_pct(in_meter_env)
+                        };
+                        if next_in_pct >= in_peak_hold {
+                            in_peak_hold = next_in_pct;
+                            in_peak_hold_until_ms = now_ms.wrapping_add(650);
+                        } else if now_ms.wrapping_sub(in_peak_hold_until_ms) < 0x8000_0000 {
+                            in_peak_hold = in_peak_hold.saturating_sub(6).max(next_in_pct);
+                        }
+                        if next_pct >= out_peak_hold {
+                            out_peak_hold = next_pct;
+                            out_peak_hold_until_ms = now_ms.wrapping_add(650);
+                        } else if now_ms.wrapping_sub(out_peak_hold_until_ms) < 0x8000_0000 {
+                            out_peak_hold = out_peak_hold.saturating_sub(6).max(next_pct);
+                        }
+                        let any_meter_changed = next_pct != meter_level_pct
+                            || meter_clip_latched != prev_clip
+                            || next_in_pct != panel.input_meter_level
+                            || in_clip_latched != prev_in_clip
+                            || in_peak_hold != panel.input_meter_peak
+                            || out_peak_hold != panel.output_meter_peak;
+                        if matches!(
+                            panel.page,
+                            lpspi::UiPage::Home
+                                | lpspi::UiPage::StompGig
+                                | lpspi::UiPage::CustomMain
+                        ) && any_meter_changed
                         {
                             passive_ui_dirty = true;
                         }
                         meter_level_pct = next_pct;
+                        panel.input_meter_level = next_in_pct;
+                        panel.input_meter_peak = in_peak_hold;
+                        panel.input_meter_clip = in_clip_latched;
+                        panel.output_meter_peak = out_peak_hold;
 
                         if lcd_gr_slot.is_some() {
                             let cur_gr_x10 = with_irq_off(|| {

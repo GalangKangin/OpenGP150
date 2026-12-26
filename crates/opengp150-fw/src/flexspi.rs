@@ -782,11 +782,25 @@ unsafe fn program_span(flash_offset: u32, data: &[u8]) -> bool {
     true
 }
 
-/// Persists `active_slot`, global settings (`<= 156 B`, split around `OWBX` at `64..144`), and optional `OWBX` Whitebox spec (`80 B`) at `0x00F0_0000`.
+/// Persists `active_slot`, global settings (`<= 156 B`, split around `OWBX` at `64..144`), and optional `OWBX` Whitebox spec (`80 B`) at `0x00F0_0000`,
+/// preserving any existing `CustomLcdLayout` stored at `0x00F0_0100`.
+#[allow(dead_code)]
 pub unsafe fn save_globals_with_whitebox_to_flash(
     active_slot: u16,
     global_bytes: &[u8],
     whitebox_bytes: Option<&[u8]>,
+) -> bool {
+    unsafe { save_globals_full_to_flash(active_slot, global_bytes, whitebox_bytes, None) }
+}
+
+/// Persists `active_slot`, global settings (`<= 156 B`), optional `OWBX` Whitebox (`80 B`) at `FLASH_SAVE_BASE` (`0x00F0_0000`),
+/// and optional `CustomLcdLayout` (`223 B`) atomically at `FLASH_SAVE_BASE + 256` (`0x00F0_0100..0x00F0_01FF`) within the same 4 KB sector.
+#[inline(never)]
+pub unsafe fn save_globals_full_to_flash(
+    active_slot: u16,
+    global_bytes: &[u8],
+    whitebox_bytes: Option<&[u8]>,
+    custom_lcd: Option<&[u8]>,
 ) -> bool {
     let len = global_bytes.len();
     if len > 156 {
@@ -809,13 +823,38 @@ pub unsafe fn save_globals_with_whitebox_to_flash(
     }
     let crc = opengp150_core::crc16_modbus(&buf[0..254]);
     buf[254..256].copy_from_slice(&crc.to_le_bytes());
+
+    let mut lcd_page = [0u8; 256];
+    let has_lcd_page = if let Some(lcd) = custom_lcd {
+        if lcd.len() == opengp150_core::CUSTOM_LCD_WIRE_LEN {
+            lcd_page[..lcd.len()].copy_from_slice(lcd);
+            true
+        } else {
+            false
+        }
+    } else if unsafe { ip_read(FLASH_SAVE_BASE + 256, &mut lcd_page) }
+        && lcd_page[0..4] == opengp150_core::CUSTOM_LCD_MAGIC
+    {
+        true
+    } else {
+        false
+    };
+
     for _attempt in 0..2 {
-        let ok = unsafe {
+        let ok0 = unsafe {
             erase_sector_4k(FLASH_SAVE_BASE)
                 && program_span(FLASH_SAVE_BASE, &buf)
                 && verify_span_ip(FLASH_SAVE_BASE, &buf)
         };
-        if ok {
+        if !ok0 {
+            continue;
+        }
+        if !has_lcd_page
+            || unsafe {
+                program_span(FLASH_SAVE_BASE + 256, &lcd_page)
+                    && verify_span_ip(FLASH_SAVE_BASE + 256, &lcd_page)
+            }
+        {
             return true;
         }
     }
@@ -823,9 +862,21 @@ pub unsafe fn save_globals_with_whitebox_to_flash(
 }
 
 /// Loads persisted `(active_slot, global_len)`, global settings (`21..=156 B`), and optional `OWBX` Whitebox bytes from `0x00F0_0000`.
+#[allow(dead_code)]
 pub unsafe fn load_globals_with_whitebox_from_flash(
     global_bytes: &mut [u8],
     whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
+) -> Option<(u16, usize)> {
+    unsafe { load_globals_full_from_flash(global_bytes, whitebox_out, None) }
+}
+
+/// Loads persisted `(active_slot, global_len)`, global settings, optional `OWBX` Whitebox (`0x00F0_0000`),
+/// and optional `CustomLcdLayout` (`0x00F0_0100`, 223 B; left untouched/zeroed if absent or invalid).
+#[inline(never)]
+pub unsafe fn load_globals_full_from_flash(
+    global_bytes: &mut [u8],
+    whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
+    custom_lcd_out: Option<&mut [u8; opengp150_core::CUSTOM_LCD_WIRE_LEN]>,
 ) -> Option<(u16, usize)> {
     let mut buf = [0u8; 256];
     if !unsafe { ip_read(FLASH_SAVE_BASE, &mut buf) } {
@@ -853,6 +904,17 @@ pub unsafe fn load_globals_with_whitebox_from_flash(
         && buf[64..68] == opengp150_core::whitebox::OWBX_MAGIC
     {
         wb_dst.copy_from_slice(&buf[64..64 + opengp150_core::whitebox::OWBX_WIRE_LEN]);
+    }
+    if let Some(lcd_dst) = custom_lcd_out {
+        let mut lcd_page = [0u8; 256];
+        if unsafe { ip_read(FLASH_SAVE_BASE + 256, &mut lcd_page) }
+            && opengp150_core::CustomLcdLayout::decode(
+                &lcd_page[..opengp150_core::CUSTOM_LCD_WIRE_LEN],
+            )
+            .is_some()
+        {
+            lcd_dst.copy_from_slice(&lcd_page[..opengp150_core::CUSTOM_LCD_WIRE_LEN]);
+        }
     }
     Some((u16::from_le_bytes([buf[4], buf[5]]), len))
 }

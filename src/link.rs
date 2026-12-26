@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use opengp150_core::fw_node::{FwNode, FwSysExReceiver};
+use opengp150_core::{
+    CMD_CUSTOM_LCD_LAYOUT, CMD_CUSTOM_SCENE_SYNC, CustomLcdLayout, SceneSyncEvent,
+};
 
 use crate::ble::BleMidiTransport;
 use crate::firmware::FirmwarePackage;
@@ -269,6 +272,7 @@ pub struct Link {
     rx: Receiver<Result<RxEvent, String>>,
     next_tag: u8,
     last_rx_tag: Arc<AtomicU8>,
+    pending_scene_syncs: Vec<SceneSyncEvent>,
 }
 
 impl Link {
@@ -397,6 +401,7 @@ impl Link {
             rx,
             next_tag: 1,
             last_rx_tag,
+            pending_scene_syncs: Vec::new(),
         };
         let syn = build_syn_sysex(0x02);
         if trace_midi {
@@ -489,6 +494,29 @@ impl Link {
         )
     }
 
+    fn record_if_scene_sync(&mut self, pkt: &Packet) -> bool {
+        if pkt.cmd == CMD_CUSTOM_SCENE_SYNC {
+            if let Some(ev) = SceneSyncEvent::decode(&pkt.body) {
+                self.pending_scene_syncs.push(ev);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn drain_rx_preserving_pushes(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            if let Ok(RxEvent::Packet(pkt)) = ev {
+                let _ = self.record_if_scene_sync(&pkt);
+            }
+        }
+    }
+
+    pub fn drain_scene_sync_events(&mut self) -> Vec<SceneSyncEvent> {
+        self.drain_rx_preserving_pushes();
+        std::mem::take(&mut self.pending_scene_syncs)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn command_with_timeout_progress(
         &mut self,
@@ -500,7 +528,7 @@ impl Link {
         timeout: Duration,
         mut on_tx_progress: impl FnMut(usize, usize, bool),
     ) -> Result<Option<Packet>, String> {
-        while self.rx.try_recv().is_ok() {}
+        self.drain_rx_preserving_pushes();
         let tag = self.next_tag;
         self.next_tag = (self.next_tag % 127) + 1;
 
@@ -552,6 +580,9 @@ impl Link {
             let remain = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(remain.min(Duration::from_millis(50))) {
                 Ok(Ok(RxEvent::Packet(pkt))) => {
+                    if self.record_if_scene_sync(&pkt) {
+                        continue;
+                    }
                     let rx_tag = self.last_rx_tag.load(Ordering::Relaxed);
                     let ack = ack_sysex(rx_tag);
                     if trace_midi {
@@ -669,6 +700,9 @@ impl Link {
             let remain = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(remain.min(Duration::from_millis(60))) {
                 Ok(Ok(RxEvent::Packet(pkt))) => {
+                    if self.record_if_scene_sync(&pkt) {
+                        continue;
+                    }
                     let rx_tag = self.last_rx_tag.load(Ordering::Relaxed);
                     let _ = self.transport.send_nonblocking(&ack_sysex(rx_tag));
                     if pkt.cmd == CMD_CUSTOM_BULK_XFER
@@ -697,7 +731,7 @@ impl Link {
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
         let mut last_err = "timed out waiting for HTFW ACK".to_string();
         for attempt in 0..=HTFW_MAX_RETRIES {
-            while self.rx.try_recv().is_ok() {}
+            self.drain_rx_preserving_pushes();
             if trace_midi {
                 eprintln!("[MIDI TX HTFW {}B attempt={}] {:02x?}", sysex.len(), attempt, sysex);
             }
@@ -740,6 +774,7 @@ pub struct VirtualFirmware {
     rx: Box<FwSysExReceiver>,
     host_parser: Parser,
     next_tag: u8,
+    pending_scene_syncs: Vec<SceneSyncEvent>,
 }
 
 /// Allocates and initializes a [`FwNode`] directly on the heap without staging ~600 KiB on the stack.
@@ -765,6 +800,7 @@ impl Default for VirtualFirmware {
             rx: Box::default(),
             host_parser: Parser::default(),
             next_tag: 1,
+            pending_scene_syncs: Vec::new(),
         }
     }
 }
@@ -803,6 +839,9 @@ impl VirtualFirmware {
                 }
             }
         }
+        if let Some(ev) = self.node.take_pending_scene_sync() {
+            self.pending_scene_syncs.push(ev);
+        }
         if expect_reply && reply_pkt.is_none() {
             return Err(format!("missing OpenGP150-FW reply for 0x{cmd:05x}"));
         }
@@ -820,7 +859,17 @@ impl VirtualFirmware {
                 );
             }
         }
+        if let Some(ev) = self.node.take_pending_scene_sync() {
+            self.pending_scene_syncs.push(ev);
+        }
         Ok(())
+    }
+
+    pub fn drain_scene_sync_events(&mut self) -> Vec<SceneSyncEvent> {
+        if let Some(ev) = self.node.take_pending_scene_sync() {
+            self.pending_scene_syncs.push(ev);
+        }
+        std::mem::take(&mut self.pending_scene_syncs)
     }
 
     pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
@@ -866,6 +915,13 @@ impl TargetLink {
         match self {
             Self::Hardware(l) => l.session_mode,
             Self::Virtual(_) => Some(1),
+        }
+    }
+
+    pub fn drain_scene_sync_events(&mut self) -> Vec<SceneSyncEvent> {
+        match self {
+            Self::Hardware(l) => l.drain_scene_sync_events(),
+            Self::Virtual(v) => v.drain_scene_sync_events(),
         }
     }
 
@@ -1446,6 +1502,33 @@ impl TargetLink {
     pub fn set_global(&mut self, g: &GlobalSettings) -> Result<GlobalSettings, String> {
         let req = encode_custom_write::<{ GlobalSettings::WIRE_LEN }>(|b| g.encode(b));
         self.custom_exchange(CMD_CUSTOM_GLOBAL, &req, GlobalSettings::decode)
+    }
+
+    pub fn get_custom_lcd_layout(&mut self) -> Result<CustomLcdLayout, String> {
+        self.custom_exchange(CMD_CUSTOM_LCD_LAYOUT, &[0], CustomLcdLayout::decode)
+    }
+
+    pub fn set_custom_lcd_layout(
+        &mut self,
+        layout: &CustomLcdLayout,
+    ) -> Result<CustomLcdLayout, String> {
+        let mut req = [0u8; 1 + opengp150_core::CUSTOM_LCD_WIRE_LEN];
+        req[0] = 1;
+        let mut payload = [0u8; opengp150_core::CUSTOM_LCD_WIRE_LEN];
+        layout.encode(&mut payload);
+        req[1..].copy_from_slice(&payload);
+        self.custom_exchange(CMD_CUSTOM_LCD_LAYOUT, &req, CustomLcdLayout::decode)
+    }
+
+    pub fn reset_custom_lcd_layout(
+        &mut self,
+        template_idx: u8,
+    ) -> Result<CustomLcdLayout, String> {
+        self.custom_exchange(
+            CMD_CUSTOM_LCD_LAYOUT,
+            &[2, template_idx.min(3)],
+            CustomLcdLayout::decode,
+        )
     }
 
     pub fn get_tuner(&mut self) -> Result<TunerState, String> {

@@ -16,6 +16,9 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.opengp150.suite.protocol.BlockCatalog
@@ -33,6 +36,8 @@ import org.opengp150.suite.protocol.OtaRelease
 import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.protocol.PresetMidiConfig
 import org.opengp150.suite.protocol.PresetSnapshot
+import org.opengp150.suite.protocol.SceneParamOverride
+import org.opengp150.suite.protocol.SceneSyncEvent
 import org.opengp150.suite.protocol.StompAssign
 import org.opengp150.suite.protocol.TelemetrySnapshot
 import org.opengp150.suite.protocol.TunerState
@@ -50,6 +55,116 @@ import org.opengp150.suite.transport.UserFxSlot
 import org.opengp150.suite.ui.SuiteTheme
 
 enum class FlashTransportMode { USB_OTG, BLE_OTA }
+
+data class SceneSyncState(
+    val activeScene: Int = 0,
+    val activeSlot: Int = 1,
+    val bypassMask: Int = 0,
+    val presetDirty: Boolean = false,
+    val modules: List<org.opengp150.suite.protocol.ModuleSnapshot> = emptyList(),
+    val isRemoteUpdate: Boolean = false,
+)
+
+/**
+ * Pure local reducer & StateFlow holder for incoming device Scene / Telemetry sync.
+ * By construction this never issues writes back to the pedal transport (zero echo loops).
+ */
+internal class SceneSyncReducer(
+    initialPreset: PresetSnapshot = PresetSnapshot(1, "OpenGP150 Clean", IntArray(12) { it }, IntArray(12), emptyList()),
+) {
+    private val _state = MutableStateFlow(
+        SceneSyncState(
+            activeScene = 0,
+            activeSlot = initialPreset.slot,
+            bypassMask = maskFromModules(initialPreset.modules),
+            modules = initialPreset.modules,
+            isRemoteUpdate = false,
+        ),
+    )
+    val state: StateFlow<SceneSyncState> = _state.asStateFlow()
+
+    var applyingRemote: Boolean = false
+        private set
+
+    fun applyRemote(
+        currentPreset: PresetSnapshot,
+        activeScene: Int,
+        bypassMask: Int,
+        activeSlot: Int? = null,
+        overrides: List<SceneParamOverride> = emptyList(),
+        presetDirty: Boolean? = null,
+    ): PresetSnapshot {
+        applyingRemote = true
+        try {
+            val masked = bypassMask and 0x0FFF
+            val ovBySlot = if (overrides.isEmpty()) emptyMap() else overrides.groupBy { it.slot }
+            val updatedModules = currentPreset.modules.map { mod ->
+                val bitOn = ((masked ushr mod.slot) and 1) != 0
+                val nextEnabled = !BlockCatalog.isEmptyEffect(mod.effectId) && bitOn
+                val slotOvs = ovBySlot[mod.slot]
+                val nextParams = if (slotOvs.isNullOrEmpty()) {
+                    mod.params
+                } else {
+                    val copy = mod.params.clone()
+                    for (ov in slotOvs) {
+                        if (ov.param in copy.indices) {
+                            copy[ov.param] = ov.value
+                        }
+                    }
+                    copy
+                }
+                if (mod.enabled == nextEnabled && nextParams === mod.params) mod
+                else mod.copy(enabled = nextEnabled, params = nextParams)
+            }
+            val nextSlot = (activeSlot ?: currentPreset.slot).coerceIn(1, 99)
+            val nextPreset = currentPreset.copy(slot = nextSlot, modules = updatedModules)
+            _state.value = SceneSyncState(
+                activeScene = activeScene.coerceIn(0, 3),
+                activeSlot = nextSlot,
+                bypassMask = masked,
+                presetDirty = presetDirty ?: _state.value.presetDirty,
+                modules = updatedModules,
+                isRemoteUpdate = true,
+            )
+            return nextPreset
+        } finally {
+            applyingRemote = false
+        }
+    }
+
+    fun applyRemoteEvent(currentPreset: PresetSnapshot, ev: SceneSyncEvent): PresetSnapshot =
+        applyRemote(
+            currentPreset = currentPreset,
+            activeScene = ev.activeScene,
+            bypassMask = ev.bypassMask,
+            activeSlot = ev.activeSlot,
+            overrides = ev.overrides,
+            presetDirty = ev.presetDirty,
+        )
+
+    fun syncLocal(preset: PresetSnapshot, activeScene: Int, presetDirty: Boolean) {
+        _state.value = SceneSyncState(
+            activeScene = activeScene.coerceIn(0, 3),
+            activeSlot = preset.slot,
+            bypassMask = maskFromModules(preset.modules),
+            presetDirty = presetDirty,
+            modules = preset.modules,
+            isRemoteUpdate = false,
+        )
+    }
+
+    companion object {
+        fun maskFromModules(modules: List<org.opengp150.suite.protocol.ModuleSnapshot>): Int {
+            var mask = 0
+            for (m in modules) {
+                if (!BlockCatalog.isEmptyEffect(m.effectId) && m.enabled && m.slot in 0..11) {
+                    mask = mask or (1 shl m.slot)
+                }
+            }
+            return mask and 0x0FFF
+        }
+    }
+}
 
 internal enum class GlobalSync { LOADING, READY, CHANGING_MODE, UNAVAILABLE }
 
@@ -295,6 +410,10 @@ class MainViewModel : ViewModel() {
         private set
     var activeScene by mutableIntStateOf(0)
         private set
+    private val sceneSyncReducer = SceneSyncReducer(preset)
+    val sceneSyncState: StateFlow<SceneSyncState> = sceneSyncReducer.state
+    private val _customLcdLayout = MutableStateFlow(org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(1))
+    val customLcdLayout: StateFlow<org.opengp150.suite.protocol.CustomLcdLayout> = _customLcdLayout.asStateFlow()
     var looper by mutableStateOf(LooperStatus())
         private set
 
@@ -370,15 +489,18 @@ class MainViewModel : ViewModel() {
                                 if (!isUserDragging) {
                                     presetDirty = t.presetDirty
                                 }
-                                if (lastObservedBlocksMask != -1 &&
-                                    t.activeBlocksMask != lastObservedBlocksMask &&
-                                    now > localEditCooldownUntilMs
-                                ) {
-                                    lastObservedBlocksMask = t.activeBlocksMask
-                                    transport.readPreset(null)?.let {
-                                        preset = it
-                                        presetDirty = t.presetDirty
-                                        presetNames = presetNames + (it.slot to it.name)
+                                val maskChanged = lastObservedBlocksMask != -1 && t.activeBlocksMask != lastObservedBlocksMask
+                                val sceneChanged = t.sceneValid && t.activeScene != activeScene
+                                if (now > localEditCooldownUntilMs && (maskChanged || sceneChanged)) {
+                                    applyRemoteSceneSync(
+                                        activeScene = if (t.sceneValid) t.activeScene else activeScene,
+                                        bypassMask = t.activeBlocksMask,
+                                        activeSlot = t.activeSlot,
+                                        presetDirty = t.presetDirty,
+                                        refreshFullPreset = maskChanged && !t.sceneValid,
+                                    )
+                                    if (!t.sceneValid && maskChanged) {
+                                        transport.getActiveScene()?.let { activeScene = it }
                                     }
                                 } else {
                                     lastObservedBlocksMask = t.activeBlocksMask
@@ -446,6 +568,7 @@ class MainViewModel : ViewModel() {
             return true
         }
         usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
+        usb.onSceneSync = { ev -> onRemoteSceneSync(ev) }
         transport = usb
         lastObservedBlocksMask = -1
         batteryPct = 255
@@ -525,6 +648,7 @@ class MainViewModel : ViewModel() {
             }
             transport.close()
             ble.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
+            ble.onSceneSync = { ev -> onRemoteSceneSync(ev) }
             transport = ble
             lastObservedBlocksMask = -1
             lastBleDevice = device
@@ -675,6 +799,7 @@ class MainViewModel : ViewModel() {
             refreshGlobalSettings()
             if (generation != connectionGeneration) return@launch
             transport.getTuner()?.let { tuner = it }
+            transport.getCustomLcdLayout()?.let { _customLcdLayout.value = it }
             transport.getDrum()?.let { drum = it }
             transport.getActiveScene()?.let { activeScene = it }
             transport.getLooperStatus()?.let { looper = it }
@@ -836,7 +961,67 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    private fun applyRemoteSceneSync(
+        activeScene: Int,
+        bypassMask: Int,
+        activeSlot: Int? = null,
+        overrides: List<SceneParamOverride> = emptyList(),
+        presetDirty: Boolean? = null,
+        refreshFullPreset: Boolean = false,
+    ) {
+        val nextPreset = sceneSyncReducer.applyRemote(
+            currentPreset = preset,
+            activeScene = activeScene,
+            bypassMask = bypassMask,
+            activeSlot = activeSlot,
+            overrides = overrides,
+            presetDirty = presetDirty,
+        )
+        preset = nextPreset
+        this.activeScene = activeScene.coerceIn(0, 3)
+        if (presetDirty != null) this.presetDirty = presetDirty
+        lastObservedBlocksMask = bypassMask and 0x0FFF
+        if (refreshFullPreset) {
+            val generation = connectionGeneration
+            viewModelScope.launch {
+                transport.readPreset(null)?.let { fresh ->
+                    if (generation != connectionGeneration) return@launch
+                    val merged = sceneSyncReducer.applyRemote(
+                        currentPreset = fresh,
+                        activeScene = this@MainViewModel.activeScene,
+                        bypassMask = bypassMask,
+                        activeSlot = fresh.slot,
+                        overrides = overrides,
+                        presetDirty = presetDirty ?: this@MainViewModel.presetDirty,
+                    )
+                    preset = merged
+                    presetNames = presetNames + (merged.slot to merged.name)
+                    lastObservedBlocksMask = bypassMask and 0x0FFF
+                }
+            }
+        }
+    }
+
+    private fun onRemoteSceneSync(ev: SceneSyncEvent) {
+        val generation = connectionGeneration
+        viewModelScope.launch {
+            if (generation != connectionGeneration) return@launch
+            if (ev.activeSlot in 1..99 && ev.activeSlot != preset.slot) {
+                pendingPresetSlot = null
+            }
+            applyRemoteSceneSync(
+                activeScene = ev.activeScene,
+                bypassMask = ev.bypassMask,
+                activeSlot = ev.activeSlot,
+                overrides = ev.overrides,
+                presetDirty = ev.presetDirty,
+                refreshFullPreset = ev.hasModelOverrides,
+            )
+        }
+    }
+
     fun toggleBlockPower(slot: Int) {
+        if (sceneSyncReducer.applyingRemote) return
         val cur = preset.modules.getOrNull(slot) ?: return
         val next = !cur.enabled
         val updatedMods = preset.modules.map { if (it.slot == slot) it.copy(enabled = next) else it }
@@ -844,6 +1029,7 @@ class MainViewModel : ViewModel() {
         presetDirty = true
         lastObservedBlocksMask = -1
         localEditCooldownUntilMs = System.currentTimeMillis() + 1800L
+        sceneSyncReducer.syncLocal(preset, activeScene, presetDirty)
         viewModelScope.launch { transport.setBlockPower(slot, next) }
     }
 
@@ -1020,6 +1206,21 @@ class MainViewModel : ViewModel() {
         localEditCooldownUntilMs = System.currentTimeMillis() + 800L
         viewModelScope.launch { transport.setChainOrder(next) }
         return true
+    }
+
+    fun saveCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout) {
+        _customLcdLayout.value = layout
+        viewModelScope.launch {
+            transport.setCustomLcdLayout(layout)?.let { _customLcdLayout.value = it }
+        }
+    }
+
+    fun resetCustomLcdLayout(templateIdx: Int) {
+        val fallback = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(templateIdx)
+        _customLcdLayout.value = fallback
+        viewModelScope.launch {
+            transport.resetCustomLcdLayout(templateIdx)?.let { _customLcdLayout.value = it }
+        }
     }
 
     fun updateTuner(next: TunerState) {
@@ -1203,13 +1404,17 @@ class MainViewModel : ViewModel() {
     }
 
     fun selectScene(sceneIdx: Int) {
+        if (sceneSyncReducer.applyingRemote) return
         val idx = sceneIdx.coerceIn(0, 3)
         activeScene = idx
+        sceneSyncReducer.syncLocal(preset, idx, presetDirty)
         viewModelScope.launch {
             transport.selectScene(idx)?.let { activeScene = it }
             transport.readPreset(null)?.let {
                 preset = it
                 presetNames = presetNames + (it.slot to it.name)
+                lastObservedBlocksMask = SceneSyncReducer.maskFromModules(it.modules)
+                sceneSyncReducer.syncLocal(it, activeScene, presetDirty)
             }
         }
     }
@@ -1686,6 +1891,7 @@ class MainViewModel : ViewModel() {
                             val ble = BleMidiTransport.connect(appContext, dev, lastBleDisplayName)
                             if (ble.awaitReady(timeoutMs = 5000L) && ble.openSession()) {
                                 ble.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
+                                ble.onSceneSync = { ev -> onRemoteSceneSync(ev) }
                                 transport = ble
                                 connectionKind = TransportKind.BLE_MIDI
                                 connectionLabel = ble.label
@@ -1699,6 +1905,7 @@ class MainViewModel : ViewModel() {
                         val usb = dev?.let { UsbMidiTransport.open(appContext, it) }
                         if (usb != null && !usb.isBootloaderMode) {
                             usb.onHardwarePresetChanged = { slot -> onExternalPresetSwitch(slot) }
+                            usb.onSceneSync = { ev -> onRemoteSceneSync(ev) }
                             transport = usb
                             usb.openSession()
                             connectionKind = TransportKind.USB_OTG

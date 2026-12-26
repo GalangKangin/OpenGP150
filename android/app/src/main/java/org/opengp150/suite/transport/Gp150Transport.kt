@@ -93,6 +93,7 @@ interface Gp150Transport {
     val isConnected: Boolean
     val isBootloaderMode: Boolean get() = false
     var onHardwarePresetChanged: ((Int) -> Unit)?
+    var onSceneSync: ((org.opengp150.suite.protocol.SceneSyncEvent) -> Unit)? get() = null; set(_) {}
 
     suspend fun openSession(): Boolean
     suspend fun readPreset(slot: Int? = null): PresetSnapshot?
@@ -134,6 +135,9 @@ interface Gp150Transport {
     suspend fun getCustomInfo(): CustomFwInfoSnapshot?
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
     suspend fun getExtDiag(): org.opengp150.suite.protocol.ExtDiagSnapshot? = null
+    suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout? = null
+    suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout? = null
+    suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout? = null
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
     suspend fun listUserFx(): List<UserFxSlot> = List(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) }
@@ -170,6 +174,7 @@ class DemoTransport : Gp150Transport {
     override val label: String = "Offline GP-150 Simulator"
     override val isConnected: Boolean = true
     override var onHardwarePresetChanged: ((Int) -> Unit)? = null
+    override var onSceneSync: ((org.opengp150.suite.protocol.SceneSyncEvent) -> Unit)? = null
 
     private var global = GlobalSettings()
     private var tuner = TunerState(enabled = false, noteIdx = 4, octave = 2, cents = -3, freqHz = 82.41f)
@@ -491,6 +496,17 @@ class DemoTransport : Gp150Transport {
 
     private var demoScene = 0
     private var demoLooper = org.opengp150.suite.protocol.LooperStatus()
+    private var demoCustomLcd = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(1)
+
+    override suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout = demoCustomLcd
+    override suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout {
+        demoCustomLcd = layout
+        return demoCustomLcd
+    }
+    override suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout {
+        demoCustomLcd = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(templateIdx)
+        return demoCustomLcd
+    }
 
     override suspend fun getActiveScene(): Int = demoScene
     override suspend fun selectScene(sceneIdx: Int): Int {

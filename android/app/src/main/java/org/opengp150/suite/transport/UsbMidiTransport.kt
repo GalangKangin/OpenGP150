@@ -46,6 +46,7 @@ class UsbMidiTransport private constructor(
     override val kind: TransportKind = TransportKind.USB_OTG
     override val isConnected: Boolean = true
     override var onHardwarePresetChanged: ((Int) -> Unit)? = null
+    override var onSceneSync: ((org.opengp150.suite.protocol.SceneSyncEvent) -> Unit)? = null
 
     private val ioMutex = Mutex()
     private val parser = SysExParser()
@@ -89,6 +90,12 @@ class UsbMidiTransport private constructor(
                         if (u == 0xF7) {
                             inSyx = false
                             val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
+                            if (ev is RxEvent.Packet && ev.cmd == ProtocolConst.CMD_CUSTOM_SCENE_SYNC) {
+                                org.opengp150.suite.protocol.SceneSyncEvent.decode(ev.body)?.let { syncEv ->
+                                    onSceneSync?.invoke(syncEv)
+                                }
+                                continue
+                            }
                             if (expectReply && ev is RxEvent.Packet && ev.cmd == cmd) {
                                 return@withLock ev
                             }
@@ -657,6 +664,18 @@ class UsbMidiTransport private constructor(
         val pkt = exchange(3, ProtocolConst.CMD_CUSTOM_EXT_DIAG, byteArrayOf()) ?: return null
         return org.opengp150.suite.protocol.ExtDiagSnapshot.decode(pkt.body)
     }
+
+    override suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(0))
+            ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
+
+    override suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(1) + layout.encode())
+            ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
+
+    override suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(2, templateIdx.coerceIn(0, 3).toByte()))
+            ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
 
     override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
         val s = startSlot.coerceIn(1, 99)

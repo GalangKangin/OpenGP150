@@ -17,19 +17,21 @@ use crate::{
     CMD_CUSTOM_AUDIO_DIAG, CMD_CUSTOM_BT_DIAG, CMD_CUSTOM_BULK_XFER, CMD_CUSTOM_CTRL_MAP,
     CMD_CUSTOM_DRUM, CMD_CUSTOM_DSP_TEST, CMD_CUSTOM_EXT_DIAG, CMD_CUSTOM_FACTORY_RESET,
     CMD_CUSTOM_FL_INSPECT, CMD_CUSTOM_FW_STATUS, CMD_CUSTOM_GLOBAL, CMD_CUSTOM_INFO,
-    CMD_CUSTOM_LOOPER, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG, CMD_CUSTOM_MIDI_STOMP,
-    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SCENES, CMD_CUSTOM_SETLIST,
-    CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
+    CMD_CUSTOM_LCD_LAYOUT, CMD_CUSTOM_LOOPER, CMD_CUSTOM_MIDI_CC_MAP, CMD_CUSTOM_MIDI_DIAG,
+    CMD_CUSTOM_MIDI_STOMP,
+    CMD_CUSTOM_NAM_DIAG, CMD_CUSTOM_PRESET_NAMES, CMD_CUSTOM_SCENES, CMD_CUSTOM_SCENE_SYNC,
+    CMD_CUSTOM_SETLIST, CMD_CUSTOM_SLOT_NAMES, CMD_CUSTOM_SLOT_ROUTES, CMD_CUSTOM_TELEMETRY,
     CMD_CUSTOM_TUNER, CMD_CUSTOM_USER_FX, CMD_CUSTOM_WHITEBOX, CMD_DEVICE_INFO, CMD_FW_UPDATE_END,
     CMD_FW_UPDATE_REGION, CMD_FW_UPDATE_START, CMD_FX_PARAM, CMD_FX_POWER, CMD_FX_SELECT,
     CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT,
     CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB,
-    CMD_UPLOAD_NAM, CustomExtDiag, CustomFwInfo, CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
+    CMD_UPLOAD_NAM, CUSTOM_LCD_WIRE_LEN, CustomExtDiag, CustomFwInfo, CustomLcdLayout,
+    CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
     DrumState, FwUpdateStatus, GlobalSettings, MAX_SLOT_PARAMS, MODEL_SELECT_PARAM_IDX,
     PRESET_BPM_OFFSET, PRESET_EXT_PARAMS_OFFSET, PRESET_LEN,
     PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V9, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
     PRESET_SLOT_MIN, PresetControlMap, PresetScenes, SCENE_COUNT, SLOT_LONG_NAME_LEN,
-    SLOT_NAMES_WIRE_LEN, TunerState, crc8,
+    SLOT_NAMES_WIRE_LEN, SceneSyncEvent, TunerState, crc8,
     decode_cstr, sanitize_model_display_name, step_param_value, CAB_IR_BANK, CAB_IR_BANK_TAPS,
     CAB_IR_SLOT_PARAM_IDX, MODEL_PARAM_IDX, NAM_BANK, NAM_GAIN_PARAM_IDX, NAM_IN_CAL_PARAM_IDX,
     NAM_SLOT_PARAM_IDX,
@@ -321,6 +323,8 @@ pub struct FwNode {
     pub setlist_bank: crate::SetlistBank,
 
     pub global: GlobalSettings,
+    pub custom_lcd: CustomLcdLayout,
+    pub pending_lcd_layout_save: bool,
     pub tuner: TunerState,
     pub drum: DrumState,
     pub ctrl_map: PresetControlMap,
@@ -332,6 +336,9 @@ pub struct FwNode {
     pub active_scenes: PresetScenes,
     #[cfg(not(target_os = "none"))]
     bank_scenes: [PresetScenes; BANK_CACHE_SLOTS],
+    /// Set by `select_scene_rt()` whenever the active scene changes so firmware can push an
+    /// unsolicited `CMD_CUSTOM_SCENE_SYNC` (`0x330E1`) notification over USB & BLE.
+    scene_sync_pending: bool,
     pub looper: HardwareLooper,
     looper_buf_l_ptr: usize,
     looper_buf_l_len: usize,
@@ -475,6 +482,8 @@ impl FwNode {
             #[cfg(not(target_os = "none"))]
             setlist_bank: crate::SetlistBank::empty(),
             global: GlobalSettings::zeroed(),
+            custom_lcd: CustomLcdLayout::zeroed(),
+            pending_lcd_layout_save: false,
             tuner: TunerState::zeroed(),
             drum: DrumState::zeroed(),
             ctrl_map: PresetControlMap::zeroed(),
@@ -486,6 +495,7 @@ impl FwNode {
             active_scenes: PresetScenes::zeroed(),
             #[cfg(not(target_os = "none"))]
             bank_scenes: [PresetScenes::zeroed(); BANK_CACHE_SLOTS],
+            scene_sync_pending: false,
             looper: HardwareLooper::new(),
             looper_buf_l_ptr: 0,
             looper_buf_l_len: 0,
@@ -645,6 +655,8 @@ impl FwNode {
             self.setlist_bank = crate::SetlistBank::defaults();
         }
         self.bt_enabled_req = None;
+        self.custom_lcd = CustomLcdLayout::factory_template(1);
+        self.pending_lcd_layout_save = false;
         self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
         let base_scenes = PresetScenes::from_preset_bytes(&self.active_preset);
         self.active_scenes = base_scenes;
@@ -1208,6 +1220,8 @@ impl FwNode {
             preset_dirty: self.preset_dirty(),
             output_clip: self.dsp.output_clip,
             exp1_b_active: self.exp1_b_active,
+            active_scene: self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8),
+            scene_valid: true,
         }
     }
 
@@ -1803,7 +1817,63 @@ impl FwNode {
         }
         let bank_idx = normalize_preset_slot(self.active_slot) as usize;
         self.bank_scenes_mut()[bank_idx].active_scene = idx;
+        self.scene_sync_pending = true;
         need_asset_sync
+    }
+
+    #[inline]
+    pub fn has_pending_scene_sync(&self) -> bool {
+        self.scene_sync_pending
+    }
+
+    /// Builds an authoritative snapshot of the active scene and live effective 12-bit block mask.
+    pub fn build_scene_sync_event(&self) -> SceneSyncEvent {
+        let idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8);
+        let sc = self.active_scenes.scenes[idx as usize];
+        let has_model_overrides = sc.slot_model_overrides.iter().any(|&m| m != 0xFF);
+        SceneSyncEvent {
+            active_scene: idx,
+            active_slot: normalize_preset_slot(self.active_slot),
+            bypass_mask: self.dsp.active_mask(),
+            has_model_overrides,
+            preset_dirty: self.preset_dirty(),
+            override_count: sc.override_count.min(crate::SCENE_MAX_OVERRIDES as u8),
+            overrides: sc.overrides,
+        }
+    }
+
+    /// Atomically clears the pending scene-sync flag and returns the event to emit over USB & BLE.
+    pub fn take_pending_scene_sync(&mut self) -> Option<SceneSyncEvent> {
+        if !self.scene_sync_pending {
+            return None;
+        }
+        self.scene_sync_pending = false;
+        Some(self.build_scene_sync_event())
+    }
+
+    /// Encodes and emits an unsolicited `CMD_CUSTOM_SCENE_SYNC` (`0x330E1`, `sub=3, tag=0`) SysEx frame.
+    pub fn emit_scene_sync_event<F>(&mut self, ev: &SceneSyncEvent, mut emit_sysex: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        let mut wire = [0u8; SceneSyncEvent::MAX_WIRE_LEN];
+        let len = ev.encode(&mut wire);
+        if len > 0 {
+            self.emit_packet(3, CMD_CUSTOM_SCENE_SYNC, &wire[..len], 0, &mut emit_sysex);
+        }
+    }
+
+    /// Convenience helper: if a scene change is pending, emits its `CMD_CUSTOM_SCENE_SYNC` frame.
+    pub fn flush_pending_scene_sync<F>(&mut self, emit_sysex: F) -> bool
+    where
+        F: FnMut(&[u8]),
+    {
+        if let Some(ev) = self.take_pending_scene_sync() {
+            self.emit_scene_sync_event(&ev, emit_sysex);
+            true
+        } else {
+            false
+        }
     }
 
     /// Performs a scoped factory reset (`0` = globals, `1` = patches/scenes/MIDI/setlists, `2` = full).
@@ -1812,6 +1882,8 @@ impl FwNode {
         match scope {
             0 => {
                 self.global = GlobalSettings::defaults();
+                self.custom_lcd = CustomLcdLayout::factory_template(1);
+                self.pending_lcd_layout_save = true;
                 self.dsp.no_cab_left = self.global.no_cab_left;
                 self.dsp.no_cab_right = self.global.no_cab_right;
                 let taps = crate::ir_res_index_to_taps(self.global.ir_taps_pref as f32);
@@ -4474,7 +4546,28 @@ impl FwNode {
                     normalize_preset_slot(self.active_slot)
                 };
                 self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
-                let preset_copy = self.active_preset;
+                let mut preset_copy = self.active_preset;
+                // Overlay live effective DSP slot enable/model states & active scene param overrides
+                // onto the wire copy without mutating the base `self.active_preset` bytes.
+                let sc_idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8) as usize;
+                let sc = self.active_scenes.scenes[sc_idx];
+                let ov_cnt = (sc.override_count as usize).min(crate::SCENE_MAX_OVERRIDES);
+                for s in 0..BLOCK_COUNT {
+                    let base = 0x84 + s * 0x44;
+                    let eid = self.dsp.slots[s].effect_id;
+                    preset_copy[base] =
+                        u8::from(!crate::is_effect_empty(eid) && self.dsp.slots[s].enabled);
+                    preset_copy[base + 4..base + 8].copy_from_slice(&eid.to_le_bytes());
+                }
+                for ov in &sc.overrides[..ov_cnt] {
+                    let s = ov.slot_idx as usize;
+                    let p = ov.param_idx as usize;
+                    if s < BLOCK_COUNT && p < MAX_SLOT_PARAMS {
+                        let off = preset_param_offset(s, p);
+                        let v = (ov.value_tenths as f32) * 0.1;
+                        preset_copy[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
                 self.emit_packet(3, CMD_PRESET_READ, &preset_copy, tag, &mut emit_sysex);
             }
             CMD_PRESET_SAVE if body.len() >= 24 => {
@@ -5038,6 +5131,9 @@ impl FwNode {
                     s.encode(&mut reply[off..off + StompAssign::WIRE_LEN]);
                 }
                 self.emit_packet(3, CMD_CUSTOM_MIDI_STOMP, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_LCD_LAYOUT => {
+                self.handle_custom_lcd_layout_cmd(body, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_USER_FX => {
                 self.handle_user_fx_cmd(body, tag, &mut emit_sysex);
@@ -5631,6 +5727,26 @@ impl FwNode {
         let mut wire = [0u8; BulkStatus::WIRE_LEN];
         self.bulk.status().encode(&mut wire);
         self.emit_packet(3, CMD_CUSTOM_BULK_XFER, &wire, 0, &mut emit_sysex);
+    }
+
+    #[inline(never)]
+    fn handle_custom_lcd_layout_cmd<F>(&mut self, body: &[u8], tag: u8, emit_sysex: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
+        let op = body.first().copied().unwrap_or(0);
+        if op == 1 && body.len() >= 1 + CUSTOM_LCD_WIRE_LEN {
+            if let Some(layout) = CustomLcdLayout::decode(&body[1..1 + CUSTOM_LCD_WIRE_LEN]) {
+                self.custom_lcd = layout;
+                self.pending_lcd_layout_save = true;
+            }
+        } else if op == 2 && body.len() >= 2 {
+            self.custom_lcd = CustomLcdLayout::factory_template(body[1]);
+            self.pending_lcd_layout_save = true;
+        }
+        let mut reply = [0u8; CUSTOM_LCD_WIRE_LEN];
+        self.custom_lcd.encode(&mut reply);
+        self.emit_packet(3, CMD_CUSTOM_LCD_LAYOUT, &reply, tag, emit_sysex);
     }
 
     fn emit_packet<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, emit_sysex: &mut F)

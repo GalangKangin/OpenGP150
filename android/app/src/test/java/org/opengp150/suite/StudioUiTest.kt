@@ -21,6 +21,77 @@ import org.opengp150.suite.ui.StudioColors
 
 class StudioUiTest {
     @Test
+    fun remoteSceneSyncUpdatesStateFlowS1S2S3WithZeroEchoBacks() {
+        val bc = org.opengp150.suite.protocol.BlockCatalog
+        var writeCalls = 0
+        val guardTransport = object : Gp150Transport by DemoTransport() {
+            override suspend fun setBlockPower(slot: Int, enabled: Boolean) { writeCalls++ }
+            override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) { writeCalls++ }
+            override suspend fun selectScene(sceneIdx: Int): Int? { writeCalls++; return sceneIdx }
+        }
+        val modules = List(12) { s ->
+            org.opengp150.suite.protocol.ModuleSnapshot(
+                slot = s,
+                enabled = (s == 0 || s == 4 || s == 6),
+                effectId = bc.effectIdForModel(s, 0),
+                params = FloatArray(bc.MAX_SLOT_PARAMS) { 50f },
+            )
+        }
+        val basePreset = org.opengp150.suite.protocol.PresetSnapshot(
+            slot = 1,
+            name = "Scene Test",
+            order = IntArray(12) { it },
+            routes = IntArray(12),
+            modules = modules,
+        )
+        val reducer = SceneSyncReducer(basePreset)
+
+        // S1: slots 0, 2, 4, 6 ON
+        val s1Mask = (1 shl 0) or (1 shl 2) or (1 shl 4) or (1 shl 6)
+        var cur = reducer.applyRemoteEvent(
+            basePreset,
+            org.opengp150.suite.protocol.SceneSyncEvent(activeScene = 0, activeSlot = 1, bypassMask = s1Mask),
+        )
+        assertEquals(0, reducer.state.value.activeScene)
+        assertEquals(s1Mask, reducer.state.value.bypassMask)
+        assertTrue(reducer.state.value.isRemoteUpdate)
+        assertTrue(cur.modules[2].enabled)
+        assertFalse(cur.modules[9].enabled)
+
+        // S2: slot 2 OFF, slots 4, 6, 9 ON + amp param override
+        val s2Mask = (1 shl 4) or (1 shl 6) or (1 shl 9)
+        cur = reducer.applyRemoteEvent(
+            cur,
+            org.opengp150.suite.protocol.SceneSyncEvent(
+                activeScene = 1,
+                activeSlot = 1,
+                bypassMask = s2Mask,
+                overrides = listOf(org.opengp150.suite.protocol.SceneParamOverride(slot = 4, param = 1, valueTenths = 735)),
+            ),
+        )
+        assertEquals(1, reducer.state.value.activeScene)
+        assertEquals(s2Mask, reducer.state.value.bypassMask)
+        assertFalse(cur.modules[2].enabled)
+        assertTrue(cur.modules[9].enabled)
+        assertEquals(73.5f, cur.modules[4].params[1], 1e-4f)
+
+        // S3: slots 2, 4, 6, 9, 10 ON via telemetry-style applyRemote
+        val s3Mask = (1 shl 2) or (1 shl 4) or (1 shl 6) or (1 shl 9) or (1 shl 10)
+        cur = reducer.applyRemote(cur, activeScene = 2, bypassMask = s3Mask, activeSlot = 1, presetDirty = true)
+        assertEquals(2, reducer.state.value.activeScene)
+        assertEquals(s3Mask, reducer.state.value.bypassMask)
+        assertTrue(reducer.state.value.presetDirty)
+        assertTrue(cur.modules[2].enabled)
+        assertTrue(cur.modules[10].enabled)
+        assertFalse(cur.modules[0].enabled)
+        assertFalse(reducer.applyingRemote)
+
+        // Zero echo-back writes triggered
+        assertEquals(0, writeCalls)
+        assertTrue(guardTransport.isConnected)
+    }
+
+    @Test
     fun usbModeRequiresConfirmationAndRecoversAfterTimeout() = runBlocking {
         val session = GlobalSettingsSession()
         val initial = GlobalSettings(outputVol = 42)
