@@ -7,7 +7,7 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
-set(OPENGP150_QT_VERSION "0.6.0-hotfix.1" CACHE STRING "Application version string")
+set(OPENGP150_QT_VERSION "0.6.0-hotfix.2" CACHE STRING "Application version string")
 
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/opengp150_qt_version.h"
     "#pragma once\n#define OPENGP150_QT_VERSION \"${OPENGP150_QT_VERSION}\"\n")

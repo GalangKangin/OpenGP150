@@ -37,7 +37,7 @@
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Embedded ARM Cortex-M7F, macOS, Windows, Linux (Qt6), Android",
-    "softwareVersion": "v0.6.0-hotfix.1",
+    "softwareVersion": "v0.6.0-hotfix.2",
     "author": {
       "@type": "Person",
       "name": "GalangKangin",
@@ -378,7 +378,7 @@
               <span>Download latest release</span>
             </a>
             <p id="release-status-text" class="ui-text text-silver tabular">
-              Latest release: v0.6.0-hotfix.1 (Build #2026122605), open-source GPLv3
+              Latest release: v0.6.0-hotfix.2 (Build #2026122606), open-source GPLv3
             </p>
           </div>
         </div>
@@ -423,7 +423,7 @@
               <div class="w-full max-w-[640px] rounded-2xl border-2 border-[#2D3542] bg-[#06080B] p-2.5 sm:p-3.5 shadow-2xl">
                 <div class="relative w-full aspect-[4/3] bg-black rounded-lg overflow-hidden">
                   <canvas id="fw-sim-canvas" width="640" height="480" tabindex="0" class="w-full h-full block lcd-pixelated focus:outline-none" aria-label="Live interactive OpenGP150 320x240 firmware LCD rendered by compiled Rust WebAssembly"></canvas>
-                  <img id="fw-sim-fallback-img" src="images/lcd_home.png?v=0.6.0-hotfix.1" alt="GP-150 LCD fallback preview" width="640" height="480" class="hidden w-full h-full object-contain lcd-pixelated">
+                  <img id="fw-sim-fallback-img" src="images/lcd_home.png?v=0.6.0-hotfix.2" alt="GP-150 LCD fallback preview" width="640" height="480" class="hidden w-full h-full object-contain lcd-pixelated">
                   <div id="fw-sim-loading" class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06080B]/95 text-silver ui-text">
                     <span class="w-2.5 h-2.5 rounded-full bg-vermilion animate-pulse" aria-hidden="true"></span>
                     <span>Loading live Rust firmware…</span>
@@ -808,7 +808,7 @@
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 01</div>
                 <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Download &amp; verify SHA-256</h4>
                 <p id="inst-step1-text" class="ui-text text-silver mt-2">
-                  Grab <span class="text-alabaster">OpenGP150-FW-0.6.0-hotfix.1.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
+                  Grab <span class="text-alabaster">OpenGP150-FW-0.6.0-hotfix.2.bin</span>, your Desktop Suite archive, and <span class="text-alabaster">SHA256SUMS.txt</span> from GitHub Releases.
                 </p>
               </div>
               <pre id="inst-step1-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">shasum -a 256 -c SHA256SUMS.txt</pre>
@@ -823,7 +823,7 @@
                   Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.
                 </p>
               </div>
-              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.6.0-hotfix.1.bin
+              <pre id="inst-step2-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-emerald-300 overflow-x-auto">opengp150 --verify-fw OpenGP150-FW-0.6.0-hotfix.2.bin
 # SAFE FOR PHYSICAL GP-150 HARDWARE</pre>
             </div>
 
@@ -836,7 +836,7 @@
                   Plug into the rear USB-C port (callout 1). Works from App Mode (<span class="tabular">0x0186</span>) or Mode 2 Bootloader (<span class="tabular">0x0187</span>).
                 </p>
               </div>
-              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.6.0-hotfix.1.bin</pre>
+              <pre id="inst-step3-cmd" class="text-xs bg-obsidian border border-hairline rounded-lg p-3 text-silver overflow-x-auto">opengp150 --flash-fw OpenGP150-FW-0.6.0-hotfix.2.bin</pre>
             </div>
 
             <!-- Step 4 -->
@@ -845,13 +845,13 @@
                 <div class="ui-text font-semibold text-vermilion tabular">STEP 04</div>
                 <h4 class="font-display font-semibold text-lg text-alabaster mt-1.5">Boot check &amp; Gain Calibration</h4>
                 <p id="inst-step4-text" class="ui-text text-silver mt-2">
-                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122605</span>, then run the 5s "Strum Hard" Gain Calibration (<span class="tabular">-6 dBFS</span> target).
+                  Wait ~4 s for reboot, confirm <span class="text-alabaster">Build #2026122606</span>, then run the 5s "Strum Hard" Gain Calibration (<span class="tabular">-6 dBFS</span> target).
                 </p>
               </div>
               <div class="grid grid-cols-3 gap-1.5 pt-1">
-                <img src="images/lcd_home.png?v=0.6.0-hotfix.1" alt="GP-150 Home LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
-                <img src="images/lcd_autotrim.png?v=0.6.0-hotfix.1" alt="GP-150 5-second Gain Calibration LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
-                <img src="images/lcd_global.png?v=0.6.0-hotfix.1" alt="GP-150 Global Settings LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_home.png?v=0.6.0-hotfix.2" alt="GP-150 Home LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_autotrim.png?v=0.6.0-hotfix.2" alt="GP-150 5-second Gain Calibration LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
+                <img src="images/lcd_global.png?v=0.6.0-hotfix.2" alt="GP-150 Global Settings LCD screen" class="w-full rounded border border-hairline lcd-pixelated">
               </div>
             </div>
           </div>
@@ -885,7 +885,7 @@ opengp150 --emu-snapshot global ./lcd_global.png</pre>
           <div class="lg:col-span-8 p-5 sm:p-7 flex flex-col justify-between gap-6">
             <div class="rounded-2xl border border-hairline bg-obsidian p-4 sm:p-6 flex flex-col items-center">
               <div class="w-full max-w-[640px] rounded-xl border-2 border-[#2E3642] bg-[#06080A] p-2.5 sm:p-3 shadow-2xl">
-                <img id="lcd-preview-img" src="images/lcd_home.png?v=0.6.0-hotfix.1" alt="GP-150 Home Rig View LCD screenshot" width="640" height="480" class="w-full h-auto rounded lcd-pixelated block">
+                <img id="lcd-preview-img" src="images/lcd_home.png?v=0.6.0-hotfix.2" alt="GP-150 Home Rig View LCD screenshot" width="640" height="480" class="w-full h-auto rounded lcd-pixelated block">
               </div>
               <div class="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 ui-text text-silver tabular">
                 <span>320×240 RGB565 · TE VSync SDRAM LCD_FB</span>
@@ -1226,7 +1226,7 @@ opengp150 --classify-fx 0 mod</pre>
               </div>
               <div class="pb-4 border-b border-hairline">
                 <div class="ui-text text-silver">Release artifact</div>
-                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.6.0-hotfix.1.bin</div>
+                <div id="plat-artifact" class="text-base font-medium text-alabaster mt-1 tabular">OpenGP150-FW-0.6.0-hotfix.2.bin</div>
               </div>
               <div>
                 <div class="ui-text text-silver">Verification and install</div>
@@ -1277,7 +1277,7 @@ opengp150 --classify-fx 0 mod</pre>
     </div>
   </footer>
 
-  <script src="wasm/fw-sim.js?v=0.6.0-hotfix.1"></script>
+  <script src="wasm/fw-sim.js?v=0.6.0-hotfix.2"></script>
   <script>
     (function () {
       'use strict';
@@ -1324,7 +1324,7 @@ opengp150 --classify-fx 0 mod</pre>
          2. Dynamic GitHub Releases Version Fetch (Includes Pre-Releases)
       --------------------------------------------------------------- */
       const releaseStatusText = document.getElementById('release-status-text');
-      let latestTag = 'v0.6.0-hotfix.1';
+      let latestTag = 'v0.6.0-hotfix.2';
 
       async function fetchLatestRelease() {
         try {
@@ -1352,7 +1352,7 @@ opengp150 --classify-fx 0 mod</pre>
       /* ---------------------------------------------------------------
          3. Live Compiled Rust-to-WASM Firmware Simulator
       --------------------------------------------------------------- */
-      const ASSET_VER = '?v=0.6.0-hotfix.1';
+      const ASSET_VER = '?v=0.6.0-hotfix.2';
       const simCanvas = document.getElementById('fw-sim-canvas');
       const simFallbackImg = document.getElementById('fw-sim-fallback-img');
       const simLoading = document.getElementById('fw-sim-loading');
@@ -2272,31 +2272,31 @@ opengp150 --classify-fx 0 mod</pre>
       --------------------------------------------------------------- */
       const installOsData = {
         desktop: {
-          s1t: 'Grab OpenGP150-FW-0.6.0-hotfix.1.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
+          s1t: 'Grab OpenGP150-FW-0.6.0-hotfix.2.bin, your macOS/Windows Suite archive, and SHA256SUMS.txt from GitHub Releases.',
           s1c: 'shasum -a 256 -c SHA256SUMS.txt\n# Windows: Get-FileHash OpenGP150-* -Algorithm SHA256',
           s2t: 'Confirm zero SPI NOR status-register writes and DTCM/DMA budgets under 16 KiB before touching hardware.',
-          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.6.0-hotfix.1.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
+          s2c: 'opengp150 --verify-fw OpenGP150-FW-0.6.0-hotfix.2.bin\n# SAFE FOR PHYSICAL GP-150 HARDWARE',
           s3t: 'Plug into the rear USB-C port (callout 1). Works from App Mode (0x0186) or Mode 2 Bootloader (0x0187).',
-          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.6.0-hotfix.1.bin',
-          s4t: 'Wait ~4 s for reboot, confirm Build #2026122605, then run the 5s "Strum Hard" Gain Calibration (-6 dBFS target).'
+          s3c: 'opengp150 --flash-fw OpenGP150-FW-0.6.0-hotfix.2.bin',
+          s4t: 'Wait ~4 s for reboot, confirm Build #2026122606, then run the 5s "Strum Hard" Gain Calibration (-6 dBFS target).'
         },
         linux: {
-          s1t: 'Download OpenGP150-Suite-0.6.0-hotfix.1-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
+          s1t: 'Download OpenGP150-Suite-0.6.0-hotfix.2-linux-x64-qt.tar.gz, the FW .bin, and SHA256SUMS.txt.',
           s1c: 'sha256sum -c SHA256SUMS.txt\ntar -xzf OpenGP150-Suite-*-linux-x64-qt.tar.gz',
           s2t: 'Install Qt6 wrapper, CLI binaries, desktop entry, and non-root udev rules (84ef:0186, 84ef:0187, 1fc9:0135).',
           s2c: 'cd OpenGP150-Suite-*-linux-x64-qt\nsudo ./install-linux.sh',
           s3t: 'Open opengp150-qt -> Firmware Updater tab (runs --verify-fw automatically before flashing over USB-C).',
           s3c: 'opengp150-qt   # or: opengp150 --flash-fw <fw.bin>',
-          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122605, and run Gain Calibration.'
+          s4t: 'Re-plug USB-C if udev was just installed, check Diagnostics for Build #2026122606, and run Gain Calibration.'
         },
         android: {
-          s1t: 'Download OpenGP150-Suite-0.6.0-hotfix.1-android.apk and install it on Android 8.0+ (API 26+).',
+          s1t: 'Download OpenGP150-Suite-0.6.0-hotfix.2-android.apk and install it on Android 8.0+ (API 26+).',
           s1c: 'Setup -> Firmware Update\nChoose: GitHub Release OR Local .bin Picker',
           s2t: 'The Android updater runs full pre-flash safety verification inside UsbFirmwareUpdater before erasing any region.',
           s2c: 'Transport: USB-C OTG (Fast)\nFallback:  BLE OTA (Wireless)',
           s3t: 'Connect phone to the GP-150 rear USB-C port with an OTG adapter, grant USB permission, and tap Flash Firmware.',
           s3c: 'Mode 2 Bootloader (0x0187) & App Mode\n(0x0186) both supported over USB-C OTG',
-          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122605, upload .ogfx FX, and run Gain Calibration.'
+          s4t: 'After reboot, reconnect over USB-C OTG or BLE MIDI to verify Build #2026122606, upload .ogfx FX, and run Gain Calibration.'
         }
       };
 

@@ -2201,6 +2201,15 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             .map(|p| state.page == UiPage::GlobalMenu && p.global_subpage != state.global_subpage)
             .unwrap_or(false);
         let is_fullscreen_page = matches!(state.page, UiPage::StompGig | UiPage::CustomMain);
+        let simplified_home = state.page == UiPage::Home
+            && state.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED;
+        let simplified_home_changed = prev_opt
+            .map(|p| {
+                (p.page == UiPage::Home
+                    && p.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED)
+                    != simplified_home
+            })
+            .unwrap_or(false);
         let custom_layout_changed = prev_opt
             .map(|p| state.page == UiPage::CustomMain && p.custom_lcd_hash != cur_snap.custom_lcd_hash)
             .unwrap_or(false);
@@ -2211,17 +2220,19 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             || cal_mode_changed
             || ota_mode_changed
             || toast_dismissed
+            || simplified_home_changed
             || custom_layout_changed
             || prev_opt.map(|p| p.bootloader_mode != state.bootloader_mode).unwrap_or(false);
 
         let prev = prev_opt.unwrap_or(cur_snap);
 
-        if redraw_all && !is_fullscreen_page {
+        if redraw_all && !is_fullscreen_page && !simplified_home {
             if full_clear
                 || prev_opt.is_none()
                 || page_changed
                 || global_subpage_changed
                 || ota_mode_changed
+                || simplified_home_changed
                 || prev.bootloader_mode != state.bootloader_mode
             {
                 lcd_draw_rect(sink, 0, 0, LCD_WIDTH, LCD_HEIGHT, BG);
@@ -2232,9 +2243,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             }
         }
 
-        if state.page == UiPage::StompGig {
+        if state.page == UiPage::StompGig || simplified_home {
             if redraw_all {
                 lcd_draw_rect(sink, 0, 0, LCD_WIDTH, LCD_HEIGHT, BG);
+                if simplified_home {
+                    lcd_draw_rect(sink, 0, 4, LCD_WIDTH, 24, TOP_BG);
+                    lcd_draw_rect(sink, 0, 28, LCD_WIDTH, 1, BORDER);
+                }
             }
             if redraw_all
                 || state.input_meter_level != prev.input_meter_level
@@ -2256,8 +2271,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             }
         }
 
-        let hdr_y: u16 = 6;
-        let hdr_y_sm: u16 = 9;
+        let hdr_y: u16 = if simplified_home { 8 } else { 6 };
+        let hdr_y_sm: u16 = if simplified_home { 11 } else { 9 };
 
         // Top bar - non-overlapping HX/QC layout (skipped on full-screen Stomp Deck & CustomMain):
         // Left (6..180): P001 + Preset Name on Home, or page title on subpages.
@@ -2481,40 +2496,48 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
 
         match state.page {
             UiPage::Home => {
-                // Classic signal chain canvas wires (drawn once + restored cleanly around selection)
+                let (chain_y, chain_pitch, tile_h, wire_r0, wire_mid, wire_r1, sub_y) =
+                    if simplified_home {
+                        (37u16, 58u16, 40u16, 56u16, 85u16, 114u16, 148u16)
+                    } else {
+                        (HOME_CHAIN_Y, 56u16, 38u16, 51u16, 79u16, 107u16, HOME_SUBTITLE_Y)
+                    };
+                // Signal chain canvas wires (drawn once + restored cleanly around selection)
                 if redraw_all {
                     // IN terminal + row 0 trunk
-                    lcd_draw_rect(sink, 4, 48, 6, 8, CYAN);
-                    lcd_draw_rect(sink, 10, 51, 6, 2, WIRE);
+                    lcd_draw_rect(sink, 4, wire_r0 - 3, 6, 8, CYAN);
+                    lcd_draw_rect(sink, 10, wire_r0, 6, 2, WIRE);
                     // Right-turn serpentine wire -> mid line -> left-turn -> row 1 -> OUT terminal
-                    lcd_draw_rect(sink, 305, 51, 9, 2, WIRE);
-                    lcd_draw_rect(sink, 312, 51, 2, 30, WIRE);
-                    lcd_draw_rect(sink, 6, 79, 308, 2, WIRE);
-                    lcd_draw_rect(sink, 6, 79, 2, 30, WIRE);
-                    lcd_draw_rect(sink, 6, 107, 10, 2, WIRE);
-                    lcd_draw_rect(sink, 305, 107, 7, 2, WIRE);
-                    lcd_draw_rect(sink, 310, 104, 6, 8, GREEN);
+                    lcd_draw_rect(sink, 305, wire_r0, 9, 2, WIRE);
+                    lcd_draw_rect(sink, 312, wire_r0, 2, 30, WIRE);
+                    lcd_draw_rect(sink, 6, wire_mid, 308, 2, WIRE);
+                    lcd_draw_rect(sink, 6, wire_mid, 2, 30, WIRE);
+                    lcd_draw_rect(sink, 6, wire_r1, 10, 2, WIRE);
+                    lcd_draw_rect(sink, 305, wire_r1, 7, 2, WIRE);
+                    lcd_draw_rect(sink, 310, wire_r1 - 3, 6, 8, GREEN);
                 }
 
                 // Dual parallel `A/B DUAL` indicator on the mid serpentine wire when Amp Mix is active
                 if redraw_all || state.amp_mix_active != prev.amp_mix_active {
+                    let mix_y = wire_mid.saturating_sub(5);
                     if state.amp_mix_active {
-                        lcd_draw_rect(sink, 120, 74, 80, 12, TILE_BG);
-                        draw_box_outline(sink, 120, 74, 80, 12, 1, AMP_MIX_COL);
-                        lcd_draw_bytes(sink, 130, 77, b"AMP MIX A/B", AMP_MIX_COL, TILE_BG, 1);
+                        lcd_draw_rect(sink, 120, mix_y, 80, 12, TILE_BG);
+                        draw_box_outline(sink, 120, mix_y, 80, 12, 1, AMP_MIX_COL);
+                        lcd_draw_bytes(sink, 130, mix_y + 3, b"AMP MIX A/B", AMP_MIX_COL, TILE_BG, 1);
                     } else {
-                        lcd_draw_rect(sink, 120, 74, 80, 12, BG);
-                        lcd_draw_rect(sink, 120, 79, 80, 2, WIRE);
+                        lcd_draw_rect(sink, 120, mix_y, 80, 12, BG);
+                        lcd_draw_rect(sink, 120, wire_mid, 80, 2, WIRE);
                     }
                 }
 
-                // 12 chain icon tiles in 2x6 serpentine order (`bx = 16 + col*49`, row0 `y=34`, row1 `y=90`, tile `44x38`)
+                // 12 chain icon tiles in 2x6 serpentine order
                 let prev_sel = (prev.selected_block as usize).min(11);
+                let ic_off = if simplified_home { 1u16 } else { 0u16 };
                 for pos in 0..12usize {
                     let col = (pos % 6) as u16;
                     let row = (pos / 6) as u16;
                     let bx = 16 + col * 49;
-                    let by = HOME_CHAIN_Y + row * 56;
+                    let by = chain_y + row * chain_pitch;
 
                     let slot = (state.order[pos] as usize).min(11);
                     let cat = (state.block_categories[slot] as usize).min(CATEGORY_COUNT - 1);
@@ -2541,33 +2564,33 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         || is_mix != was_mix;
                     if tile_changed {
                         if is_empty {
-                            lcd_draw_rect(sink, bx, by, 44, 38, BG);
-                            draw_box_outline(sink, bx, by, 44, 38, 1, EMPTY_COL);
-                            lcd_draw_icon_16x12(sink, bx + 14, by + 10, &BLOCK_ICONS_16X12[CATEGORY_COUNT], EMPTY_COL, BG);
-                            lcd_draw_bytes(sink, bx + 13, by + 26, b"---", EMPTY_COL, BG, 1);
+                            lcd_draw_rect(sink, bx, by, 44, tile_h, BG);
+                            draw_box_outline(sink, bx, by, 44, tile_h, 1, EMPTY_COL);
+                            lcd_draw_icon_16x12(sink, bx + 14, by + 10 + ic_off, &BLOCK_ICONS_16X12[CATEGORY_COUNT], EMPTY_COL, BG);
+                            lcd_draw_bytes(sink, bx + 13, by + 26 + ic_off, b"---", EMPTY_COL, BG, 1);
                         } else {
                             let base_col = if is_mix { AMP_MIX_COL } else { BLOCK_COLORS[cat] };
                             let col_fg = if on { base_col } else { dim_rgb565(base_col) };
                             let tbg = if on { TILE_BG } else { TILE_BYP_BG };
-                            lcd_draw_rect(sink, bx, by, 44, 38, tbg);
-                            draw_box_outline(sink, bx, by, 44, 38, 1, col_fg);
+                            lcd_draw_rect(sink, bx, by, 44, tile_h, tbg);
+                            draw_box_outline(sink, bx, by, 44, tile_h, 1, col_fg);
                             lcd_draw_rect(sink, bx + 1, by + 1, 42, 3, col_fg);
                             let icon_idx = if is_mix { 12 } else { cat };
-                            lcd_draw_icon_16x12(sink, bx + 14, by + 7, &BLOCK_ICONS_16X12[icon_idx], col_fg, tbg);
+                            lcd_draw_icon_16x12(sink, bx + 14, by + 7 + ic_off, &BLOCK_ICONS_16X12[icon_idx], col_fg, tbg);
                             let tag = if is_mix { b"MIX" } else { BLOCK_NAMES[cat] };
                             lcd_draw_bytes(
                                 sink,
                                 bx + 13,
-                                by + 24,
+                                by + 24 + ic_off,
                                 tag,
                                 if on { WHITE } else { MUTED },
                                 tbg,
                                 1,
                             );
                             if route == 1 {
-                                lcd_draw_rect(sink, bx + 2, by + 34, 18, 2, CYAN);
+                                lcd_draw_rect(sink, bx + 2, by + tile_h - 4, 18, 2, CYAN);
                             } else if route == 2 {
-                                lcd_draw_rect(sink, bx + 24, by + 34, 18, 2, AMBER);
+                                lcd_draw_rect(sink, bx + 24, by + tile_h - 4, 18, 2, AMBER);
                             }
                         }
                     }
@@ -2577,7 +2600,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             bx - 2,
                             by - 2,
                             48,
-                            42,
+                            tile_h + 4,
                             2,
                             if is_sel { WHITE } else { BG },
                         );
@@ -2585,13 +2608,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         let l_start = bx.saturating_sub(if col == 0 { 6 } else { 5 });
                         let l_end = if is_sel { bx - 2 } else { bx };
                         if l_end > l_start {
-                            lcd_draw_rect(sink, l_start, by + 17, l_end - l_start, 2, WIRE);
+                            lcd_draw_rect(sink, l_start, by + 17 + (ic_off * 2), l_end - l_start, 2, WIRE);
                         }
                         if col == 5 {
                             let r_start = if is_sel { bx + 46 } else { bx + 44 };
                             let r_end = bx + 49;
                             if r_end > r_start {
-                                lcd_draw_rect(sink, r_start, by + 17, r_end - r_start, 2, WIRE);
+                                lcd_draw_rect(sink, r_start, by + 17 + (ic_off * 2), r_end - r_start, 2, WIRE);
                             }
                         }
                     }
@@ -2624,12 +2647,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || *state.selected_model_label != prev.selected_model_label
                     || state.active_scene != prev.active_scene
                 {
-                    lcd_draw_rect(sink, 8, HOME_SUBTITLE_Y, 304, HOME_SUBTITLE_H, CARD_BG);
-                    draw_box_outline(sink, 8, HOME_SUBTITLE_Y, 304, HOME_SUBTITLE_H, 1, BORDER);
-                    lcd_draw_rect(sink, 8, HOME_SUBTITLE_Y, 4, HOME_SUBTITLE_H, sel_accent);
+                    lcd_draw_rect(sink, 8, sub_y, 304, HOME_SUBTITLE_H, CARD_BG);
+                    draw_box_outline(sink, 8, sub_y, 304, HOME_SUBTITLE_H, 1, BORDER);
+                    lcd_draw_rect(sink, 8, sub_y, 4, HOME_SUBTITLE_H, sel_accent);
                     if sel_empty {
-                        lcd_draw_bytes(sink, 16, HOME_SUBTITLE_Y + 7, b"Empty Slot   ", MUTED, CARD_BG, 2);
-                        lcd_draw_bytes(sink, 258, HOME_SUBTITLE_Y + 10, b"[EMPTY]", EMPTY_COL, CARD_BG, 1);
+                        lcd_draw_bytes(sink, 16, sub_y + 7, b"Empty Slot   ", MUTED, CARD_BG, 2);
+                        lcd_draw_bytes(sink, 258, sub_y + 10, b"[EMPTY]", EMPTY_COL, CARD_BG, 1);
                     } else {
                         let lbl_str = crate::decode_cstr(state.selected_model_label).trim();
                         let fallback = crate::model_name(
@@ -2639,13 +2662,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         let full_name = if !lbl_str.is_empty() { lbl_str } else { fallback };
                         let mut m_buf = [b' '; 13];
                         copy_label(&mut m_buf, full_name.as_bytes());
-                        lcd_draw_bytes(sink, 16, HOME_SUBTITLE_Y + 7, &m_buf, WHITE, CARD_BG, 2);
+                        lcd_draw_bytes(sink, 16, sub_y + 7, &m_buf, WHITE, CARD_BG, 2);
                         let mut st = *b"[ON ] L+R";
                         if !sel_on {
                             st[1..4].copy_from_slice(b"BYP");
                         }
                         st[6..9].copy_from_slice(if sel_cat == CAT_USB_FX_LOOP { b"L+R" } else { route_badge_3(sel_route) });
-                        lcd_draw_bytes(sink, 248, HOME_SUBTITLE_Y + 10, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
+                        lcd_draw_bytes(sink, 248, sub_y + 10, &st, if sel_on { GREEN } else { AMBER }, CARD_BG, 1);
                     }
                     let def_scene_colors = [CYAN, AMBER, AMP_MIX_COL, GREEN];
                     let act = state.active_scene.min(3) as usize;
@@ -2665,17 +2688,19 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         let s_bg = if is_act { sc_col } else { TOP_BG };
                         let s_fg = if is_act { BG } else { MUTED };
                         let tag = [b'S', b'1' + (si as u8)];
-                        lcd_draw_rect(sink, sx, HOME_SUBTITLE_Y + 7, 16, 13, s_bg);
-                        lcd_draw_bytes(sink, sx + 2, HOME_SUBTITLE_Y + 10, &tag, s_fg, s_bg, 1);
+                        lcd_draw_rect(sink, sx, sub_y + 7, 16, 13, s_bg);
+                        lcd_draw_bytes(sink, sx + 2, sub_y + 10, &tag, s_fg, s_bg, 1);
                     }
                 }
 
-                // Classic bottom quick strip (y = 169..240)
+                // Bottom quick strip (y = 169..240 classic, y = 177..239 clean 3-param bar dock in Simplified Rig View)
                 let tuner_toggled = !redraw_all && (state.tuner_enabled != prev.tuner_enabled);
                 let panel_fresh = redraw_all || tuner_toggled;
-                if panel_fresh {
-                    lcd_draw_rect(sink, 0, HOME_BOTTOM_Y - 1, LCD_WIDTH, 1, BORDER);
-                    lcd_draw_rect(sink, 0, HOME_BOTTOM_Y, LCD_WIDTH, HOME_BOTTOM_H, TOP_BG);
+                if panel_fresh && (!simplified_home || state.tuner_enabled) {
+                    let bot_y = if simplified_home { QUICK_DOCK_Y } else { HOME_BOTTOM_Y };
+                    let bot_h = if simplified_home { QUICK_DOCK_H } else { HOME_BOTTOM_H };
+                    lcd_draw_rect(sink, 0, bot_y - 1, LCD_WIDTH, 1, BORDER);
+                    lcd_draw_rect(sink, 0, bot_y, LCD_WIDTH, bot_h, TOP_BG);
                 }
 
                 if state.tuner_enabled {
@@ -2759,6 +2784,14 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             sx += 14;
                         }
                     }
+                } else if simplified_home {
+                    // Simplified Rig View: show ONLY the 3 customizable bar-block parameters (no body meter / CLIP / EXP / VOL / footer clutter)
+                    draw_quick_knob_dock(
+                        sink,
+                        &state.fssd_knobs,
+                        if panel_fresh { None } else { Some(&prev.fssd_knobs) },
+                        panel_fresh,
+                    );
                 } else {
                     let meter_lvl = state.meter_level.min(100);
                     let prev_meter_lvl = prev.meter_level.min(100);

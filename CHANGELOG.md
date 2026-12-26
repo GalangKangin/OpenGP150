@@ -2,6 +2,14 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.0-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.1...v0.6.0-hotfix.2) (2026-12-26)
+
+### Fixes & Improvements
+
+* **fw,p-vol:** fix `P-VOL` (`output_vol`) snapping back to `0` when adjusted digitally in `Simplified` or `Custom` LCD views while the physical Master pot sits at its zero end-stop — track `last_seen_output_vol` in `firmware_main()` so digital changes reset `master_moved` and latch the current pot reading, gate the physical pot end-stop snap behind `pot_delta >= 6`, and update `OUT_TRIM_BITS` / `last_seen_output_vol` when the physical pot moves
+* **lcd,ui:** clean up **`Simplified`** Rig View (`UiPage::Home` + `startup_view = 1`) — replace body stereo meter, `CLIP`/`LIVE`, `E1A`, `VOL`, and footer clutter with the slim `y = 0..4` top-edge split gain meter, header at `y = 4..28`, spacious `2×6` signal chain (`44×40` tiles), model/scene banner, and the **3-parameter high-contrast filled bar quick-knob dock** (`y = 177..239`); classic **`Rig View` (`0`)** remains untouched and the Tuner overlay continues to render normally
+* **tests:** add Simplified Rig View rendering assertion covering the top-edge meter and 3-column bar dock in `tests/lcd_nav_tests.rs`
+
 ## [0.6.0-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0...v0.6.0-hotfix.1) (2026-12-26)
 
 ### Fixes & Improvements

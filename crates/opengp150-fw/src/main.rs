@@ -3737,6 +3737,7 @@ mod bare_metal {
             // otherwise the boot default (80%) stays active until the knob is moved.
             let mut last_master_raw = if master_smoothed > 2048 { 0 } else { 4095 };
             let mut master_moved = true;
+            let mut last_seen_output_vol = node.global.output_vol;
             let mut exp_smoothed = init_adc[1];
             let mut last_exp_raw = exp_smoothed;
             let mut exp2_smoothed = init_adc[2];
@@ -4165,18 +4166,29 @@ mod bare_metal {
                         }
                     }
                     master_smoothed = (((master_smoothed as u32) * 3 + (adc[0] as u32)) / 4) as u16;
-                    if master_smoothed.abs_diff(last_master_raw) >= 48
+                    let cur_out_vol = node.global.output_vol;
+                    if cur_out_vol != last_seen_output_vol {
+                        // Digital P-VOL / Suite / Global change: yield control to the new value until the physical pot moves.
+                        last_seen_output_vol = cur_out_vol;
+                        master_moved = false;
+                        last_master_raw = master_smoothed;
+                    }
+                    let pot_delta = master_smoothed.abs_diff(last_master_raw);
+                    if pot_delta >= 48
                         || (master_moved
-                            && ((master_smoothed <= 16 && node.global.output_vol != 0)
-                                || (master_smoothed >= 4079 && node.global.output_vol != 100)))
+                            && pot_delta >= 6
+                            && ((master_smoothed <= 16 && cur_out_vol != 0)
+                                || (master_smoothed >= 4079 && cur_out_vol != 100)))
                     {
                         master_moved = true;
                         last_master_raw = master_smoothed;
                         let vol = (((master_smoothed as u32) * 100 + 2047) / 4095).min(100) as u8;
-                        if node.global.output_vol != vol {
+                        if cur_out_vol != vol {
                             with_irq_off(|| {
                                 node.global.output_vol = vol;
                             });
+                            OUT_TRIM_BITS.store(((vol as f32) / 80.0).to_bits(), Ordering::Relaxed);
+                            last_seen_output_vol = vol;
                             global_save_due_ms = Some(now_ms.wrapping_add(800));
                             ui_dirty = true;
                         }

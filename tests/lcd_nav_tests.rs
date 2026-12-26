@@ -314,6 +314,28 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
                 .count();
             assert!(meter_lit > 100, "classic body meter should draw pixels on Rig View");
             assert!(param_line_lit > 20, "classic 3-param text row should draw pixels on Rig View");
+
+            // Simplified Rig View (UiPage::Home + startup_view == STARTUP_VIEW_SIMPLIFIED)
+            // renders top-edge split meter + ONLY the 3-parameter bar dock in the bottom area.
+            let mut simp_g = node.global;
+            simp_g.startup_view = STARTUP_VIEW_SIMPLIFIED;
+            let mut sfb = TestFb::new();
+            let mut scache = UiRenderCache::new();
+            let mut s_state = state;
+            s_state.global = &simp_g;
+            s_state.fssd_knobs = knobs;
+            render_ui_frame(&mut sfb, &mut scache, &s_state, true);
+            let s_top_lit = sfb.pixels[0..(LCD_WIDTH as usize * TOP_METER_H as usize)]
+                .iter()
+                .filter(|&&p| p != 0)
+                .count();
+            let s_dock_start = (QUICK_DOCK_Y as usize) * (LCD_WIDTH as usize);
+            let s_dock_lit = sfb.pixels[s_dock_start..]
+                .iter()
+                .filter(|&&p| p != 0)
+                .count();
+            assert!(s_top_lit > 100, "top-edge meter should draw pixels on Simplified Rig View");
+            assert!(s_dock_lit > 5000, "3-column bar dock should draw pixels on Simplified Rig View");
         }
     }
 
