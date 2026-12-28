@@ -4,7 +4,7 @@ OpenGP150 Suite for Windows (x64)
 Overview
 --------
 This package contains the GPLv3 open-source desktop suite and CLI tools for the
-Valeton GP-150 multi-effects processor:
+GP-150 multi-effects processor:
 
 - gp150-suite.exe       -- Desktop GUI controller (DirectX 12 + OpenGL fallback, DPI-aware)
 - opengp150.exe         -- Command-line tool for PowerShell / Command Prompt

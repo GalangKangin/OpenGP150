@@ -542,7 +542,7 @@ impl FirmwarePackage {
         region0.extend_from_slice(&xip);
         region0.extend_from_slice(&[0u8; 2]);
 
-        // Emit only stock-compatible region 0x62 @ 0x0003_8000 so Valeton Suite / GP-150
+        // Emit only stock-compatible region 0x62 @ 0x0003_8000 so Stock GP-150 Suite / GP-150
         // bootloader never receives an unknown region kind or a 0x0000_0000 load address.
         Self::pack_htfw(device_name, version, &[(0x62, 0x0003_8000, region0.as_slice())])
     }
@@ -592,7 +592,7 @@ impl FirmwarePackage {
         out[30] = version[1];
         out[31] = version[2];
         out[0x20] = 0x03; // Stock GP-150 HTFW hardware/package flag
-        out[0x21] = 0x01; // LZO1X-compressed stream (required by Valeton Suite _parseHTFWFormat)
+        out[0x21] = 0x01; // LZO1X-compressed stream (required by Stock GP-150 Suite _parseHTFWFormat)
         out[0x22] = regions.len() as u8;
         out[0x23] = 0x00; // extra_hdr_len
         out[0x24..0x28].copy_from_slice(&(raw.len() as u32).to_le_bytes());

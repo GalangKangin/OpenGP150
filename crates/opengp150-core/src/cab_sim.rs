@@ -219,6 +219,7 @@ struct CabAcousticSpec {
     lp_q: f32,
     cone_drive: f32,
     allpass_k: f32,
+    baffle_mix: f32,
 }
 
 struct MicAcousticSpec {
@@ -236,144 +237,151 @@ struct MicAcousticSpec {
 const fn cab_spec(cab: WhiteboxCabId) -> CabAcousticSpec {
     match cab {
         WhiteboxCabId::BritVCone4x12 | WhiteboxCabId::Matched => CabAcousticSpec {
-            hp_hz: 84.0,
-            hp_q: 0.72,
-            res_hz: 106.0,
-            res_db: 2.2,
-            res_q: 1.9,
-            notch_hz: 380.0,
-            notch_db: -2.2,
-            notch_q: 1.15,
-            cone1_hz: 1950.0,
-            cone1_db: 4.2,
-            cone1_q: 1.35,
-            cone2_hz: 3200.0,
-            cone2_db: 2.8,
-            cone2_q: 1.55,
-            lp_hz: 4950.0,
-            lp_q: 0.82,
+            hp_hz: 74.0,
+            hp_q: 0.74,
+            res_hz: 185.0,
+            res_db: 4.6,
+            res_q: 0.70,
+            notch_hz: 660.0,
+            notch_db: 1.8,
+            notch_q: 0.85,
+            cone1_hz: 1900.0,
+            cone1_db: 1.4,
+            cone1_q: 1.20,
+            cone2_hz: 3150.0,
+            cone2_db: -1.4,
+            cone2_q: 1.35,
+            lp_hz: 4100.0,
+            lp_q: 0.76,
             cone_drive: 0.08,
             allpass_k: 0.34,
+            baffle_mix: 0.19,
         },
         WhiteboxCabId::GreenCone4x12 => CabAcousticSpec {
-            hp_hz: 82.0,
-            hp_q: 0.72,
-            res_hz: 100.0,
-            res_db: 2.0,
-            res_q: 1.85,
-            notch_hz: 350.0,
-            notch_db: -1.5,
-            notch_q: 1.05,
-            cone1_hz: 1520.0,
-            cone1_db: 3.8,
-            cone1_q: 1.25,
-            cone2_hz: 2650.0,
-            cone2_db: 2.3,
-            cone2_q: 1.45,
-            lp_hz: 4500.0,
+            hp_hz: 76.0,
+            hp_q: 0.74,
+            res_hz: 190.0,
+            res_db: 4.4,
+            res_q: 0.70,
+            notch_hz: 680.0,
+            notch_db: 2.0,
+            notch_q: 0.85,
+            cone1_hz: 1450.0,
+            cone1_db: 2.2,
+            cone1_q: 1.18,
+            cone2_hz: 3100.0,
+            cone2_db: -1.6,
+            cone2_q: 1.30,
+            lp_hz: 3950.0,
             lp_q: 0.76,
             cone_drive: 0.14,
             allpass_k: 0.38,
+            baffle_mix: 0.19,
         },
         WhiteboxCabId::Oversized4x12 => CabAcousticSpec {
-            hp_hz: 76.0,
+            hp_hz: 72.0,
             hp_q: 0.74,
-            res_hz: 92.0,
-            res_db: 2.4,
-            res_q: 2.0,
-            notch_hz: 320.0,
-            notch_db: -2.6,
-            notch_q: 1.20,
-            cone1_hz: 2200.0,
-            cone1_db: 4.5,
-            cone1_q: 1.45,
-            cone2_hz: 3500.0,
-            cone2_db: 3.2,
-            cone2_q: 1.65,
-            lp_hz: 5300.0,
-            lp_q: 0.85,
+            res_hz: 175.0,
+            res_db: 5.0,
+            res_q: 0.68,
+            notch_hz: 640.0,
+            notch_db: 1.6,
+            notch_q: 0.85,
+            cone1_hz: 2050.0,
+            cone1_db: 1.6,
+            cone1_q: 1.25,
+            cone2_hz: 3400.0,
+            cone2_db: -1.0,
+            cone2_q: 1.40,
+            lp_hz: 4450.0,
+            lp_q: 0.76,
             cone_drive: 0.06,
             allpass_k: 0.31,
+            baffle_mix: 0.20,
         },
         WhiteboxCabId::CitrusHeavy4x12 => CabAcousticSpec {
-            hp_hz: 78.0,
+            hp_hz: 74.0,
             hp_q: 0.74,
-            res_hz: 96.0,
-            res_db: 2.3,
-            res_q: 1.95,
-            notch_hz: 325.0,
-            notch_db: -1.2,
-            notch_q: 1.00,
-            cone1_hz: 1180.0,
-            cone1_db: 3.5,
-            cone1_q: 1.20,
-            cone2_hz: 2250.0,
-            cone2_db: 2.0,
-            cone2_q: 1.40,
-            lp_hz: 4200.0,
-            lp_q: 0.74,
+            res_hz: 185.0,
+            res_db: 4.8,
+            res_q: 0.70,
+            notch_hz: 720.0,
+            notch_db: 2.2,
+            notch_q: 0.85,
+            cone1_hz: 1250.0,
+            cone1_db: 1.8,
+            cone1_q: 1.15,
+            cone2_hz: 3100.0,
+            cone2_db: -1.8,
+            cone2_q: 1.30,
+            lp_hz: 3800.0,
+            lp_q: 0.76,
             cone_drive: 0.13,
             allpass_k: 0.41,
+            baffle_mix: 0.20,
         },
         WhiteboxCabId::CaliSilver2x12 => CabAcousticSpec {
-            hp_hz: 86.0,
-            hp_q: 0.68,
-            res_hz: 98.0,
-            res_db: 1.6,
-            res_q: 1.60,
-            notch_hz: 420.0,
-            notch_db: -2.0,
-            notch_q: 0.95,
+            hp_hz: 76.0,
+            hp_q: 0.70,
+            res_hz: 165.0,
+            res_db: 3.4,
+            res_q: 0.72,
+            notch_hz: 520.0,
+            notch_db: -1.0,
+            notch_q: 1.00,
             cone1_hz: 1650.0,
-            cone1_db: 2.0,
+            cone1_db: 1.4,
             cone1_q: 1.15,
-            cone2_hz: 3700.0,
-            cone2_db: 4.2,
-            cone2_q: 1.35,
-            lp_hz: 5850.0,
-            lp_q: 0.72,
+            cone2_hz: 3650.0,
+            cone2_db: 2.0,
+            cone2_q: 1.30,
+            lp_hz: 5400.0,
+            lp_q: 0.74,
             cone_drive: 0.05,
             allpass_k: 0.24,
+            baffle_mix: 0.15,
         },
         WhiteboxCabId::CobaltBell2x12 => CabAcousticSpec {
-            hp_hz: 88.0,
-            hp_q: 0.68,
-            res_hz: 102.0,
-            res_db: 1.8,
-            res_q: 1.65,
-            notch_hz: 405.0,
-            notch_db: -1.5,
-            notch_q: 0.95,
-            cone1_hz: 2380.0,
-            cone1_db: 4.6,
-            cone1_q: 1.45,
-            cone2_hz: 3880.0,
-            cone2_db: 2.9,
-            cone2_q: 1.50,
-            lp_hz: 5250.0,
-            lp_q: 0.74,
+            hp_hz: 78.0,
+            hp_q: 0.70,
+            res_hz: 170.0,
+            res_db: 3.6,
+            res_q: 0.72,
+            notch_hz: 520.0,
+            notch_db: -0.8,
+            notch_q: 1.00,
+            cone1_hz: 2300.0,
+            cone1_db: 2.2,
+            cone1_q: 1.28,
+            cone2_hz: 3750.0,
+            cone2_db: 0.6,
+            cone2_q: 1.40,
+            lp_hz: 4900.0,
+            lp_q: 0.76,
             cone_drive: 0.17,
             allpass_k: 0.29,
+            baffle_mix: 0.15,
         },
         WhiteboxCabId::TweedPine1x12 => CabAcousticSpec {
-            hp_hz: 102.0,
-            hp_q: 0.70,
-            res_hz: 122.0,
-            res_db: 2.0,
-            res_q: 1.75,
-            notch_hz: 460.0,
-            notch_db: -2.3,
-            notch_q: 1.10,
+            hp_hz: 112.0,
+            hp_q: 0.72,
+            res_hz: 155.0,
+            res_db: 2.2,
+            res_q: 1.15,
+            notch_hz: 540.0,
+            notch_db: -1.2,
+            notch_q: 1.08,
             cone1_hz: 1350.0,
-            cone1_db: 3.7,
-            cone1_q: 1.25,
-            cone2_hz: 2900.0,
-            cone2_db: 2.5,
-            cone2_q: 1.45,
-            lp_hz: 4600.0,
-            lp_q: 0.72,
+            cone1_db: 1.8,
+            cone1_q: 1.20,
+            cone2_hz: 2850.0,
+            cone2_db: 0.4,
+            cone2_q: 1.35,
+            lp_hz: 4400.0,
+            lp_q: 0.74,
             cone_drive: 0.22,
             allpass_k: 0.27,
+            baffle_mix: 0.12,
         },
     }
 }
@@ -381,48 +389,48 @@ const fn cab_spec(cab: WhiteboxCabId) -> CabAcousticSpec {
 const fn mic_spec(mic: CabMicModel) -> MicAcousticSpec {
     match mic {
         CabMicModel::Dyn57 => MicAcousticSpec {
-            base_low_db: -1.2,
-            prox_max_db: 2.2,
-            prox_hz: 135.0,
-            mid_hz: 3600.0,
-            mid_db: 3.6,
-            mid_q: 1.35,
-            hi_hz: 6800.0,
-            hi_db: -3.2,
-            xfmr_warmth: 0.0,
+            base_low_db: 0.8,
+            prox_max_db: 3.2,
+            prox_hz: 195.0,
+            mid_hz: 2950.0,
+            mid_db: 2.2,
+            mid_q: 1.25,
+            hi_hz: 5200.0,
+            hi_db: -4.8,
+            xfmr_warmth: 0.05,
         },
         CabMicModel::Rib121 => MicAcousticSpec {
-            base_low_db: -0.4,
-            prox_max_db: 5.4,
-            prox_hz: 130.0,
-            mid_hz: 1750.0,
-            mid_db: -1.0,
+            base_low_db: 0.6,
+            prox_max_db: 5.2,
+            prox_hz: 185.0,
+            mid_hz: 1700.0,
+            mid_db: -1.8,
             mid_q: 0.90,
-            hi_hz: 5200.0,
-            hi_db: -4.2,
-            xfmr_warmth: 0.08,
+            hi_hz: 4100.0,
+            hi_db: -7.0,
+            xfmr_warmth: 0.16,
         },
         CabMicModel::Cond87 => MicAcousticSpec {
-            base_low_db: 0.2,
-            prox_max_db: 1.8,
-            prox_hz: 120.0,
-            mid_hz: 2800.0,
-            mid_db: 1.4,
-            mid_q: 1.00,
-            hi_hz: 8200.0,
-            hi_db: 2.0,
-            xfmr_warmth: 0.02,
+            base_low_db: 1.0,
+            prox_max_db: 2.6,
+            prox_hz: 145.0,
+            mid_hz: 2650.0,
+            mid_db: 1.0,
+            mid_q: 0.95,
+            hi_hz: 6800.0,
+            hi_db: -1.0,
+            xfmr_warmth: 0.05,
         },
         CabMicModel::Dyn421 => MicAcousticSpec {
-            base_low_db: 0.4,
-            prox_max_db: 2.4,
-            prox_hz: 115.0,
-            mid_hz: 4200.0,
-            mid_db: 3.6,
-            mid_q: 1.45,
-            hi_hz: 7500.0,
-            hi_db: -1.6,
-            xfmr_warmth: 0.0,
+            base_low_db: 1.4,
+            prox_max_db: 3.2,
+            prox_hz: 150.0,
+            mid_hz: 3600.0,
+            mid_db: 2.2,
+            mid_q: 1.25,
+            hi_hz: 6000.0,
+            hi_db: -3.2,
+            xfmr_warmth: 0.03,
         },
     }
 }
@@ -432,6 +440,7 @@ struct MicBranchFilter {
     cone_p1: WbBiquad,
     cone_p2: WbBiquad,
     cone_lp: WbBiquad,
+    cone_lp2: WbBiquad,
     mic_low: WbBiquad,
     mic_mid: WbBiquad,
     mic_hi: WbBiquad,
@@ -443,6 +452,7 @@ impl MicBranchFilter {
             cone_p1: WbBiquad::identity(),
             cone_p2: WbBiquad::identity(),
             cone_lp: WbBiquad::identity(),
+            cone_lp2: WbBiquad::identity(),
             mic_low: WbBiquad::identity(),
             mic_mid: WbBiquad::identity(),
             mic_hi: WbBiquad::identity(),
@@ -453,6 +463,7 @@ impl MicBranchFilter {
         self.cone_p1.clear();
         self.cone_p2.clear();
         self.cone_lp.clear();
+        self.cone_lp2.clear();
         self.mic_low.clear();
         self.mic_mid.clear();
         self.mic_hi.clear();
@@ -471,11 +482,12 @@ impl MicBranchFilter {
         let ds = dist.clamp(0.0, 1.0);
         let cone_shift = 1.0 - 0.34 * ax;
         let cone_gain_scale = 1.0 - 0.42 * ax;
-        let lp_fc = (cs.lp_hz * (1.0 - 0.44 * ax)).clamp(1900.0, 6500.0);
+        let lp_fc = (cs.lp_hz * (1.0 - 0.40 * ax)).clamp(1900.0, 6200.0);
+        let lp2_fc = (lp_fc * 1.12).clamp(2100.0, 7200.0);
         let one_minus_d = 1.0 - ds;
         let prox_curve = one_minus_d * fast_sqrt_wb(one_minus_d);
         let low_db = ms.base_low_db + ms.prox_max_db * prox_curve + 0.8 * ax;
-        let air_atten_db = -2.4 * ds;
+        let air_atten_db = -2.2 * ds;
 
         self.cone_p1.set_peaking(
             cs.cone1_hz * (1.0 - 0.22 * ax),
@@ -486,6 +498,7 @@ impl MicBranchFilter {
         self.cone_p2
             .set_peaking(cs.cone2_hz * cone_shift, fs, cs.cone2_q, cs.cone2_db * cone_gain_scale);
         self.cone_lp.set_low_pass(lp_fc, fs, cs.lp_q);
+        self.cone_lp2.set_low_pass(lp2_fc, fs, 0.72);
         self.mic_low.set_low_shelf(ms.prox_hz, fs, 0.72, low_db);
         self.mic_mid
             .set_peaking(ms.mid_hz * (1.0 - 0.16 * ax), fs, ms.mid_q, ms.mid_db * (1.0 - 0.28 * ax));
@@ -497,6 +510,7 @@ impl MicBranchFilter {
     #[inline(never)]
     fn process_block(&mut self, buf: &mut [f32], xfmr_warmth: f32) {
         WbBiquad::process_block_3(&mut self.cone_p1, &mut self.cone_p2, &mut self.cone_lp, buf);
+        self.cone_lp2.process_block(buf);
         if xfmr_warmth > 0.001 {
             let k = xfmr_warmth * 0.025;
             for s in buf.iter_mut() {
@@ -513,6 +527,7 @@ impl MicBranchFilter {
             &self.cone_p1,
             &self.cone_p2,
             &self.cone_lp,
+            &self.cone_lp2,
             &self.mic_low,
             &self.mic_mid,
             &self.mic_hi,
@@ -533,6 +548,10 @@ struct CabChannelFilter {
     mic_b: MicBranchFilter,
     ap_x: f32,
     ap_y: f32,
+    baffle_idx: usize,
+    baffle_lp: f32,
+    lf_lp: f32,
+    lf_env: f32,
 }
 
 impl CabChannelFilter {
@@ -545,6 +564,10 @@ impl CabChannelFilter {
             mic_b: MicBranchFilter::zeroed(),
             ap_x: 0.0,
             ap_y: 0.0,
+            baffle_idx: 0,
+            baffle_lp: 0.0,
+            lf_lp: 0.0,
+            lf_env: 0.0,
         }
     }
 
@@ -556,6 +579,10 @@ impl CabChannelFilter {
         self.mic_b.clear();
         self.ap_x = 0.0;
         self.ap_y = 0.0;
+        self.baffle_idx = 0;
+        self.baffle_lp = 0.0;
+        self.lf_lp = 0.0;
+        self.lf_env = 0.0;
     }
 }
 
@@ -647,6 +674,7 @@ pub struct WhiteboxCabEngine {
     xfmr_a: f32,
     xfmr_b: f32,
     allpass_k: f32,
+    baffle_mix: f32,
     room_er_idx_l: usize,
     room_er_idx_r: usize,
     room_fdn_idx: [usize; 4],
@@ -668,6 +696,7 @@ impl WhiteboxCabEngine {
             xfmr_a: 0.0,
             xfmr_b: 0.0,
             allpass_k: 0.34,
+            baffle_mix: 0.19,
             room_er_idx_l: 0,
             room_er_idx_r: 0,
             room_fdn_idx: [0; 4],
@@ -738,6 +767,7 @@ impl WhiteboxCabEngine {
         self.xfmr_a = mic_spec(cfg.mic_a).xfmr_warmth;
         self.xfmr_b = mic_spec(cfg.mic_b).xfmr_warmth;
         self.allpass_k = cs.allpass_k;
+        self.baffle_mix = cs.baffle_mix;
 
         for f in &mut self.ch {
             f.hp_box.set_high_pass(cs.hp_hz, fs, cs.hp_q);
@@ -755,8 +785,11 @@ impl WhiteboxCabEngine {
         &mut self,
         ch_idx: usize,
         buf: &mut [f32],
+        baffle_buf: &mut [f32; 256],
         va: f32,
         vb: f32,
+        dist_a: f32,
+        dist_b: f32,
         phase_b: f32,
         norm: f32,
     ) {
@@ -772,6 +805,9 @@ impl WhiteboxCabEngine {
         let xf_a = self.xfmr_a;
         let xf_b = self.xfmr_b;
         let ap_k = self.allpass_k;
+        let b_mix = self.baffle_mix;
+        let delay_a = (dist_a.clamp(0.0, 1.0) * 48.0 + 0.5) as usize;
+        let delay_b = (dist_b.clamp(0.0, 1.0) * 48.0 + 0.5) as usize;
         let f = &mut self.ch[ch_idx & 1];
 
         for s in buf.iter_mut() {
@@ -781,35 +817,68 @@ impl WhiteboxCabEngine {
 
         let mut ap_x = f.ap_x;
         let mut ap_y = f.ap_y;
-        if drive > 0.001 {
-            let dp1 = 1.0 + drive;
-            let k_sq = 0.06 * drive;
-            let k_as = 0.018 * drive;
-            for s in buf.iter_mut() {
-                let y2 = *s;
+        let mut b_idx = f.baffle_idx & 255;
+        let mut b_lp = f.baffle_lp;
+        let mut lf_lp = f.lf_lp;
+        let mut lf_env = f.lf_env;
+        let dp1 = 1.0 + drive;
+        let k_sq = 0.06 * drive;
+        let k_as = 0.018 * drive;
+        let has_drive = drive > 0.001;
+
+        let mut tmp_b = [0.0f32; 64];
+        for (i, s) in buf.iter_mut().enumerate() {
+            let y_raw = *s;
+            // Dynamic low-frequency cone air-excursion ("thump" < 200 Hz @ 48 kHz).
+            lf_lp = flush_subnormal(lf_lp + 0.026 * (y_raw - lf_lp));
+            let lf_abs = lf_lp.abs();
+            lf_env = flush_subnormal(if lf_abs > lf_env {
+                lf_env + 0.04 * (lf_abs - lf_env)
+            } else {
+                lf_env * 0.9994
+            });
+            let lf_push = lf_lp * (0.09 * (1.0 + (lf_env * 0.8).min(0.8)));
+            let y2 = (y_raw + lf_push).clamp(-6.0, 6.0);
+
+            let cone_nl = if has_drive {
                 let d = y2 * dp1;
                 let sq = (d * d).min(3.0);
-                let cone_nl = y2 * (1.0 - k_sq * sq) + k_as * d * y2.abs();
-                let ap = ap_k * (cone_nl - ap_y) + ap_x;
-                ap_x = cone_nl;
-                ap_y = flush_subnormal(ap);
-                *s = ap;
+                y2 * (1.0 - k_sq * sq) + k_as * d * y2.abs()
+            } else {
+                y2
+            };
+            let ap = ap_k * (cone_nl - ap_y) + ap_x;
+            ap_x = cone_nl;
+            ap_y = flush_subnormal(ap);
+
+            // Pure-FIR baffle / multi-driver / grillcloth early acoustic reflections (0.23..3.15 ms).
+            baffle_buf[b_idx] = ap;
+            let ref_sum = baffle_buf[b_idx.wrapping_sub(11) & 255] * 0.22
+                - baffle_buf[b_idx.wrapping_sub(26) & 255] * 0.17
+                + baffle_buf[b_idx.wrapping_sub(49) & 255] * 0.13
+                - baffle_buf[b_idx.wrapping_sub(89) & 255] * 0.10
+                + baffle_buf[b_idx.wrapping_sub(151) & 255] * 0.07;
+            b_lp = flush_subnormal(b_lp + 0.36 * (ref_sum - b_lp));
+            let b_ref = b_mix * b_lp;
+
+            if use_a && use_b {
+                *s = baffle_buf[b_idx.wrapping_sub(delay_a) & 255] + b_ref;
+                tmp_b[i] = baffle_buf[b_idx.wrapping_sub(delay_b) & 255] + b_ref;
+            } else if use_a {
+                *s = baffle_buf[b_idx.wrapping_sub(delay_a) & 255] + b_ref;
+            } else {
+                *s = baffle_buf[b_idx.wrapping_sub(delay_b) & 255] + b_ref;
             }
-        } else {
-            for s in buf.iter_mut() {
-                let cone_nl = *s;
-                let ap = ap_k * (cone_nl - ap_y) + ap_x;
-                ap_x = cone_nl;
-                ap_y = flush_subnormal(ap);
-                *s = ap;
-            }
+            b_idx = (b_idx + 1) & 255;
         }
         f.ap_x = ap_x;
         f.ap_y = ap_y;
+        f.baffle_idx = b_idx;
+        f.baffle_lp = b_lp;
+        f.lf_lp = lf_lp;
+        f.lf_env = lf_env;
 
         if use_a && use_b {
-            let mut tmp_b = [0.0f32; 64];
-            tmp_b[..n].copy_from_slice(buf);
             f.mic_a.process_block(buf, xf_a);
             f.mic_b.process_block(&mut tmp_b[..n], xf_b);
             let va_n = va * norm;
@@ -843,6 +912,8 @@ impl WhiteboxCabEngine {
         fs: f32,
         left: &mut [f32],
         right: &mut [f32],
+        baffle_l: &mut [f32; 256],
+        baffle_r: &mut [f32; 256],
         do_l: bool,
         do_r: bool,
     ) -> bool {
@@ -866,16 +937,47 @@ impl WhiteboxCabEngine {
         let norm = (1.0 / (va + vb).max(1.0)) * level_gain;
 
         if do_l && do_r && left[..n] == right[..n] && self.states_match() {
-            self.run_dual_mic_ch(0, &mut left[..n], va, vb, phase_b, norm);
+            self.run_dual_mic_ch(
+                0,
+                &mut left[..n],
+                baffle_l,
+                va,
+                vb,
+                cfg.dist_a,
+                cfg.dist_b,
+                phase_b,
+                norm,
+            );
             right[..n].copy_from_slice(&left[..n]);
+            baffle_r.copy_from_slice(baffle_l);
             self.sync_r_from_l();
             return true;
         }
         if do_l {
-            self.run_dual_mic_ch(0, &mut left[..n], va, vb, phase_b, norm);
+            self.run_dual_mic_ch(
+                0,
+                &mut left[..n],
+                baffle_l,
+                va,
+                vb,
+                cfg.dist_a,
+                cfg.dist_b,
+                phase_b,
+                norm,
+            );
         }
         if do_r {
-            self.run_dual_mic_ch(1, &mut right[..n], va, vb, phase_b, norm);
+            self.run_dual_mic_ch(
+                1,
+                &mut right[..n],
+                baffle_r,
+                va,
+                vb,
+                cfg.dist_a,
+                cfg.dist_b,
+                phase_b,
+                norm,
+            );
         }
         false
     }
@@ -910,13 +1012,29 @@ impl WhiteboxCabEngine {
             off_axis_b: false,
             phase_b_inv: false,
         };
-        self.process_dual_mic(&cfg, level_gain, fs, left, right, do_l, do_r)
+        let mut baffle_l = [0.0f32; 256];
+        let mut baffle_r = [0.0f32; 256];
+        self.process_dual_mic(
+            &cfg,
+            level_gain,
+            fs,
+            left,
+            right,
+            &mut baffle_l,
+            &mut baffle_r,
+            do_l,
+            do_r,
+        )
     }
 
     #[inline]
     pub fn states_match(&self) -> bool {
         (self.ch[0].ap_y - self.ch[1].ap_y).abs() < 1e-6
             && (self.ch[0].ap_x - self.ch[1].ap_x).abs() < 1e-6
+            && self.ch[0].baffle_idx == self.ch[1].baffle_idx
+            && (self.ch[0].baffle_lp - self.ch[1].baffle_lp).abs() < 1e-6
+            && (self.ch[0].lf_lp - self.ch[1].lf_lp).abs() < 1e-6
+            && (self.ch[0].lf_env - self.ch[1].lf_env).abs() < 1e-6
     }
 
     #[inline]

@@ -1219,6 +1219,8 @@ pub struct FxLineMemory {
     pub cab_room_er_r: [f32; CAB_ROOM_BUF_LEN],
     pub _pad_cr1: [f32; RING_CACHE_STAGGER],
     pub cab_room_fdn: [[f32; CAB_ROOM_BUF_LEN + RING_CACHE_STAGGER]; 4],
+    pub cab_baffle_l: [f32; 256],
+    pub cab_baffle_r: [f32; 256],
     pub acoustic_sim: crate::acoustic_sim::AcousticSimState,
     pub micro_doubler: crate::micro_doubler::MicroDoublerBuf,
     pub spillover: crate::spillover::SpilloverBuf,
@@ -1252,6 +1254,8 @@ impl FxLineMemory {
             cab_room_er_r: [0.0; CAB_ROOM_BUF_LEN],
             _pad_cr1: [0.0; RING_CACHE_STAGGER],
             cab_room_fdn: [[0.0; CAB_ROOM_BUF_LEN + RING_CACHE_STAGGER]; 4],
+            cab_baffle_l: [0.0; 256],
+            cab_baffle_r: [0.0; 256],
             acoustic_sim: crate::acoustic_sim::AcousticSimState::new(),
             micro_doubler: crate::micro_doubler::MicroDoublerBuf::zeroed(),
             spillover: crate::spillover::SpilloverBuf::zeroed(),
@@ -1269,6 +1273,8 @@ impl FxLineMemory {
         for b in &mut self.cab_room_fdn {
             b.fill(0.0);
         }
+        self.cab_baffle_l.fill(0.0);
+        self.cab_baffle_r.fill(0.0);
     }
 
     pub fn clear_cab_hist(&mut self) {
@@ -1416,15 +1422,20 @@ pub struct DspEngine {
     pub sample_rate: u32,
     pub tempo_bpm: u16,
     pub input_peak: f32,
+    pub input_block_peak: f32,
     pub raw_adc_peak: f32,
     pub raw_adc_peak_hold_ui: f32,
     pub raw_adc_peak_hold_host: f32,
+    pub tuner_ext_input: bool,
     pub input_rms: f32,
     pub amp_in_peak: f32,
     pub amp_stage_peaks: [f32; 4],
     pub amp_out_peak: f32,
     pub output_peak: f32,
     pub output_clip: bool,
+    /// When true, `apply_global_io_stereo` skips `output_vol` scaling so the wet DSP bus stays
+    /// full-scale studio level for USB capture while firmware applies `out_trim` strictly to the DAC.
+    pub skip_output_vol_in_dsp: bool,
     /// Per-slot live Dynamics Gain Reduction in dB (`-30.0..=0.0`); updated ONLY when `GR_METER_ACTIVE` is true.
     pub dynamics_gr_db: [f32; BLOCK_COUNT],
     pub blocks_processed: u32,
@@ -1828,15 +1839,18 @@ impl DspEngine {
             sample_rate: 0,
             tempo_bpm: 120,
             input_peak: 0.0,
+            input_block_peak: 0.0,
             raw_adc_peak: 0.0,
             raw_adc_peak_hold_ui: 0.0,
             raw_adc_peak_hold_host: 0.0,
+            tuner_ext_input: false,
             input_rms: 0.0,
             amp_in_peak: 0.0,
             amp_stage_peaks: [0.0; 4],
             amp_out_peak: 0.0,
             output_peak: 0.0,
             output_clip: false,
+            skip_output_vol_in_dsp: false,
             dynamics_gr_db: [0.0; BLOCK_COUNT],
             blocks_processed: 0,
             measured_cpu_pct: 0.0,
@@ -3330,9 +3344,11 @@ impl DspEngine {
                 in_clip = true;
             }
             let s = *l;
-            let ti = self.tuner_idx & TUNER_RING_MASK;
-            self.tuner_buf_mut()[ti] = s;
-            self.tuner_idx = (ti + 1) & TUNER_RING_MASK;
+            if !self.tuner_ext_input {
+                let ti = self.tuner_idx & TUNER_RING_MASK;
+                self.tuner_buf_mut()[ti] = s;
+                self.tuner_idx = (ti + 1) & TUNER_RING_MASK;
+            }
             let a = s.abs().max(r.abs());
             if a > in_pk {
                 in_pk = a;
@@ -3342,6 +3358,7 @@ impl DspEngine {
             }
             in_sq += s * s;
         }
+        self.input_block_peak = sanitize_meter_peak(in_pk);
         let prev_in_pk = sanitize_meter_peak(self.input_peak);
         self.input_peak = sanitize_meter_peak(in_pk).max(prev_in_pk * 0.995);
         let blk_rms = if n > 0 && in_sq.is_finite() && in_sq > 1.0e-12 {
@@ -4996,15 +5013,20 @@ impl DspEngine {
             if force_mono {
                 self.cab_sim.sync_r_from_l();
             }
-            let deduped = self.cab_sim.process_dual_mic(
-                &cfg,
-                level_base,
-                sr,
-                &mut left[..n],
-                &mut right[..n],
-                do_l,
-                do_r,
-            );
+            let deduped = {
+                let lines = self.fx_lines.get_mut();
+                self.cab_sim.process_dual_mic(
+                    &cfg,
+                    level_base,
+                    sr,
+                    &mut left[..n],
+                    &mut right[..n],
+                    &mut lines.cab_baffle_l,
+                    &mut lines.cab_baffle_r,
+                    do_l,
+                    do_r,
+                )
+            };
             let room_mix = if p[14].is_finite() { p[14].clamp(0.0, 100.0) * 0.01 } else { 0.15 };
             if force_mono || (deduped && (self.cab_lo_l - self.cab_lo_r).abs() < 1e-6 && (self.cab_hi_l - self.cab_hi_r).abs() < 1e-6) {
                 apply_cab_filters(&mut left[..n], &mut self.cab_lo_l, &mut self.cab_hi_l, lo_alpha, hi_alpha);
@@ -5343,7 +5365,7 @@ impl DspEngine {
         route: u8,
     ) {
         if model == 7 {
-            self.run_whammy_stereo(bank, left, right, p, route);
+            self.run_pitch_bend_stereo(bank, left, right, p, route);
             return;
         }
         let mod_stereo = p[crate::MOD_STEREO_PARAM_IDX].is_finite()
@@ -6070,7 +6092,7 @@ impl DspEngine {
         self.mod_depth_smooth[bank] = depth_s;
     }
 
-    /// Coarse-to-fine WSOLA phase alignment helper for `run_whammy_stereo`:
+    /// Coarse-to-fine WSOLA phase alignment helper for `run_pitch_bend_stereo`:
     /// Finds a candidate read delay in `[d_base .. d_base + search_len]` whose local 64-sample
     /// waveform closely matches the currently sounding grain at `d_ref`, eliminating splice comb-filtering.
     #[inline(never)]
@@ -6312,11 +6334,11 @@ impl DspEngine {
         st.dc_y = dc_y;
     }
 
-    /// Tom Morello-inspired Expression Pitch Whammy (`Red Bend`): pre-shift anti-aliased WSOLA
+    /// Classic rock Expression Pitch Bend (`Red Bend`): pre-shift anti-aliased WSOLA
     /// (Waveform-Similarity Overlap-Add) phase-locked pitch shifter with 16 intervals
-    /// (10 Whammy, 4 Harmony, 2 Detune), Classic/Smooth feel, and Heel/Toe invert.
+    /// (10 Pitch Bend, 4 Harmony, 2 Detune), Classic/Smooth feel, and Heel/Toe invert.
     #[inline(never)]
-    fn run_whammy_stereo(
+    fn run_pitch_bend_stereo(
         &mut self,
         bank: usize,
         left: &mut [f32],
@@ -8159,6 +8181,17 @@ impl DspEngine {
         }
     }
 
+    /// Pushes external audio (e.g. USB playback) into the circular tuner ring buffer.
+    pub fn push_tuner_block(&mut self, samples: &[f32]) {
+        let mut ti = self.tuner_idx & TUNER_RING_MASK;
+        let ring = self.tuner_buf_mut();
+        for &s in samples {
+            ring[ti] = if s.is_finite() { s } else { 0.0 };
+            ti = (ti + 1) & TUNER_RING_MASK;
+        }
+        self.tuner_idx = ti;
+    }
+
     /// Runs McLeod NSDF key-maximum + parabolic interpolation on a 1024-sample 4x-decimated buffer
     /// (covers `~27.3 Hz` A0/B0 through `~1200 Hz` D#6 with minimal stack footprint).
     #[inline(never)]
@@ -8166,6 +8199,19 @@ impl DspEngine {
         dec: &[f32; TUNER_DEC4_LEN],
         sample_rate: u32,
         a4_hz: u16,
+    ) -> Option<(f32, u8, i8, i8)> {
+        Self::detect_pitch_decimated4_ext(dec, sample_rate, a4_hz, 0, 0)
+    }
+
+    /// Extended McLeod NSDF pitch detector supporting wider reference pitch (`430..=450 Hz`),
+    /// cent offset (`-50..=+50`), and flat/drop transposition (`0..=4` semitones).
+    #[inline(never)]
+    pub fn detect_pitch_decimated4_ext(
+        dec: &[f32; TUNER_DEC4_LEN],
+        sample_rate: u32,
+        a4_hz: u16,
+        offset_cents: i8,
+        flat_semitones: u8,
     ) -> Option<(f32, u8, i8, i8)> {
         const WIN: usize = 512;
         const MIN_LAG: usize = 10; // ~1200 Hz @ 12 kHz effective rate
@@ -8275,8 +8321,11 @@ impl DspEngine {
         let period = best_lag as f32 + delta;
         let eff_sr = (sample_rate.max(44_100) as f32) * 0.25;
         let freq = eff_sr / period;
-        let a4 = a4_hz.clamp(435, 445) as f32;
-        let midi_f = 69.0 + 12.0 * fast_log2(freq / a4);
+        let a4 = a4_hz.clamp(430, 450) as f32;
+        let midi_f = 69.0
+            + 12.0 * fast_log2(freq / a4)
+            + (flat_semitones.min(4) as f32)
+            - (offset_cents.clamp(-50, 50) as f32) * 0.01;
         let midi_round = (midi_f + if midi_f >= 0.0 { 0.5 } else { -0.5 }) as i32;
         let cents = ((midi_f - midi_round as f32) * 100.0).clamp(-50.0, 50.0) as i8;
         let note_idx = midi_round.rem_euclid(12) as u8;
@@ -8333,10 +8382,12 @@ impl DspEngine {
 
     /// Applies global output gain (`80` = 0 dB unity, `0..100` -> mute..+1.9 dB) and post parametric EQ (`GlobalSettings`) in-place on L/R.
     pub fn apply_global_io_stereo(&mut self, left: &mut [f32], right: &mut [f32], g: &GlobalSettings) {
-        let trim = g.output_vol.min(100) as f32 / 80.0;
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            *l *= trim;
-            *r *= trim;
+        if !self.skip_output_vol_in_dsp {
+            let trim = g.output_vol.min(100) as f32 / 80.0;
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                *l *= trim;
+                *r *= trim;
+            }
         }
         if !g.eq_enabled {
             if !self.geq_cleared {
@@ -8786,7 +8837,7 @@ fn dst_waveshape(
             aux.f1
         }
         6 => {
-            // Orange Classic Dist: Stock (sym Si) / BrightLED (asym LED+Si, +mids) / DualLED (dual LED, thicker)
+            // Citrus Classic Dist: Stock (sym Si) / BrightLED (asym LED+Si, +mids) / DualLED (dual LED, thicker)
             *hp_lp = flush_denorm(*hp_lp + c.a0 * (x - *hp_lp));
             let v = (x - *hp_lp * if sw3 == 2 { 0.55 } else { 0.85 }) * c.gain;
             match sw3 {

@@ -483,6 +483,7 @@ struct EmuRenderState<'a> {
     cpu_pct: u8,
     dsp_warn: u8,
     full_clear: bool,
+    tuner_page: u8,
 }
 
 fn render_node_to_fb(
@@ -555,6 +556,11 @@ fn render_node_to_fb(
         tuner_midi_note: node.tuner.note_idx,
         tuner_octave: node.tuner.octave,
         tuner_cents: node.tuner.cents,
+        tuner_a4_hz: node.tuner.a4_hz,
+        tuner_input_src: node.tuner.input_src,
+        tuner_offset_cents: node.tuner.offset_cents,
+        tuner_flat_semitones: node.tuner.flat_semitones,
+        tuner_page: rs.tuner_page,
         drum_enabled: node.drum.enabled,
         drum_bpm: node.drum.bpm.min(255) as u8,
         drum_style: node.drum.style,
@@ -600,7 +606,9 @@ fn render_node_to_fb(
         fssd_knobs: if need_all_slots {
             let targets = match rs.page {
                 UiPage::StompGig => node.global.fssd_quick_knobs,
-                UiPage::CustomMain => node.custom_lcd.knob_targets,
+                UiPage::CustomMain => {
+                    node.custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_HOME).knob_targets
+                }
                 _ => node.global.home_quick_knobs,
             };
             build_custom_quick_knobs(
@@ -617,13 +625,30 @@ fn render_node_to_fb(
             [QuickKnobView::EMPTY; 3]
         },
         active_knob_flash: 0xFF,
-        custom_lcd: &node.custom_lcd,
-        custom_eids: if matches!(rs.page, UiPage::CustomMain | UiPage::QuickKnobMenu) {
+        custom_lcd: match rs.page {
+            UiPage::BlockParams => {
+                node.custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT)
+            }
+            UiPage::StompGig => node.custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_STOMP),
+            _ => node.custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_HOME),
+        },
+        custom_eids: if node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM
+            || matches!(
+                rs.page,
+                UiPage::CustomMain | UiPage::QuickKnobMenu | UiPage::BlockParams | UiPage::StompGig
+            )
+        {
             Some(&eids)
         } else {
             None
         },
-        custom_params: if rs.page == UiPage::CustomMain { Some(&params) } else { None },
+        custom_params: if node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM
+            || matches!(rs.page, UiPage::CustomMain | UiPage::BlockParams | UiPage::StompGig)
+        {
+            Some(&params)
+        } else {
+            None
+        },
         preset_dirty: rs.preset_dirty,
         gr_db_x10: rs.gr_db_x10,
         battery_pct: node.battery_pct,
@@ -778,21 +803,70 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             cpu_pct = 59;
             dsp_warn = 0;
         }
-        "tuner" => {
+        "simplified" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            node.global.footswitch_mode = 0;
+            page = UiPage::Home;
+            meter_level = 58;
+        }
+        "fx_grid" | "grid" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+            node.global.footswitch_mode = 0;
+            page = UiPage::Home;
+            selected_block = 4;
+            meter_level = 54;
+        }
+        "fx_edit_knobs" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            meter_level = 60;
+        }
+        "tuner" | "tuner_fs" => {
             page = UiPage::Home;
             node.tuner.enabled = true;
             node.tuner.mode = 2; // MUTED
-            node.tuner.note_idx = 4; // E
-            node.tuner.octave = 2;
+            node.tuner.note_idx = 10; // A#
+            node.tuner.octave = 1;
             node.tuner.cents = 0;
-            node.tuner.freq_hz = 82.41;
+            node.tuner.freq_hz = 58.27;
             meter_level = 52;
         }
-        "custom" | "custom_dashboard" => {
+        "custom" | "custom_lcd" | "custom_dashboard" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
-            node.custom_lcd = opengp150_core::CustomLcdLayout::factory_template(3);
+            node.set_custom_lcd_screen(
+                opengp150_core::CUSTOM_LCD_SCREEN_HOME,
+                opengp150_core::CustomLcdLayout::factory_template_for_screen(
+                    0,
+                    opengp150_core::CUSTOM_LCD_SCREEN_HOME,
+                ),
+            );
             page = UiPage::CustomMain;
             meter_level = 68;
+        }
+        "custom_fx_edit" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+            node.set_custom_lcd_screen(
+                opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT,
+                opengp150_core::CustomLcdLayout::default_for_screen(
+                    opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT,
+                ),
+            );
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            meter_level = 62;
+        }
+        "custom_stomp" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+            node.global.footswitch_mode = 1;
+            node.set_custom_lcd_screen(
+                opengp150_core::CUSTOM_LCD_SCREEN_STOMP,
+                opengp150_core::CustomLcdLayout::default_for_screen(
+                    opengp150_core::CUSTOM_LCD_SCREEN_STOMP,
+                ),
+            );
+            page = UiPage::StompGig;
+            meter_level = 50;
         }
         "quickknobs" | "quick_knobs" => {
             node.global.home_quick_knobs[0] = opengp150_core::qk_encode_slot_param(4, 0);
@@ -848,6 +922,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         cpu_pct,
         dsp_warn,
         full_clear: true,
+        tuner_page: 0,
     };
     render_node_to_fb(&node, &mut fb, &mut cache, &rs);
     (key, fb)
@@ -937,6 +1012,7 @@ struct EmulatorApp {
     dirty_full: bool,
     last_auto_trim_bucket: u16,
     last_song_idx: u8,
+    tuner_page: u8,
 }
 
 impl EmulatorApp {
@@ -1002,6 +1078,7 @@ impl EmulatorApp {
             dirty_full: true,
             last_auto_trim_bucket: 0,
             last_song_idx: 0,
+            tuner_page: 0,
         }
     }
 
@@ -1130,6 +1207,10 @@ impl EmulatorApp {
 
     fn apply_para_turn(&mut self, delta: i8, now_ms: u32) {
         if delta == 0 {
+            return;
+        }
+        if self.node.tuner.enabled {
+            self.tuner_page ^= 1;
             return;
         }
         match self.page {
@@ -1321,6 +1402,10 @@ impl EmulatorApp {
     }
 
     fn apply_para_push(&mut self, now_ms: u32) {
+        if self.node.tuner.enabled {
+            self.tuner_page ^= 1;
+            return;
+        }
         match self.page {
             UiPage::Home => {
                 self.nav.record_enter_overlay(UiPage::Home);
@@ -1433,8 +1518,8 @@ impl EmulatorApp {
             },
             UiPage::ExpMenu => {
                 let cur = self.exp_cursor as usize;
-                if cur == 5 || cur == 9 {
-                    self.exp_cal_target = u8::from(cur == 9);
+                if cur == 6 || cur == 10 {
+                    self.exp_cal_target = u8::from(cur == 10);
                     self.exp_cal_step = 1;
                     self.param_editing = false;
                     self.exp_draft.cancel(&self.node.global);
@@ -1544,6 +1629,39 @@ impl EmulatorApp {
 
     fn apply_knob(&mut self, idx: usize, delta: i8) {
         if delta == 0 {
+            return;
+        }
+        if self.node.tuner.enabled {
+            if (self.tuner_page & 1) == 0 {
+                match idx {
+                    0 => self.node.tuner.input_src = if self.node.tuner.input_src == 0 { 1 } else { 0 },
+                    1 => {
+                        self.node.tuner.a4_hz = (self.node.tuner.a4_hz as i32 + delta.signum() as i32)
+                            .clamp(430, 450) as u16;
+                    }
+                    _ => {
+                        self.node.tuner.offset_cents = (self.node.tuner.offset_cents as i32 + delta as i32)
+                            .clamp(-50, 50) as i8;
+                    }
+                }
+            } else {
+                match idx {
+                    0 => {
+                        self.node.tuner.mode = ((self.node.tuner.mode as i16 + delta.signum() as i16)
+                            .rem_euclid(3)) as u8;
+                    }
+                    1 => {
+                        self.node.tuner.flat_semitones = (self.node.tuner.flat_semitones as i16
+                            + delta.signum() as i16)
+                            .clamp(0, 4) as u8;
+                    }
+                    _ => {
+                        self.node.global.input_level_db = (self.node.global.input_level_db as i32
+                            + delta as i32)
+                            .clamp(-20, 20) as i8;
+                    }
+                }
+            }
             return;
         }
         match self.page {
@@ -1665,6 +1783,7 @@ impl EmulatorApp {
             FsAction::TunerToggle => {
                 self.node.tuner.enabled = !self.node.tuner.enabled;
                 if self.node.tuner.enabled {
+                    self.tuner_page = 0;
                     self.nav.record_enter_tuner(self.page);
                     self.node.tuner.note_idx = 4;
                     self.node.tuner.octave = 2;
@@ -1898,6 +2017,7 @@ impl eframe::App for EmulatorApp {
             cpu_pct: self.cpu_pct,
             dsp_warn: self.dsp_warn,
             full_clear: self.dirty_full,
+            tuner_page: self.tuner_page,
         };
         render_node_to_fb(&self.node, &mut self.fb, &mut self.cache, &rs);
         self.dirty_full = false;
@@ -2074,32 +2194,21 @@ impl eframe::App for EmulatorApp {
                 ui.horizontal(|ui| {
                     let sc_idx = self.node.active_scenes.active_scene.min(3) as usize;
                     let sc_code = self.node.global.scene_led_colors[sc_idx];
-                    let led_rgb = |code: u8| -> egui::Color32 {
-                        match code {
-                            1 => egui::Color32::from_rgb(229, 57, 53),
-                            2 => egui::Color32::from_rgb(67, 209, 88),
-                            3 => egui::Color32::from_rgb(242, 169, 59),
-                            4 => egui::Color32::from_rgb(41, 182, 246),
-                            5 => egui::Color32::from_rgb(236, 64, 122),
-                            6 => egui::Color32::from_rgb(38, 198, 218),
-                            _ => egui::Color32::from_rgb(42, 48, 58),
-                        }
-                    };
                     let a_col = if blink_on {
                         egui::Color32::from_rgb(232, 197, 71)
                     } else if sw_a {
                         let c = self.node.midi_cfg.stomps[0].led_color;
-                        if c > 0 { led_rgb(c) } else { egui::Color32::from_rgb(67, 209, 88) }
+                        if c > 0 { emu_fs_led_rgb(c) } else { egui::Color32::from_rgb(67, 209, 88) }
                     } else if sc_code > 0 {
-                        led_rgb(sc_code)
+                        emu_fs_led_rgb(sc_code)
                     } else {
                         egui::Color32::from_rgb(42, 48, 58)
                     };
                     let b_col = if sw_b {
                         let c = self.node.midi_cfg.stomps[1].led_color;
-                        if c > 0 { led_rgb(c) } else { egui::Color32::from_rgb(41, 182, 246) }
+                        if c > 0 { emu_fs_led_rgb(c) } else { egui::Color32::from_rgb(41, 182, 246) }
                     } else if sc_code > 0 {
-                        led_rgb(sc_code)
+                        emu_fs_led_rgb(sc_code)
                     } else {
                         egui::Color32::from_rgb(42, 48, 58)
                     };
@@ -2159,6 +2268,37 @@ impl eframe::App for EmulatorApp {
                 ui.colored_label(egui::Color32::from_rgb(156, 163, 175), &self.status_msg);
             });
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
+/// Maps an OpenGP150 FS LED color ID (`0..=7`) to its 74HC595 active-high bitmask
+/// (`FS A`: `R=1<<0, G=1<<1, B=1<<2`, `White=0x07`; `FS B`: `R=1<<3, G=1<<4, B=1<<5`, `White=0x38`).
+pub fn emu_fs_led_bitmask(fs_idx: u8, color_id: u8) -> u8 {
+    let shift = if fs_idx == 0 { 0 } else { 3 };
+    let rgb = match color_id {
+        opengp150_core::FS_LED_RED => 0b001,
+        opengp150_core::FS_LED_GREEN => 0b010,
+        opengp150_core::FS_LED_AMBER => 0b011,
+        opengp150_core::FS_LED_BLUE => 0b100,
+        opengp150_core::FS_LED_MAGENTA => 0b101,
+        opengp150_core::FS_LED_CYAN => 0b110,
+        opengp150_core::FS_LED_WHITE => 0b111,
+        _ => 0,
+    };
+    rgb << shift
+}
+
+/// Maps an OpenGP150 FS LED color ID (`0..=7`, including `7 = White`) to an emulator RGB color.
+pub fn emu_fs_led_rgb(code: u8) -> egui::Color32 {
+    match code {
+        opengp150_core::FS_LED_RED => egui::Color32::from_rgb(229, 57, 53),
+        opengp150_core::FS_LED_GREEN => egui::Color32::from_rgb(67, 209, 88),
+        opengp150_core::FS_LED_AMBER => egui::Color32::from_rgb(242, 169, 59),
+        opengp150_core::FS_LED_BLUE => egui::Color32::from_rgb(41, 182, 246),
+        opengp150_core::FS_LED_MAGENTA => egui::Color32::from_rgb(236, 64, 122),
+        opengp150_core::FS_LED_CYAN => egui::Color32::from_rgb(38, 198, 218),
+        opengp150_core::FS_LED_WHITE => egui::Color32::from_rgb(245, 248, 255),
+        _ => egui::Color32::from_rgb(42, 48, 58),
     }
 }
 

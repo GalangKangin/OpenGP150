@@ -176,26 +176,101 @@ class ProtocolTest {
         assertEquals(g.fssdQuickKnobs, dec.fssdQuickKnobs)
         assertEquals(g.homeQuickKnobs, dec.homeQuickKnobs)
 
-        // CustomLcdLayout 223 B encode/decode/CRC validation + all 4 factory templates
-        assertEquals(223, CustomLcdLayout.WIRE_LEN)
-        assertEquals(15, LcdWidgetKind.entries.size)
-        for (tIdx in 0 until 4) {
-            val tmpl = CustomLcdLayout.factoryTemplate(tIdx)
-            val bytes = tmpl.encode()
-            assertEquals(223, bytes.size)
-            assertEquals('O'.code.toByte(), bytes[0])
-            assertEquals('G'.code.toByte(), bytes[1])
-            assertEquals('L'.code.toByte(), bytes[2])
-            assertEquals('1'.code.toByte(), bytes[3])
-            val decoded = CustomLcdLayout.decode(bytes)
-            assertNotNull(decoded)
-            assertEquals(tmpl, decoded)
+        // CustomLcdLayout OGL2 (252 B) encode/decode/CRC validation + 18 kinds + 7 neutral templates
+        assertEquals(252, CustomLcdLayout.WIRE_LEN)
+        assertEquals(223, CustomLcdLayout.V1_WIRE_LEN)
+        assertEquals(18, LcdWidgetKind.entries.size)
+        assertEquals(7, CustomLcdLayout.TEMPLATE_NAMES.size)
+        assertEquals(
+            listOf("Compact 3-Knob", "Block Matrix", "FX Chain Grid", "Classic Rig", "Stage Deck", "Big Stage", "Blank Canvas"),
+            CustomLcdLayout.TEMPLATE_NAMES,
+        )
+        for (sid in 0 until CustomLcdLayout.SCREEN_COUNT) {
+            for (tIdx in 0 until CustomLcdLayout.TEMPLATE_NAMES.size) {
+                val tmpl = CustomLcdLayout.factoryTemplate(tIdx, sid)
+                val bytes = tmpl.encode()
+                assertEquals(252, bytes.size)
+                assertEquals('O'.code.toByte(), bytes[0])
+                assertEquals('G'.code.toByte(), bytes[1])
+                assertEquals('L'.code.toByte(), bytes[2])
+                assertEquals('2'.code.toByte(), bytes[3])
+                assertEquals(2, bytes[4].toInt() and 0xFF)
+                assertEquals(sid, bytes[5].toInt() and 0xFF)
+                val decoded = CustomLcdLayout.decode(bytes)
+                assertNotNull(decoded)
+                assertEquals(tmpl, decoded)
 
-            // Corrupted CRC must be rejected
-            val bad = bytes.copyOf()
-            bad[10] = (bad[10].toInt() xor 0xFF).toByte()
-            assertEquals(null, CustomLcdLayout.decode(bad))
+                // Corrupted CRC must be rejected
+                val bad = bytes.copyOf()
+                bad[10] = (bad[10].toInt() xor 0xFF).toByte()
+                assertEquals(null, CustomLcdLayout.decode(bad))
+            }
         }
+
+        // OGL2 widget style/layout flags, page, zOrder, screenId, and activation flag round-trip
+        val styledWidget = LcdWidget(
+            kind = LcdWidgetKind.RotaryKnob,
+            x = 24,
+            y = 48,
+            w = 72,
+            h = 96,
+            arg0 = 5,
+            zOrder = 14,
+        )
+            .withStyle(colorIdx = 9, fontScale = 3, fill = true, border = false)
+            .withLayoutFlags(align = 2, radius = 3, hidden = true, page = 6)
+        val styledLayout = CustomLcdLayout(
+            screenId = 2,
+            flags = CustomLcdLayout.FLAG_SCREEN_ENABLED or CustomLcdLayout.FLAG_ACTIVATE_CUSTOM_VIEW,
+            bgRgb565 = 0x1082,
+            accentRgb565 = 0xF800,
+            knobTargets = listOf(1, 2, 3),
+            customBanner = "STOMP",
+            widgets = listOf(styledWidget, LcdWidget(LcdWidgetKind.LooperMini, 4, 200, 120, 32, zOrder = 1), LcdWidget(LcdWidgetKind.ShapePrim, 0, 196, 320, 2, zOrder = 2)),
+        )
+        val styledDec = CustomLcdLayout.decode(styledLayout.encode())
+        assertNotNull(styledDec)
+        assertEquals(2, styledDec!!.screenId)
+        assertTrue(styledDec.screenEnabled)
+        assertTrue(styledDec.activateCustomView)
+        assertEquals(styledLayout, styledDec)
+        val w0 = styledDec.widgets[0]
+        assertEquals(LcdWidgetKind.RotaryKnob, w0.kind)
+        assertEquals(9, w0.colorIdx)
+        assertEquals(3, w0.fontScale)
+        assertTrue(w0.hasFill)
+        assertEquals(false, w0.hasBorder)
+        assertEquals(2, w0.align)
+        assertEquals(3, w0.radius)
+        assertTrue(w0.hidden)
+        assertEquals(6, w0.page)
+        assertEquals(14, w0.zOrder)
+
+        // Legacy OGL1 (223 B) backward-compatible decode -> Screen 0 OGL2
+        val v1 = ByteArray(CustomLcdLayout.V1_WIRE_LEN)
+        v1[0] = 'O'.code.toByte(); v1[1] = 'G'.code.toByte(); v1[2] = 'L'.code.toByte(); v1[3] = '1'.code.toByte()
+        v1[4] = 1
+        v1[5] = 0x42; v1[6] = 0x08 // bgRgb565 = 0x0842
+        v1[7] = 0x3D; v1[8] = 0x05 // accentRgb565 = 0x053D
+        v1[9] = 2; v1[10] = 0; v1[11] = 1
+        "LEGACY".toByteArray(Charsets.US_ASCII).copyInto(v1, 12)
+        v1[28] = 1 // 1 widget
+        v1[29] = LcdWidgetKind.PresetTitle.code.toByte()
+        v1[30] = 8; v1[32] = 12; v1[34] = 200.toByte(); v1[36] = 24
+        v1[38] = 2; v1[39] = 0x83.toByte()
+        val v1Crc = Crc.crc16Modbus(v1, 0, CustomLcdLayout.V1_WIRE_LEN - 2)
+        v1[CustomLcdLayout.V1_WIRE_LEN - 2] = (v1Crc and 0xFF).toByte()
+        v1[CustomLcdLayout.V1_WIRE_LEN - 1] = ((v1Crc ushr 8) and 0xFF).toByte()
+        val v1Dec = CustomLcdLayout.decode(v1)
+        assertNotNull(v1Dec)
+        assertEquals(0, v1Dec!!.screenId)
+        assertTrue(v1Dec.screenEnabled)
+        assertEquals(false, v1Dec.activateCustomView)
+        assertEquals("LEGACY", v1Dec.customBanner)
+        assertEquals(1, v1Dec.widgets.size)
+        assertEquals(LcdWidgetKind.PresetTitle, v1Dec.widgets[0].kind)
+        assertEquals(0, v1Dec.widgets[0].arg2)
+        assertEquals(0, v1Dec.widgets[0].zOrder)
     }
 
     @Test
@@ -259,7 +334,7 @@ class ProtocolTest {
                 GlobalEqBand(1800, 60, 22),
                 GlobalEqBand(6000, -25, 9),
             ),
-            expTarget = 7, // Whammy
+            expTarget = 7, // Pitch Bend
             midiTxFeedback = false,
             midiClockSync = false,
             autoSavePreset = true,
@@ -535,7 +610,7 @@ class ProtocolTest {
         assertTrue(BlockCatalog.isEmptyEffect(0xFFFFFFFFL))
         assertFalse(BlockCatalog.isEmptyEffect(0xE4040003L))
 
-        assertEquals(7, BlockCatalog.modelFromId(8, 0xE4080008L)) // Red Bend Pitch Whammy
+        assertEquals(7, BlockCatalog.modelFromId(8, 0xE4080008L)) // Red Bend Pitch Shift
         assertEquals(5, BlockCatalog.modelFromId(7, 0xE4070006L)) // Sculpt 7G 7-Band EQ
         assertEquals(2, BlockCatalog.modelFromId(4, 0xE4040003L)) // Brit Stack 800
         assertEquals(0xE4040003L, BlockCatalog.effectIdForModel(4, 2))
@@ -604,7 +679,7 @@ class ProtocolTest {
 
         val irBytes = AssetPrep.prepareIrWav(wav.toByteArray(), 48000).getOrThrow()
         assertEquals(AssetPrep.IMPORT_PAYLOAD_MAX, irBytes.size)
-        val recIr = AssetPrep.createImportRecord(false, 2, "OwnHammer_V30.wav", irBytes)
+        val recIr = AssetPrep.createImportRecord(false, 2, "StudioCab_4x12.wav", irBytes)
         assertEquals(AssetPrep.IMPORT_RECORD_LEN, recIr.size)
         assertEquals(0x40.toByte(), recIr[0])
         assertEquals(0x10.toByte(), recIr[1])
@@ -631,13 +706,13 @@ class ProtocolTest {
         val bb = java.nio.ByteBuffer.wrap(opnm).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         assertEquals(AssetPrep.ieeeCrc32(opnm, AssetPrep.OPNM_V3_HDR_LEN, AssetPrep.OPNM_V3_DATA_LEN), bb.getInt(32))
 
-        val recNam = AssetPrep.createImportRecord(true, 1, "JCM800_Crunch.nam", opnm)
+        val recNam = AssetPrep.createImportRecord(true, 1, "BritStack_Crunch.nam", opnm)
         assertEquals(AssetPrep.IMPORT_RECORD_LEN, recNam.size)
         assertEquals(0x50.toByte(), recNam[0])
         assertEquals(0x10.toByte(), recNam[1])
         assertEquals(1, recNam[4].toInt() and 0xFF)
         assertEquals("NM48", String(recNam, 8168, 4, Charsets.US_ASCII))
-        assertTrue(String(recNam, 8172, 13, Charsets.US_ASCII) == "JCM800_Crunch")
+        assertTrue(String(recNam, 8172, 16, Charsets.US_ASCII) == "BritStack_Crunch")
 
         // 3. Gateway v1.1 (#301/#315): reject conditioned / gated / zero head_scale / bad weights
         val condBad = """{"version":"0.7.0","architecture":"WaveNet","config":{"head_scale":1.0,"layers":[{"condition_size":2,"channels":3,"gated":false}]},"weights":[$weightsJson]}""".toByteArray()
@@ -1058,11 +1133,13 @@ class ProtocolTest {
 
     @Test
     fun globalSettings72ByteExtensionsAndTelemetryExp1B() {
+        assertEquals(7, GlobalSettings.FS_LED_WHITE)
+        assertEquals(7, GlobalSettings.FS_LED_MAX)
         val g = GlobalSettings(
             exp1ToeThresh = 75,
             exp1ToeCalRaw = 4088,
             irTapsPref = 2,
-            sceneLedColors = listOf(1, 4, 5, 6),
+            sceneLedColors = listOf(1, 4, 5, GlobalSettings.FS_LED_WHITE),
         )
         val wire = g.encode()
         assertEquals(87, wire.size)
@@ -1071,7 +1148,13 @@ class ProtocolTest {
         assertEquals(75, dec!!.exp1ToeThresh)
         assertEquals(4088, dec.exp1ToeCalRaw)
         assertEquals(2, dec.irTapsPref)
-        assertEquals(listOf(1, 4, 5, 6), dec.sceneLedColors)
+        assertEquals(listOf(1, 4, 5, 7), dec.sceneLedColors)
+
+        // StompAssign White LED (cid = 7) round-trip
+        val stompWhite = StompAssign(enabled = true, ledColor = GlobalSettings.FS_LED_WHITE)
+        val stompDec = StompAssign.decode(stompWhite.encode(), 0)
+        assertNotNull(stompDec)
+        assertEquals(GlobalSettings.FS_LED_WHITE, stompDec!!.ledColor)
 
         // Legacy 64-byte decode defaults cleanly
         val legacy64 = wire.copyOfRange(0, 64)

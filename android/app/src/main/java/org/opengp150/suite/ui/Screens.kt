@@ -176,7 +176,10 @@ fun LearnBanner(vm: MainViewModel) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun RigScreen(vm: MainViewModel) {
+fun RigScreen(
+    vm: MainViewModel,
+    onOpenWhitebox: (() -> Unit)? = null,
+) {
     val preset = vm.preset
     val mod = preset.modules.getOrNull(vm.selectedBlock)
     var showSaveAsDialog by remember { mutableStateOf(false) }
@@ -308,15 +311,15 @@ fun RigScreen(vm: MainViewModel) {
                 ) {
                     Text("SCENES", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = StudioColors.Muted)
                     val defaultSceneColors = listOf(StudioColors.Accent, StudioColors.Amber, StudioColors.Red, StudioColors.Green)
-                    val ledNames = listOf("Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan")
+                    val ledNames = listOf("Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan", "White")
                     val ledPalette = listOf(
                         StudioColors.Accent, StudioColors.Red, StudioColors.Green, StudioColors.Amber,
-                        StudioColors.Accent, StudioColors.Magenta, StudioColors.Teal,
+                        StudioColors.Accent, StudioColors.Magenta, StudioColors.Teal, StudioColors.Text,
                     )
                     val scColors = vm.global.sceneLedColors
                     for (sIdx in 0..3) {
                         val active = vm.activeScene == sIdx
-                        val cCode = scColors.getOrElse(sIdx) { 0 }.coerceIn(0, 6)
+                        val cCode = scColors.getOrElse(sIdx) { 0 }.coerceIn(0, 7)
                         val col = if (cCode == 0) defaultSceneColors[sIdx] else ledPalette[cCode]
                         Button(
                             onClick = { vm.selectScene(sIdx) },
@@ -330,13 +333,13 @@ fun RigScreen(vm: MainViewModel) {
                             Text("S${sIdx + 1}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                         }
                     }
-                    val curSceneCode = scColors.getOrElse(vm.activeScene) { 0 }.coerceIn(0, 6)
+                    val curSceneCode = scColors.getOrElse(vm.activeScene) { 0 }.coerceIn(0, 7)
                     val curLedCol = if (curSceneCode == 0) defaultSceneColors[vm.activeScene.coerceIn(0, 3)] else ledPalette[curSceneCode]
                     OutlinedButton(
                         onClick = {
-                            val nextColors = MutableList(4) { i -> scColors.getOrElse(i) { 0 }.coerceIn(0, 6) }
+                            val nextColors = MutableList(4) { i -> scColors.getOrElse(i) { 0 }.coerceIn(0, 7) }
                             val si = vm.activeScene.coerceIn(0, 3)
-                            nextColors[si] = (nextColors[si] + 1) % 7
+                            nextColors[si] = (nextColors[si] + 1) % 8
                             vm.updateGlobal(vm.global.copy(sceneLedColors = nextColors))
                         },
                         border = BorderStroke(1.dp, curLedCol),
@@ -727,6 +730,16 @@ fun RigScreen(vm: MainViewModel) {
                         )
                     }
                     Spacer(Modifier.height(8.dp))
+                    if (onOpenWhitebox != null && (mod.slot == 4 || cat == 4)) {
+                        val pal = LocalStudioColors.current
+                        OutlinedButton(
+                            onClick = onOpenWhitebox,
+                            border = BorderStroke(1.dp, pal.accentOrange),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).heightIn(min = 44.dp),
+                        ) {
+                            Text("Open Whitebox Circuit Modeler >", color = pal.accentOrange, fontWeight = FontWeight.Bold)
+                        }
+                    }
                     if (isUsbFxLoop) {
                         val loopHint = when {
                             !vm.supportsUsbFxLoop -> "USB FX Loop requires compatible firmware."
@@ -1581,6 +1594,7 @@ fun StompDeckScreen(vm: MainViewModel) {
                         val colTint = when (st.ledColor) {
                             1 -> StudioColors.Red; 2 -> StudioColors.Green; 3 -> StudioColors.Amber
                             4 -> StudioColors.Accent; 5 -> StudioColors.Magenta; 6 -> StudioColors.Teal
+                            7 -> StudioColors.Text
                             else -> BlockCatalog.slotColor(st.targets.firstOrNull()?.slot ?: 2)
                         }
                         val swTitle = when (idx) {

@@ -1723,11 +1723,11 @@ fn main() {
             }
             "--emu-snapshot" => {
                 let Some(screen) = args.get(1) else {
-                    eprintln!("Usage: opengp150 --emu-snapshot <home|stomp|params|chain|global|setlist|rhythm|looper|tuner|autotrim> <out.png>");
+                    eprintln!("Usage: opengp150 --emu-snapshot <home|simplified|fx_grid|fx_edit_knobs|stomp|params|chain|global|setlist|rhythm|looper|tuner|tuner_fs|custom_lcd|custom_fx_edit|custom_stomp|autotrim> <out.png>");
                     process::exit(2);
                 };
                 let Some(out_path) = args.get(2) else {
-                    eprintln!("Usage: opengp150 --emu-snapshot <home|stomp|params|chain|global|setlist|rhythm|looper|tuner|autotrim> <out.png>");
+                    eprintln!("Usage: opengp150 --emu-snapshot <home|simplified|fx_grid|fx_edit_knobs|stomp|params|chain|global|setlist|rhythm|looper|tuner|tuner_fs|custom_lcd|custom_fx_edit|custom_stomp|autotrim> <out.png>");
                     process::exit(2);
                 };
                 match opengp150::emulator::run_headless_page_screenshot(screen, out_path) {

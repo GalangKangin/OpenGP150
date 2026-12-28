@@ -741,7 +741,7 @@ pub fn sdp_flash_inspect(custom_loader: Option<&[u8]>) -> Result<FlashInspectRep
 }
 
 /// Explicitly clears flash write-protection bits, verifies Sector `0x38000` erase/program/readback,
-/// and optionally reboots into the Valeton Bootloader. Caller must obtain explicit user confirmation
+/// and optionally reboots into the GP-150 Bootloader. Caller must obtain explicit user confirmation
 /// after displaying `sdp_flash_inspect` values.
 pub fn sdp_flash_unlock_and_test(
     custom_loader: Option<&[u8]>,

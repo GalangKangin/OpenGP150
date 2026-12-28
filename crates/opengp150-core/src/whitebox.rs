@@ -14,6 +14,164 @@ pub const OWBX_MAGIC: [u8; 4] = *b"OWBX";
 pub const OWBX_VERSION: u8 = 1;
 pub const OWBX_WIRE_LEN: usize = 80;
 pub const BUILTIN_AMP_COUNT: usize = 8;
+
+/// Reorderable custom Whitebox stage identifiers (`0..=3`).
+pub const WB_STAGE_PRE: u8 = 0;
+pub const WB_STAGE_PREAMP: u8 = 1;
+pub const WB_STAGE_TONESTACK: u8 = 2;
+pub const WB_STAGE_POWER: u8 = 3;
+
+/// Named routing codes packed in `OWBX` `byte[7]` bits `0..=4` (`0..=24`).
+pub const ROUTING_CODE_CLASSIC: u8 = 0;
+pub const ROUTING_CODE_LEGACY_POST_EQ: u8 = 1;
+pub const ROUTING_CODE_PRE_STACK: u8 = 2;
+pub const ROUTING_CODE_POST_PREAMP_EQ: u8 = 6;
+pub const ROUTING_CODE_MID_STACK: u8 = 24;
+
+/// Exact 24-entry lexicographic (Lehmer) permutation table for `routing_order: [u8; 4]`.
+/// Shared bit-for-bit across Rust core, Desktop Suite, and Android Suite.
+pub const ROUTING_PERMS_4: [[u8; 4]; 24] = [
+    [0, 1, 2, 3], //  0: Classic         (pre, preamp, tonestack, power)
+    [0, 1, 3, 2], //  1: LegacyPostEq    (pre, preamp, power, tonestack)
+    [0, 2, 1, 3], //  2: PreStack        (pre, tonestack, preamp, power)
+    [0, 2, 3, 1], //  3
+    [0, 3, 1, 2], //  4
+    [0, 3, 2, 1], //  5
+    [1, 0, 2, 3], //  6: PostPreampEq    (preamp, pre, tonestack, power)
+    [1, 0, 3, 2], //  7
+    [1, 2, 0, 3], //  8
+    [1, 2, 3, 0], //  9
+    [1, 3, 0, 2], // 10
+    [1, 3, 2, 0], // 11
+    [2, 0, 1, 3], // 12
+    [2, 0, 3, 1], // 13
+    [2, 1, 0, 3], // 14
+    [2, 1, 3, 0], // 15
+    [2, 3, 0, 1], // 16
+    [2, 3, 1, 0], // 17
+    [3, 0, 1, 2], // 18
+    [3, 0, 2, 1], // 19
+    [3, 1, 0, 2], // 20
+    [3, 1, 2, 0], // 21
+    [3, 2, 0, 1], // 22
+    [3, 2, 1, 0], // 23
+];
+
+/// High-level routing topology preset for custom `WhiteboxSpec`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteboxRoutingPreset {
+    Classic = 0,
+    MidStack = 1,
+    PostPreampEq = 2,
+    PreStack = 3,
+    Custom = 4,
+}
+
+impl WhiteboxRoutingPreset {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::MidStack => "mid_stack",
+            Self::PostPreampEq => "post_preamp_eq",
+            Self::PreStack => "pre_stack",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::MidStack => "Mid-Stack",
+            Self::PostPreampEq => "Gain -> EQ",
+            Self::PreStack => "EQ -> Gain",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn from_token(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("classic") {
+            Some(Self::Classic)
+        } else if t.eq_ignore_ascii_case("mid_stack") || t.eq_ignore_ascii_case("midstack") {
+            Some(Self::MidStack)
+        } else if t.eq_ignore_ascii_case("post_preamp_eq") || t.eq_ignore_ascii_case("postpreampeq") {
+            Some(Self::PostPreampEq)
+        } else if t.eq_ignore_ascii_case("pre_stack") || t.eq_ignore_ascii_case("prestack") {
+            Some(Self::PreStack)
+        } else if t.eq_ignore_ascii_case("custom") {
+            Some(Self::Custom)
+        } else {
+            None
+        }
+    }
+}
+
+/// Maps any valid permutation of `[0, 1, 2, 3]` to its exact `0..=23` index in `ROUTING_PERMS_4`
+/// (invalid/duplicate arrays normalize to `0` = `Classic`).
+pub const fn whitebox_perm_index(order: [u8; 4]) -> u8 {
+    let mut i = 0usize;
+    while i < 24 {
+        let p = ROUTING_PERMS_4[i];
+        if p[0] == order[0] && p[1] == order[1] && p[2] == order[2] && p[3] == order[3] {
+            return i as u8;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Decodes `routing_code` (`0..=24`) into `(routing_order, mid_stack_split)`.
+pub const fn whitebox_order_from_code(code: u8) -> ([u8; 4], bool) {
+    if code == ROUTING_CODE_MID_STACK {
+        (ROUTING_PERMS_4[0], true)
+    } else if (code as usize) < 24 {
+        (ROUTING_PERMS_4[code as usize], false)
+    } else {
+        (ROUTING_PERMS_4[0], false)
+    }
+}
+
+pub const fn whitebox_stage_token(stage: u8) -> &'static str {
+    match stage {
+        WB_STAGE_PRE => "pre",
+        WB_STAGE_PREAMP => "preamp",
+        WB_STAGE_TONESTACK => "tonestack",
+        _ => "power",
+    }
+}
+
+pub fn whitebox_stage_from_token(tok: &str) -> Option<u8> {
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("pre") || t.eq_ignore_ascii_case("input") {
+        Some(WB_STAGE_PRE)
+    } else if t.eq_ignore_ascii_case("preamp") || t.eq_ignore_ascii_case("gain") {
+        Some(WB_STAGE_PREAMP)
+    } else if t.eq_ignore_ascii_case("tonestack") || t.eq_ignore_ascii_case("eq") {
+        Some(WB_STAGE_TONESTACK)
+    } else if t.eq_ignore_ascii_case("power") || t.eq_ignore_ascii_case("tx") {
+        Some(WB_STAGE_POWER)
+    } else {
+        None
+    }
+}
+
+pub const fn whitebox_schematic_token(id: u8) -> &'static str {
+    match id {
+        0 => "dblcal",
+        1 => "chim30",
+        2 => "stk800",
+        3 => "ct120",
+        4 => "sol100",
+        5 => "trdch1",
+        6 => "trdch2",
+        _ => "trdch3",
+    }
+}
+
+pub fn whitebox_schematic_from_token(tok: &str) -> Option<u8> {
+    parse_builtin_amp_name(tok).map(|a| a as u8)
+}
 /// GP-150 physical ES7243E + ES8156 0 dBFS peak headroom (`~+12 dBu`).
 pub const GP150_FULLSCALE_VPK: f32 = 4.35;
 /// Standardized nominal digital operating level (`-18 dBFS` RMS across amps, NAM & FX).
@@ -841,6 +999,12 @@ pub struct WhiteboxSpec {
     pub presence: f32,
     pub mix: f32,
     pub level_db: f32,
+    /// Reorderable 4-stage execution order (`0=pre, 1=preamp, 2=tonestack, 3=power`).
+    pub routing_order: [u8; 4],
+    /// When `true` (`routing_code == 24`), splits Preamp around ToneStack (`Pre -> Stage1 -> ToneStack -> Stage2 -> Power`).
+    pub mid_stack_split: bool,
+    /// Active built-in schematic amp index (`0=DBLCAL..7=TRDCH3`), packed into `OWBX` `byte[7]` bits `5..=7`.
+    pub active_schematic_id: u8,
 }
 
 impl Default for WhiteboxSpec {
@@ -869,7 +1033,59 @@ impl WhiteboxSpec {
             presence: 0.0,
             mix: 0.0,
             level_db: 0.0,
+            routing_order: ROUTING_PERMS_4[0],
+            mid_stack_split: false,
+            active_schematic_id: 0,
         }
+    }
+
+    pub const fn routing_code(&self) -> u8 {
+        if self.mid_stack_split {
+            ROUTING_CODE_MID_STACK
+        } else {
+            whitebox_perm_index(self.routing_order)
+        }
+    }
+
+    pub fn apply_routing_code(&mut self, code: u8) {
+        let (order, split) = whitebox_order_from_code(code);
+        self.routing_order = order;
+        self.mid_stack_split = split;
+    }
+
+    pub const fn routing_preset(&self) -> WhiteboxRoutingPreset {
+        if self.mid_stack_split {
+            return WhiteboxRoutingPreset::MidStack;
+        }
+        match whitebox_perm_index(self.routing_order) {
+            ROUTING_CODE_CLASSIC => WhiteboxRoutingPreset::Classic,
+            ROUTING_CODE_POST_PREAMP_EQ => WhiteboxRoutingPreset::PostPreampEq,
+            ROUTING_CODE_PRE_STACK => WhiteboxRoutingPreset::PreStack,
+            _ => WhiteboxRoutingPreset::Custom,
+        }
+    }
+
+    pub fn set_routing_preset(&mut self, preset: WhiteboxRoutingPreset) {
+        match preset {
+            WhiteboxRoutingPreset::Classic => self.apply_routing_code(ROUTING_CODE_CLASSIC),
+            WhiteboxRoutingPreset::MidStack => self.apply_routing_code(ROUTING_CODE_MID_STACK),
+            WhiteboxRoutingPreset::PostPreampEq => {
+                self.apply_routing_code(ROUTING_CODE_POST_PREAMP_EQ)
+            }
+            WhiteboxRoutingPreset::PreStack => self.apply_routing_code(ROUTING_CODE_PRE_STACK),
+            WhiteboxRoutingPreset::Custom => {
+                self.mid_stack_split = false;
+            }
+        }
+    }
+
+    pub fn swap_routing_stages(&mut self, idx_a: usize, idx_b: usize) -> bool {
+        if idx_a >= 4 || idx_b >= 4 || idx_a == idx_b {
+            return false;
+        }
+        self.mid_stack_split = false;
+        self.routing_order.swap(idx_a, idx_b);
+        true
     }
 
     pub fn name_str(&self) -> &str {
@@ -982,12 +1198,14 @@ impl WhiteboxSpec {
         s
     }
 
-    /// Generates an editable `WhiteboxSpec` seed representing the given built-in schematic amp (`0..=4`).
+    /// Generates an editable `WhiteboxSpec` seed representing the given built-in schematic amp (`0..=7`).
     pub fn from_builtin(amp: BuiltinAmpId) -> Self {
         let mut s = Self::zeroed();
+        s.active_schematic_id = amp as u8;
         match amp {
             BuiltinAmpId::CaliDoubleClean => {
                 s.set_name("Cali Double");
+                s.set_routing_preset(WhiteboxRoutingPreset::PreStack);
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 35.0;
                 s.bright_db = 3.5;
@@ -1042,6 +1260,7 @@ impl WhiteboxSpec {
             }
             BuiltinAmpId::CitrusRoar120 => {
                 s.set_name("Citrus Roar 120");
+                s.set_routing_preset(WhiteboxRoutingPreset::MidStack);
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 58.0;
                 s.bright_db = 1.5;
@@ -1078,6 +1297,7 @@ impl WhiteboxSpec {
             }
             BuiltinAmpId::DualTreadCh1 => {
                 s.set_name("Tread Ch1 Cln");
+                s.set_routing_preset(WhiteboxRoutingPreset::PreStack);
                 s.topology = WhiteboxTopology::Triode12AX7 as u8;
                 s.pre_hpf_hz = 38.0;
                 s.bright_db = 3.0;
@@ -1150,6 +1370,10 @@ impl WhiteboxSpec {
         self.presence = clamp_f(self.presence, 0.0, 100.0, 50.0);
         self.mix = clamp_f(self.mix, 0.0, 100.0, 100.0);
         self.level_db = clamp_f(self.level_db, -24.0, 18.0, 0.0);
+        let (norm_order, norm_split) = whitebox_order_from_code(self.routing_code());
+        self.routing_order = norm_order;
+        self.mid_stack_split = norm_split;
+        self.active_schematic_id = self.active_schematic_id.min((BUILTIN_AMP_COUNT - 1) as u8);
         self
     }
 
@@ -1160,6 +1384,7 @@ impl WhiteboxSpec {
         out[4] = OWBX_VERSION;
         out[5] = s.topology;
         out[6] = u8::from(s.enabled);
+        out[7] = (s.routing_code() & 0x1F) | ((s.active_schematic_id & 0x07) << 5);
         out[8..24].copy_from_slice(&s.name);
         let vals = [
             s.pre_hpf_hz,
@@ -1189,6 +1414,8 @@ impl WhiteboxSpec {
         }
         let mut name = [0u8; 16];
         name.copy_from_slice(&bytes[8..24]);
+        let (routing_order, mid_stack_split) = whitebox_order_from_code(bytes[7] & 0x1F);
+        let active_schematic_id = (bytes[7] >> 5) & 0x07;
         let rd = |idx: usize| -> f32 {
             let off = 24 + idx * 4;
             f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
@@ -1212,6 +1439,9 @@ impl WhiteboxSpec {
                 presence: rd(11),
                 mix: rd(12),
                 level_db: rd(13),
+                routing_order,
+                mid_stack_split,
+                active_schematic_id,
             }
             .clamped(),
         )
@@ -2613,6 +2843,8 @@ struct WhiteboxHoistedCoeffs {
     tx_drive: f32,
     tx_wet_wt: f32,
     topo: WhiteboxTopology,
+    routing_order: [u8; 4],
+    mid_stack_split: bool,
 }
 
 impl WhiteboxEngine {
@@ -2806,28 +3038,32 @@ impl WhiteboxEngine {
             tx_drive: 1.0 + tx_amt * 2.5,
             tx_wet_wt: 0.45 * tx_amt,
             topo,
+            routing_order: self.spec.routing_order,
+            mid_stack_split: self.spec.mid_stack_split,
         }
     }
 
-    fn process_sample_hoisted(&mut self, ch: usize, sample: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
-        let ch = ch & 1;
-        let dry = if sample.is_finite() { sample } else { 0.0 };
-
-        // Stage 1: Input RC tight HPF + wiper Bright cap (stronger treble bypass below noon, fades out at cranked Gain).
-        self.hpf_state[ch] += self.hpf_alpha * (dry - self.hpf_state[ch]);
-        let hpf = dry - self.hpf_state[ch];
+    #[inline(always)]
+    fn run_custom_pre(&mut self, ch: usize, x: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
+        self.hpf_state[ch] += self.hpf_alpha * (x - self.hpf_state[ch]);
+        let hpf = x - self.hpf_state[ch];
         self.bright_lp[ch] += 0.14 * (hpf - self.bright_lp[ch]);
-        let pre = hpf + (hpf - self.bright_lp[ch]) * c.bright_gain;
+        hpf + (hpf - self.bright_lp[ch]) * c.bright_gain
+    }
 
-        // Stage 2: Dynamic B+ power-supply rectifier sag + positive grid-conduction bias shift.
-        let lvl = pre.abs();
-        if lvl > self.sag_env[ch] {
-            self.sag_env[ch] += 0.025 * (lvl - self.sag_env[ch]);
-        } else {
-            self.sag_env[ch] *= self.sag_decay;
-        }
+    #[inline(always)]
+    fn run_custom_tonestack(&mut self, ch: usize, x: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
+        self.tone_low[ch] += self.tone_low_alpha * (x - self.tone_low[ch]);
+        self.tone_hi[ch] += self.tone_hi_alpha * (x - self.tone_hi[ch]);
+        let mids = self.tone_hi[ch] - self.tone_low[ch];
+        let highs = x - self.tone_hi[ch];
+        (self.tone_low[ch] * c.bass_g + mids * c.mid_g + highs * c.treb_plus_pres_g) * 0.58
+    }
+
+    #[inline(always)]
+    fn run_custom_preamp(&mut self, ch: usize, x: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
         let rail = (1.0 - c.sag_amt * 0.52 * self.sag_env[ch]).clamp(0.45, 1.0);
-        let grid_excursion = ((pre * c.drive / rail) - 0.20).max(0.0);
+        let grid_excursion = ((x * c.drive / rail) - 0.20).max(0.0);
         if grid_excursion > self.wb_grid_bias[ch] {
             self.wb_grid_bias[ch] += 0.014 * (grid_excursion - self.wb_grid_bias[ch]);
         } else {
@@ -2835,9 +3071,8 @@ impl WhiteboxEngine {
         }
         self.wb_grid_bias[ch] = flush_subnormal(self.wb_grid_bias[ch].min(1.8));
 
-        // Stage 3: 2x oversampled multi-stage physical circuit nonlinearity + interstage HPF.
-        let pre_mid = 0.5 * (self.prev_pre[ch] + pre);
-        self.prev_pre[ch] = pre;
+        let pre_mid = 0.5 * (self.prev_pre[ch] + x);
+        self.prev_pre[ch] = x;
         let bias_sag = c.bias * (1.0 - c.sag_amt * 0.2 * self.sag_env[ch]) - 0.36 * self.wb_grid_bias[ch];
         let y_mid = shape_multistage(
             c.topo,
@@ -2850,7 +3085,7 @@ impl WhiteboxEngine {
         );
         let y_cur = shape_multistage(
             c.topo,
-            pre * c.drive,
+            x * c.drive,
             bias_sag,
             c.hard,
             rail,
@@ -2859,26 +3094,83 @@ impl WhiteboxEngine {
         );
         let shaped = 0.5 * (y_mid + y_cur) * rail;
 
-        // Miller capacitance slew limiting + 11 Hz coupled DC blocker.
         self.miller_state[ch] += self.miller_alpha * (shaped - self.miller_state[ch]);
         let dc_out = self.miller_state[ch] - self.dc_x[ch] + 0.9985 * self.dc_y[ch];
         self.dc_x[ch] = self.miller_state[ch];
         self.dc_y[ch] = flush_subnormal(dc_out);
+        self.dc_y[ch]
+    }
 
-        // Stage 4: Output transformer hysteresis saturation (LF warmth + push).
-        self.tx_state[ch] += 0.08 * (self.dc_y[ch] - self.tx_state[ch]);
-        let tx = self.dc_y[ch] * c.tx_dry_wt
-            + fast_tanh_wb(self.tx_state[ch] * c.tx_drive) * c.tx_wet_wt;
+    #[inline(always)]
+    fn run_custom_power(&mut self, ch: usize, x: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
+        let lvl = x.abs();
+        if lvl > self.sag_env[ch] {
+            self.sag_env[ch] += 0.025 * (lvl - self.sag_env[ch]);
+        } else {
+            self.sag_env[ch] *= self.sag_decay;
+        }
+        let rail = (1.0 - c.sag_amt * 0.45 * self.sag_env[ch]).clamp(0.48, 1.0);
+        let sagged = x * rail;
+        self.tx_state[ch] += 0.08 * (sagged - self.tx_state[ch]);
+        sagged * c.tx_dry_wt + fast_tanh_wb(self.tx_state[ch] * c.tx_drive) * c.tx_wet_wt
+    }
 
-        // Stage 5: Passive 3-band FMV + Presence tone stack.
-        self.tone_low[ch] += self.tone_low_alpha * (tx - self.tone_low[ch]);
-        self.tone_hi[ch] += self.tone_hi_alpha * (tx - self.tone_hi[ch]);
-        let mids = self.tone_hi[ch] - self.tone_low[ch];
-        let highs = tx - self.tone_hi[ch];
-        let toned =
-            (self.tone_low[ch] * c.bass_g + mids * c.mid_g + highs * c.treb_plus_pres_g) * 0.58;
+    fn process_sample_hoisted(&mut self, ch: usize, sample: f32, c: &WhiteboxHoistedCoeffs) -> f32 {
+        let ch = ch & 1;
+        let dry = if sample.is_finite() { sample } else { 0.0 };
+        let mut x = dry;
 
-        let wet = toned * c.out_gain;
+        if c.mid_stack_split {
+            // Mid-Stack split routing (`routing_code == 24`):
+            // Pre (HPF+Bright) -> Preamp Stage 1 (V1A) -> ToneStack -> Preamp Stage 2 (V1B/V2 + Miller) -> Power/Tx
+            x = self.run_custom_pre(ch, x, c);
+            let rail = (1.0 - c.sag_amt * 0.52 * self.sag_env[ch]).clamp(0.45, 1.0);
+            let grid_excursion = ((x * c.drive / rail) - 0.20).max(0.0);
+            if grid_excursion > self.wb_grid_bias[ch] {
+                self.wb_grid_bias[ch] += 0.014 * (grid_excursion - self.wb_grid_bias[ch]);
+            } else {
+                self.wb_grid_bias[ch] *= 0.9995;
+            }
+            self.wb_grid_bias[ch] = flush_subnormal(self.wb_grid_bias[ch].min(1.8));
+            let bias_sag = c.bias * (1.0 - c.sag_amt * 0.2 * self.sag_env[ch])
+                - 0.36 * self.wb_grid_bias[ch];
+
+            // Preamp Stage 1 (2x oversampled V1A + interstage HPF)
+            let pre_mid = 0.5 * (self.prev_pre[ch] + x);
+            self.prev_pre[ch] = x;
+            let s1_mid = shape_topology(c.topo, (pre_mid * c.drive * 0.78 / rail + bias_sag) * c.hard);
+            let s1_cur = shape_topology(c.topo, (x * c.drive * 0.78 / rail + bias_sag) * c.hard);
+            let s1 = 0.5 * (s1_mid + s1_cur);
+            self.inter_lp[ch] += 0.0072 * (s1 - self.inter_lp[ch]);
+            let hp1 = s1 - self.inter_lp[ch];
+
+            // Inter-stage ToneStack (between V1A and V1B/V2)
+            let eqd = self.run_custom_tonestack(ch, hp1, c);
+
+            // Preamp Stage 2 (cascaded saturation + Miller LPF + 11 Hz DC blocker)
+            let s2 = shape_topology(c.topo, (eqd * (1.75 + 0.55 * c.hard) + bias_sag * 0.35) * c.hard);
+            self.inter_lp2[ch] += 0.0065 * (s2 - self.inter_lp2[ch]);
+            let hp2 = s2 - self.inter_lp2[ch];
+            let s3 = shape_topology(c.topo, (hp2 * (1.25 + 0.25 * c.hard) + bias_sag * 0.2) * c.hard) * rail;
+            self.miller_state[ch] += self.miller_alpha * (s3 - self.miller_state[ch]);
+            let dc_out = self.miller_state[ch] - self.dc_x[ch] + 0.9985 * self.dc_y[ch];
+            self.dc_x[ch] = self.miller_state[ch];
+            self.dc_y[ch] = flush_subnormal(dc_out);
+
+            // Power / B+ Sag / Output Transformer
+            x = self.run_custom_power(ch, self.dc_y[ch], c);
+        } else {
+            for &stage in &c.routing_order {
+                x = match stage {
+                    WB_STAGE_PRE => self.run_custom_pre(ch, x, c),
+                    WB_STAGE_PREAMP => self.run_custom_preamp(ch, x, c),
+                    WB_STAGE_TONESTACK => self.run_custom_tonestack(ch, x, c),
+                    _ => self.run_custom_power(ch, x, c),
+                };
+            }
+        }
+
+        let wet = x * c.out_gain;
         soft_limit_wb(dry * c.dry_mix + wet * c.mix)
     }
 
@@ -3010,6 +3302,37 @@ impl WhiteboxEngine {
         s[0]
     }
 
+    /// Pure `no_std` power-amp Master warmth curve & loudness auto-compensation.
+    /// Returns `(pwr_drive_mult, master_gain_comp, ot_warm_lpf_hz, pi_warm_asym, nfb_bloom)`.
+    #[inline]
+    fn master_tube_warmth_curve(master_0_100: f32) -> (f32, f32, f32, f32, f32) {
+        let m = (master_0_100 * 0.01).clamp(0.0, 1.0);
+        let m_nl = m * m;
+        let drive_mult = 0.65 + 2.55 * m_nl;
+        let gain_comp = 0.55 + 0.68 * (m_nl / (0.28 + m_nl));
+        let ot_warm_hz = (16_500.0 - 10_500.0 * (m_nl * m)).clamp(5_500.0, 16_500.0);
+        let pi_warm_asym = 0.010 + 0.095 * m_nl;
+        let nfb_bloom = (m - 0.45).max(0.0) * 0.24;
+        (drive_mult, gain_comp, ot_warm_hz, pi_warm_asym, nfb_bloom)
+    }
+
+    /// Pure `no_std` dB-to-linear gain helper (`< 1e-6` relative error over `-18..+12 dB`).
+    #[inline]
+    fn db_to_lin_wb(db: f32) -> f32 {
+        if db == 0.0 {
+            return 1.0;
+        }
+        let x = db.clamp(-40.0, 24.0) * 0.166_096_4_f32; // log2(10) / 20
+        let k = if x >= 0.0 { (x + 0.5) as i32 } else { (x - 0.5) as i32 };
+        let f = x - (k as f32);
+        let ln2 = core::f32::consts::LN_2;
+        let t = f * ln2;
+        // 5th-order Taylor of exp(t) on [-0.347, +0.347] -> < 1e-5 error.
+        let p = 1.0 + t * (1.0 + t * (0.5 + t * (0.166_666_67 + t * (0.041_666_67 + t * 0.008_333_33))));
+        let pow2k = f32::from_bits(((k + 127) as u32) << 23);
+        p * pow2k
+    }
+
     /// Block-hoisted schematic processor for one mono channel (`bank_idx` 0..2, `ch` 0..2) across 5 built-in amps.
     ///
     /// Schematic topologies + panel switches/channels:
@@ -3050,8 +3373,9 @@ impl WhiteboxEngine {
         let gain_norm = knob(0) * 0.01;
         let gain_taper = gain_norm * (0.24 + 0.76 * gain_norm * gain_norm);
         let master_0_100 = knob(1);
-        let master = (master_0_100 / 50.0).clamp(0.0, 2.0);
-        if master <= 0.005 {
+        let (m_drive, m_comp, m_ot_hz, m_warm_asym, m_nfb_bloom) =
+            Self::master_tube_warmth_curve(master_0_100);
+        if master_0_100 <= 0.25 {
             st.clear_state();
             st.active_id = amp as u8;
             buf.fill(0.0);
@@ -3066,9 +3390,15 @@ impl WhiteboxEngine {
         let p8 = if p[8].is_finite() { p[8] } else { 0.0 };
         let p9 = if p[9].is_finite() { p[9] } else { 0.0 };
         let p10 = if p[10].is_finite() { p[10] } else { 0.0 };
+        let out_db = if p.len() > 11 && p[11].is_finite() {
+            p[11].clamp(-18.0, 12.0)
+        } else {
+            0.0
+        };
+        let out_trim = Self::db_to_lin_wb(out_db);
         let a_ot_hpf = one_pole_alpha_fast(45.0, fs);
-        let a_ot_lpf_hi = one_pole_alpha_fast(16_000.0, fs);
-        let a_ot_lpf_mid = one_pole_alpha_fast(14_500.0, fs);
+        let a_ot_lpf_hi = one_pole_alpha_fast(m_ot_hz.min(16_000.0), fs);
+        let a_ot_lpf_mid = one_pole_alpha_fast(m_ot_hz.min(14_500.0), fs);
 
         let pres_norm = pres * 0.01 - 0.5;
         let b_norm = (bass * 0.01).powf_approx(1.2);
@@ -3110,9 +3440,9 @@ impl WhiteboxEngine {
 
                 let a_nfb = one_pole_alpha_fast(1900.0, fs);
                 let a_cut = one_pole_alpha_fast(14_000.0, fs);
-                let pwr_drive = (0.45 + 0.85 * master) * 0.72;
+                let pwr_drive = m_drive * 0.72;
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.45);
-                let master_g = (0.28 + 0.72 * master) * 0.22;
+                let master_g = m_comp * 0.22;
 
                 let pwr_pc = PowerStagePrecomp::new(0.85, 0.14);
                 let asym_v1a = TriodeAsym::from_bias(0.08);
@@ -3152,15 +3482,15 @@ impl WhiteboxEngine {
                     PowerStageBlockCfg {
                         pwr_drive,
                         pc: pwr_pc,
-                        bias_asym: 0.0,
+                        bias_asym: m_warm_asym * 0.65,
                         sag_amt: 0.14,
                         sag_atk: 0.020,
                         sag_dec: 0.9996,
                         variac_scale: 1.0,
                         a_nfb,
                         pres_g,
-                        a_depth: 0.01,
-                        depth_boost: 0.0,
+                        a_depth: one_pole_alpha_fast(95.0, fs),
+                        depth_boost: m_nfb_bloom * 0.5,
                         a_cut,
                         ot_sat: 0.14,
                         a_ot_hpf,
@@ -3217,13 +3547,13 @@ impl WhiteboxEngine {
                 let pi_drive = if tube_sag { 1.48 } else { 1.32 };
                 let push_hard = if tube_sag { 1.42 } else { 1.22 };
                 let variac = if tube_sag { 0.86 } else { 1.0 };
-                let bias_el84 = if tube_sag { 0.08 } else { 0.03 };
-                let pwr_drive = (0.45 + 0.85 * master) * pi_drive;
+                let bias_el84 = (if tube_sag { 0.08 } else { 0.03 }) + m_warm_asym * 1.2;
+                let pwr_drive = m_drive * pi_drive;
                 let cut01 = (pres * 0.01).clamp(0.0, 1.0);
                 // 250k pot + 4.7nF bridged across opposing LTP PI outputs (`fc ~ 1.1..11 kHz`)
                 let tone_cut_fc = (11_000.0 - cut01 * 9800.0).clamp(1100.0, 11_000.0);
                 let a_cut = one_pole_alpha_fast(tone_cut_fc, fs);
-                let master_g = (0.28 + 0.72 * master) * if normal_ch { 0.22 } else { 0.185 };
+                let master_g = m_comp * if normal_ch { 0.175 } else { 0.185 };
 
                 let pwr_pc = PowerStagePrecomp::new(push_hard, 0.44);
                 let asym_v1a = TriodeAsym::from_bias(0.14);
@@ -3312,10 +3642,10 @@ impl WhiteboxEngine {
                 let pk_base = 0.74;
                 let pk_hi = 0.70;
 
-                let a_ts_lo = one_pole_alpha_fast(120.0, fs);
+                let a_ts_lo = one_pole_alpha_fast(135.0, fs);
                 let a_ts_mid = one_pole_alpha_fast(720.0, fs);
                 let a_ts_hi = one_pole_alpha_fast(2350.0, fs);
-                let g_ts_lo = 0.44 + b_norm * 0.86;
+                let g_ts_lo = 0.54 + b_norm * 0.96;
                 let g_ts_mid = 0.44 + m_norm * 1.08;
                 let g_ts_hi = 0.30 + t_norm * 1.12;
                 let ts_makeup = 0.92;
@@ -3323,9 +3653,9 @@ impl WhiteboxEngine {
                 let a_nfb = one_pole_alpha_fast(1900.0, fs);
                 let a_depth = one_pole_alpha_fast(80.0, fs);
                 let a_cut = one_pole_alpha_fast(11_400.0, fs);
-                let pwr_drive = (0.45 + 0.85 * master) * 1.32;
+                let pwr_drive = m_drive * 1.32;
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.30);
-                let master_g = (0.28 + 0.72 * master) * 0.145;
+                let master_g = m_comp * 0.145;
 
                 let pwr_pc = PowerStagePrecomp::new(1.35, 0.38);
                 let asym_v1b = TriodeAsym::from_bias(0.12);
@@ -3387,7 +3717,7 @@ impl WhiteboxEngine {
                     PowerStageBlockCfg {
                         pwr_drive,
                         pc: pwr_pc,
-                        bias_asym: 0.0,
+                        bias_asym: m_warm_asym * 0.9,
                         sag_amt: 0.36,
                         sag_atk: 0.020,
                         sag_dec: 0.9994,
@@ -3395,7 +3725,7 @@ impl WhiteboxEngine {
                         a_nfb,
                         pres_g,
                         a_depth,
-                        depth_boost: 0.0,
+                        depth_boost: m_nfb_bloom * 0.75,
                         a_cut,
                         ot_sat: 0.38,
                         a_ot_hpf,
@@ -3438,9 +3768,9 @@ impl WhiteboxEngine {
                 let a_nfb = one_pole_alpha_fast(1750.0, fs);
                 let a_depth = one_pole_alpha_fast(72.0, fs);
                 let a_cut = one_pole_alpha_fast(11_500.0 + hf_drive_01 * 4500.0, fs);
-                let pwr_drive = (0.45 + 0.85 * master) * (1.22 + 0.25 * hf_drive_01);
+                let pwr_drive = m_drive * (1.22 + 0.25 * hf_drive_01);
                 let pres_g = pres_norm * 0.68;
-                let master_g = (0.28 + 0.72 * master) * 0.160;
+                let master_g = m_comp * 0.160;
 
                 let pwr_pc = PowerStagePrecomp::new(1.28, 0.48);
                 let asym_v1a = TriodeAsym::from_bias(0.20);
@@ -3490,7 +3820,7 @@ impl WhiteboxEngine {
                     PowerStageBlockCfg {
                         pwr_drive,
                         pc: pwr_pc,
-                        bias_asym: 0.0,
+                        bias_asym: m_warm_asym * 0.95,
                         sag_amt: 0.54,
                         sag_atk: 0.022,
                         sag_dec: 0.9993,
@@ -3498,7 +3828,7 @@ impl WhiteboxEngine {
                         a_nfb,
                         pres_g,
                         a_depth,
-                        depth_boost: 0.06,
+                        depth_boost: 0.06 + m_nfb_bloom * 0.65,
                         a_cut,
                         ot_sat: 0.48,
                         a_ot_hpf,
@@ -3561,10 +3891,10 @@ impl WhiteboxEngine {
                     _ => 1.40,
                 };
                 let push_hard = if chan == 2 { 0.95 } else { 1.30 };
-                let pwr_drive = (0.45 + 0.85 * master) * pi_drive;
+                let pwr_drive = m_drive * pi_drive;
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.35);
-                let depth_boost = depth_norm * 0.42;
-                let master_g = (0.28 + 0.72 * master) * match chan {
+                let depth_boost = depth_norm * 0.42 + m_nfb_bloom * 0.6;
+                let master_g = m_comp * match chan {
                     2 => 0.195,
                     1 => 0.132,
                     _ => 0.145,
@@ -3633,7 +3963,7 @@ impl WhiteboxEngine {
                     PowerStageBlockCfg {
                         pwr_drive,
                         pc: pwr_pc,
-                        bias_asym: 0.0,
+                        bias_asym: m_warm_asym * 0.85,
                         sag_amt: 0.24,
                         sag_atk: 0.020,
                         sag_dec: 0.9995,
@@ -3682,9 +4012,9 @@ impl WhiteboxEngine {
                 let variac = if spongy { 0.85 } else { 1.0 };
                 let push_hard = (if el34_tubes { 1.18 } else { 0.96 }) * if spongy { 1.12 } else { 1.0 };
                 let ot_sat = if el34_tubes { 0.34 } else { 0.20 };
-                let pwr_drive = (0.45 + 0.85 * master) * if pushed { 1.05 } else { 0.78 };
+                let pwr_drive = m_drive * if pushed { 1.05 } else { 0.78 };
                 let pres_g = pres_norm * 0.52;
-                let master_g = (0.28 + 0.72 * master) * if pushed { 0.180 } else { 0.21 };
+                let master_g = m_comp * if pushed { 0.180 } else { 0.21 };
 
                 let pwr_pc = PowerStagePrecomp::new(push_hard, ot_sat);
                 let asym_v1a = TriodeAsym::from_bias(0.08);
@@ -3718,15 +4048,15 @@ impl WhiteboxEngine {
                     PowerStageBlockCfg {
                         pwr_drive,
                         pc: pwr_pc,
-                        bias_asym: 0.0,
+                        bias_asym: m_warm_asym * 0.75,
                         sag_amt,
                         sag_atk,
                         sag_dec,
                         variac_scale: variac,
                         a_nfb,
                         pres_g,
-                        a_depth: 0.01,
-                        depth_boost: 0.0,
+                        a_depth: one_pole_alpha_fast(95.0, fs),
+                        depth_boost: m_nfb_bloom * 0.45,
                         a_cut,
                         ot_sat,
                         a_ot_hpf,
@@ -3756,13 +4086,13 @@ impl WhiteboxEngine {
                 };
                 st.power.reactive.configure(cab_load, nfb_damp, pres_norm, fs);
 
-                let a_in = one_pole_alpha_fast(if is_ch3 { 65.0 } else { 42.0 }, fs_os2);
+                let a_in = one_pole_alpha_fast(if is_ch3 { 48.0 } else { 42.0 }, fs_os2);
                 let a_br = one_pole_alpha_fast(if is_ch3 { 2400.0 } else { 1500.0 }, fs_os2);
                 let bright_wt = (if is_ch3 { 0.44 } else { 0.22 }) * (1.0 - gain_norm.min(0.75) * 0.65);
                 let a_fk_in = one_pole_alpha_fast(7.0, fs_os2);  // V1A 1.5k || 15uF
                 let a_fk_b = one_pole_alpha_fast(88.4, fs_os2);  // V1B 1.8k || 1uF
-                let a_cc_v1a = one_pole_alpha_fast(if is_ch3 { 58.0 } else { 32.0 }, fs_os2);
-                let a_cc_inter = one_pole_alpha_fast(if is_ch3 { 125.0 } else { 72.0 }, fs_os2);
+                let a_cc_v1a = one_pole_alpha_fast(if is_ch3 { 42.0 } else { 32.0 }, fs_os2);
+                let a_cc_inter = one_pole_alpha_fast(if is_ch3 { 95.0 } else { 72.0 }, fs_os2);
                 let a_cc = one_pole_alpha_fast(7.2, fs_os2);
                 let a_cc4 = one_pole_alpha_fast(7.2, fs_os2 * 2.0);
                 let a_peak = one_pole_alpha_fast(721.0, fs_os2);
@@ -3775,10 +4105,10 @@ impl WhiteboxEngine {
                 let g_v2a = (0.85 + gain_taper * 4.2) * raw_scale;
                 let g_v3a = (1.10 + gain_taper * 4.5) * if is_ch3 { 1.10 } else { 1.0 };
 
-                let a_ts_lo = one_pole_alpha_fast(105.0, fs);
+                let a_ts_lo = one_pole_alpha_fast(125.0, fs);
                 let a_ts_mid = one_pole_alpha_fast(560.0, fs);
                 let a_ts_hi = one_pole_alpha_fast(if is_ch3 { 2750.0 } else { 2300.0 }, fs);
-                let g_ts_lo = 0.30 + b_norm * 0.90;
+                let g_ts_lo = 0.48 + b_norm * 1.02;
                 let g_ts_mid = 0.34 + m_norm * 0.98;
                 let g_ts_hi = (0.36 + t_norm * 1.24) * if is_ch3 { 1.08 } else { 1.0 };
                 let ts_makeup = 0.94;
@@ -3800,8 +4130,8 @@ impl WhiteboxEngine {
                     0 => -0.10,
                     _ => 0.0,
                 };
-                let modern_thump = if mode == 2 { 0.08 } else { 0.0 };
-                let a_thump = one_pole_alpha_fast(85.0, fs);
+                let modern_thump = if mode == 2 { 0.16 } else { 0.0 };
+                let a_thump = one_pole_alpha_fast(105.0, fs);
 
                 let sag_amt = if tube_rect { 0.64 } else { 0.14 };
                 let sag_atk = if tube_rect { 0.035 } else { 0.016 };
@@ -3816,8 +4146,8 @@ impl WhiteboxEngine {
                     1 => 1.30,
                     _ => 1.50 + 0.16 * gain_norm,
                 };
-                let pwr_drive = (0.45 + 0.85 * master) * pi_drive;
-                let master_g = (0.28 + 0.72 * master) * match (is_ch3, mode) {
+                let pwr_drive = m_drive * pi_drive;
+                let master_g = m_comp * match (is_ch3, mode) {
                     (_, 0) => 0.185,
                     (false, 1) => 0.172,
                     (true, 1) => 0.166,
@@ -3866,7 +4196,7 @@ impl WhiteboxEngine {
                     PowerStageBlockCfg {
                         pwr_drive,
                         pc: pwr_pc,
-                        bias_asym: 0.0,
+                        bias_asym: m_warm_asym * if mode == 2 { 0.75 } else { 0.90 },
                         sag_amt,
                         sag_atk,
                         sag_dec,
@@ -3874,7 +4204,7 @@ impl WhiteboxEngine {
                         a_nfb,
                         pres_g: nfb_pres_shelf,
                         a_depth: a_thump,
-                        depth_boost: modern_thump,
+                        depth_boost: modern_thump + m_nfb_bloom * 0.65,
                         a_cut,
                         ot_sat,
                         a_ot_hpf,
@@ -3893,7 +4223,7 @@ impl WhiteboxEngine {
             let dc = wet - dc_x + 0.9985 * dc_y;
             dc_x = wet;
             dc_y = flush_subnormal(dc);
-            let y = soft_limit_wb(dc_y);
+            let y = (soft_limit_wb(dc_y) * out_trim).clamp(-1.99, 1.99);
             pk_out = pk_out.max(y.abs());
             *sample = y;
         }

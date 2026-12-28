@@ -491,7 +491,8 @@ unsafe fn lcd_cmd_data(cmd: u8, payload: &[u8]) {
     }
 }
 
-/// Initializes ST7789V 320x240 display over `LPSPI4` (44 MHz), `GPIO2[7]` reset, `GPIO2[1]` DC & `GPIO1[9]` TE (`FUN_0002fa68` + `FUN_0002fbf0`).
+/// Initializes ST7789V 320x240 display over `LPSPI4` (datasheet-compliant `12 MHz` init,
+/// then `33 MHz` runtime pixel bursts), `GPIO2[7]` reset, `GPIO2[1]` DC & `GPIO1[9]` TE.
 pub unsafe fn init_st7789v_display() {
     // ROM gamma & porch tables from `0x0003_37B0`
     const PORCH_B2: [u8; 5] = [0x0C, 0x0C, 0x00, 0x33, 0x33];
@@ -503,7 +504,8 @@ pub unsafe fn init_st7789v_display() {
     ];
 
     unsafe {
-        lpspi_init(LPSPI4_BASE, true, 44_000_000, 8, false, false);
+        // Use 12 MHz during command/register initialization (within ST7789V 15.15 MHz spec).
+        lpspi_init(LPSPI4_BASE, true, 12_000_000, 8, false, false);
         edma::route_channel(LPSPI4_RX_CH, LPSPI4_DMAMUX_RX, false);
         edma::route_channel(LPSPI4_TX_CH, LPSPI4_DMAMUX_TX, false);
 
@@ -511,18 +513,18 @@ pub unsafe fn init_st7789v_display() {
         gpio_enable_rising_irq(GPIO1_BASE, LCD_TE_PIN);
         nvic_enable_irq(GPIO1_COMBINED_0_15_IRQ, 2, 0);
 
-        // Reset pulse (`FUN_0002fb88`) + ST7789V datasheet >=120 ms warm-reset recovery from Sleep Out
+        // Generous hardware reset + ST7789V >=120 ms warm-reset recovery from Sleep Out.
         gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, true);
         delay_ms(2);
         gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, false);
-        delay_ms(12);
+        delay_ms(20);
         gpio_write_pin(GPIO2_BASE, LCD_RESET_PIN, true);
-        delay_ms(125);
+        delay_ms(130);
 
         lcd_cmd(0x01); // SWRESET (clears warm-boot residual panel state)
-        delay_ms(125);
+        delay_ms(130);
         lcd_cmd(0x11); // SLPOUT
-        delay_ms(125); // ST7789V datasheet >= 120 ms Sleep-Out recovery
+        delay_ms(130); // ST7789V datasheet >= 120 ms Sleep-Out recovery
         lcd_cmd(0x38); // IDMOFF
         lcd_cmd(0x13); // NORON
         lcd_cmd(0x21); // INVON
@@ -550,6 +552,9 @@ pub unsafe fn init_st7789v_display() {
         LCD_FB.get_mut().fill(rgb565(11, 13, 16).swap_bytes());
         delay_ms(20);
         lcd_cmd(0x29); // DISPON
+        // Raise LPSPI4 to reliable 33 MHz for fast runtime dirty-rect bursts after panel init settles.
+        lpspi_wait_idle(LPSPI4_BASE);
+        lpspi_init(LPSPI4_BASE, true, 33_000_000, 8, false, false);
     }
 }
 
@@ -634,6 +639,8 @@ pub unsafe fn init_backlight_pwm(duty_percent: u8) {
     let pct = duty_percent.clamp(10, 100) as u32;
 
     unsafe {
+        // Explicitly ensure FlexPWM2 clock gate (CCM_CCGR4[CG9], bits 19:18) is enabled.
+        crate::hal::mmio_modify32(0x400F_C078, |v| v | (3 << 18));
         mmio_modify16(MCTRL, |m| (m & !0x0100) | (1 << 4)); // Stop RUN(0), set CLDOK(0)
         // Clear warm-boot residual software output-force / dead-time source / fault-disable state.
         mmio_write16(SWCOUT, 0);

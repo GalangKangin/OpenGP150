@@ -13,7 +13,10 @@ use eframe::egui::{
 };
 
 use opengp150_core::pmu::PmuChargeState;
-use opengp150_core::whitebox::{BUILTIN_AMP_COUNT, BUILTIN_AMP_METAS, BuiltinAmpId};
+use opengp150_core::whitebox::{
+    BUILTIN_AMP_COUNT, BUILTIN_AMP_METAS, BuiltinAmpId, WB_STAGE_POWER, WB_STAGE_PRE,
+    WB_STAGE_PREAMP, WB_STAGE_TONESTACK, WhiteboxRoutingPreset,
+};
 use opengp150_core::{
     CAB_IR_BANK, NAM_BANK, PRESET_SLOT_MAX, PRESET_SLOT_MIN, apply_exp_curve, decode_cstr,
     effect_category_from_id, effect_id_for_model, effect_model_from_id, effect_param_descs,
@@ -28,7 +31,8 @@ use crate::model::{
     Preset, SLOT_SHORT_NAMES, SlotEntry, default_params_for, effects_db,
     export_whitebox_json, export_whitebox_netlist_text, inspect_builtin_whitebox,
     inspect_custom_whitebox, parse_sequential_nam, parse_whitebox_netlist_text, prepare_cab_nam,
-    prepare_ir_wav, prepare_nam_a2_lite, prepare_whitebox_effect, SequentialRig,
+    prepare_ir_wav, prepare_nam_a2_lite, prepare_whitebox_effect, whitebox_stage_label,
+    SequentialRig,
 };
 use crate::protocol::{
     AudioEngineConfig, CMD_CHAIN_ORDER, CMD_CUSTOM_SLOT_ROUTES, CMD_FX_PARAM, CMD_FX_POWER,
@@ -84,6 +88,93 @@ struct LibUploadJob {
     name: String,
     progress: f32,
     msg: String,
+}
+
+/// Applies a click on one of the 8 built-in schematic amp buttons (`DBLCAL`..`TRDCH3`).
+/// When `auto_seed` is false, custom Whitebox is bypassed (`spec.enabled = false`), `active_schematic_id`
+/// and `inspect_choice` update immediately, and Slot 4 stays enabled with the selected built-in amp.
+/// When `auto_seed` is true, custom sliders are seeded via `WhiteboxSpec::from_builtin` and enabled.
+pub fn apply_whitebox_builtin_click(
+    spec: &mut WhiteboxSpec,
+    whitebox_name: &mut String,
+    inspect_choice: &mut usize,
+    slot4: &mut ModuleState,
+    idx: usize,
+    auto_seed: bool,
+) -> String {
+    let clamped_idx = idx.min(BUILTIN_AMP_COUNT - 1);
+    let meta = &BUILTIN_AMP_METAS[clamped_idx];
+    let amp_fx_id = effect_id_for_model(4, clamped_idx);
+    slot4.effect_id = amp_fx_id;
+    slot4.enabled = true;
+    if auto_seed {
+        let mut seeded = WhiteboxSpec::from_builtin(BuiltinAmpId::from_usize(clamped_idx));
+        seeded.enabled = true;
+        seeded.active_schematic_id = clamped_idx as u8;
+        *spec = seeded;
+        *whitebox_name = spec.name_str().to_string();
+        *inspect_choice = BUILTIN_AMP_COUNT;
+        format!(
+            "Seeded custom Whitebox '{}' from {} and activated on Slot 4.",
+            whitebox_name, meta.short_name
+        )
+    } else {
+        spec.enabled = false;
+        spec.active_schematic_id = clamped_idx as u8;
+        *inspect_choice = clamped_idx;
+        format!(
+            "Active on Slot 4: {} ({}) — Built-in Schematic (Custom Whitebox bypassed).",
+            meta.short_name, meta.full_name
+        )
+    }
+}
+
+/// Copies the currently inspected (or active) built-in schematic amp into Custom Whitebox sliders
+/// and enables custom DSP on Slot 4.
+pub fn apply_whitebox_seed_from_inspected(
+    spec: &mut WhiteboxSpec,
+    whitebox_name: &mut String,
+    inspect_choice: &mut usize,
+    slot4: &mut ModuleState,
+) -> String {
+    let seed_idx = if *inspect_choice < BUILTIN_AMP_COUNT {
+        *inspect_choice
+    } else {
+        (spec.active_schematic_id as usize).min(BUILTIN_AMP_COUNT - 1)
+    };
+    let meta = &BUILTIN_AMP_METAS[seed_idx];
+    let mut seeded = WhiteboxSpec::from_builtin(BuiltinAmpId::from_usize(seed_idx));
+    seeded.enabled = true;
+    seeded.active_schematic_id = seed_idx as u8;
+    *spec = seeded;
+    *whitebox_name = spec.name_str().to_string();
+    *inspect_choice = BUILTIN_AMP_COUNT;
+    slot4.enabled = true;
+    format!(
+        "Seeded Custom Whitebox '{}' from {} (ACTIVE on Slot 4).",
+        whitebox_name, meta.short_name
+    )
+}
+
+/// Applies the firmware/virtual-engine ACK from `CMD_CUSTOM_WHITEBOX`.
+/// Critically: when `ack.enabled == false`, Slot 4 is NOT disabled so the built-in schematic amp continues playing.
+pub fn apply_whitebox_fw_ack(
+    spec: &mut WhiteboxSpec,
+    whitebox_name: &str,
+    slot4: &mut ModuleState,
+    ack: WhiteboxSpec,
+) -> String {
+    *spec = ack;
+    if ack.enabled {
+        slot4.enabled = true;
+        format!("Whitebox '{}' synced to FW (CUSTOM ACTIVE on Slot 4).", whitebox_name)
+    } else {
+        let meta = &BUILTIN_AMP_METAS[(ack.active_schematic_id as usize).min(BUILTIN_AMP_COUNT - 1)];
+        format!(
+            "Slot 4 running built-in schematic {} ({}) — Custom Whitebox bypassed.",
+            meta.short_name, meta.full_name
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +582,7 @@ pub struct OpenGp150App {
     whitebox_text: String,
     whitebox_text_err: Option<String>,
     whitebox_inspect_choice: usize,
+    whitebox_auto_seed: bool,
     global: GlobalSettings,
     scenes: PresetScenes,
     looper: LooperStatus,
@@ -572,7 +664,9 @@ pub struct OpenGp150App {
     cab_mic_tab: u8,
     peq_band_tab: u8,
     cab_drag_mic: Option<u8>,
-    custom_lcd: CustomLcdLayout,
+    custom_lcd_screens: [CustomLcdLayout; opengp150_core::CUSTOM_LCD_SCREEN_COUNT],
+    custom_lcd_active_screen: usize,
+    custom_lcd_preview_page: u8,
 }
 
 impl Default for OpenGp150App {
@@ -661,6 +755,7 @@ impl Default for OpenGp150App {
             whitebox_text: export_whitebox_netlist_text(&WhiteboxSpec::preset(0)),
             whitebox_text_err: None,
             whitebox_inspect_choice: 0,
+            whitebox_auto_seed: false,
             global: GlobalSettings::defaults(),
             scenes: PresetScenes::default(),
             looper: LooperStatus::default(),
@@ -740,7 +835,13 @@ impl Default for OpenGp150App {
             cab_mic_tab: 0,
             peq_band_tab: 0,
             cab_drag_mic: None,
-            custom_lcd: CustomLcdLayout::factory_template(1),
+            custom_lcd_screens: [
+                CustomLcdLayout::default_for_screen(opengp150_core::CUSTOM_LCD_SCREEN_HOME),
+                CustomLcdLayout::default_for_screen(opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT),
+                CustomLcdLayout::default_for_screen(opengp150_core::CUSTOM_LCD_SCREEN_STOMP),
+            ],
+            custom_lcd_active_screen: 0,
+            custom_lcd_preview_page: 0,
             ble_devices: Vec::new(),
             selected_ble: None,
             ble_scan_rx: None,
@@ -749,6 +850,7 @@ impl Default for OpenGp150App {
             midi_test_cc: 21,
             midi_test_val: 127,
         };
+        #[cfg(not(test))]
         if has_gp150 {
             app.connect_hardware();
         }
@@ -992,6 +1094,11 @@ impl OpenGp150App {
                 self.whitebox = wb;
                 self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                 self.whitebox_text_err = None;
+                self.whitebox_inspect_choice = if self.whitebox.enabled {
+                    BUILTIN_AMP_COUNT
+                } else {
+                    (self.whitebox.active_schematic_id as usize).min(BUILTIN_AMP_COUNT - 1)
+                };
             }
             if let Ok(g) = target.get_global() {
                 self.global = g;
@@ -1031,8 +1138,10 @@ impl OpenGp150App {
             if let Ok(lp) = target.get_looper_status() {
                 self.looper = lp;
             }
-            if let Ok(layout) = target.get_custom_lcd_layout() {
-                self.custom_lcd = layout;
+            for sid in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+                if let Ok(layout) = target.get_custom_lcd_layout_screen(sid as u8) {
+                    self.custom_lcd_screens[sid] = layout;
+                }
             }
         } else {
             self.custom_telemetry = None;
@@ -2408,11 +2517,16 @@ impl eframe::App for OpenGp150App {
                     Frame::new()
                         .fill(pal.bg)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(14))
+                        .inner_margin(Margin::same(12))
                         .stroke(Stroke::new(1.0_f32, pal.border))
                         .show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.render_whitebox_tab(ui, pal);
+                            egui::ScrollArea::vertical()
+                                .id_salt("whitebox_page_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(f32::INFINITY)
+                                .show(ui, |ui| {
+                                    self.render_whitebox_tab(ui, pal);
+                                });
                         });
                 }
                 WorkspaceView::System => {
@@ -3614,6 +3728,7 @@ impl OpenGp150App {
                             4 => pal.accent,
                             5 => pal.amp_mix,
                             6 => pal.accent,
+                            7 => pal.text,
                             _ => def_sc_col,
                         };
                         let btn = egui::Button::new(
@@ -3672,8 +3787,10 @@ impl OpenGp150App {
                     {
                         self.arm_param_midi_learn(MidiCcParamMap::SLOT_SCENE_SELECT, 0);
                     }
-                    const SC_LED_NAMES: [&str; 7] = ["Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan"];
-                    let cur_led = self.global.scene_led_colors[cur_scene as usize].min(6);
+                    const SC_LED_NAMES: [&str; 8] =
+                        ["Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan", "White"];
+                    let cur_led = self.global.scene_led_colors[cur_scene as usize]
+                        .min(opengp150_core::FS_LED_MAX);
                     let mut next_led = cur_led;
                     egui::ComboBox::from_id_salt(("sc_led_col", cur_scene))
                         .width(66.0)
@@ -5699,12 +5816,13 @@ impl OpenGp150App {
 
     fn stomp_tile_color(&self, st: &StompAssign, pal: Palette) -> Color32 {
         match st.led_color {
-            1 => Color32::from_rgb(229, 57, 53),
-            2 => Color32::from_rgb(67, 209, 88),
-            3 => Color32::from_rgb(232, 197, 71),
-            4 => Color32::from_rgb(41, 182, 246),
-            5 => Color32::from_rgb(236, 64, 122),
-            6 => Color32::from_rgb(38, 166, 154),
+            1 => pal.danger,
+            2 => pal.ok,
+            3 => pal.warn,
+            4 => pal.accent,
+            5 => pal.amp_mix,
+            6 => pal.accent.linear_multiply(0.85).gamma_multiply(1.12),
+            7 => pal.text,
             _ => match StompTargetKind::from_u8(st.targets[0].kind) {
                 StompTargetKind::BlockBypass
                 | StompTargetKind::AmpMixAB
@@ -6721,10 +6839,10 @@ impl OpenGp150App {
                                     ui.selectable_value(&mut st.behavior, 2, "CC Threshold (>=64 ON)");
                                 });
                             ui.label("LED:");
-                            const COLORS: [&str; 7] =
-                                ["Auto Cat", "Red", "Green", "Amber", "Blue", "Magenta", "Cyan"];
+                            const COLORS: [&str; 8] =
+                                ["Auto Cat", "Red", "Green", "Amber", "Blue", "Magenta", "Cyan", "White"];
                             egui::ComboBox::from_id_salt(("stomp_col", s_idx))
-                                .selected_text(COLORS[(st.led_color as usize).min(6)])
+                                .selected_text(COLORS[(st.led_color as usize).min(opengp150_core::FS_LED_MAX as usize)])
                                 .show_ui(ui, |ui| {
                                     for (ci, clbl) in COLORS.iter().enumerate() {
                                         ui.selectable_value(&mut st.led_color, ci as u8, *clbl);
@@ -8008,421 +8126,1085 @@ impl OpenGp150App {
     }
 
     fn render_whitebox_tab(&mut self, ui: &mut Ui, pal: Palette) {
-        ui.label(
-            RichText::new("Whitebox Analog Circuit Modeler (Whitebox Netlist Config)")
-                .strong()
-                .color(pal.accent),
-        );
-        ui.colored_label(
-            pal.muted,
-            "Models physical preamp HPF/Bright, asymmetric nonlinearities, Miller LPF, PSU sag, Tx saturation & tone stack on AMP (slot 4).",
-        );
-        ui.add_space(4.0);
-
         let mut push_now = false;
         let mut sync_text_from_spec = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.whitebox.enabled, "Enable on AMP (Slot 4)").changed() {
-                push_now = true;
-                sync_text_from_spec = true;
-            }
-            ui.separator();
-            for (idx, lbl) in [
-                (0u8, "Brit Gold 50"),
-                (1u8, "Vintage 5E3"),
-                (2u8, "Modern 4S"),
-                (3u8, "Asym OD"),
-                (4u8, "Ge Fuzz"),
-            ] {
-                if ui.button(lbl).clicked() {
-                    let keep_en = self.whitebox.enabled;
-                    self.whitebox = WhiteboxSpec::preset(idx);
-                    self.whitebox.enabled = keep_en;
-                    self.whitebox_name = self.whitebox.name_str().to_string();
-                    self.whitebox_inspect_choice = BUILTIN_AMP_COUNT;
-                    push_now = true;
-                    sync_text_from_spec = true;
-                }
-            }
-        });
+        let mut selected_builtin_fx: Option<u32> = None;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("8 Built-In Schematic Amps:").small().color(pal.muted));
-            for (idx, meta) in BUILTIN_AMP_METAS.iter().enumerate() {
-                if ui
-                    .small_button(meta.short_name)
-                    .on_hover_text(format!("Load {} into AMP Slot 4 & inspect circuit", meta.full_name))
-                    .clicked()
-                {
-                    let amp_fx_id = effect_id_for_model(4, idx);
-                    self.whitebox.enabled = false;
-                    self.whitebox_inspect_choice = idx;
-                    push_now = true;
-                    sync_text_from_spec = true;
-                    self.preset.modules[4].effect_id = amp_fx_id;
-                    self.preset.modules[4].enabled = true;
-                    if let Some(link) = self.link.as_mut() {
-                        let _ = link.select_fx(4, amp_fx_id);
-                        let _ = link.set_fx_power(4, true);
+        let section_card = |ui: &mut Ui,
+                            title: &str,
+                            accent: Color32,
+                            subtitle: Option<&str>,
+                            add_body: &mut dyn FnMut(&mut Ui)| {
+            Frame::new()
+                .fill(pal.card)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 15.0), Sense::hover());
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+                        ui.label(RichText::new(title).strong().size(13.0).color(pal.text));
+                        if let Some(sub) = subtitle {
+                            ui.label(RichText::new(sub).small().color(pal.muted));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    add_body(ui);
+                });
+        };
+
+        let status_pill = |ui: &mut Ui, text: &str, fg: Color32, bg: Color32, stroke_col: Color32| {
+            Frame::new()
+                .fill(bg)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, stroke_col))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).small().strong().color(fg));
+                });
+        };
+
+        let active_builtin_idx = (self.whitebox.active_schematic_id as usize).min(BUILTIN_AMP_COUNT - 1);
+        let active_meta = &BUILTIN_AMP_METAS[active_builtin_idx];
+
+        // ── Card 1: Header & Amp Selector ───────────────────────────────────────
+        section_card(
+            ui,
+            "WHITEBOX ANALOG CIRCUIT MODELER",
+            pal.accent,
+            Some("Physical multi-stage circuit modeling on AMP Slot 4"),
+            &mut |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.whitebox.enabled {
+                        let nm = if self.whitebox_name.trim().is_empty() {
+                            "Custom Circuit"
+                        } else {
+                            self.whitebox_name.trim()
+                        };
+                        status_pill(
+                            ui,
+                            &format!("Active on Slot 4: {nm} (Custom Whitebox)"),
+                            pal.canvas,
+                            pal.accent,
+                            pal.accent,
+                        );
+                        status_pill(ui, "Live Custom DSP", pal.ok, pal.card_alt, pal.ok);
+                    } else {
+                        status_pill(
+                            ui,
+                            &format!(
+                                "Active on Slot 4: {} — {} (Built-in Schematic)",
+                                active_meta.short_name, active_meta.full_name
+                            ),
+                            pal.ok,
+                            pal.card_alt,
+                            pal.ok,
+                        );
+                        status_pill(
+                            ui,
+                            "Custom Whitebox Bypassed",
+                            pal.warn,
+                            pal.card_alt,
+                            pal.warn,
+                        );
                     }
-                    self.status_msg = format!(
-                        "Selected schematic AMP '{}' (slot 4, custom Whitebox bypassed).",
-                        meta.full_name
-                    );
-                }
-            }
-            if ui
-                .small_button("Seed Custom from Inspected")
-                .on_hover_text("Copies the selected schematic amp into custom Whitebox sliders for editing.")
-                .clicked()
-                && self.whitebox_inspect_choice < BUILTIN_AMP_COUNT
-            {
-                let amp = BuiltinAmpId::from_usize(self.whitebox_inspect_choice);
-                self.whitebox = WhiteboxSpec::from_builtin(amp);
-                self.whitebox.enabled = true;
-                self.whitebox_name = self.whitebox.name_str().to_string();
-                self.whitebox_inspect_choice = BUILTIN_AMP_COUNT;
-                push_now = true;
-                sync_text_from_spec = true;
-            }
-        });
+                    if let Some(nd) = &self.custom_nam_diag {
+                        status_pill(
+                            ui,
+                            &format!("Live FW: {} cyc/blk", nd.wb_cycles),
+                            pal.text,
+                            pal.card_alt,
+                            pal.border,
+                        );
+                    }
+                });
 
-        ui.horizontal(|ui| {
-            ui.label("Model Name:");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.whitebox_name)
-                        .desired_width(130.0)
-                        .char_limit(15),
-                )
-                .changed()
-            {
-                self.whitebox.set_name(&self.whitebox_name);
-                sync_text_from_spec = true;
-            }
-            ui.label("Topology:");
-            let cur_topo = WhiteboxTopology::from_u8(self.whitebox.topology);
-            egui::ComboBox::from_id_salt("whitebox_topo")
-                .selected_text(cur_topo.label())
-                .show_ui(ui, |ui| {
-                    for t in 0u8..5 {
-                        let topo = WhiteboxTopology::from_u8(t);
-                        if ui
-                            .selectable_value(&mut self.whitebox.topology, t, topo.label())
-                            .changed()
-                        {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut self.whitebox.enabled, "Enable on AMP (Slot 4)")
+                        .changed()
+                    {
+                        if self.whitebox.enabled {
+                            self.preset.modules[4].enabled = true;
+                            self.whitebox_inspect_choice = BUILTIN_AMP_COUNT;
+                        } else {
+                            let idx = (self.whitebox.active_schematic_id as usize)
+                                .min(BUILTIN_AMP_COUNT - 1);
+                            self.whitebox_inspect_choice = idx;
+                            let fx_id = effect_id_for_model(4, idx);
+                            self.preset.modules[4].effect_id = fx_id;
+                            self.preset.modules[4].enabled = true;
+                            selected_builtin_fx = Some(fx_id);
+                        }
+                        push_now = true;
+                        sync_text_from_spec = true;
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Quick Seeds:").small().color(pal.muted));
+                    for (idx, lbl) in [
+                        (0u8, "Brit Gold 50"),
+                        (1u8, "Vintage 5E3"),
+                        (2u8, "Modern 4S"),
+                        (3u8, "Asym OD"),
+                        (4u8, "Ge Fuzz"),
+                    ] {
+                        if ui.button(lbl).clicked() {
+                            let keep_en = self.whitebox.enabled;
+                            let keep_schem = self.whitebox.active_schematic_id;
+                            self.whitebox = WhiteboxSpec::preset(idx);
+                            self.whitebox.enabled = keep_en;
+                            self.whitebox.active_schematic_id = keep_schem;
+                            self.whitebox_name = self.whitebox.name_str().to_string();
+                            self.whitebox_inspect_choice = BUILTIN_AMP_COUNT;
                             push_now = true;
                             sync_text_from_spec = true;
                         }
                     }
                 });
-        });
 
-        ui.separator();
-        egui::ScrollArea::vertical().max_height(175.0).show(ui, |ui| {
-            egui::Grid::new("whitebox_params_grid").num_columns(2).show(ui, |ui| {
-                let mut s = |label: &str, val: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str| {
-                    ui.label(label);
-                    let resp = ui.add(egui::Slider::new(val, range).suffix(suffix));
-                    if resp.changed() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("8 Built-In Schematic Amps:")
+                            .small()
+                            .strong()
+                            .color(pal.muted),
+                    );
+                    for (idx, meta) in BUILTIN_AMP_METAS.iter().enumerate() {
+                        let is_active_on_slot4 =
+                            !self.whitebox.enabled && idx == active_builtin_idx;
+                        let is_inspected = self.whitebox_inspect_choice == idx;
+                        let (fill, stroke_col, txt_col) = if is_active_on_slot4 {
+                            (pal.accent, pal.accent, pal.canvas)
+                        } else if is_inspected {
+                            (pal.card_alt, pal.accent, pal.accent)
+                        } else {
+                            (pal.card_alt, pal.border, pal.text)
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(meta.short_name)
+                                .small()
+                                .strong()
+                                .color(txt_col),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(
+                            if is_active_on_slot4 || is_inspected { 1.5_f32 } else { 1.0_f32 },
+                            stroke_col,
+                        ))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(format!(
+                                "{} — {} ({}x OS, ~{} cyc/blk)",
+                                meta.short_name,
+                                meta.full_name,
+                                meta.oversampling,
+                                meta.est_total_cycles_64
+                            ))
+                            .clicked()
+                        {
+                            self.status_msg = apply_whitebox_builtin_click(
+                                &mut self.whitebox,
+                                &mut self.whitebox_name,
+                                &mut self.whitebox_inspect_choice,
+                                &mut self.preset.modules[4],
+                                idx,
+                                self.whitebox_auto_seed,
+                            );
+                            if !self.whitebox_auto_seed {
+                                selected_builtin_fx = Some(self.preset.modules[4].effect_id);
+                            }
+                            push_now = true;
+                            sync_text_from_spec = true;
+                        }
+                    }
+
+                    ui.separator();
+                    let seed_btn = egui::Button::new(
+                        RichText::new("Seed Custom from Inspected")
+                            .small()
+                            .strong()
+                            .color(pal.accent),
+                    )
+                    .fill(pal.card_alt)
+                    .stroke(Stroke::new(1.5_f32, pal.accent))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(seed_btn)
+                        .on_hover_text(
+                            "Copy the selected schematic amp into Custom Whitebox sliders & enable live custom DSP on Slot 4.",
+                        )
+                        .clicked()
+                    {
+                        self.status_msg = apply_whitebox_seed_from_inspected(
+                            &mut self.whitebox,
+                            &mut self.whitebox_name,
+                            &mut self.whitebox_inspect_choice,
+                            &mut self.preset.modules[4],
+                        );
+                        push_now = true;
                         sync_text_from_spec = true;
                     }
-                    if widget_committed(&resp) {
-                        push_now = true;
+
+                    ui.checkbox(&mut self.whitebox_auto_seed, "Auto-seed on click")
+                        .on_hover_text(
+                            "When enabled, clicking any of the 8 built-in schematic buttons immediately seeds Custom Whitebox sliders and activates custom mode.",
+                        );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Model Name:").color(pal.muted));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.whitebox_name)
+                                .desired_width(150.0)
+                                .char_limit(15),
+                        )
+                        .changed()
+                    {
+                        self.whitebox.set_name(&self.whitebox_name);
+                        sync_text_from_spec = true;
                     }
-                    ui.end_row();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Topology:").color(pal.muted));
+                    let cur_topo = WhiteboxTopology::from_u8(self.whitebox.topology);
+                    egui::ComboBox::from_id_salt("whitebox_topo_header")
+                        .selected_text(cur_topo.label())
+                        .show_ui(ui, |ui| {
+                            for t in 0u8..5 {
+                                let topo = WhiteboxTopology::from_u8(t);
+                                if ui
+                                    .selectable_value(&mut self.whitebox.topology, t, topo.label())
+                                    .changed()
+                                {
+                                    push_now = true;
+                                    sync_text_from_spec = true;
+                                }
+                            }
+                        });
+                });
+            },
+        );
+
+        ui.add_space(10.0);
+
+        // ── Card 2: Interactive Signal-Flow Diagram ─────────────────────────────
+        section_card(
+            ui,
+            "INTERACTIVE SIGNAL-FLOW DIAGRAM",
+            pal.amp_mix,
+            Some("Reorder custom DSP stages live with ◀ / ▶ or pick a routing preset"),
+            &mut |ui| {
+                let cur_preset = self.whitebox.routing_preset();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Routing Preset:").small().color(pal.muted));
+                    for (preset, lbl, tip) in [
+                        (
+                            WhiteboxRoutingPreset::Classic,
+                            "Classic",
+                            "Pre -> Preamp -> Tone Stack -> Power/Tx",
+                        ),
+                        (
+                            WhiteboxRoutingPreset::MidStack,
+                            "Mid-Stack",
+                            "Pre -> Gain Stage 1 -> Tone Stack -> Gain Stage 2 -> Power/Tx",
+                        ),
+                        (
+                            WhiteboxRoutingPreset::PreStack,
+                            "EQ -> Gain",
+                            "Pre -> Tone Stack -> Preamp -> Power/Tx (pre-distortion tone shaping)",
+                        ),
+                        (
+                            WhiteboxRoutingPreset::PostPreampEq,
+                            "Gain -> EQ",
+                            "Preamp -> Pre-EQ -> Tone Stack -> Power/Tx (post-gain shaping)",
+                        ),
+                    ] {
+                        let active = cur_preset == preset;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .small()
+                                .strong()
+                                .color(if active { pal.canvas } else { pal.text }),
+                        )
+                        .fill(if active { pal.accent } else { pal.card_alt })
+                        .stroke(Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            self.whitebox.set_routing_preset(preset);
+                            push_now = true;
+                            sync_text_from_spec = true;
+                        }
+                    }
+                    if cur_preset == WhiteboxRoutingPreset::Custom {
+                        status_pill(ui, "Custom Order", pal.amp_mix, pal.card_alt, pal.amp_mix);
+                    }
+                    if self.whitebox.mid_stack_split {
+                        status_pill(
+                            ui,
+                            "Split Gain: S1 -> Tone Stack -> S2",
+                            pal.accent,
+                            pal.card_alt,
+                            pal.accent,
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                let order = self.whitebox.routing_order;
+                let mut swap_req: Option<(usize, usize)> = None;
+
+                let draw_arrow = |ui: &mut Ui| {
+                    let (ar, _) = ui.allocate_exact_size(Vec2::new(20.0, 62.0), Sense::hover());
+                    let p = ui.painter_at(ar);
+                    let mid_y = ar.center().y;
+                    let st_wire = Stroke::new(1.6_f32, pal.wire);
+                    p.line_segment(
+                        [Pos2::new(ar.left() + 1.0, mid_y), Pos2::new(ar.right() - 2.0, mid_y)],
+                        st_wire,
+                    );
+                    p.line_segment(
+                        [Pos2::new(ar.right() - 6.0, mid_y - 4.0), Pos2::new(ar.right() - 2.0, mid_y)],
+                        st_wire,
+                    );
+                    p.line_segment(
+                        [Pos2::new(ar.right() - 6.0, mid_y + 4.0), Pos2::new(ar.right() - 2.0, mid_y)],
+                        st_wire,
+                    );
                 };
-                s("Input Tight HPF", &mut self.whitebox.pre_hpf_hz, 20.0..=1200.0, " Hz");
-                s("Bright Cap Pre-Emp", &mut self.whitebox.bright_db, -6.0..=12.0, " dB");
-                s("Preamp Gain", &mut self.whitebox.drive_db, 0.0..=48.0, " dB");
-                s("Bias Asymmetry", &mut self.whitebox.bias_asym, -1.0..=1.0, "");
-                s("Knee Hardness", &mut self.whitebox.hardness, 0.2..=4.0, "x");
-                s("Miller Cap LPF", &mut self.whitebox.miller_lpf_hz, 1200.0..=18000.0, " Hz");
-                s("PSU Rectifier Sag", &mut self.whitebox.psu_sag, 0.0..=1.0, "");
-                s("Output Tx Sat", &mut self.whitebox.tx_sat, 0.0..=1.0, "");
-                s("Tone Bass", &mut self.whitebox.bass, 0.0..=100.0, "%");
-                s("Tone Mid", &mut self.whitebox.mid, 0.0..=100.0, "%");
-                s("Tone Treble", &mut self.whitebox.treble, 0.0..=100.0, "%");
-                s("Tone Presence", &mut self.whitebox.presence, 0.0..=100.0, "%");
-                s("Dry / Wet Mix", &mut self.whitebox.mix, 0.0..=100.0, "%");
-                s("Output Trim", &mut self.whitebox.level_db, -24.0..=18.0, " dB");
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("whitebox_routing_diagram_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            Frame::new()
+                                .fill(pal.card_alt)
+                                .corner_radius(CornerRadius::same(6))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .inner_margin(Margin::symmetric(10, 18))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("INPUT").small().strong().color(pal.muted));
+                                });
+                            draw_arrow(ui);
+
+                            for (pos, &stage_id) in order.iter().enumerate() {
+                                let stage_accent = match stage_id {
+                                    WB_STAGE_PRE => pal.ok,
+                                    WB_STAGE_PREAMP => pal.danger,
+                                    WB_STAGE_TONESTACK => pal.accent,
+                                    WB_STAGE_POWER => pal.warn,
+                                    _ => pal.accent,
+                                };
+                                let stage_summary = match stage_id {
+                                    WB_STAGE_PRE => format!(
+                                        "HPF {:.0}Hz | Brt {:+.1}dB",
+                                        self.whitebox.pre_hpf_hz, self.whitebox.bright_db
+                                    ),
+                                    WB_STAGE_PREAMP => {
+                                        let split_tag = if self.whitebox.mid_stack_split {
+                                            " (Split)"
+                                        } else {
+                                            ""
+                                        };
+                                        format!(
+                                            "Gain {:.1}dB | {:.1}x{split_tag}",
+                                            self.whitebox.drive_db, self.whitebox.hardness
+                                        )
+                                    }
+                                    WB_STAGE_TONESTACK => format!(
+                                        "B{:.0} M{:.0} T{:.0} P{:.0}",
+                                        self.whitebox.bass,
+                                        self.whitebox.mid,
+                                        self.whitebox.treble,
+                                        self.whitebox.presence
+                                    ),
+                                    WB_STAGE_POWER => format!(
+                                        "Sag {:.2} | Tx {:.2} | {:+.1}dB",
+                                        self.whitebox.psu_sag,
+                                        self.whitebox.tx_sat,
+                                        self.whitebox.level_db
+                                    ),
+                                    _ => String::new(),
+                                };
+
+                                Frame::new()
+                                    .fill(pal.card_alt)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.2_f32, stage_accent))
+                                    .inner_margin(Margin::symmetric(9, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(152.0);
+                                        ui.set_max_width(178.0);
+                                        let (top_bar, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 3.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            top_bar,
+                                            CornerRadius::same(2),
+                                            stage_accent,
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}.", pos + 1))
+                                                    .small()
+                                                    .strong()
+                                                    .color(stage_accent),
+                                            );
+                                            ui.label(
+                                                RichText::new(whitebox_stage_label(stage_id))
+                                                    .small()
+                                                    .strong()
+                                                    .color(pal.text),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(stage_summary)
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(pal.muted),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(pos > 0, egui::Button::new("◀").small())
+                                                .on_hover_text("Move stage earlier in signal chain")
+                                                .clicked()
+                                            {
+                                                swap_req = Some((pos, pos - 1));
+                                            }
+                                            if ui
+                                                .add_enabled(pos < 3, egui::Button::new("▶").small())
+                                                .on_hover_text("Move stage later in signal chain")
+                                                .clicked()
+                                            {
+                                                swap_req = Some((pos, pos + 1));
+                                            }
+                                        });
+                                    });
+                                draw_arrow(ui);
+                            }
+
+                            Frame::new()
+                                .fill(pal.card_alt)
+                                .corner_radius(CornerRadius::same(6))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .inner_margin(Margin::symmetric(10, 18))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("OUT").small().strong().color(pal.muted));
+                                });
+                        });
+                    });
+
+                if let Some((a, b)) = swap_req {
+                    self.whitebox.swap_routing_stages(a, b);
+                    push_now = true;
+                    sync_text_from_spec = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+
+        // ── Cards A–D: Responsive 2x2 Parameter Grid (wide >= 760px) or 1-Col Stack ──
+        let avail_w = ui.available_width();
+        let wide_2col = avail_w >= 760.0;
+
+        let render_card_a = |ui: &mut Ui,
+                             spec: &mut WhiteboxSpec,
+                             sync_flag: &mut bool,
+                             push_flag: &mut bool| {
+            section_card(
+                ui,
+                "A · PRE-EQ & INPUT CONDITIONING",
+                pal.ok,
+                Some("Input coupling filter & bright pre-emphasis"),
+                &mut |ui| {
+                    egui::Grid::new("wb_card_a_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Input Tight HPF").color(pal.text));
+                            let r1 = ui.add(
+                                egui::Slider::new(&mut spec.pre_hpf_hz, 20.0..=1200.0)
+                                    .suffix(" Hz"),
+                            );
+                            if r1.changed() {
+                                *sync_flag = true;
+                            }
+                            if widget_committed(&r1) {
+                                *push_flag = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Bright Cap Pre-Emp").color(pal.text));
+                            let r2 = ui.add(
+                                egui::Slider::new(&mut spec.bright_db, -6.0..=12.0).suffix(" dB"),
+                            );
+                            if r2.changed() {
+                                *sync_flag = true;
+                            }
+                            if widget_committed(&r2) {
+                                *push_flag = true;
+                            }
+                            ui.end_row();
+                        });
+                },
+            );
+        };
+
+        let render_card_b = |ui: &mut Ui,
+                             spec: &mut WhiteboxSpec,
+                             sync_flag: &mut bool,
+                             push_flag: &mut bool| {
+            section_card(
+                ui,
+                "B · PREAMP GAIN & CLIPPING",
+                pal.danger,
+                Some("Nonlinear stage drive, bias symmetry & Miller LPF"),
+                &mut |ui| {
+                    egui::Grid::new("wb_card_b_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            let mut row = |lbl: &str,
+                                           v: &mut f32,
+                                           rng: std::ops::RangeInclusive<f32>,
+                                           suf: &str| {
+                                ui.label(RichText::new(lbl).color(pal.text));
+                                let r = ui.add(egui::Slider::new(v, rng).suffix(suf));
+                                if r.changed() {
+                                    *sync_flag = true;
+                                }
+                                if widget_committed(&r) {
+                                    *push_flag = true;
+                                }
+                                ui.end_row();
+                            };
+                            row("Preamp Gain", &mut spec.drive_db, 0.0..=48.0, " dB");
+                            row("Bias Asymmetry", &mut spec.bias_asym, -1.0..=1.0, "");
+                            row("Knee Hardness", &mut spec.hardness, 0.2..=4.0, "x");
+                            row("Miller Cap LPF", &mut spec.miller_lpf_hz, 1200.0..=18000.0, " Hz");
+
+                            ui.label(RichText::new("Topology").color(pal.text));
+                            let cur_topo = WhiteboxTopology::from_u8(spec.topology);
+                            egui::ComboBox::from_id_salt("whitebox_topo_card_b")
+                                .selected_text(cur_topo.label())
+                                .show_ui(ui, |ui| {
+                                    for t in 0u8..5 {
+                                        let topo = WhiteboxTopology::from_u8(t);
+                                        if ui
+                                            .selectable_value(&mut spec.topology, t, topo.label())
+                                            .changed()
+                                        {
+                                            *push_flag = true;
+                                            *sync_flag = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+                        });
+                },
+            );
+        };
+
+        let render_card_c = |ui: &mut Ui,
+                             spec: &mut WhiteboxSpec,
+                             sync_flag: &mut bool,
+                             push_flag: &mut bool| {
+            section_card(
+                ui,
+                "C · TONE STACK EQ",
+                pal.accent,
+                Some("3-band interactive passive network & presence"),
+                &mut |ui| {
+                    egui::Grid::new("wb_card_c_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            let mut row = |lbl: &str, v: &mut f32| {
+                                ui.label(RichText::new(lbl).color(pal.text));
+                                let r = ui.add(egui::Slider::new(v, 0.0..=100.0).suffix("%"));
+                                if r.changed() {
+                                    *sync_flag = true;
+                                }
+                                if widget_committed(&r) {
+                                    *push_flag = true;
+                                }
+                                ui.end_row();
+                            };
+                            row("Tone Bass", &mut spec.bass);
+                            row("Tone Mid", &mut spec.mid);
+                            row("Tone Treble", &mut spec.treble);
+                            row("Tone Presence", &mut spec.presence);
+                        });
+                },
+            );
+        };
+
+        let render_card_d = |ui: &mut Ui,
+                             spec: &mut WhiteboxSpec,
+                             sync_flag: &mut bool,
+                             push_flag: &mut bool| {
+            section_card(
+                ui,
+                "D · POWER AMP, SAG & OUTPUT",
+                pal.warn,
+                Some("Rectifier B+ sag, output transformer saturation & trim"),
+                &mut |ui| {
+                    egui::Grid::new("wb_card_d_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            let mut row = |lbl: &str,
+                                           v: &mut f32,
+                                           rng: std::ops::RangeInclusive<f32>,
+                                           suf: &str| {
+                                ui.label(RichText::new(lbl).color(pal.text));
+                                let r = ui.add(egui::Slider::new(v, rng).suffix(suf));
+                                if r.changed() {
+                                    *sync_flag = true;
+                                }
+                                if widget_committed(&r) {
+                                    *push_flag = true;
+                                }
+                                ui.end_row();
+                            };
+                            row("PSU Rectifier Sag", &mut spec.psu_sag, 0.0..=1.0, "");
+                            row("Output Tx Sat", &mut spec.tx_sat, 0.0..=1.0, "");
+                            row("Dry / Wet Mix", &mut spec.mix, 0.0..=100.0, "%");
+                            row("Output Trim", &mut spec.level_db, -24.0..=18.0, " dB");
+                        });
+                },
+            );
+        };
+
+        if wide_2col {
+            ui.columns(2, |cols| {
+                render_card_a(
+                    &mut cols[0],
+                    &mut self.whitebox,
+                    &mut sync_text_from_spec,
+                    &mut push_now,
+                );
+                render_card_b(
+                    &mut cols[1],
+                    &mut self.whitebox,
+                    &mut sync_text_from_spec,
+                    &mut push_now,
+                );
             });
-        });
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                render_card_c(
+                    &mut cols[0],
+                    &mut self.whitebox,
+                    &mut sync_text_from_spec,
+                    &mut push_now,
+                );
+                render_card_d(
+                    &mut cols[1],
+                    &mut self.whitebox,
+                    &mut sync_text_from_spec,
+                    &mut push_now,
+                );
+            });
+        } else {
+            render_card_a(ui, &mut self.whitebox, &mut sync_text_from_spec, &mut push_now);
+            ui.add_space(8.0);
+            render_card_b(ui, &mut self.whitebox, &mut sync_text_from_spec, &mut push_now);
+            ui.add_space(8.0);
+            render_card_c(ui, &mut self.whitebox, &mut sync_text_from_spec, &mut push_now);
+            ui.add_space(8.0);
+            render_card_d(ui, &mut self.whitebox, &mut sync_text_from_spec, &mut push_now);
+        }
 
         if sync_text_from_spec {
             self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
             self.whitebox_text_err = None;
         }
 
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Whitebox Netlist Text Config (.amp):").strong().color(pal.accent));
-            if let Some(err) = &self.whitebox_text_err {
-                ui.colored_label(pal.danger, err);
-            } else {
-                ui.colored_label(pal.ok, "Valid Whitebox Netlist syntax");
-            }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("whitebox_netlist_text_scroll")
-            .max_height(155.0)
-            .show(ui, |ui| {
+        ui.add_space(10.0);
+
+        // ── Card E: .amp Netlist Config ─────────────────────────────────────────
+        section_card(
+            ui,
+            "E · WHITEBOX NETLIST CONFIG (.amp)",
+            pal.accent,
+            Some("Live-synced [routing], [amp], [preamp], [power], [tonestack], [output] INI"),
+            &mut |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(err) = &self.whitebox_text_err {
+                        ui.colored_label(pal.danger, err);
+                    } else {
+                        ui.colored_label(pal.ok, "Valid Whitebox Netlist syntax");
+                    }
+                });
+                ui.add_space(4.0);
                 let text_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.whitebox_text)
                         .code_editor()
-                        .desired_rows(9)
+                        .desired_rows(12)
                         .desired_width(f32::INFINITY),
                 );
                 if text_resp.changed() {
                     self.whitebox_text_err = parse_whitebox_netlist_text(&self.whitebox_text).err();
                 }
-            });
 
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Apply Text -> Live FW").clicked() {
-                match parse_whitebox_netlist_text(&self.whitebox_text) {
-                    Ok(spec) => {
-                        self.whitebox_name = spec.name_str().to_string();
-                        self.whitebox = spec;
-                        self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
-                        self.whitebox_text_err = None;
-                        push_now = true;
-                        self.status_msg = format!("Applied Whitebox text config '{}'.", self.whitebox_name);
-                    }
-                    Err(e) => {
-                        self.whitebox_text_err = Some(e.clone());
-                        self.status_msg = format!("Whitebox text error: {e}");
-                    }
-                }
-            }
-            if ui.button("Reset Text from Sliders").clicked() {
-                self.whitebox.set_name(&self.whitebox_name);
-                self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
-                self.whitebox_text_err = None;
-            }
-            if ui.button("Push Live to Firmware").clicked() {
-                push_now = true;
-            }
-            if ui.button("Save to Alt Slot").clicked() {
-                self.whitebox.set_name(&self.whitebox_name);
-                self.whitebox.enabled = true;
-                let mut payload = [0u8; OWBX_WIRE_LEN];
-                self.whitebox.encode(&mut payload);
-                if self.link.is_some() {
-                    let name = self.whitebox_name.clone();
-                    self.start_lib_upload(
-                        LibraryKind::Alt,
-                        self.upload_slot,
-                        name,
-                        payload.to_vec(),
-                        LibUploadPost::Whitebox,
-                    );
-                } else {
-                    self.status_msg = "Connect firmware or Virtual Engine to save Whitebox slot.".to_string();
-                }
-            }
-            if ui.button("Export .amp Text...").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.amp", self.whitebox_name.replace(' ', "_")))
-                    .save_file()
-            {
-                let txt = export_whitebox_netlist_text(&self.whitebox);
-                match fs::write(&path, txt) {
-                    Ok(()) => self.status_msg = format!("Exported Whitebox Netlist config to {}", path.display()),
-                    Err(e) => self.status_msg = format!("Export failed: {e}"),
-                }
-            }
-            if ui.button("Export .json...").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.wbx.json", self.whitebox_name.replace(' ', "_")))
-                    .save_file()
-            {
-                let json = export_whitebox_json(&self.whitebox);
-                match fs::write(&path, json) {
-                    Ok(()) => self.status_msg = format!("Exported Whitebox model to {}", path.display()),
-                    Err(e) => self.status_msg = format!("Export failed: {e}"),
-                }
-            }
-            if ui.button("Import .amp/.txt/.json/.wbx...").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Whitebox Netlist Model", &["amp", "txt", "json", "wbx"])
-                    .pick_file()
-            {
-                match fs::read(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| prepare_whitebox_effect(&b))
-                    .and_then(|owbx| WhiteboxSpec::decode(&owbx).ok_or_else(|| "decode failed".to_string()))
-                {
-                    Ok(spec) => {
-                        self.whitebox_name = spec.name_str().to_string();
-                        self.whitebox = spec;
-                        self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
-                        self.whitebox_text_err = None;
-                        push_now = true;
-                        self.status_msg = format!("Loaded Whitebox '{}'.", self.whitebox_name);
-                    }
-                    Err(e) => self.status_msg = format!("Whitebox import failed: {e}"),
-                }
-            }
-        });
-
-        ui.separator();
-        ui.label(
-            RichText::new("Whitebox Circuit Inspector (Netlist & M7F Cycles)")
-                .strong()
-                .color(pal.accent),
-        );
-        ui.horizontal_wrapped(|ui| {
-            for (idx, meta) in BUILTIN_AMP_METAS.iter().enumerate() {
-                ui.selectable_value(&mut self.whitebox_inspect_choice, idx, meta.short_name);
-            }
-            ui.selectable_value(
-                &mut self.whitebox_inspect_choice,
-                BUILTIN_AMP_COUNT,
-                "Custom .amp / Sliders",
-            );
-        });
-        let report = if self.whitebox_inspect_choice < BUILTIN_AMP_COUNT {
-            inspect_builtin_whitebox(self.whitebox_inspect_choice)
-        } else {
-            inspect_custom_whitebox(&self.whitebox)
-        };
-        ui.colored_label(
-            pal.muted,
-            format!(
-                "{} | {}x OS | Est. {} cyc/blk ({:.1}% M7F @ 600MHz)",
-                report.title,
-                report.oversampling,
-                report.est_total_cycles_64,
-                report.est_cpu_pct
-            ),
-        );
-        ui.colored_label(pal.muted, format!("Topology: {}", report.topology));
-        ui.add_space(4.0);
-        // Visual horizontal Stage-by-Stage Schematic Chain (Studio Grid circuit flow)
-        egui::ScrollArea::horizontal()
-            .id_salt("whitebox_stage_chain_scroll")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (si, st) in report.stages.iter().enumerate() {
-                        let stage_col = match si % 4 {
-                            0 => pal.accent,
-                            1 => Color32::from_rgb(245, 130, 32),
-                            2 => Color32::from_rgb(229, 57, 53),
-                            _ => Color32::from_rgb(38, 166, 154),
-                        };
-                        Frame::new()
-                            .fill(pal.card)
-                            .corner_radius(CornerRadius::same(6))
-                            .stroke(Stroke::new(1.0_f32, stage_col.linear_multiply(0.75)))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_width(142.0);
-                                ui.set_max_width(176.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("S{}", st.index))
-                                            .small()
-                                            .strong()
-                                            .color(stage_col),
-                                    );
-                                    ui.label(
-                                        RichText::new(truncate_label(&st.name, 16))
-                                            .small()
-                                            .strong()
-                                            .color(pal.text),
-                                    );
-                                });
-                                ui.label(
-                                    RichText::new(truncate_label(&st.components, 24))
-                                        .monospace()
-                                        .size(10.0)
-                                        .color(pal.muted),
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Apply Text -> Live FW").clicked() {
+                        match parse_whitebox_netlist_text(&self.whitebox_text) {
+                            Ok(spec) => {
+                                self.whitebox_name = spec.name_str().to_string();
+                                self.whitebox = spec;
+                                self.whitebox_inspect_choice = if self.whitebox.enabled {
+                                    BUILTIN_AMP_COUNT
+                                } else {
+                                    (self.whitebox.active_schematic_id as usize)
+                                        .min(BUILTIN_AMP_COUNT - 1)
+                                };
+                                self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
+                                self.whitebox_text_err = None;
+                                push_now = true;
+                                self.status_msg = format!(
+                                    "Applied Whitebox text config '{}'.",
+                                    self.whitebox_name
                                 );
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(truncate_label(&st.fc_or_bias, 18))
-                                            .size(10.0)
-                                            .color(pal.ok),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{}c", st.est_cycles_64))
-                                                    .monospace()
-                                                    .size(9.5)
-                                                    .color(pal.muted),
-                                            );
-                                        },
-                                    );
-                                });
-                            });
-                        if si + 1 < report.stages.len() {
-                            let (ar, _) =
-                                ui.allocate_exact_size(Vec2::new(18.0, 48.0), Sense::hover());
-                            let p = ui.painter_at(ar);
-                            let mid_y = ar.center().y;
-                            let st_wire = Stroke::new(1.5_f32, pal.wire);
-                            p.line_segment(
-                                [Pos2::new(ar.left() + 1.0, mid_y), Pos2::new(ar.right() - 2.0, mid_y)],
-                                st_wire,
+                            }
+                            Err(e) => {
+                                self.whitebox_text_err = Some(e.clone());
+                                self.status_msg = format!("Whitebox text error: {e}");
+                            }
+                        }
+                    }
+                    if ui.button("Reset Text from Sliders").clicked() {
+                        self.whitebox.set_name(&self.whitebox_name);
+                        self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
+                        self.whitebox_text_err = None;
+                    }
+                    if ui.button("Push Live to Firmware").clicked() {
+                        push_now = true;
+                    }
+                    if ui.button("Save to Alt Slot").clicked() {
+                        self.whitebox.set_name(&self.whitebox_name);
+                        self.whitebox.enabled = true;
+                        let mut payload = [0u8; OWBX_WIRE_LEN];
+                        self.whitebox.encode(&mut payload);
+                        if self.link.is_some() {
+                            let name = self.whitebox_name.clone();
+                            self.start_lib_upload(
+                                LibraryKind::Alt,
+                                self.upload_slot,
+                                name,
+                                payload.to_vec(),
+                                LibUploadPost::Whitebox,
                             );
-                            p.line_segment(
-                                [Pos2::new(ar.right() - 6.0, mid_y - 4.0), Pos2::new(ar.right() - 2.0, mid_y)],
-                                st_wire,
-                            );
-                            p.line_segment(
-                                [Pos2::new(ar.right() - 6.0, mid_y + 4.0), Pos2::new(ar.right() - 2.0, mid_y)],
-                                st_wire,
-                            );
+                        } else {
+                            self.status_msg =
+                                "Connect firmware or Virtual Engine to save Whitebox slot."
+                                    .to_string();
+                        }
+                    }
+                    if ui.button("Export .amp Text...").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(format!(
+                                "{}.amp",
+                                self.whitebox_name.replace(' ', "_")
+                            ))
+                            .save_file()
+                    {
+                        let txt = export_whitebox_netlist_text(&self.whitebox);
+                        match fs::write(&path, txt) {
+                            Ok(()) => {
+                                self.status_msg = format!(
+                                    "Exported Whitebox Netlist config to {}",
+                                    path.display()
+                                )
+                            }
+                            Err(e) => self.status_msg = format!("Export failed: {e}"),
+                        }
+                    }
+                    if ui.button("Export .json...").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(format!(
+                                "{}.wbx.json",
+                                self.whitebox_name.replace(' ', "_")
+                            ))
+                            .save_file()
+                    {
+                        let json = export_whitebox_json(&self.whitebox);
+                        match fs::write(&path, json) {
+                            Ok(()) => {
+                                self.status_msg =
+                                    format!("Exported Whitebox model to {}", path.display())
+                            }
+                            Err(e) => self.status_msg = format!("Export failed: {e}"),
+                        }
+                    }
+                    if ui.button("Import .amp/.txt/.json/.wbx...").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Whitebox Netlist Model", &["amp", "txt", "json", "wbx"])
+                            .pick_file()
+                    {
+                        match fs::read(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|b| prepare_whitebox_effect(&b))
+                            .and_then(|owbx| {
+                                WhiteboxSpec::decode(&owbx)
+                                    .ok_or_else(|| "decode failed".to_string())
+                            })
+                        {
+                            Ok(spec) => {
+                                self.whitebox_name = spec.name_str().to_string();
+                                self.whitebox = spec;
+                                self.whitebox_inspect_choice = if self.whitebox.enabled {
+                                    BUILTIN_AMP_COUNT
+                                } else {
+                                    (self.whitebox.active_schematic_id as usize)
+                                        .min(BUILTIN_AMP_COUNT - 1)
+                                };
+                                self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
+                                self.whitebox_text_err = None;
+                                push_now = true;
+                                self.status_msg =
+                                    format!("Loaded Whitebox '{}'.", self.whitebox_name);
+                            }
+                            Err(e) => self.status_msg = format!("Whitebox import failed: {e}"),
                         }
                     }
                 });
-            });
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("whitebox_inspector_scroll")
-            .max_height(140.0)
-            .show(ui, |ui| {
+            },
+        );
+
+        ui.add_space(10.0);
+
+        // ── Card F: Whitebox Circuit Inspector (Netlist & M7F Cycles) ───────────
+        section_card(
+            ui,
+            "F · WHITEBOX CIRCUIT INSPECTOR (NETLIST & M7F CYCLES)",
+            pal.amp_mix,
+            Some("Physical stage topology, derived RC/bias points & Cortex-M7F cycle estimates"),
+            &mut |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, meta) in BUILTIN_AMP_METAS.iter().enumerate() {
+                        let selected = self.whitebox_inspect_choice == idx;
+                        let btn = egui::Button::new(
+                            RichText::new(meta.short_name)
+                                .small()
+                                .strong()
+                                .color(if selected { pal.canvas } else { pal.text }),
+                        )
+                        .fill(if selected { pal.accent } else { pal.card_alt })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if selected { pal.accent } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            self.whitebox_inspect_choice = idx;
+                        }
+                    }
+                    let custom_selected = self.whitebox_inspect_choice >= BUILTIN_AMP_COUNT;
+                    let custom_btn = egui::Button::new(
+                        RichText::new("Custom .amp / Sliders")
+                            .small()
+                            .strong()
+                            .color(if custom_selected { pal.canvas } else { pal.text }),
+                    )
+                    .fill(if custom_selected { pal.accent } else { pal.card_alt })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if custom_selected { pal.accent } else { pal.border },
+                    ))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(custom_btn).clicked() {
+                        self.whitebox_inspect_choice = BUILTIN_AMP_COUNT;
+                    }
+                });
+
+                let report = if self.whitebox_inspect_choice < BUILTIN_AMP_COUNT {
+                    inspect_builtin_whitebox(self.whitebox_inspect_choice)
+                } else {
+                    inspect_custom_whitebox(&self.whitebox)
+                };
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        pal.text,
+                        RichText::new(format!(
+                            "{} | {}x OS | Est. {} cyc/blk ({:.1}% M7F @ 600MHz)",
+                            report.title,
+                            report.oversampling,
+                            report.est_total_cycles_64,
+                            report.est_cpu_pct
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                    if let Some(nd) = &self.custom_nam_diag {
+                        ui.colored_label(
+                            pal.ok,
+                            RichText::new(format!("| Live M7F: {} cyc/blk", nd.wb_cycles)).small(),
+                        );
+                    }
+                });
+                ui.colored_label(
+                    pal.muted,
+                    RichText::new(format!("Topology: {}", report.topology)).small(),
+                );
+                ui.add_space(6.0);
+
+                // Visual horizontal Stage-by-Stage Schematic Chain (100% dynamic pal tokens)
+                egui::ScrollArea::horizontal()
+                    .id_salt("whitebox_stage_chain_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (si, st) in report.stages.iter().enumerate() {
+                                let stage_col = match si % 4 {
+                                    0 => pal.accent,
+                                    1 => pal.warn,
+                                    2 => pal.danger,
+                                    _ => pal.ok,
+                                };
+                                Frame::new()
+                                    .fill(pal.card_alt)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.0_f32, stage_col))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(146.0);
+                                        ui.set_max_width(184.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("S{}", st.index))
+                                                    .small()
+                                                    .strong()
+                                                    .color(stage_col),
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_label(&st.name, 17))
+                                                    .small()
+                                                    .strong()
+                                                    .color(pal.text),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(truncate_label(&st.components, 26))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(pal.muted),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(truncate_label(&st.fc_or_bias, 20))
+                                                    .size(10.0)
+                                                    .color(pal.ok),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}c",
+                                                            st.est_cycles_64
+                                                        ))
+                                                        .monospace()
+                                                        .size(9.5)
+                                                        .color(pal.muted),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                if si + 1 < report.stages.len() {
+                                    let (ar, _) = ui
+                                        .allocate_exact_size(Vec2::new(18.0, 48.0), Sense::hover());
+                                    let p = ui.painter_at(ar);
+                                    let mid_y = ar.center().y;
+                                    let st_wire = Stroke::new(1.5_f32, pal.wire);
+                                    p.line_segment(
+                                        [
+                                            Pos2::new(ar.left() + 1.0, mid_y),
+                                            Pos2::new(ar.right() - 2.0, mid_y),
+                                        ],
+                                        st_wire,
+                                    );
+                                    p.line_segment(
+                                        [
+                                            Pos2::new(ar.right() - 6.0, mid_y - 4.0),
+                                            Pos2::new(ar.right() - 2.0, mid_y),
+                                        ],
+                                        st_wire,
+                                    );
+                                    p.line_segment(
+                                        [
+                                            Pos2::new(ar.right() - 6.0, mid_y + 4.0),
+                                            Pos2::new(ar.right() - 2.0, mid_y),
+                                        ],
+                                        st_wire,
+                                    );
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+                // Full unclipped stage table (scrolls smoothly with the single outer page ScrollArea)
                 egui::Grid::new("whitebox_inspector_grid")
                     .striped(true)
+                    .spacing(Vec2::new(12.0, 5.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("#").strong());
-                        ui.label(RichText::new("Stage").strong());
-                        ui.label(RichText::new("Primitive").strong());
-                        ui.label(RichText::new("Components").strong());
-                        ui.label(RichText::new("Derived fc / Bias").strong());
-                        ui.label(RichText::new("Cyc").strong());
+                        ui.label(RichText::new("#").strong().color(pal.accent));
+                        ui.label(RichText::new("Stage").strong().color(pal.accent));
+                        ui.label(RichText::new("Primitive").strong().color(pal.accent));
+                        ui.label(RichText::new("Components").strong().color(pal.accent));
+                        ui.label(RichText::new("Derived fc / Bias").strong().color(pal.accent));
+                        ui.label(RichText::new("Cyc").strong().color(pal.accent));
                         ui.end_row();
                         for st in &report.stages {
                             ui.monospace(format!("{}", st.index));
-                            ui.label(&st.name);
+                            ui.label(RichText::new(&st.name).color(pal.text));
                             ui.monospace(&st.primitive);
                             ui.monospace(&st.components);
-                            ui.label(&st.fc_or_bias);
+                            ui.label(RichText::new(&st.fc_or_bias).color(pal.muted));
                             ui.monospace(format!("{}", st.est_cycles_64));
                             ui.end_row();
                         }
                     });
-            });
+            },
+        );
+
+        ui.add_space(12.0);
+
+        if let Some(amp_fx_id) = selected_builtin_fx
+            && let Some(link) = self.link.as_mut()
+        {
+            let _ = link.select_fx(4, amp_fx_id);
+            let _ = link.set_fx_power(4, true);
+        }
 
         if push_now {
             self.whitebox.set_name(&self.whitebox_name);
             if let Some(link) = self.link.as_mut() {
                 match link.set_whitebox(&self.whitebox) {
                     Ok(ack) => {
-                        self.whitebox = ack;
+                        self.status_msg = apply_whitebox_fw_ack(
+                            &mut self.whitebox,
+                            &self.whitebox_name,
+                            &mut self.preset.modules[4],
+                            ack,
+                        );
                         self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
                         self.whitebox_text_err = None;
-                        self.preset.modules[4].enabled = ack.enabled;
                         self.poll_custom_telemetry();
-                        self.status_msg = format!(
-                            "Whitebox '{}' synced to FW ({}).",
-                            self.whitebox_name,
-                            if ack.enabled { "ACTIVE" } else { "Bypassed" }
-                        );
                     }
                     Err(e) => self.status_msg = format!("Whitebox update failed: {e}"),
                 }
@@ -9786,6 +10568,7 @@ impl OpenGp150App {
             4 => pal.accent,
             5 => pal.amp_mix,
             6 => pal.accent.linear_multiply(0.8).gamma_multiply(1.15),
+            7 => pal.text,
             _ => pal.muted,
         }
     }
@@ -10587,7 +11370,7 @@ impl OpenGp150App {
                         );
                     });
             });
-            Self::global_setting_row(ui, "EXP1 Target / Cal", pal, |ui| {
+            Self::global_setting_row(ui, "EXP1-A Target / Cal", pal, |ui| {
                 egui::ComboBox::from_id_salt("g6_exp1_tgt")
                     .width(86.0)
                     .selected_text(EXP_TARGETS[(self.global.exp_target as usize).min(7)])
@@ -10599,6 +11382,16 @@ impl OpenGp150App {
                 changed |= widget_committed(&ui.add(egui::DragValue::new(&mut self.global.exp_cal_min).range(0..=4095)));
                 ui.label(RichText::new("..").small().color(pal.muted));
                 changed |= widget_committed(&ui.add(egui::DragValue::new(&mut self.global.exp_cal_max).range(0..=4095)));
+            });
+            Self::global_setting_row(ui, "EXP1-B Target", pal, |ui| {
+                egui::ComboBox::from_id_salt("g6_exp1b_tgt")
+                    .width(120.0)
+                    .selected_text(EXP_TARGETS[(self.global.exp1_b_target as usize).min(7)])
+                    .show_ui(ui, |ui| {
+                        for (i, &lbl) in EXP_TARGETS.iter().enumerate() {
+                            changed |= ui.selectable_value(&mut self.global.exp1_b_target, i as u8, lbl).changed();
+                        }
+                    });
             });
             Self::global_setting_row(ui, "EXP2 Target / Cal", pal, |ui| {
                 egui::ComboBox::from_id_salt("g6_exp2_tgt")
@@ -10631,7 +11424,8 @@ impl OpenGp150App {
                         egui::Slider::new(&mut self.global.exp1_toe_thresh, 0..=100).custom_formatter(
                             |v, _| if v < 0.5 { "Off".to_string() } else { format!("{v:.0}%") },
                         ),
-                    ),
+                    )
+                    .on_hover_text("Heavy toe-press sensitivity to toggle EXP 1-A <-> EXP 1-B (higher % = lighter press, 0 = Off)"),
                 );
             });
             Self::global_setting_row(ui, "Auto-Engage Thr", pal, |ui| {
@@ -10712,7 +11506,8 @@ impl OpenGp150App {
             Self::global_setting_row(ui, "Setlist in Hold FS B", pal, |ui| {
                 changed |= ui.checkbox(&mut self.global.setlist_in_cycle, "Include").changed();
             });
-            const LED_NAMES: [&str; 7] = ["Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan"];
+            const LED_NAMES: [&str; 8] =
+                ["Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan", "White"];
             let mut stomp_update: Option<(usize, StompAssign)> = None;
             for (idx, fs_lbl) in [(0usize, "FS A Hold & LED"), (1usize, "FS B Hold & LED")] {
                 if let Some(st_copy) = self.midi_cfg.stomps.get(idx).copied() {
@@ -10728,7 +11523,7 @@ impl OpenGp150App {
                             st.behavior = if is_hold { 0 } else { 1 };
                             dirty = true;
                         }
-                        for ci in 0..7u8 {
+                        for ci in 0..=opengp150_core::FS_LED_MAX {
                             let col = Self::global_swatch_color(ci, pal);
                             let sel = st.led_color == ci;
                             let (r, resp) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
@@ -10757,7 +11552,7 @@ impl OpenGp150App {
             }
             Self::global_setting_row(ui, "Scene LEDs (S1–S4)", pal, |ui| {
                 for s_idx in 0..4usize {
-                    let cur = self.global.scene_led_colors[s_idx].min(6);
+                    let cur = self.global.scene_led_colors[s_idx].min(opengp150_core::FS_LED_MAX);
                     let col = Self::global_swatch_color(cur, pal);
                     let btn = egui::Button::new(
                         RichText::new(format!("S{}", s_idx + 1))
@@ -10773,7 +11568,7 @@ impl OpenGp150App {
                         .on_hover_text(format!("S{}: {} (click to cycle)", s_idx + 1, LED_NAMES[cur as usize]))
                         .clicked()
                     {
-                        self.global.scene_led_colors[s_idx] = (cur + 1) % 7;
+                        self.global.scene_led_colors[s_idx] = (cur + 1) % (opengp150_core::FS_LED_MAX + 1);
                         changed = true;
                     }
                 }
@@ -11267,7 +12062,7 @@ impl OpenGp150App {
 
         Self::global_setting_row(ui, "Custom View Knobs", pal, |ui| {
             for i in 0..3usize {
-                let id = self.custom_lcd.knob_targets[i];
+                let id = self.custom_lcd_screens[0].knob_targets[i];
                 let (nm, val_s) = self.resolve_qk_display(id);
                 let lbl = format!("K{}: {nm} · {val_s}", i + 1);
                 let btn = egui::Button::new(RichText::new(lbl).small().color(pal.text))
@@ -12708,12 +13503,20 @@ impl OpenGp150App {
             global_changed |= widget_committed(&resp);
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("EXP1 Target:");
+            ui.label("EXP1-A Target:");
             egui::ComboBox::from_id_salt("c_exp_target")
                 .selected_text(exp_targets[(self.global.exp_target as usize).min(7)])
                 .show_ui(ui, |ui| {
                     for (i, &lbl) in exp_targets.iter().enumerate() {
                         global_changed |= ui.selectable_value(&mut self.global.exp_target, i as u8, lbl).changed();
+                    }
+                });
+            ui.label("EXP1-B Target:");
+            egui::ComboBox::from_id_salt("c_exp1b_target")
+                .selected_text(exp_targets[(self.global.exp1_b_target as usize).min(7)])
+                .show_ui(ui, |ui| {
+                    for (i, &lbl) in exp_targets.iter().enumerate() {
+                        global_changed |= ui.selectable_value(&mut self.global.exp1_b_target, i as u8, lbl).changed();
                     }
                 });
             ui.label("Min/Max:");
@@ -14555,12 +15358,97 @@ fn render_cab_dual_mic_panel(
     });
 }
 
-pub const LCD_MAKER_TEMPLATE_LABELS: [&str; opengp150_core::CUSTOM_LCD_TEMPLATE_COUNT] = [
-    "Classic Rig",
-    "Stage Deck",
-    "Big Stage",
-    "Tone Dashboard",
-];
+pub const LCD_MAKER_TEMPLATE_LABELS: [&str; opengp150_core::CUSTOM_LCD_TEMPLATE_COUNT] =
+    opengp150_core::CUSTOM_LCD_TEMPLATE_NAMES;
+
+/// Serializes a multi-screen `CustomLcdLayout` (`OGL2`) to portable JSON for Import/Export.
+pub fn export_custom_lcd_json(layout: &CustomLcdLayout) -> String {
+    let banner = String::from_utf8_lossy(&layout.custom_banner)
+        .trim_end_matches('\0')
+        .to_string();
+    let count = (layout.widget_count as usize).min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
+    let widgets: Vec<serde_json::Value> = layout.widgets[..count]
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "kind": w.kind,
+                "x": w.x,
+                "y": w.y,
+                "w": w.w,
+                "h": w.h,
+                "arg0": w.arg0,
+                "arg1": w.arg1,
+                "arg2": w.arg2,
+                "z_order": w.z_order,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "format": "opengp150-custom-lcd-v2",
+        "screen_id": layout.screen_id,
+        "flags": layout.flags,
+        "bg_rgb565": layout.bg_rgb565,
+        "accent_rgb565": layout.accent_rgb565,
+        "knob_targets": layout.knob_targets,
+        "banner": banner,
+        "widgets": widgets,
+    }))
+    .unwrap_or_default()
+}
+
+/// Parses a `CustomLcdLayout` (`OGL2`) JSON string exported by Desktop/Android Custom LCD GUI Maker.
+pub fn import_custom_lcd_json(json: &str) -> Result<CustomLcdLayout, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid Custom LCD JSON: {e}"))?;
+    let screen_id = v
+        .get("screen_id")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0)
+        .min((opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1) as u64) as u8;
+    let mut layout = CustomLcdLayout::default_for_screen(screen_id);
+    if let Some(flags) = v.get("flags").and_then(|x| x.as_u64()) {
+        layout.flags = flags as u8;
+    }
+    if let Some(bg) = v.get("bg_rgb565").and_then(|x| x.as_u64()) {
+        layout.bg_rgb565 = bg as u16;
+    }
+    if let Some(acc) = v.get("accent_rgb565").and_then(|x| x.as_u64()) {
+        layout.accent_rgb565 = acc as u16;
+    }
+    if let Some(knobs) = v.get("knob_targets").and_then(|x| x.as_array()) {
+        for (i, item) in knobs.iter().take(3).enumerate() {
+            if let Some(k) = item.as_u64() {
+                layout.knob_targets[i] = k as u8;
+            }
+        }
+    }
+    if let Some(banner) = v.get("banner").and_then(|x| x.as_str()) {
+        let mut buf = [0u8; 16];
+        let bytes = banner.as_bytes();
+        let n = bytes.len().min(16);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        layout.custom_banner = buf;
+    }
+    if let Some(arr) = v.get("widgets").and_then(|x| x.as_array()) {
+        layout.widgets = [LcdWidget::empty(); opengp150_core::CUSTOM_LCD_MAX_WIDGETS];
+        let count = arr.len().min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
+        for (i, item) in arr.iter().take(count).enumerate() {
+            let kind_u8 = item.get("kind").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            let kind = LcdWidgetKind::from_u8(kind_u8).unwrap_or(LcdWidgetKind::CustomText);
+            let x = item.get("x").and_then(|x| x.as_u64()).unwrap_or(0).min(319) as u16;
+            let y = item.get("y").and_then(|x| x.as_u64()).unwrap_or(0).min(239) as u16;
+            let w = item.get("w").and_then(|x| x.as_u64()).unwrap_or(80).clamp(4, 320) as u16;
+            let h = item.get("h").and_then(|x| x.as_u64()).unwrap_or(24).clamp(4, 240) as u16;
+            let arg0 = item.get("arg0").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            let arg1 = item.get("arg1").and_then(|x| x.as_u64()).unwrap_or(0x80) as u8;
+            let arg2 = item.get("arg2").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            let z_order = item.get("z_order").and_then(|x| x.as_u64()).unwrap_or(i as u64) as u8;
+            layout.widgets[i] = LcdWidget::new(kind, x, y, w, h, arg0, arg1).with_ext(arg2, z_order);
+        }
+        layout.widget_count = count as u8;
+    }
+    Ok(layout)
+}
 
 /// Computes clamped `(default_size, max_size)` for the Custom LCD GUI Maker window so its
 /// title bar, close button, 320×240 preview pane, and right inspector always fit inside the
@@ -14691,11 +15579,18 @@ impl OpenGp150App {
                 self.sync_global();
             }
             ParamPickerTarget::CustomKnob(i) => {
-                self.custom_lcd.knob_targets[i.min(2)] = id;
+                let sid = self
+                    .custom_lcd_active_screen
+                    .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+                self.custom_lcd_screens[sid].knob_targets[i.min(2)] = id;
             }
             ParamPickerTarget::WidgetSingleParam(wi) => {
-                if wi < (self.custom_lcd.widget_count as usize).min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS) {
-                    self.custom_lcd.widgets[wi].arg0 = id;
+                let sid = self
+                    .custom_lcd_active_screen
+                    .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+                let layout = &mut self.custom_lcd_screens[sid];
+                if wi < (layout.widget_count as usize).min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS) {
+                    layout.widgets[wi].arg0 = id;
                 }
             }
         }
@@ -14813,6 +15708,10 @@ impl OpenGp150App {
     fn render_custom_lcd_preview_texture(&self, ctx: &egui::Context) -> egui::TextureHandle {
         let mut sink = UiLcdPreviewSink::new();
         let mut cache = opengp150_core::lcd_ui::UiRenderCache::new();
+        let sid = self
+            .custom_lcd_active_screen
+            .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+        let active_layout = &self.custom_lcd_screens[sid];
         let mut active_mask = 0u16;
         let mut empty_mask = 0u16;
         let mut amp_mix_mask = 0u16;
@@ -14844,7 +15743,7 @@ impl OpenGp150App {
         model_lbl[..mlen].copy_from_slice(&mbytes[..mlen]);
 
         let knobs = opengp150_core::lcd_ui::build_custom_quick_knobs(
-            self.custom_lcd.knob_targets,
+            active_layout.knob_targets,
             self.global.output_vol,
             self.drum.bpm as u16,
             self.global.input_level_db,
@@ -14853,6 +15752,13 @@ impl OpenGp150App {
             sel,
             0xFF,
         );
+        let mut preview_global = self.global;
+        preview_global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+        let preview_page = match sid as u8 {
+            opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT => opengp150_core::lcd_ui::UiPage::BlockParams,
+            opengp150_core::CUSTOM_LCD_SCREEN_STOMP => opengp150_core::lcd_ui::UiPage::StompGig,
+            _ => opengp150_core::lcd_ui::UiPage::CustomMain,
+        };
         let p_name = self.preset.name.as_bytes();
         let save_name = [b' '; 16];
         let state = opengp150_core::lcd_ui::LcdUiState {
@@ -14869,11 +15775,16 @@ impl OpenGp150App {
             usb_configured: self.link.is_some(),
             cpu_pct: self.custom_telemetry.map(|t| t.dsp_load_pct as u8).unwrap_or(42),
             dsp_warn: 0,
-            tuner_enabled: self.tuner.enabled,
+            tuner_enabled: false,
             tuner_mode: self.tuner.mode,
             tuner_midi_note: self.tuner.note_idx,
             tuner_octave: self.tuner.octave,
             tuner_cents: self.tuner.cents,
+            tuner_a4_hz: self.tuner.a4_hz,
+            tuner_input_src: self.tuner.input_src,
+            tuner_offset_cents: self.tuner.offset_cents,
+            tuner_flat_semitones: self.tuner.flat_semitones,
+            tuner_page: 0,
             drum_enabled: self.drum.enabled,
             drum_bpm: self.drum.bpm.clamp(40, 250) as u8,
             drum_style: self.drum.style,
@@ -14882,15 +15793,15 @@ impl OpenGp150App {
             drum_sync: self.drum.sync,
             drum_cursor: 0,
             bootloader_mode: false,
-            page: opengp150_core::lcd_ui::UiPage::CustomMain,
+            page: preview_page,
             selected_block: sel as u8,
             selected_effect_id: sel_m.effect_id,
             selected_model_label: &model_lbl,
             block_params: &sel_m.params,
             param_cursor: 0,
-            param_scroll: 0,
+            param_scroll: self.custom_lcd_preview_page,
             param_editing: false,
-            global: &self.global,
+            global: &preview_global,
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
@@ -14918,7 +15829,7 @@ impl OpenGp150App {
             output_meter_peak: 18,
             fssd_knobs: knobs,
             active_knob_flash: 0xFF,
-            custom_lcd: &self.custom_lcd,
+            custom_lcd: active_layout,
             custom_eids: Some(&custom_eids),
             custom_params: Some(&custom_params),
             preset_dirty: self.preset_dirty,
@@ -14971,7 +15882,7 @@ impl OpenGp150App {
         let (def_sz, max_sz) = compute_lcd_maker_window_size(ctx.screen_rect().size());
 
         let mut close_now = false;
-        egui::Window::new("Custom LCD GUI Maker (320×240)")
+        egui::Window::new("Custom LCD GUI Maker (320×240 · Multi-Screen OGL2)")
             .open(&mut open)
             .default_size(def_sz)
             .max_size(max_sz)
@@ -14979,13 +15890,45 @@ impl OpenGp150App {
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
-                // Top deduplicated Templates & Default View strip
+                // Row 1: Target Screen Selector + Screen Enable + Preview Page + Default View
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Templates:").small().strong().color(pal.muted));
-                    for (idx, &tname) in LCD_MAKER_TEMPLATE_LABELS.iter().enumerate() {
-                        if ui.small_button(tname).clicked() {
-                            self.custom_lcd = CustomLcdLayout::factory_template(idx as u8);
+                    ui.label(RichText::new("Screen:").small().strong().color(pal.muted));
+                    for (sc_idx, sc_lbl) in [
+                        (0usize, "Home Screen"),
+                        (1usize, "FX Edit Screen"),
+                        (2usize, "Stomp Deck / FSSD"),
+                    ] {
+                        if ui
+                            .selectable_label(self.custom_lcd_active_screen == sc_idx, sc_lbl)
+                            .clicked()
+                        {
+                            self.custom_lcd_active_screen = sc_idx;
                             sel_idx = 0;
+                        }
+                    }
+                    let sid_now = self
+                        .custom_lcd_active_screen
+                        .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+                    let mut scr_en = self.custom_lcd_screens[sid_now].screen_enabled();
+                    if ui
+                        .checkbox(&mut scr_en, "Custom Enabled")
+                        .on_hover_text("Enable custom OGL2 rendering for this screen when Default View is Custom")
+                        .changed()
+                    {
+                        if scr_en {
+                            self.custom_lcd_screens[sid_now].flags |= opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+                        } else {
+                            self.custom_lcd_screens[sid_now].flags &= !opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Preview Page:").small().color(pal.muted));
+                    for p in 0u8..4 {
+                        if ui
+                            .selectable_label(self.custom_lcd_preview_page == p, format!("P{}", p + 1))
+                            .clicked()
+                        {
+                            self.custom_lcd_preview_page = p;
                         }
                     }
                     ui.separator();
@@ -15001,9 +15944,31 @@ impl OpenGp150App {
                         }
                     }
                 });
+
+                // Row 2: 7 Neutral Trademark-Free Starter Templates
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Templates:").small().strong().color(pal.muted));
+                    for (idx, &tname) in LCD_MAKER_TEMPLATE_LABELS.iter().enumerate() {
+                        if ui.small_button(tname).clicked() {
+                            let target_sid = self
+                                .custom_lcd_active_screen
+                                .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+                            self.custom_lcd_screens[target_sid] =
+                                CustomLcdLayout::factory_template_for_screen(
+                                    idx as u8,
+                                    target_sid as u8,
+                                );
+                            sel_idx = 0;
+                        }
+                    }
+                });
                 ui.separator();
 
-                let count = (self.custom_lcd.widget_count as usize).min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
+                let sid = self
+                    .custom_lcd_active_screen
+                    .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+                let count = (self.custom_lcd_screens[sid].widget_count as usize)
+                    .min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
                 if sel_idx >= count && count > 0 {
                     sel_idx = count - 1;
                 }
@@ -15046,7 +16011,12 @@ impl OpenGp150App {
 
                                     // Widget outlines & selected resize handle
                                     for i in 0..count {
-                                        let w = self.custom_lcd.widgets[i];
+                                        let w = self.custom_lcd_screens[sid].widgets[i];
+                                        if !w.is_visible()
+                                            || !w.visible_on_page(self.custom_lcd_preview_page)
+                                        {
+                                            continue;
+                                        }
                                         let wr = Rect::from_min_size(
                                             Pos2::new(
                                                 rect.left() + w.x as f32 * scale,
@@ -15075,7 +16045,7 @@ impl OpenGp150App {
                                             let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 239.0);
                                             drag_resize = false;
                                             if sel_idx < count {
-                                                let sw = self.custom_lcd.widgets[sel_idx];
+                                                let sw = self.custom_lcd_screens[sid].widgets[sel_idx];
                                                 let rx = (sw.x + sw.w) as f32;
                                                 let ry = (sw.y + sw.h) as f32;
                                                 if (lx - rx).abs() <= 8.0 && (ly - ry).abs() <= 8.0 {
@@ -15084,7 +16054,14 @@ impl OpenGp150App {
                                             }
                                             if !drag_resize {
                                                 for i in (0..count).rev() {
-                                                    let w = self.custom_lcd.widgets[i];
+                                                    let w = self.custom_lcd_screens[sid].widgets[i];
+                                                    if !w.is_visible()
+                                                        || !w.visible_on_page(
+                                                            self.custom_lcd_preview_page,
+                                                        )
+                                                    {
+                                                        continue;
+                                                    }
                                                     if lx >= w.x as f32
                                                         && lx <= (w.x + w.w) as f32
                                                         && ly >= w.y as f32
@@ -15102,10 +16079,10 @@ impl OpenGp150App {
                                             let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 320.0);
                                             let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 240.0);
                                             let snap = |v: f32| (((v / 4.0).round() * 4.0).max(0.0)) as u16;
-                                            let w = &mut self.custom_lcd.widgets[sel_idx];
+                                            let w = &mut self.custom_lcd_screens[sid].widgets[sel_idx];
                                             if drag_resize {
                                                 w.w = snap(lx - w.x as f32)
-                                                    .clamp(16, 320u16.saturating_sub(w.x));
+                                                    .clamp(8, 320u16.saturating_sub(w.x));
                                                 w.h = snap(ly - w.y as f32)
                                                     .clamp(4, 240u16.saturating_sub(w.y));
                                             } else {
@@ -15145,217 +16122,464 @@ impl OpenGp150App {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.set_width((right_w - 14.0).max(300.0));
-                                    Self::global_sub_header(ui, "CUSTOM VIEW QUICK KNOBS", pal);
-                        for i in 0..3usize {
-                            let id = self.custom_lcd.knob_targets[i];
-                            let (nm, v) = self.resolve_qk_display(id);
-                            if ui.button(format!("K{}: {nm} · {v}", i + 1)).clicked() {
-                                ctx.data_mut(|d| {
-                                    d.insert_temp(
-                                        egui::Id::new("opengp150_param_picker_target"),
-                                        Some(ParamPickerTarget::CustomKnob(i)),
-                                    );
-                                });
-                            }
-                        }
+                                    Self::global_sub_header(ui, "CUSTOM SCREEN QUICK KNOBS", pal);
+                                    for i in 0..3usize {
+                                        let id = self.custom_lcd_screens[sid].knob_targets[i];
+                                        let (nm, v) = self.resolve_qk_display(id);
+                                        if ui.button(format!("K{}: {nm} · {v}", i + 1)).clicked() {
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(
+                                                    egui::Id::new("opengp150_param_picker_target"),
+                                                    Some(ParamPickerTarget::CustomKnob(i)),
+                                                );
+                                            });
+                                        }
+                                    }
 
-                        Self::global_sub_header(ui, "WIDGETS", pal);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.menu_button("+ Add Widget", |ui| {
-                                for ki in 0..LcdWidgetKind::COUNT {
-                                    if let Some(kind) = LcdWidgetKind::from_u8(ki as u8) {
+                                    Self::global_sub_header(ui, "WIDGETS (0..17)", pal);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.menu_button("+ Add Widget", |ui| {
+                                            for ki in 0..LcdWidgetKind::COUNT {
+                                                if let Some(kind) = LcdWidgetKind::from_u8(ki as u8) {
+                                                    if ui
+                                                        .add_enabled(
+                                                            count
+                                                                < opengp150_core::CUSTOM_LCD_MAX_WIDGETS,
+                                                            egui::Button::new(kind.name()),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let wi = self.custom_lcd_screens[sid]
+                                                            .widget_count
+                                                            as usize;
+                                                        if wi
+                                                            < opengp150_core::CUSTOM_LCD_MAX_WIDGETS
+                                                        {
+                                                            let (dw, dh) = match kind {
+                                                                LcdWidgetKind::RotaryKnob => (72, 76),
+                                                                LcdWidgetKind::SignalChain => (304, 52),
+                                                                LcdWidgetKind::ShapePrim => (120, 24),
+                                                                _ => (140, 28),
+                                                            };
+                                                            self.custom_lcd_screens[sid].widgets
+                                                                [wi] = LcdWidget::new(
+                                                                kind, 16, 40, dw, dh, 0, 0xC0,
+                                                            )
+                                                            .with_ext(0, wi as u8);
+                                                            self.custom_lcd_screens[sid]
+                                                                .widget_count += 1;
+                                                            sel_idx = wi;
+                                                        }
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        if ui.small_button("Reset Screen").clicked() {
+                                            self.custom_lcd_screens[sid] =
+                                                CustomLcdLayout::default_for_screen(sid as u8);
+                                            sel_idx = 0;
+                                        }
+                                        if ui.small_button("Export JSON...").clicked() {
+                                            let json =
+                                                export_custom_lcd_json(&self.custom_lcd_screens[sid]);
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .set_file_name(format!("custom_lcd_screen{sid}.json"))
+                                                .save_file()
+                                            {
+                                                match fs::write(&path, &json) {
+                                                    Ok(()) => {
+                                                        self.status_msg = format!(
+                                                            "Exported Custom LCD JSON to {}",
+                                                            path.display()
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        self.status_msg =
+                                                            format!("Export JSON failed: {e}");
+                                                    }
+                                                }
+                                            } else {
+                                                ui.ctx().copy_text(json);
+                                                self.status_msg =
+                                                    "Copied Custom LCD JSON to clipboard."
+                                                        .to_string();
+                                            }
+                                        }
+                                        if ui.small_button("Import JSON...").clicked()
+                                            && let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("Custom LCD JSON", &["json"])
+                                                .pick_file()
+                                        {
+                                            match fs::read_to_string(&path)
+                                                .map_err(|e| e.to_string())
+                                                .and_then(|s| import_custom_lcd_json(&s))
+                                            {
+                                                Ok(mut layout) => {
+                                                    layout.screen_id = sid as u8;
+                                                    self.custom_lcd_screens[sid] = layout;
+                                                    sel_idx = 0;
+                                                    self.status_msg = format!(
+                                                        "Imported Custom LCD screen {sid} from {}",
+                                                        path.display()
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    self.status_msg =
+                                                        format!("Import JSON failed: {e}");
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                    let count_now = (self.custom_lcd_screens[sid].widget_count
+                                        as usize)
+                                        .min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for i in 0..count_now {
+                                            let wi = self.custom_lcd_screens[sid].widgets[i];
+                                            let kname = LcdWidgetKind::from_u8(wi.kind)
+                                                .map(|k| k.name())
+                                                .unwrap_or("Widget");
+                                            let vis_tag = if wi.is_visible() { "" } else { " (off)" };
+                                            if ui
+                                                .selectable_label(
+                                                    i == sel_idx,
+                                                    format!("{i}: {kname}{vis_tag}"),
+                                                )
+                                                .clicked()
+                                            {
+                                                sel_idx = i;
+                                            }
+                                        }
+                                    });
+
+                                    if sel_idx < count_now {
+                                        Self::global_sub_header(ui, "SELECTED WIDGET INSPECTOR", pal);
+                                        let mut del_req = false;
+                                        let mut move_delta: i32 = 0;
+                                        let w = &mut self.custom_lcd_screens[sid].widgets[sel_idx];
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Kind:");
+                                            let cur_k = LcdWidgetKind::from_u8(w.kind)
+                                                .unwrap_or(LcdWidgetKind::CustomText);
+                                            egui::ComboBox::from_id_salt("lcd_w_kind")
+                                                .selected_text(cur_k.name())
+                                                .show_ui(ui, |ui| {
+                                                    for ki in 0..LcdWidgetKind::COUNT {
+                                                        if let Some(k) =
+                                                            LcdWidgetKind::from_u8(ki as u8)
+                                                        {
+                                                            ui.selectable_value(
+                                                                &mut w.kind,
+                                                                k as u8,
+                                                                k.name(),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            let mut vis = w.is_visible();
+                                            if ui.checkbox(&mut vis, "Visible").changed() {
+                                                w.set_visible(vis);
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("X:");
+                                            ui.add(egui::DragValue::new(&mut w.x).range(0..=316).speed(1.0));
+                                            ui.label("Y:");
+                                            ui.add(egui::DragValue::new(&mut w.y).range(0..=236).speed(1.0));
+                                            ui.label("W:");
+                                            ui.add(egui::DragValue::new(&mut w.w).range(4..=320).speed(1.0));
+                                            ui.label("H:");
+                                            ui.add(egui::DragValue::new(&mut w.h).range(4..=240).speed(1.0));
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mut color_idx = w.color_idx();
+                                            ui.label("Color:");
+                                            if ui
+                                                .add(egui::DragValue::new(&mut color_idx).range(0..=15))
+                                                .changed()
+                                            {
+                                                w.set_color_idx(color_idx);
+                                            }
+                                            let mut fill = w.has_fill();
+                                            if ui.checkbox(&mut fill, "Fill").changed() {
+                                                w.set_fill(fill);
+                                            }
+                                            let mut border = w.has_border();
+                                            if ui.checkbox(&mut border, "Border").changed() {
+                                                w.set_border(border);
+                                            }
+                                            let mut rad = w.radius();
+                                            ui.label("Radius:");
+                                            if ui
+                                                .add(egui::DragValue::new(&mut rad).range(0..=3))
+                                                .changed()
+                                            {
+                                                w.set_radius(rad);
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mut fscale = w.font_scale();
+                                            ui.label("Font:");
+                                            for (sv, slbl) in [(0u8, "Auto"), (1, "1x"), (2, "2x"), (3, "3x")] {
+                                                if ui.selectable_label(fscale == sv, slbl).clicked() {
+                                                    fscale = sv;
+                                                    w.set_font_scale(fscale);
+                                                }
+                                            }
+                                            let mut align = w.align();
+                                            ui.label("Align:");
+                                            for (av, albl) in [(0u8, "L"), (1, "C"), (2, "R")] {
+                                                if ui.selectable_label(align == av, albl).clicked() {
+                                                    align = av;
+                                                    w.set_align(align);
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mut page = w.page();
+                                            ui.label("Page:");
+                                            egui::ComboBox::from_id_salt("lcd_w_page")
+                                                .width(74.0)
+                                                .selected_text(if page == 0 {
+                                                    "All".to_string()
+                                                } else {
+                                                    format!("Page {page}")
+                                                })
+                                                .show_ui(ui, |ui| {
+                                                    if ui.selectable_value(&mut page, 0, "All").changed() {
+                                                        w.set_page(page);
+                                                    }
+                                                    for pv in 1u8..=7 {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut page,
+                                                                pv,
+                                                                format!("Page {pv}"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            w.set_page(page);
+                                                        }
+                                                    }
+                                                });
+                                            ui.label("Z:");
+                                            ui.add(egui::DragValue::new(&mut w.z_order).range(0..=255));
+                                        });
+
+                                        match LcdWidgetKind::from_u8(w.kind) {
+                                            Some(LcdWidgetKind::PresetTitle) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Scale:");
+                                                    ui.add(egui::DragValue::new(&mut w.arg0).range(1..=3));
+                                                });
+                                            }
+                                            Some(LcdWidgetKind::SignalChain) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Layout:");
+                                                    ui.selectable_value(&mut w.arg0, 0, "Strip");
+                                                    ui.selectable_value(&mut w.arg0, 1, "2×6 Grid");
+                                                });
+                                            }
+                                            Some(LcdWidgetKind::QuickKnobDock) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Style:");
+                                                    ui.selectable_value(&mut w.arg0, 0, "Bars");
+                                                    ui.selectable_value(&mut w.arg0, 1, "Text");
+                                                    ui.selectable_value(&mut w.arg0, 2, "Rotary");
+                                                });
+                                            }
+                                            Some(LcdWidgetKind::ShapePrim) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Shape:");
+                                                    ui.selectable_value(&mut w.arg0, 0, "Rect");
+                                                    ui.selectable_value(&mut w.arg0, 1, "Divider");
+                                                    ui.selectable_value(&mut w.arg0, 2, "Icon");
+                                                });
+                                            }
+                                            Some(LcdWidgetKind::SingleParam)
+                                            | Some(LcdWidgetKind::RotaryKnob) => {
+                                                let p_id = w.arg0;
+                                                let (nm, v) = self.resolve_qk_display(p_id);
+                                                if ui.button(format!("Target: {nm} · {v}")).clicked() {
+                                                    ctx.data_mut(|d| {
+                                                        d.insert_temp(
+                                                            egui::Id::new(
+                                                                "opengp150_param_picker_target",
+                                                            ),
+                                                            Some(ParamPickerTarget::WidgetSingleParam(
+                                                                sel_idx,
+                                                            )),
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                            Some(LcdWidgetKind::CustomText) => {
+                                                let mut banner = String::from_utf8_lossy(
+                                                    &self.custom_lcd_screens[sid].custom_banner,
+                                                )
+                                                .trim_end_matches('\0')
+                                                .to_string();
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Banner:");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut banner)
+                                                                .char_limit(16)
+                                                                .desired_width(170.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        let mut buf = [0u8; 16];
+                                                        let b = banner.as_bytes();
+                                                        let n = b.len().min(16);
+                                                        buf[..n].copy_from_slice(&b[..n]);
+                                                        self.custom_lcd_screens[sid].custom_banner =
+                                                            buf;
+                                                    }
+                                                });
+                                            }
+                                            _ => {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("arg0:");
+                                                    ui.add(egui::DragValue::new(&mut w.arg0).range(0..=255));
+                                                });
+                                            }
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(sel_idx > 0, egui::Button::new("Move Down"))
+                                                .clicked()
+                                            {
+                                                move_delta = -1;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    sel_idx + 1 < count_now,
+                                                    egui::Button::new("Move Up"),
+                                                )
+                                                .clicked()
+                                            {
+                                                move_delta = 1;
+                                            }
+                                            if ui.button(RichText::new("Delete").color(pal.danger)).clicked() {
+                                                del_req = true;
+                                            }
+                                        });
+                                        if move_delta == -1 && sel_idx > 0 {
+                                            self.custom_lcd_screens[sid]
+                                                .widgets
+                                                .swap(sel_idx, sel_idx - 1);
+                                            sel_idx -= 1;
+                                        } else if move_delta == 1 && sel_idx + 1 < count_now {
+                                            self.custom_lcd_screens[sid]
+                                                .widgets
+                                                .swap(sel_idx, sel_idx + 1);
+                                            sel_idx += 1;
+                                        } else if del_req {
+                                            for j in sel_idx..count_now.saturating_sub(1) {
+                                                self.custom_lcd_screens[sid].widgets[j] =
+                                                    self.custom_lcd_screens[sid].widgets[j + 1];
+                                            }
+                                            self.custom_lcd_screens[sid].widgets
+                                                [count_now.saturating_sub(1)] = LcdWidget::empty();
+                                            self.custom_lcd_screens[sid].widget_count =
+                                                count_now.saturating_sub(1) as u8;
+                                            sel_idx = sel_idx.min(
+                                                self.custom_lcd_screens[sid]
+                                                    .widget_count
+                                                    .saturating_sub(1)
+                                                    as usize,
+                                            );
+                                        }
+                                    }
+
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.horizontal_wrapped(|ui| {
                                         if ui
-                                            .add_enabled(
-                                                count < opengp150_core::CUSTOM_LCD_MAX_WIDGETS,
-                                                egui::Button::new(kind.name()),
+                                            .button(
+                                                RichText::new("Apply & Save to GP-150")
+                                                    .strong()
+                                                    .color(pal.accent),
                                             )
                                             .clicked()
                                         {
-                                            let wi = self.custom_lcd.widget_count as usize;
-                                            if wi < opengp150_core::CUSTOM_LCD_MAX_WIDGETS {
-                                                self.custom_lcd.widgets[wi] =
-                                                    LcdWidget::new(kind, 16, 40, 140, 28, 0, 0x80);
-                                                self.custom_lcd.widget_count += 1;
-                                                sel_idx = wi;
+                                            // Always activate Custom view and enable the edited screen so GP-150 applies & persists immediately.
+                                            self.global.startup_view =
+                                                opengp150_core::STARTUP_VIEW_CUSTOM;
+                                            self.custom_lcd_screens[sid].flags |=
+                                                opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+                                            if let Some(link) = self.link.as_mut() {
+                                                let mut save_err: Option<String> = None;
+                                                for s_i in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+                                                    let mut pkt = self.custom_lcd_screens[s_i];
+                                                    pkt.screen_id = s_i as u8;
+                                                    if s_i == sid {
+                                                        pkt.flags |= opengp150_core::CUSTOM_LCD_FLAG_ENABLED
+                                                            | opengp150_core::CUSTOM_LCD_FLAG_ACTIVATE_VIEW;
+                                                    } else {
+                                                        pkt.flags &= !opengp150_core::CUSTOM_LCD_FLAG_ACTIVATE_VIEW;
+                                                    }
+                                                    match link.set_custom_lcd_layout(&pkt) {
+                                                        Ok(ack) => {
+                                                            self.custom_lcd_screens[s_i] = ack;
+                                                        }
+                                                        Err(e) => {
+                                                            save_err = Some(format!(
+                                                                "Screen {s_i} save failed: {e}"
+                                                            ));
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(err) = save_err {
+                                                    self.status_msg = format!("LCD layout {err}");
+                                                } else {
+                                                    match link.set_global(&self.global) {
+                                                        Ok(g) => {
+                                                            self.global = g;
+                                                            self.status_msg = "Saved 3 Custom LCD screens to GP-150 flash & switched to Custom View.".to_string();
+                                                        }
+                                                        Err(e) => {
+                                                            self.status_msg = format!(
+                                                                "Saved Custom LCD screens, but Global sync failed: {e}"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                self.status_msg = "Staged Custom LCD screens locally & selected Custom View (Demo mode).".to_string();
                                             }
-                                            ui.close_menu();
                                         }
-                                    }
-                                }
-                            });
-                            if ui.small_button("Reset to Factory").clicked() {
-                                self.custom_lcd = CustomLcdLayout::factory_template(1);
-                                sel_idx = 0;
-                            }
-                        });
-
-                        let count_now = (self.custom_lcd.widget_count as usize)
-                            .min(opengp150_core::CUSTOM_LCD_MAX_WIDGETS);
-                        ui.horizontal_wrapped(|ui| {
-                            for i in 0..count_now {
-                                let kname = LcdWidgetKind::from_u8(self.custom_lcd.widgets[i].kind)
-                                    .map(|k| k.name())
-                                    .unwrap_or("Widget");
-                                if ui.selectable_label(i == sel_idx, format!("{i}: {kname}")).clicked() {
-                                    sel_idx = i;
-                                }
-                            }
-                        });
-
-                        if sel_idx < count_now {
-                            Self::global_sub_header(ui, "SELECTED WIDGET INSPECTOR", pal);
-                            let mut del_req = false;
-                            let mut move_delta: i32 = 0;
-                            let w = &mut self.custom_lcd.widgets[sel_idx];
-                            ui.horizontal(|ui| {
-                                ui.label("Kind:");
-                                let cur_k = LcdWidgetKind::from_u8(w.kind).unwrap_or(LcdWidgetKind::CustomText);
-                                egui::ComboBox::from_id_salt("lcd_w_kind")
-                                    .selected_text(cur_k.name())
-                                    .show_ui(ui, |ui| {
-                                        for ki in 0..LcdWidgetKind::COUNT {
-                                            if let Some(k) = LcdWidgetKind::from_u8(ki as u8) {
-                                                ui.selectable_value(&mut w.kind, k as u8, k.name());
+                                        if ui.button("Reload from Pedal").clicked() {
+                                            if let Some(link) = self.link.as_mut() {
+                                                let mut ok_cnt = 0usize;
+                                                let mut last_err = None;
+                                                for s_i in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+                                                    match link.get_custom_lcd_layout_screen(s_i as u8) {
+                                                        Ok(l) => {
+                                                            self.custom_lcd_screens[s_i] = l;
+                                                            ok_cnt += 1;
+                                                        }
+                                                        Err(e) => last_err = Some(e),
+                                                    }
+                                                }
+                                                if let Some(e) = last_err {
+                                                    self.status_msg = format!("LCD layout reload failed: {e}");
+                                                } else {
+                                                    self.status_msg = format!(
+                                                        "Reloaded {ok_cnt} Custom LCD screens from GP-150."
+                                                    );
+                                                }
                                             }
                                         }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("X:");
-                                ui.add(egui::DragValue::new(&mut w.x).range(0..=316).speed(1.0));
-                                ui.label("Y:");
-                                ui.add(egui::DragValue::new(&mut w.y).range(0..=236).speed(1.0));
-                                ui.label("W:");
-                                ui.add(egui::DragValue::new(&mut w.w).range(8..=320).speed(1.0));
-                                ui.label("H:");
-                                ui.add(egui::DragValue::new(&mut w.h).range(4..=240).speed(1.0));
-                            });
-                            ui.horizontal(|ui| {
-                                let mut color_idx = w.arg1 & 0x07;
-                                ui.label("Color:");
-                                ui.add(egui::DragValue::new(&mut color_idx).range(0..=7));
-                                let mut border = (w.arg1 & 0x80) != 0;
-                                ui.checkbox(&mut border, "Border");
-                                w.arg1 = (color_idx & 0x07) | if border { 0x80 } else { 0 };
-                            });
-                            match LcdWidgetKind::from_u8(w.kind) {
-                                Some(LcdWidgetKind::PresetTitle) => {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Scale:");
-                                        ui.add(egui::DragValue::new(&mut w.arg0).range(1..=3));
-                                    });
-                                }
-                                Some(LcdWidgetKind::QuickKnobDock) => {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Style:");
-                                        ui.selectable_value(&mut w.arg0, 0, "Bars");
-                                        ui.selectable_value(&mut w.arg0, 1, "Text");
-                                    });
-                                }
-                                Some(LcdWidgetKind::SingleParam) => {
-                                    let p_id = w.arg0;
-                                    let (nm, v) = self.resolve_qk_display(p_id);
-                                    if ui.button(format!("Target: {nm} · {v}")).clicked() {
-                                        ctx.data_mut(|d| {
-                                            d.insert_temp(
-                                                egui::Id::new("opengp150_param_picker_target"),
-                                                Some(ParamPickerTarget::WidgetSingleParam(sel_idx)),
-                                            );
-                                        });
-                                    }
-                                }
-                                Some(LcdWidgetKind::CustomText) => {
-                                    let mut banner = String::from_utf8_lossy(&self.custom_lcd.custom_banner)
-                                        .trim_end_matches('\0')
-                                        .to_string();
-                                    ui.horizontal(|ui| {
-                                        ui.label("Banner:");
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut banner)
-                                                    .char_limit(16)
-                                                    .desired_width(170.0),
-                                            )
-                                            .changed()
-                                        {
-                                            let mut buf = [0u8; 16];
-                                            let b = banner.as_bytes();
-                                            let n = b.len().min(16);
-                                            buf[..n].copy_from_slice(&b[..n]);
-                                            self.custom_lcd.custom_banner = buf;
+                                        if ui.button("Close").clicked() {
+                                            close_now = true;
                                         }
                                     });
-                                }
-                                _ => {
-                                    ui.horizontal(|ui| {
-                                        ui.label("arg0:");
-                                        ui.add(egui::DragValue::new(&mut w.arg0).range(0..=255));
-                                    });
-                                }
-                            }
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(sel_idx > 0, egui::Button::new("Move Down")).clicked() {
-                                    move_delta = -1;
-                                }
-                                if ui.add_enabled(sel_idx + 1 < count_now, egui::Button::new("Move Up")).clicked() {
-                                    move_delta = 1;
-                                }
-                                if ui.button(RichText::new("Delete").color(pal.danger)).clicked() {
-                                    del_req = true;
-                                }
-                            });
-                            if move_delta == -1 && sel_idx > 0 {
-                                self.custom_lcd.widgets.swap(sel_idx, sel_idx - 1);
-                                sel_idx -= 1;
-                            } else if move_delta == 1 && sel_idx + 1 < count_now {
-                                self.custom_lcd.widgets.swap(sel_idx, sel_idx + 1);
-                                sel_idx += 1;
-                            } else if del_req {
-                                for j in sel_idx..count_now.saturating_sub(1) {
-                                    self.custom_lcd.widgets[j] = self.custom_lcd.widgets[j + 1];
-                                }
-                                self.custom_lcd.widgets[count_now.saturating_sub(1)] = LcdWidget::empty();
-                                self.custom_lcd.widget_count = count_now.saturating_sub(1) as u8;
-                                sel_idx = sel_idx.min(self.custom_lcd.widget_count.saturating_sub(1) as usize);
-                            }
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(RichText::new("Apply & Save to GP-150").strong().color(pal.accent))
-                                .clicked()
-                            {
-                                if let Some(link) = self.link.as_mut() {
-                                    match link.set_custom_lcd_layout(&self.custom_lcd) {
-                                        Ok(ack) => {
-                                            self.custom_lcd = ack;
-                                            self.status_msg = "Saved Custom LCD layout to GP-150 flash.".to_string();
-                                        }
-                                        Err(e) => self.status_msg = format!("LCD layout save failed: {e}"),
-                                    }
-                                } else {
-                                    self.status_msg = "Staged Custom LCD layout locally (Demo mode).".to_string();
-                                }
-                                self.sync_global();
-                            }
-                            if ui.button("Reload from Pedal").clicked() {
-                                if let Some(link) = self.link.as_mut() {
-                                    match link.get_custom_lcd_layout() {
-                                        Ok(l) => {
-                                            self.custom_lcd = l;
-                                            self.status_msg = "Reloaded Custom LCD layout from GP-150.".to_string();
-                                        }
-                                        Err(e) => self.status_msg = format!("LCD layout reload failed: {e}"),
-                                    }
-                                }
-                            }
-                            if ui.button("Close").clicked() {
-                                close_now = true;
-                            }
-                        });
-                    });
+                                });
                         },
                     );
                 });
@@ -15445,7 +16669,11 @@ mod scene_sync_tests {
         let (_, refresh_preset) = app.apply_remote_scene_sync(&trunc_ev);
         assert!(refresh_preset, "overrides_truncated must request preset refresh");
         assert_eq!(
-            OpenGp150App::default().global.startup_view,
+            GlobalSettings::defaults().startup_view,
+            opengp150_core::STARTUP_VIEW_SIMPLIFIED
+        );
+        assert_eq!(
+            make_test_app().global.startup_view,
             opengp150_core::STARTUP_VIEW_SIMPLIFIED
         );
     }

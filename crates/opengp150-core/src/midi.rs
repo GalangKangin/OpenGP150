@@ -454,7 +454,7 @@ pub struct StompAssign {
     pub midi_ch: u8,      // 0=Omni, 1..=16
     pub trigger_num: u8,  // 0..=127 (CC# or Note#)
     pub behavior: u8,     // 0=LatchToggle, 1=MomentaryHold, 2=CcThreshold (>=64 ON / <64 OFF)
-    pub led_color: u8,    // 0=AutoCat, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan
+    pub led_color: u8,    // 0=AutoCat, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan, 7=White
     pub block_mask: u16,  // 12-bit FX slot mask for MultiBlockBypass (`out[6..8]` LE, 0x0FFF)
     pub targets: [StompTarget; STOMP_TARGET_COUNT],
 }
@@ -491,7 +491,7 @@ impl StompAssign {
         out[2] = self.midi_ch.min(16);
         out[3] = self.trigger_num & 0x7F;
         out[4] = self.behavior.min(2);
-        out[5] = self.led_color.min(6);
+        out[5] = self.led_color.min(crate::FS_LED_MAX);
         let mask_bytes = (self.block_mask & 0x0FFF).to_le_bytes();
         out[6] = mask_bytes[0];
         out[7] = mask_bytes[1];
@@ -514,7 +514,7 @@ impl StompAssign {
             midi_ch: bytes[2].min(16),
             trigger_num: bytes[3] & 0x7F,
             behavior: bytes[4].min(2),
-            led_color: bytes[5].min(6),
+            led_color: bytes[5].min(crate::FS_LED_MAX),
             block_mask: u16::from_le_bytes([bytes[6], bytes[7]]) & 0x0FFF,
             targets,
         })

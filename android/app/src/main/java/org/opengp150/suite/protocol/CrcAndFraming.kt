@@ -51,6 +51,7 @@ object ProtocolConst {
     const val CMD_CUSTOM_MIDI_CC_MAP = 0x330E9
     const val CMD_CUSTOM_SLOT_NAMES = 0x330EA
     const val CMD_CUSTOM_EXT_DIAG = 0x330EB
+    const val CMD_CUSTOM_NAM_DIAG = 0x330EC
     const val CMD_CUSTOM_BT_DIAG = 0x330ED
     const val CMD_CUSTOM_MIDI_DIAG = 0x330EF
     const val CMD_CUSTOM_INFO = 0x330F0
@@ -61,6 +62,7 @@ object ProtocolConst {
     const val CMD_CUSTOM_CTRL_MAP = 0x330F6
     const val CMD_CUSTOM_FACTORY_RESET = 0x330F7
     const val CMD_CUSTOM_AUDIO_CFG = 0x330F9
+    const val CMD_CUSTOM_WHITEBOX = 0x330FA
     const val CMD_CUSTOM_SLOT_ROUTES = 0x330FB
 }
 

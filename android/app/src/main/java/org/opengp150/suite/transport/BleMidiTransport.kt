@@ -67,7 +67,7 @@ data class DiscoveredBleDevice(
 )
 
 object BleMidiScanner {
-    private val GP150_KEYWORDS = listOf("gp-1", "gp1", "opengp", "open gp", "valeton")
+    private val GP150_KEYWORDS = listOf("gp-1", "gp1", "opengp", "open gp")
     private val MIDI_KEYWORDS = listOf("midi", "ble", "gp-")
 
     fun looksLikeGp150Name(name: String): Boolean {
@@ -828,17 +828,29 @@ class BleMidiTransport private constructor(
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_EXT_DIAG, byteArrayOf(), timeoutMs = 600L)
             ?.let { org.opengp150.suite.protocol.ExtDiagSnapshot.decode(it.body) }
 
-    override suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout? =
-        exchangePacket(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(0), timeoutMs = 1500L)
+    override suspend fun getCustomLcdLayout(screenId: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(0, screenId.coerceIn(0, 2).toByte()), timeoutMs = 1500L)
             ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
 
     override suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout? =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(1) + layout.encode(), timeoutMs = 2500L)
             ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
 
-    override suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
-        exchangePacket(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(2, templateIdx.coerceIn(0, 3).toByte()), timeoutMs = 1500L)
+    override suspend fun resetCustomLcdLayout(templateIdx: Int, screenId: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(2, templateIdx.coerceIn(0, 6).toByte(), screenId.coerceIn(0, 2).toByte()), timeoutMs = 1500L)
             ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
+
+    override suspend fun getWhitebox(): org.opengp150.suite.protocol.WhiteboxSpec? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_WHITEBOX, byteArrayOf(0), timeoutMs = 1200L)
+            ?.let { org.opengp150.suite.protocol.WhiteboxSpec.decode(it.body) }
+
+    override suspend fun setWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec): org.opengp150.suite.protocol.WhiteboxSpec? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_WHITEBOX, byteArrayOf(1) + spec.encode(), timeoutMs = 1800L)
+            ?.let { org.opengp150.suite.protocol.WhiteboxSpec.decode(it.body) }
+
+    override suspend fun getNamDiag(): org.opengp150.suite.protocol.NamDiagSnapshot? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_NAM_DIAG, byteArrayOf(), timeoutMs = 800L)
+            ?.let { org.opengp150.suite.protocol.NamDiagSnapshot.decode(it.body) }
 
     override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
         val s = startSlot.coerceIn(1, 99)

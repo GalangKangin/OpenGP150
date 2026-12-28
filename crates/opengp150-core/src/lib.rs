@@ -69,7 +69,18 @@ pub const TRRS_MIC_ROUTE_PHONE_CAM: u8 = 0;
 pub const TRRS_MIC_ROUTE_MONITOR_LIVE: u8 = 1;
 /// TRRS headset mic route: USB Ch 3–4 Only (isolated onto USB Capture Ch 3–4; zero live feedback or Ch 1–2 / Ch 5–6 bleed).
 pub const TRRS_MIC_ROUTE_USB_34: u8 = 2;
-/// Startup LCD screen: Home Rig View (2x6 chain view, default).
+/// Footswitch / Scene RGB LED color IDs (`0..=7`, packed into 4-bit nibbles & `StompAssign.led_color`).
+pub const FS_LED_AUTO: u8 = 0;
+pub const FS_LED_RED: u8 = 1;
+pub const FS_LED_GREEN: u8 = 2;
+pub const FS_LED_AMBER: u8 = 3;
+pub const FS_LED_BLUE: u8 = 4;
+pub const FS_LED_MAGENTA: u8 = 5;
+pub const FS_LED_CYAN: u8 = 6;
+pub const FS_LED_WHITE: u8 = 7;
+pub const FS_LED_MAX: u8 = FS_LED_WHITE;
+
+/// Startup LCD screen: Home Rig View (2x6 chain view).
 pub const STARTUP_VIEW_RIG_VIEW: u8 = 0;
 /// Startup LCD screen: Simplified / Full-Screen Stomp Deck view.
 pub const STARTUP_VIEW_SIMPLIFIED: u8 = 1;
@@ -226,9 +237,9 @@ pub const CMD_FX_POWER: u32 = 0x33031;
 pub const CMD_FX_SELECT: u32 = 0x33032;
 pub const CMD_FX_PARAM: u32 = 0x33033;
 pub const CMD_CHAIN_ORDER: u32 = 0x33034;
-/// Valeton Mode 2 USB-MIDI host-reply enable / session handshake command.
+/// GP-150 Mode 2 USB-MIDI host-reply enable / session handshake command.
 pub const CMD_SESSION_OPEN: u32 = 0x11070;
-/// Valeton Suite device info query (`sub=0x01, cmd=0x11080`) sent immediately after `CMD_SESSION_OPEN`.
+/// Stock GP-150 Suite device info query (`sub=0x01, cmd=0x11080`) sent immediately after `CMD_SESSION_OPEN`.
 pub const CMD_DEVICE_INFO: u32 = 0x011080;
 
 pub const CMD_SLOTS_CAB: u32 = 0x11042;
@@ -242,7 +253,7 @@ pub const CMD_UPLOAD_ALT: u32 = 0x11090;
 pub const CMD_FW_UPDATE_START: u32 = 0x11060;
 pub const CMD_FW_UPDATE_REGION: u32 = 0x11061;
 pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
-/// Valeton Suite GP-150 firmware update handshake (`sub=0x02, cmd=0x70`, `HTFirmwareHead` payload).
+/// Stock GP-150 Suite GP-150 firmware update handshake (`sub=0x02, cmd=0x70`, `HTFirmwareHead` payload).
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
@@ -1546,20 +1557,35 @@ impl SceneSyncEvent {
     }
 }
 
-pub const CUSTOM_LCD_MAGIC: [u8; 4] = *b"OGL1";
-pub const CUSTOM_LCD_VERSION: u8 = 1;
+pub const CUSTOM_LCD_MAGIC_V1: [u8; 4] = *b"OGL1";
+pub const CUSTOM_LCD_MAGIC: [u8; 4] = *b"OGL2";
+pub const CUSTOM_LCD_VERSION_V1: u8 = 1;
+pub const CUSTOM_LCD_VERSION: u8 = 2;
 pub const CUSTOM_LCD_MAX_WIDGETS: usize = 16;
-pub const CUSTOM_LCD_WIRE_LEN: usize = 223;
-pub const CUSTOM_LCD_TEMPLATE_COUNT: usize = 4;
+pub const CUSTOM_LCD_V1_WIRE_LEN: usize = 223;
+pub const CUSTOM_LCD_V2_WIRE_LEN: usize = 252;
+pub const CUSTOM_LCD_WIRE_LEN: usize = CUSTOM_LCD_V2_WIRE_LEN;
+pub const CUSTOM_LCD_SCREEN_COUNT: usize = 3;
+pub const CUSTOM_LCD_SCREEN_HOME: u8 = 0;
+pub const CUSTOM_LCD_SCREEN_FX_EDIT: u8 = 1;
+pub const CUSTOM_LCD_SCREEN_STOMP: u8 = 2;
+/// `CustomLcdLayout.flags` bit 0: custom layout overrides this target screen when `startup_view == Custom`.
+pub const CUSTOM_LCD_FLAG_ENABLED: u8 = 0x01;
+/// `CustomLcdLayout.flags` bit 1: on `CMD_CUSTOM_LCD_LAYOUT` write, activate `startup_view = Custom` immediately.
+pub const CUSTOM_LCD_FLAG_ACTIVATE_VIEW: u8 = 0x02;
+pub const CUSTOM_LCD_TEMPLATE_COUNT: usize = 7;
 
 pub const CUSTOM_LCD_TEMPLATE_NAMES: [&str; CUSTOM_LCD_TEMPLATE_COUNT] = [
+    "Compact 3-Knob",
+    "Block Matrix",
+    "FX Chain Grid",
     "Classic Rig",
-    "Simplified Stage",
+    "Stage Deck",
     "Big Stage",
-    "Tone Dashboard",
+    "Blank Canvas",
 ];
 
-/// Widget kinds supported by the Custom LCD GUI Maker (`0..=14`).
+/// Widget kinds supported by the Multi-Screen Custom LCD GUI Maker (`0..=17`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LcdWidgetKind {
@@ -1578,10 +1604,13 @@ pub enum LcdWidgetKind {
     FooterHints = 12,
     TunerStrip = 13,
     CustomText = 14,
+    RotaryKnob = 15,
+    LooperMini = 16,
+    ShapePrim = 17,
 }
 
 impl LcdWidgetKind {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 18;
 
     #[inline]
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -1601,6 +1630,9 @@ impl LcdWidgetKind {
             12 => Some(Self::FooterHints),
             13 => Some(Self::TunerStrip),
             14 => Some(Self::CustomText),
+            15 => Some(Self::RotaryKnob),
+            16 => Some(Self::LooperMini),
+            17 => Some(Self::ShapePrim),
             _ => None,
         }
     }
@@ -1613,21 +1645,24 @@ impl LcdWidgetKind {
             Self::PresetTitle => "Preset Title",
             Self::StatusIcons => "Status & Battery",
             Self::ScenePills => "Scene Pills",
-            Self::SignalChain => "Signal Chain 2x6",
+            Self::SignalChain => "FX Chain Strip / Grid",
             Self::StompTiles => "Stomp Deck Tiles",
             Self::QuickKnobDock => "Quick Knob Dock",
             Self::SingleParam => "Single Parameter",
             Self::BpmBadge => "BPM Badge",
-            Self::ExpVolBadge => "EXP / Vol Badge",
+            Self::ExpVolBadge => "EXP 1-A / 1-B Badge",
             Self::ActiveModel => "Active Amp / NAM",
             Self::FooterHints => "Footer Hints",
             Self::TunerStrip => "Mini Tuner Strip",
-            Self::CustomText => "Custom Banner Text",
+            Self::CustomText => "Static Label / Banner",
+            Self::RotaryKnob => "Rotary Quick Knob",
+            Self::LooperMini => "Looper Mini Status",
+            Self::ShapePrim => "Rect / Divider / Icon",
         }
     }
 }
 
-/// One placed widget inside a `CustomLcdLayout` (12 bytes on the wire).
+/// One placed widget inside a `CustomLcdLayout` (`13 B` on `OGL2` wire, `12 B` on legacy `OGL1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LcdWidget {
     pub kind: u8,
@@ -1635,17 +1670,27 @@ pub struct LcdWidget {
     pub y: u16,
     pub w: u16,
     pub h: u16,
-    /// Kind-specific primary arg (e.g. `PresetTitle` scale 1..3, `QuickKnobDock` 0=bars/1=text, `SingleParam` quick-knob ID `0..=235`).
+    /// Kind-specific primary arg (`PresetTitle` scale 1..3, `SignalChain` 0=Strip/1=Grid,
+    /// `QuickKnobDock` 0=Bars/1=Text/2=Rotary, `SingleParam`/`RotaryKnob` quick-knob ID `0..=235`,
+    /// `ShapePrim` 0=Rect/1=Divider/2=Icon).
     pub arg0: u8,
-    /// Style flags: `bits 0..3` palette color index `0..=7`, `bit 7` = draw 1px border.
+    /// Style flags: `bits 0..=3` palette color `0..=15`, `bits 4..=5` `font_scale` (`0=auto,1=1x,2=2x,3=3x`),
+    /// `bit 6` = fill background, `bit 7` = draw 1px border.
     pub arg1: u8,
+    /// Extended layout flags (`OGL2`): `bits 0..=1` `align` (`0=Left,1=Center,2=Right`),
+    /// `bits 2..=3` `radius` (`0..=3` px), `bit 4` = `hidden` (`0=visible`),
+    /// `bits 5..=7` = `page` (`0=All pages, 1..=7=Page 0..6`).
+    pub arg2: u8,
+    /// Draw Z-order (`0..=255`, ascending draw order).
+    pub z_order: u8,
 }
 
 impl LcdWidget {
-    pub const WIRE_LEN: usize = 12;
+    pub const V1_WIRE_LEN: usize = 12;
+    pub const WIRE_LEN: usize = 13;
 
     pub const fn empty() -> Self {
-        Self { kind: 0, x: 0, y: 0, w: 0, h: 0, arg0: 0, arg1: 0 }
+        Self { kind: 0, x: 0, y: 0, w: 0, h: 0, arg0: 0, arg1: 0, arg2: 0, z_order: 0 }
     }
 
     pub const fn new(
@@ -1657,13 +1702,80 @@ impl LcdWidget {
         arg0: u8,
         arg1: u8,
     ) -> Self {
-        Self { kind: kind as u8, x, y, w, h, arg0, arg1 }
+        Self { kind: kind as u8, x, y, w, h, arg0, arg1, arg2: 0, z_order: 0 }
+    }
+
+    pub const fn with_ext(mut self, arg2: u8, z_order: u8) -> Self {
+        self.arg2 = arg2;
+        self.z_order = z_order;
+        self
+    }
+
+    #[inline] pub const fn color_idx(&self) -> u8 { self.arg1 & 0x0F }
+    #[inline] pub const fn font_scale(&self) -> u8 { (self.arg1 >> 4) & 0x03 }
+    #[inline] pub const fn has_fill(&self) -> bool { (self.arg1 & 0x40) != 0 }
+    #[inline] pub const fn has_border(&self) -> bool { (self.arg1 & 0x80) != 0 }
+    #[inline] pub const fn align(&self) -> u8 { self.arg2 & 0x03 }
+    #[inline] pub const fn radius(&self) -> u8 { (self.arg2 >> 2) & 0x03 }
+    #[inline] pub const fn is_visible(&self) -> bool { (self.arg2 & 0x10) == 0 }
+    #[inline] pub const fn page(&self) -> u8 { (self.arg2 >> 5) & 0x07 }
+
+    #[inline]
+    pub fn set_visible(&mut self, visible: bool) {
+        if visible {
+            self.arg2 &= !0x10;
+        } else {
+            self.arg2 |= 0x10;
+        }
+    }
+
+    #[inline]
+    pub fn set_page(&mut self, page: u8) {
+        self.arg2 = (self.arg2 & 0x1F) | ((page & 0x07) << 5);
+    }
+
+    #[inline]
+    pub fn set_align(&mut self, align: u8) {
+        self.arg2 = (self.arg2 & !0x03) | (align.min(2) & 0x03);
+    }
+
+    #[inline]
+    pub fn set_radius(&mut self, radius: u8) {
+        self.arg2 = (self.arg2 & !0x0C) | ((radius.min(3) & 0x03) << 2);
+    }
+
+    #[inline]
+    pub fn set_font_scale(&mut self, scale: u8) {
+        self.arg1 = (self.arg1 & !0x30) | ((scale.min(3) & 0x03) << 4);
+    }
+
+    #[inline]
+    pub fn set_fill(&mut self, fill: bool) {
+        if fill { self.arg1 |= 0x40; } else { self.arg1 &= !0x40; }
+    }
+
+    #[inline]
+    pub fn set_border(&mut self, border: bool) {
+        if border { self.arg1 |= 0x80; } else { self.arg1 &= !0x80; }
+    }
+
+    #[inline]
+    pub fn set_color_idx(&mut self, color: u8) {
+        self.arg1 = (self.arg1 & !0x0F) | (color & 0x0F);
+    }
+
+    #[inline]
+    pub const fn visible_on_page(&self, active_page_0based: u8) -> bool {
+        self.is_visible() && (self.page() == 0 || self.page() == active_page_0based.saturating_add(1))
     }
 }
 
-/// User-customizable `320×240` GP-150 main screen layout (`CMD_CUSTOM_LCD_LAYOUT = 0x330E0`, `223 B` wire).
+/// User-customizable `320×240` GP-150 screen layout (`CMD_CUSTOM_LCD_LAYOUT = 0x330E0`, `OGL2` `252 B` wire).
+/// Targets one of 3 screens (`0 = Home`, `1 = FX Edit`, `2 = Stomp Deck / FSSD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomLcdLayout {
+    pub screen_id: u8,
+    pub flags: u8,
     pub bg_rgb565: u16,
     pub accent_rgb565: u16,
     pub knob_targets: [u8; 3],
@@ -1674,16 +1786,19 @@ pub struct CustomLcdLayout {
 
 impl Default for CustomLcdLayout {
     fn default() -> Self {
-        Self::factory_template(1)
+        Self::factory_template(0)
     }
 }
 
 impl CustomLcdLayout {
     pub const WIRE_LEN: usize = CUSTOM_LCD_WIRE_LEN;
+    pub const V1_WIRE_LEN: usize = CUSTOM_LCD_V1_WIRE_LEN;
 
-    /// All-zero `const` constructor so bare-metal `FW_NODE` stays cleanly in `.sdram_bss`.
+    /// All-zero `const` constructor so bare-metal `FW_NODE` / `.sdram_bss` stays cleanly zero-init.
     pub const fn zeroed() -> Self {
         Self {
+            screen_id: 0,
+            flags: 0,
             bg_rgb565: 0,
             accent_rgb565: 0,
             knob_targets: [0; 3],
@@ -1693,8 +1808,41 @@ impl CustomLcdLayout {
         }
     }
 
-    /// Returns one of 4 crisp non-overlapping `320×240` factory templates:
-    /// `0 = Classic Rig`, `1 = Simplified Stage` (default), `2 = Big Stage`, `3 = Tone Dashboard`.
+    #[inline]
+    pub const fn screen_enabled(&self) -> bool {
+        (self.flags & CUSTOM_LCD_FLAG_ENABLED) != 0
+    }
+
+    #[inline]
+    pub const fn activate_custom_view(&self) -> bool {
+        (self.flags & CUSTOM_LCD_FLAG_ACTIVATE_VIEW) != 0
+    }
+
+    /// Returns default per-screen layout (`0=Home` enabled, `1=FX Edit` & `2=Stomp Deck` disabled until opted-in).
+    pub fn default_for_screen(screen_id: u8) -> Self {
+        let sid = screen_id.min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        let tpl = match sid {
+            CUSTOM_LCD_SCREEN_FX_EDIT => 0,
+            CUSTOM_LCD_SCREEN_STOMP => 4,
+            _ => 0,
+        };
+        let mut l = Self::factory_template_for_screen(tpl, sid);
+        l.flags = if sid == CUSTOM_LCD_SCREEN_HOME { CUSTOM_LCD_FLAG_ENABLED } else { 0 };
+        l
+    }
+
+    /// Returns one of 7 crisp neutral trademark-free `320×240` starter templates for `screen_id` (`0..=2`):
+    /// `0 = Compact 3-Knob`, `1 = Block Matrix`, `2 = FX Chain Grid`, `3 = Classic Rig`,
+    /// `4 = Stage Deck`, `5 = Big Stage`, `6 = Blank Canvas`.
+    pub fn factory_template_for_screen(idx: u8, screen_id: u8) -> Self {
+        let mut l = Self::factory_template(idx);
+        l.screen_id = screen_id.min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        l
+    }
+
+    /// Returns one of 7 crisp neutral trademark-free `320×240` starter templates (`screen_id = 0`):
+    /// `0 = Compact 3-Knob`, `1 = Block Matrix`, `2 = FX Chain Grid`, `3 = Classic Rig`,
+    /// `4 = Stage Deck`, `5 = Big Stage`, `6 = Blank Canvas`.
     pub fn factory_template(idx: u8) -> Self {
         const BG_DARK: u16 = 0x0842; // #0B0D12
         const ACCENT_CYAN: u16 = 0x053D; // #0EA5E9
@@ -1704,6 +1852,8 @@ impl CustomLcdLayout {
         banner[..b.len()].copy_from_slice(b);
 
         let mut layout = Self {
+            screen_id: CUSTOM_LCD_SCREEN_HOME,
+            flags: CUSTOM_LCD_FLAG_ENABLED,
             bg_rgb565: BG_DARK,
             accent_rgb565: ACCENT_CYAN,
             knob_targets: DEFAULT_FSSD_QUICK_KNOBS,
@@ -1711,39 +1861,35 @@ impl CustomLcdLayout {
             widget_count: 0,
             widgets: [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS],
         };
-        let push = |l: &mut Self, w: LcdWidget| {
+        let push = |l: &mut Self, mut w: LcdWidget| {
             let i = l.widget_count as usize;
             if i < CUSTOM_LCD_MAX_WIDGETS {
+                if w.z_order == 0 {
+                    w.z_order = i as u8;
+                }
                 l.widgets[i] = w;
                 l.widget_count += 1;
             }
         };
         match idx {
             0 => {
-                // 0: Classic Rig
-                layout.knob_targets = DEFAULT_HOME_QUICK_KNOBS;
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 4, 212, 24, 2, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 218, 4, 98, 24, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::BodyMeter, 4, 30, 312, 16, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::ExpVolBadge, 4, 48, 312, 16, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::SignalChain, 4, 66, 312, 92, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 162, 320, 56, 1, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::FooterHints, 0, 222, 320, 18, 0, 0));
-            }
-            2 => {
-                // 2: Big Stage
-                layout.accent_rgb565 = ACCENT_ORANGE;
-                layout.knob_targets = [QK_PVOL, QK_BPM, QK_GAIN];
+                // 0: Compact 3-Knob (clean simplified rotary layout with page 1 & page 2 knobs)
+                layout.knob_targets = [QK_GAIN, QK_AMP_VOL, QK_PVOL];
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::BpmBadge, 4, 8, 100, 22, 0, 0x81));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 216, 8, 100, 22, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 36, 312, 56, 3, 0x80));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::ScenePills, 4, 98, 312, 28, 0, 0));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::ActiveModel, 4, 132, 312, 38, 0, 0x82));
-                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 6, 178, 22, 2, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ScenePills, 184, 6, 62, 22, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 248, 6, 68, 22, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ActiveModel, 4, 34, 72, 140, 0, 0xC1));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::RotaryKnob, 82, 42, 74, 124, QK_GAIN, 0x82).with_ext(1 << 5, 5));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::RotaryKnob, 162, 42, 74, 124, QK_AMP_VOL, 0x81).with_ext(1 << 5, 6));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::RotaryKnob, 242, 42, 74, 124, QK_PVOL, 0x83).with_ext(1 << 5, 7));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::RotaryKnob, 82, 42, 74, 124, QK_AMP_BASS, 0x81).with_ext(2 << 5, 8));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::RotaryKnob, 162, 42, 74, 124, QK_AMP_MID, 0x81).with_ext(2 << 5, 9));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::RotaryKnob, 242, 42, 74, 124, QK_AMP_TREBLE, 0x81).with_ext(2 << 5, 10));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SignalChain, 4, 182, 312, 54, 0, 0x80));
             }
-            3 => {
-                // 3: Tone Dashboard
+            1 => {
+                // 1: Block Matrix (6 parameter cards + active model + quick-knob dock)
                 layout.knob_targets = [QK_GAIN, QK_AMP_MID, QK_DLY_MIX];
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 8, 212, 24, 2, 0));
@@ -1758,8 +1904,30 @@ impl CustomLcdLayout {
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::SingleParam, 216, 116, 100, 48, QK_RVB_MIX, 0x85));
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
             }
-            _ => {
-                // 1: Simplified Stage (default)
+            2 => {
+                // 2: FX Chain Grid (2x6 icon grid + header + quick-knob dock)
+                layout.knob_targets = DEFAULT_HOME_QUICK_KNOBS;
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 8, 212, 24, 2, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 218, 8, 98, 24, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ScenePills, 4, 36, 192, 20, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::BpmBadge, 200, 36, 116, 20, 0, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SignalChain, 4, 60, 312, 112, 1, 0x80));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 2, 0));
+            }
+            3 => {
+                // 3: Classic Rig
+                layout.knob_targets = DEFAULT_HOME_QUICK_KNOBS;
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 4, 212, 24, 2, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 218, 4, 98, 24, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::BodyMeter, 4, 30, 312, 16, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ExpVolBadge, 4, 48, 312, 16, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::SignalChain, 4, 66, 312, 92, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 162, 320, 56, 1, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::FooterHints, 0, 222, 320, 18, 0, 0));
+            }
+            4 => {
+                // 4: Stage Deck
                 layout.knob_targets = DEFAULT_FSSD_QUICK_KNOBS;
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 8, 212, 26, 2, 0));
@@ -1768,14 +1936,63 @@ impl CustomLcdLayout {
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::StompTiles, 4, 62, 312, 110, 0, 0));
                 push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
             }
+            5 => {
+                // 5: Big Stage
+                layout.accent_rgb565 = ACCENT_ORANGE;
+                layout.knob_targets = [QK_PVOL, QK_BPM, QK_GAIN];
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::TopMeter, 0, 0, 320, 4, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::BpmBadge, 4, 8, 100, 22, 0, 0x81));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::StatusIcons, 216, 8, 100, 22, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::PresetTitle, 4, 36, 312, 56, 3, 0x80));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ScenePills, 4, 98, 312, 28, 0, 0));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::ActiveModel, 4, 132, 312, 38, 0, 0x82));
+                push(&mut layout, LcdWidget::new(LcdWidgetKind::QuickKnobDock, 0, 176, 320, 64, 0, 0));
+            }
+            _ => {
+                // 6: Blank Canvas
+                layout.knob_targets = DEFAULT_FSSD_QUICK_KNOBS;
+            }
         }
         layout
     }
 
+    /// Encodes this layout in `OGL2` (`252 B`) multi-screen format.
     pub fn encode(&self, out: &mut [u8; CUSTOM_LCD_WIRE_LEN]) {
         out.fill(0);
         out[0..4].copy_from_slice(&CUSTOM_LCD_MAGIC);
         out[4] = CUSTOM_LCD_VERSION;
+        out[5] = self.screen_id.min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        out[6] = self.flags;
+        out[7..9].copy_from_slice(&self.bg_rgb565.to_le_bytes());
+        out[9..11].copy_from_slice(&self.accent_rgb565.to_le_bytes());
+        for i in 0..3 {
+            out[11 + i] = self.knob_targets[i].min(QK_DIRECT_MAX);
+        }
+        out[14..30].copy_from_slice(&self.custom_banner);
+        let cnt = (self.widget_count as usize).min(CUSTOM_LCD_MAX_WIDGETS);
+        out[30] = cnt as u8;
+        for i in 0..CUSTOM_LCD_MAX_WIDGETS {
+            let base = 31 + i * LcdWidget::WIRE_LEN;
+            let w = if i < cnt { self.widgets[i] } else { LcdWidget::empty() };
+            out[base] = w.kind.min((LcdWidgetKind::COUNT - 1) as u8);
+            out[base + 1..base + 3].copy_from_slice(&w.x.to_le_bytes());
+            out[base + 3..base + 5].copy_from_slice(&w.y.to_le_bytes());
+            out[base + 5..base + 7].copy_from_slice(&w.w.to_le_bytes());
+            out[base + 7..base + 9].copy_from_slice(&w.h.to_le_bytes());
+            out[base + 9] = w.arg0;
+            out[base + 10] = w.arg1;
+            out[base + 11] = w.arg2;
+            out[base + 12] = w.z_order;
+        }
+        let crc = crc16_modbus(&out[0..250]);
+        out[250..252].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes this layout in legacy `OGL1` (`223 B`) format (for backward-compatibility tests).
+    pub fn encode_v1(&self, out: &mut [u8; CUSTOM_LCD_V1_WIRE_LEN]) {
+        out.fill(0);
+        out[0..4].copy_from_slice(&CUSTOM_LCD_MAGIC_V1);
+        out[4] = CUSTOM_LCD_VERSION_V1;
         out[5..7].copy_from_slice(&self.bg_rgb565.to_le_bytes());
         out[7..9].copy_from_slice(&self.accent_rgb565.to_le_bytes());
         for i in 0..3 {
@@ -1785,9 +2002,9 @@ impl CustomLcdLayout {
         let cnt = (self.widget_count as usize).min(CUSTOM_LCD_MAX_WIDGETS);
         out[28] = cnt as u8;
         for i in 0..CUSTOM_LCD_MAX_WIDGETS {
-            let base = 29 + i * LcdWidget::WIRE_LEN;
+            let base = 29 + i * LcdWidget::V1_WIRE_LEN;
             let w = if i < cnt { self.widgets[i] } else { LcdWidget::empty() };
-            out[base] = w.kind.min((LcdWidgetKind::COUNT - 1) as u8);
+            out[base] = w.kind.min(14);
             out[base + 1..base + 3].copy_from_slice(&w.x.to_le_bytes());
             out[base + 3..base + 5].copy_from_slice(&w.y.to_le_bytes());
             out[base + 5..base + 7].copy_from_slice(&w.w.to_le_bytes());
@@ -1800,10 +2017,59 @@ impl CustomLcdLayout {
         out[221..223].copy_from_slice(&crc.to_le_bytes());
     }
 
+    /// Decodes either `OGL2` (`252 B` multi-screen) OR legacy `OGL1` (`223 B`, auto-migrated to Screen 0).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < CUSTOM_LCD_WIRE_LEN
-            || bytes[0..4] != CUSTOM_LCD_MAGIC
-            || bytes[4] != CUSTOM_LCD_VERSION
+        if bytes.len() >= CUSTOM_LCD_V2_WIRE_LEN
+            && bytes[0..4] == CUSTOM_LCD_MAGIC
+            && bytes[4] == CUSTOM_LCD_VERSION
+        {
+            let expected_crc = u16::from_le_bytes([bytes[250], bytes[251]]);
+            if crc16_modbus(&bytes[0..250]) != expected_crc {
+                return None;
+            }
+            let cnt = bytes[30] as usize;
+            if cnt > CUSTOM_LCD_MAX_WIDGETS {
+                return None;
+            }
+            let mut custom_banner = [0u8; 16];
+            custom_banner.copy_from_slice(&bytes[14..30]);
+            let mut widgets = [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS];
+            for (i, dst) in widgets.iter_mut().enumerate().take(cnt) {
+                let base = 31 + i * LcdWidget::WIRE_LEN;
+                let kind = bytes[base];
+                LcdWidgetKind::from_u8(kind)?;
+                *dst = LcdWidget {
+                    kind,
+                    x: u16::from_le_bytes([bytes[base + 1], bytes[base + 2]]),
+                    y: u16::from_le_bytes([bytes[base + 3], bytes[base + 4]]),
+                    w: u16::from_le_bytes([bytes[base + 5], bytes[base + 6]]),
+                    h: u16::from_le_bytes([bytes[base + 7], bytes[base + 8]]),
+                    arg0: bytes[base + 9],
+                    arg1: bytes[base + 10],
+                    arg2: bytes[base + 11],
+                    z_order: bytes[base + 12],
+                };
+            }
+            return Some(Self {
+                screen_id: bytes[5].min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8),
+                flags: bytes[6],
+                bg_rgb565: u16::from_le_bytes([bytes[7], bytes[8]]),
+                accent_rgb565: u16::from_le_bytes([bytes[9], bytes[10]]),
+                knob_targets: [
+                    bytes[11].min(QK_DIRECT_MAX),
+                    bytes[12].min(QK_DIRECT_MAX),
+                    bytes[13].min(QK_DIRECT_MAX),
+                ],
+                custom_banner,
+                widget_count: cnt as u8,
+                widgets,
+            });
+        }
+
+        // Legacy v1 `OGL1` (`223 B`) backward-compatible decode -> Screen 0 enabled.
+        if bytes.len() < CUSTOM_LCD_V1_WIRE_LEN
+            || bytes[0..4] != CUSTOM_LCD_MAGIC_V1
+            || bytes[4] != CUSTOM_LCD_VERSION_V1
         {
             return None;
         }
@@ -1819,7 +2085,7 @@ impl CustomLcdLayout {
         custom_banner.copy_from_slice(&bytes[12..28]);
         let mut widgets = [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS];
         for (i, dst) in widgets.iter_mut().enumerate().take(cnt) {
-            let base = 29 + i * LcdWidget::WIRE_LEN;
+            let base = 29 + i * LcdWidget::V1_WIRE_LEN;
             let kind = bytes[base];
             LcdWidgetKind::from_u8(kind)?;
             *dst = LcdWidget {
@@ -1830,9 +2096,13 @@ impl CustomLcdLayout {
                 h: u16::from_le_bytes([bytes[base + 7], bytes[base + 8]]),
                 arg0: bytes[base + 9],
                 arg1: bytes[base + 10],
+                arg2: 0,
+                z_order: i as u8,
             };
         }
         Some(Self {
+            screen_id: CUSTOM_LCD_SCREEN_HOME,
+            flags: CUSTOM_LCD_FLAG_ENABLED,
             bg_rgb565: u16::from_le_bytes([bytes[5], bytes[6]]),
             accent_rgb565: u16::from_le_bytes([bytes[7], bytes[8]]),
             knob_targets: [
@@ -1846,13 +2116,15 @@ impl CustomLcdLayout {
         })
     }
 
-    /// Lightweight 32-bit digest for LCD dirty tracking without copying 223 B onto the stack.
+    /// Lightweight 32-bit digest for LCD dirty tracking without copying 252 B onto the stack.
     pub fn content_hash(&self) -> u32 {
         let mut h: u32 = 0x811C_9DC5;
         let mix = |h: &mut u32, b: u8| {
             *h ^= b as u32;
             *h = h.wrapping_mul(0x0100_0193);
         };
+        mix(&mut h, self.screen_id);
+        mix(&mut h, self.flags);
         for b in self.bg_rgb565.to_le_bytes() { mix(&mut h, b); }
         for b in self.accent_rgb565.to_le_bytes() { mix(&mut h, b); }
         for b in self.knob_targets { mix(&mut h, b); }
@@ -1867,6 +2139,8 @@ impl CustomLcdLayout {
             for b in w.h.to_le_bytes() { mix(&mut h, b); }
             mix(&mut h, w.arg0);
             mix(&mut h, w.arg1);
+            mix(&mut h, w.arg2);
+            mix(&mut h, w.z_order);
         }
         h
     }
@@ -1919,12 +2193,13 @@ pub struct GlobalSettings {
     pub usb_charge: u8, // 0=Charge, 1=No Power, 2=Reverse
     pub exp_cal_min: u16,
     pub exp_cal_max: u16,
-    pub exp_target: u8, // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Whammy
+    pub exp_target: u8, // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Pitch Bend
+    pub exp1_b_target: u8, // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Pitch Bend
     pub cpu_mode: u8,   // 0=Auto (528-792), 1=Eco (528), 2=Stock (600), 3=Boost (720), 4=Turbo (792), 5=Extreme (864)
     pub lcd_brightness: u8, // 10..=100 (%)
     pub exp_source: u8,     // 0=Built-In, 1=Ext EXP, 2=Both
     pub ext_jack_mode: u8,  // 0=Dual FS, 1=Ext EXP, 2=TRS MIDI
-    pub exp2_target: u8,    // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Whammy
+    pub exp2_target: u8,    // 0=Preset, 1=Wah Pos, 2=Vol Block, 3=Out Vol, 4=Amp Gain, 5=Delay Mix, 6=Off, 7=Pitch Bend
     pub exp2_cal_min: u16,
     pub exp2_cal_max: u16,
     pub exp_curve: u8,           // 0=Linear, 1=Log, 2=Exp, 3=S-Curve
@@ -1942,7 +2217,7 @@ pub struct GlobalSettings {
     pub exp1_toe_thresh: u8,     // 0=Off, 1..=100 heavy toe-press sensitivity for EXP 1-A/1-B switch
     pub exp1_toe_cal_raw: u16,   // Calibrated "Press strongly" ADC value (0 = auto-derive from cal min/max)
     pub ir_taps_pref: u8,        // Persistent global Cab IR window: 0=512, 1=1024, 2=2048
-    pub scene_led_colors: [u8; 4], // Per-scene HW FS LED colors (0=Auto, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan)
+    pub scene_led_colors: [u8; 4], // Per-scene HW FS LED colors (0=Auto, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan, 7=White)
     pub reamp_dry_monitor: bool, // Allow dry guitar monitoring when USB Re-Amp host playback is idle
     pub preset_spillover: bool,  // Preserve decaying DLY/RVB tails across preset changes
     pub exp1_auto_engage_mode: u8, // 0=Off, 1=Heel-Off, 2=Toe-Off
@@ -2071,6 +2346,7 @@ impl GlobalSettings {
             exp_cal_min: 0,
             exp_cal_max: 0,
             exp_target: 0,
+            exp1_b_target: 1,
             cpu_mode: CpuMode::Auto as u8,
             lcd_brightness: 0,
             exp_source: 0,
@@ -2140,6 +2416,7 @@ impl GlobalSettings {
             exp_cal_min: 32,
             exp_cal_max: 4060,
             exp_target: 0,
+            exp1_b_target: 1,
             cpu_mode: CpuMode::Auto as u8,
             lcd_brightness: 75,
             exp_source: 0,
@@ -2205,7 +2482,8 @@ impl GlobalSettings {
         out[16..18].copy_from_slice(&self.exp_cal_min.to_le_bytes());
         out[18..20].copy_from_slice(&self.exp_cal_max.to_le_bytes());
         out[20] = self.usb_charge.min(2);
-        out[21] = self.exp_target.min(7);
+        // Pack exp_target in bits 0..=3 and (exp1_b_target + 1) in bits 4..=7 (0 => legacy default Wah Pos).
+        out[21] = (self.exp_target.min(7)) | ((self.exp1_b_target.min(7) + 1) << 4);
         out[22] = self.cpu_mode.min(5);
         out[23] = self.lcd_brightness.clamp(10, 100);
         out[24] = self.exp_source.min(2);
@@ -2250,8 +2528,8 @@ impl GlobalSettings {
         };
         out[65..67].copy_from_slice(&self.exp1_toe_cal_raw.min(4095).to_le_bytes());
         out[67] = self.ir_taps_pref.min(2);
-        out[68] = (self.scene_led_colors[0].min(6)) | ((self.scene_led_colors[1].min(6)) << 4);
-        out[69] = (self.scene_led_colors[2].min(6)) | ((self.scene_led_colors[3].min(6)) << 4);
+        out[68] = (self.scene_led_colors[0].min(FS_LED_MAX)) | ((self.scene_led_colors[1].min(FS_LED_MAX)) << 4);
+        out[69] = (self.scene_led_colors[2].min(FS_LED_MAX)) | ((self.scene_led_colors[3].min(FS_LED_MAX)) << 4);
         out[70] = u8::from(self.reamp_dry_monitor)
             | (u8::from(self.preset_spillover) << 1)
             | ((self.exp1_auto_engage_mode.min(2)) << 2)
@@ -2358,7 +2636,11 @@ impl GlobalSettings {
             usb_charge: bytes[20].min(2),
             exp_cal_min: u16::from_le_bytes([bytes[16], bytes[17]]),
             exp_cal_max: u16::from_le_bytes([bytes[18], bytes[19]]),
-            exp_target: bytes.get(21).copied().unwrap_or(0).min(7),
+            exp_target: (bytes.get(21).copied().unwrap_or(0) & 0x0F).min(7),
+            exp1_b_target: {
+                let hi = (bytes.get(21).copied().unwrap_or(0) >> 4) & 0x0F;
+                if hi == 0 { 1 } else { (hi - 1).min(7) }
+            },
             cpu_mode: bytes.get(22).copied().unwrap_or(CpuMode::Auto as u8).min(5),
             lcd_brightness,
             exp_source: bytes.get(24).copied().unwrap_or(0).min(2),
@@ -2395,10 +2677,10 @@ impl GlobalSettings {
             ir_taps_pref: bytes.get(67).copied().unwrap_or(0).min(2),
             scene_led_colors: if bytes.len() >= 70 {
                 [
-                    (bytes[68] & 0x0F).min(6),
-                    ((bytes[68] >> 4) & 0x0F).min(6),
-                    (bytes[69] & 0x0F).min(6),
-                    ((bytes[69] >> 4) & 0x0F).min(6),
+                    (bytes[68] & 0x0F).min(FS_LED_MAX),
+                    ((bytes[68] >> 4) & 0x0F).min(FS_LED_MAX),
+                    (bytes[69] & 0x0F).min(FS_LED_MAX),
+                    ((bytes[69] >> 4) & 0x0F).min(FS_LED_MAX),
                 ]
             } else {
                 [2, 3, 5, 6]
@@ -2476,6 +2758,8 @@ pub struct TunerState {
     pub octave: i8,
     pub cents: i8,
     pub freq_hz: f32,
+    pub offset_cents: i8,   // -50..=+50
+    pub flat_semitones: u8, // 0..=4
 }
 
 impl Default for TunerState {
@@ -2489,6 +2773,8 @@ impl Default for TunerState {
             octave: 0,
             cents: 0,
             freq_hz: 0.0,
+            offset_cents: 0,
+            flat_semitones: 0,
         }
     }
 }
@@ -2506,13 +2792,15 @@ impl TunerState {
             octave: 0,
             cents: 0,
             freq_hz: 0.0,
+            offset_cents: 0,
+            flat_semitones: 0,
         }
     }
 
     pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {
         out[0] = u8::from(self.enabled);
         out[1] = self.mode.min(2);
-        out[2..4].copy_from_slice(&self.a4_hz.clamp(435, 445).to_le_bytes());
+        out[2..4].copy_from_slice(&self.a4_hz.clamp(430, 450).to_le_bytes());
         out[4] = self.input_src.min(1);
         out[5] = self.note_idx;
         out[6] = self.octave as u8;
@@ -2527,12 +2815,14 @@ impl TunerState {
         Some(Self {
             enabled: bytes[0] != 0,
             mode: bytes[1].min(2),
-            a4_hz: u16::from_le_bytes([bytes[2], bytes[3]]).clamp(435, 445),
+            a4_hz: u16::from_le_bytes([bytes[2], bytes[3]]).clamp(430, 450),
             input_src: bytes[4].min(1),
             note_idx: bytes[5],
             octave: bytes[6] as i8,
             cents: (bytes[7] as i8).clamp(-50, 50),
             freq_hz: f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            offset_cents: 0,
+            flat_semitones: 0,
         })
     }
 }
@@ -3305,9 +3595,9 @@ pub enum ParamUnit {
     TremMode,
     FlangeMode,
     PhaserVoice,
-    WhammyMode,
-    WhammyFeel,
-    WhammyDir,
+    PitchBendMode,
+    PitchBendFeel,
+    PitchBendDir,
     BbdModMode,
     DualRatio,
     TapeHead,
@@ -3529,7 +3819,7 @@ const PARAMS_NAM: [BlockParamDesc; 12] = [
     pdesc(11, "Presence", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
     pdesc(12, "Resonance", 0.0, 10.0, 0.1, 5.0, ParamUnit::Decimal1, ParamTaper::Linear),
 ];
-const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
+const PARAMS_AMP_DBLCAL: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 45.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3540,9 +3830,10 @@ const PARAMS_AMP_DBLCAL: [BlockParamDesc; 11] = [
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "MidBoost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_CHIM30: [BlockParamDesc; 11] = [
+const PARAMS_AMP_CHIM30: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3553,9 +3844,10 @@ const PARAMS_AMP_CHIM30: [BlockParamDesc; 11] = [
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpChimeRect, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_STK800: [BlockParamDesc; 11] = [
+const PARAMS_AMP_STK800: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3566,9 +3858,10 @@ const PARAMS_AMP_STK800: [BlockParamDesc; 11] = [
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_CT120: [BlockParamDesc; 10] = [
+const PARAMS_AMP_CT120: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3578,9 +3871,10 @@ const PARAMS_AMP_CT120: [BlockParamDesc; 10] = [
     pdesc(6, "FAC", 0.0, 5.0, 1.0, 2.0, ParamUnit::AmpCitrusFac, ParamTaper::Linear),
     pdesc(7, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_SOL100: [BlockParamDesc; 11] = [
+const PARAMS_AMP_SOL100: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3591,9 +3885,10 @@ const PARAMS_AMP_SOL100: [BlockParamDesc; 11] = [
     pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Depth", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_TRDCH1: [BlockParamDesc; 12] = [
+const PARAMS_AMP_TRDCH1: [BlockParamDesc; 13] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 35.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3605,9 +3900,10 @@ const PARAMS_AMP_TRDCH1: [BlockParamDesc; 12] = [
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_TRDCH2: [BlockParamDesc; 12] = [
+const PARAMS_AMP_TRDCH2: [BlockParamDesc; 13] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 68.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3619,9 +3915,10 @@ const PARAMS_AMP_TRDCH2: [BlockParamDesc; 12] = [
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_AMP_TRDCH3: [BlockParamDesc; 12] = [
+const PARAMS_AMP_TRDCH3: [BlockParamDesc; 13] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 72.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
     pdesc(2, "Bass", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -3633,6 +3930,7 @@ const PARAMS_AMP_TRDCH3: [BlockParamDesc; 12] = [
     pdesc(8, "Tubes", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerTube, ParamTaper::Linear),
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_NR: [BlockParamDesc; 6] = [
@@ -3817,9 +4115,9 @@ const PARAMS_MOD_ROTARY: [BlockParamDesc; 8] = [
 const PARAMS_MOD_WHAMMY: [BlockParamDesc; 7] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Pedal", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(2, "Mode", 0.0, 15.0, 1.0, 0.0, ParamUnit::WhammyMode, ParamTaper::Linear),
-    pdesc(3, "Feel", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyFeel, ParamTaper::Linear),
-    pdesc(4, "Heel/Toe", 0.0, 1.0, 1.0, 0.0, ParamUnit::WhammyDir, ParamTaper::Linear),
+    pdesc(2, "Mode", 0.0, 15.0, 1.0, 0.0, ParamUnit::PitchBendMode, ParamTaper::Linear),
+    pdesc(3, "Feel", 0.0, 1.0, 1.0, 0.0, ParamUnit::PitchBendFeel, ParamTaper::Linear),
+    pdesc(4, "Heel/Toe", 0.0, 1.0, 1.0, 0.0, ParamUnit::PitchBendDir, ParamTaper::Linear),
     pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
@@ -4469,9 +4767,9 @@ pub fn step_param_value_with_mode(
         | ParamUnit::TremMode
         | ParamUnit::FlangeMode
         | ParamUnit::PhaserVoice
-        | ParamUnit::WhammyMode
-        | ParamUnit::WhammyFeel
-        | ParamUnit::WhammyDir
+        | ParamUnit::PitchBendMode
+        | ParamUnit::PitchBendFeel
+        | ParamUnit::PitchBendDir
         | ParamUnit::BbdModMode
         | ParamUnit::DualRatio
         | ParamUnit::TapeHead
@@ -5002,7 +5300,7 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             push_fixed1(out, &mut pos, v, desc.min < 0.0 && desc.max > 0.0);
             push_bytes(out, &mut pos, b"dBu");
         }
-        ParamUnit::WhammyMode => {
+        ParamUnit::PitchBendMode => {
             let s = match (v + 0.5) as usize {
                 1 => b"+1Oct" as &[u8],
                 2 => b"+5th",
@@ -5023,10 +5321,10 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
             };
             push_bytes(out, &mut pos, s);
         }
-        ParamUnit::WhammyFeel => {
+        ParamUnit::PitchBendFeel => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"SMOOT" } else { b"CLSSC" });
         }
-        ParamUnit::WhammyDir => {
+        ParamUnit::PitchBendDir => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"INVRT" } else { b"NORML" });
         }
         ParamUnit::Ratio => {

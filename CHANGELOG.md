@@ -2,6 +2,21 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.0-hotfix.4](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.3...v0.6.0-hotfix.4) (2026-12-29)
+
+### Fixes & Improvements
+
+* **boot,lcd,fw:** permanently fix post-flash warm-boot black screen & USB hang — replace blind mid-boot `SYSRESETREQ` inside `sanitize_dirty_bootloader_jump()` with clean in-place USB1/USBPHY1 detach + reset + early watchdog disable, hand FlexSPI1 to Boot ROM on `WIP=0` + Seq 0 (`0x03`), initialize ST7789V at datasheet-compliant `12 MHz` (`130 ms` warm recovery) before stepping to reliable `33 MHz` runtime bursts, and explicitly un-gate FlexPWM2 (`CCM_CCGR4[CG9]`) before backlight setup
+* **usb,audio,fw:** fix quiet (`~-30 dBFS`) USB audio capture by decoupling the physical Master Volume pot (`output_vol`) from the DSP wet bus (`DspEngine::skip_output_vol_in_dsp = true` in firmware) so analog outputs scale smoothly with the Master knob while USB capture (`Ch 1-2` wet & `Ch 5-6` loopback) stays at full studio level even when headphone/main volume is turned down; raise `usb_rec_vol` taper to `80 = 0 dB` unity and `100 = +6 dB` boost for quiet clean tones
+* **dfu,audio,lcd,fw:** add clickless audio cut-off before DFU / bootloader and post-flash resets (smooth zero-block fade, zeroed `DMA_TX_BUF`, ES8156 DAC soft mute + `-95.5 dB` + stopped SAI1 eDMA/I2S clocks) alongside a clear `"ENTERING DFU MODE / AUDIO MUTED - SAFE TO FLASH"` LCD confirmation screen
+* **legal,cleanup:** remove remaining third-party trademark mentions across source code, docs, tests, and USB manufacturer string (`OpenGP150`), and expand the Trademark Leak Guard test across Core, Firmware, Desktop, Android, README, CHANGELOG, and website
+* **exp,core,fw,lcd,ui,android:** fix `EXP 1-A <-> EXP 1-B` toe-switch getting stuck latched after pressing hard once (positive release hysteresis so relaxing back to resting `100%` unlatches reliably without rocking back to `0%`, 12-bit rail clamp, `35 ms` debounce, `350 ms` cooldown, and sensitivity scaling even with calibrated toe raw ADC). Add configurable **`EXP 1-B Target`** (`out[21]` upper nibble, `WIRE_LEN = 87` unchanged, legacy `0` decodes to `Wah Pos`), auto-engage/bypass for direct `EXP 1-B` effect targets, and **`EXP 1-B Target` + Toe-Press Sensitivity** controls across hardware LCD (`EXP_MENU_ITEMS = 16`), Desktop Suite, and Android Suite
+* **lcd,simplified:** show a prominent color-coded routing pill (`ROUTE: L+R`, `ROUTE: L ONLY`, or `ROUTE: R ONLY`) directly below the EFX name on the `Simplified` rotary block-parameter screen (`UiPage::BlockParams`) and color-code the header route badge
+* **whitebox,core,android:** upgrade all 8 built-in Whitebox schematic amps with studio-style **`Master`** power-amp tube warmth (phase-inverter & power-tube saturation, dynamic Miller/OT HF rounding, subtle reactive low-end bloom, and loudness auto-compensation) plus a separate clean post-amp **`Output`** dB trim (`p[11]`, `-18.0..+12.0 dB`, default `0.0 dB` preserving legacy preset levels) across Core, Firmware, Desktop, and Android
+* **cab,punky,core,fw:** rebuild built-in dual-mic cab physics with cascaded 4th-order cone low-pass (`24 dB/oct`), re-voiced 4×12 body/mid warmth, dynamic `<200 Hz` cone excursion, pure-FIR baffle micro-reflections in `.sdram_bss`, and physical Mic A/B distance propagation delay; refine the `Punky` welcoming preset (`P001` for new users only / `P006` on live hardware) to a balanced dual-amp 57+121 pop-punk tone
+* **tuner,cal,fw,lcd,emu:** add 2-page Precision Tuner quick knobs (`P1`: `INPUT`, `REF HZ 430–450`, `OFFSET -50..+50¢`; `P2`: `OUTPUT`, `DROP 0–4`, `IN GAIN`) with USB tuner input support and live footer dots; fix `Gain Calibration` (`AutoTrimWizard`) apply button and move `CLIP` indicator to post-trim/ADC-rail monitoring
+* **suite,macos:** update local `GP-150 Custom Suite.app` metadata (`CFBundleShortVersionString = 0.6.0-hotfix.4`, `CFBundleVersion = 2026122901`), sync all 3 bundled binaries, and re-verify ad-hoc codesign
+
 ## [0.6.0-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.2...v0.6.0-hotfix.3) (2026-12-28)
 
 ### Fixes & Improvements
@@ -99,7 +114,7 @@ All notable changes to **OpenGP150** are documented in this file.
 
 ### Bug Fixes
 
-* **exp,controls,fw,ui,android:** fix External EXP pedal (`EXP2`) Wah/Whammy activation by pressing the pedal (`exp2_auto_engage` default `5%` encoded in `GlobalSettings` spare byte `63`, auto-promoting `exp_source` to `Both` when selecting `Ext EXP`, heel/toe endpoint snap at `0%`/`100%`, Volume block auto-bypass guard, reverse-polarity TRS calibration fix, and LCD/Desktop/Android `EXP2` controls)
+* **exp,controls,fw,ui,android:** fix External EXP pedal (`EXP2`) Wah/PitchBend activation by pressing the pedal (`exp2_auto_engage` default `5%` encoded in `GlobalSettings` spare byte `63`, auto-promoting `exp_source` to `Both` when selecting `Ext EXP`, heel/toe endpoint snap at `0%`/`100%`, Volume block auto-bypass guard, reverse-polarity TRS calibration fix, and LCD/Desktop/Android `EXP2` controls)
 * **ui,android:** fix Windows rotary dial drag stalling (continuous unsnapped drag accumulator supporting vertical + horizontal movement), clean mouse wheel stepping without scrolling parent panels, double-click / click-value inline numeric entry (with unit parsing such as `dB`, `k`/`kHz`, `s`->`ms`, `%`), and right-click / `Alt+Click` reset across Desktop and Android
 
 ## [0.5.1-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.5.1...v0.5.1-hotfix.1) (2026-12-14)
@@ -144,7 +159,7 @@ All notable changes to **OpenGP150** are documented in this file.
 
 ### Bug Fixes
 
-* **dsp,whammy:** replace Red Bend Pitch Whammy pitch shifter with pre-shift anti-aliased WSOLA (`wsola_find_phase_match` + `run_whammy_stereo`)
+* **dsp,pitch_bend:** replace Red Bend Pitch Shift pitch shifter with pre-shift anti-aliased WSOLA (`wsola_find_phase_match` + `run_pitch_bend_stereo`)
 * **controls:** stage `EXP PEDAL` menu changes in `ExpMenuDraft` until applied so scrolling target parameters no longer overwrites intermediate parameters
 * **fw:** remove unused legacy flash wrapper functions in `flexspi.rs` for a 0-warning `opengp150-fw` build
 

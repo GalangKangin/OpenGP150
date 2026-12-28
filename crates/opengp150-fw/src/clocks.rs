@@ -724,93 +724,74 @@ pub unsafe fn clear_sticky_boot_flags() {
     }
 }
 
-/// Detects a dirty software jump from the stock Mode 2 USB bootloader (where USB1 is still
-/// running/addressed) and converts it into a clean one-shot `SCB_AIRCR.SYSRESETREQ` SoC reset
-/// so the chip boots from silicon reset state. Completely self-contained in ITCM with ZERO DTCM
-/// reads, ZERO GPT1 calls, and ZERO FlexSPI calls (runs before `.data` init and LUT setup).
-/// Guarded by `IOMUXC_SNVS_GPR1 == 0x4F47_5253` ("OGRS") so it can never loop.
+/// Performs clean, self-contained in-place hardware sanitization when arriving via a warm
+/// software jump from the stock Mode 2 USB bootloader (where USB1 is still active/addressed).
+/// Never triggers a redundant mid-boot `SCB_AIRCR.SYSRESETREQ` before FlexSPI1 reset, avoiding
+/// Boot ROM / USB warm-reset hangs and black screens right after `--flash-fw`.
 #[unsafe(link_section = ".text.itcm")]
 pub unsafe fn sanitize_dirty_bootloader_jump() {
-    const MARKER: u32 = 0x4F47_5253; // "OGRS"
     const USB1_USBCMD: usize = 0x402E_0140;
+    const USB1_USBINTR: usize = 0x402E_0148;
     const USB1_DEVICEADDR: usize = 0x402E_0154;
+    const USBPHY1_CTRL_SET: usize = 0x400D_9034;
+    const USBPHY1_CTRL_CLR: usize = 0x400D_9038;
+    const RTWDOG_CS: usize = 0x400B_C000;
+    const RTWDOG_CNT: usize = 0x400B_C004;
+    const RTWDOG_TOVAL: usize = 0x400B_C008;
     unsafe {
+        // 1) Un-gate SNVS GPRs and clear any stale bootloader/updater flags.
         mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
         mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
         dsb();
         isb();
-        if IOMUXC_SNVS_GPR1.read() == MARKER {
-            IOMUXC_SNVS_GPR1.write(0);
-            dsb();
-            return;
+        IOMUXC_SNVS_GPR0.write(0);
+        IOMUXC_SNVS_GPR1.write(0);
+        SNVS_LPGPR.write(0);
+        dsb();
+
+        // 2) Disable WDOG1 / WDOG2 / RTWDOG early so no watchdog fires during USB detach delay.
+        WDOG1_WMCR.modify(|v| v & !1);
+        WDOG1_WCR.modify(|v| v & !(1 << 2));
+        crate::hal::mmio_modify16(0x400D_0008, |v| v & !1); // WDOG2_WMCR
+        crate::hal::mmio_modify16(0x400D_0000, |v| v & !(1 << 2)); // WDOG2_WCR
+        let rtw_cs = mmio_read32(RTWDOG_CS);
+        if (rtw_cs & (1 << 13)) != 0 {
+            mmio_write32(RTWDOG_CNT, 0xD928_C520);
+        } else {
+            mmio_write32(RTWDOG_CNT, 0xC520);
+            mmio_write32(RTWDOG_CNT, 0xD928);
         }
+        mmio_write32(RTWDOG_TOVAL, 0xFFFF);
+        mmio_write32(RTWDOG_CS, (rtw_cs & !(1 << 7)) | (1 << 5));
+        dsb();
+
+        // 3) If USB1 is running/addressed (warm Mode 2 jump), detach & reset USB1 + USBPHY1 in-place
+        //    so the host drops the bootloader session cleanly before `usb1::init()` re-enumerates.
         let usb_clk_on = (mmio_read32(CCM_CCGR6) & 0x3) != 0;
         if usb_clk_on
             && ((mmio_read32(USB1_USBCMD) & 1) != 0 || (mmio_read32(USB1_DEVICEADDR) >> 25) != 0)
         {
-            core::arch::asm!("cpsid if", options(nomem, nostack));
+            mmio_write32(USB1_USBINTR, 0);
+            mmio_modify32(USB1_USBCMD, |v| v & !1); // Clear RS (detach pull-up)
             dsb();
-            isb();
-            IOMUXC_SNVS_GPR1.write(MARKER);
-            IOMUXC_SNVS_GPR0.write(0);
-            SNVS_LPGPR.write(0);
-            dsb();
-            // Detach USB1 cleanly so the host notices disconnect before reset.
-            mmio_modify32(USB1_USBCMD, |v| v & !1);
-            dsb();
-
-            // Clean & invalidate D-Cache BEFORE disabling D-Cache (Cortex-M7 TRM requirement).
-            if (SCB_CCR.read() & (1 << 16)) != 0 {
-                SCB_CSSELR.write(0);
-                dsb();
-                isb();
-                let ccsidr = SCB_CCSIDR.read();
-                let sets_m1 = (ccsidr >> 13) & 0x7FFF;
-                let ways_m1 = (ccsidr >> 3) & 0x3FF;
-                let mut set = sets_m1;
-                loop {
-                    let mut way = ways_m1;
-                    loop {
-                        mmio_write32(SCB_DCCISW, ((way & 0x1FF) << 30) | ((set & 0x1FF) << 5));
-                        if way == 0 {
-                            break;
-                        }
-                        way -= 1;
-                    }
-                    if set == 0 {
-                        break;
-                    }
-                    set -= 1;
-                }
-                dsb();
-                SCB_CCR.modify(|v| v & !(1 << 16));
-                dsb();
-                isb();
+            for _ in 0..200_000u32 {
+                core::hint::spin_loop();
             }
-
-            // Disable & invalidate I-Cache and disable MPU before SoC reset.
-            SCB_CCR.modify(|v| v & !(1 << 17));
-            SCB_ICIALLU.write(0);
+            mmio_modify32(USB1_USBCMD, |v| v | (1 << 1)); // Controller RST
+            let _ = spin_wait_mask32(USB1_USBCMD, 1 << 1, false, 200_000);
+            mmio_write32(USBPHY1_CTRL_SET, 1 << 31); // PHY SFTRST
             dsb();
-            isb();
-            SCB_SHCSR.modify(|v| v & !(1 << 16));
-            MPU_CTRL.write(0);
+            for _ in 0..20_000u32 {
+                core::hint::spin_loop();
+            }
+            mmio_write32(USBPHY1_CTRL_CLR, (1 << 31) | (1 << 30)); // Clear SFTRST & CLKGATE
             dsb();
-            isb();
-
-            // Pure CPU spin delay so the host sees USB detach cleanly without touching GPT1/DTCM.
-            for _ in 0..4_000_000u32 {
+            // Pure CPU spin (~150 ms) so macOS/Windows drops the Mode 2 bootloader cleanly.
+            for _ in 0..18_000_000u32 {
                 core::hint::spin_loop();
             }
             dsb();
             isb();
-
-            let prigroup = SCB_AIRCR.read() & 0x0700;
-            SCB_AIRCR.write(prigroup | 0x05FA_0004);
-            dsb();
-            loop {
-                core::hint::spin_loop();
-            }
         }
     }
 }

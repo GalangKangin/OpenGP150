@@ -627,6 +627,45 @@ pub unsafe fn start_sai1_edma(
     }
 }
 
+/// Cleanly mutes the ES8156 DAC and stops SAI1 eDMA + I2S clocks before DFU / reboot
+/// so no stale sample loop or high-pitched glitch noise ever plays during reset.
+pub unsafe fn stop_audio_and_mute_dac(core_clock_hz: u32) {
+    unsafe {
+        // 1) Mute ES8156 DAC output over bit-bang I2C before halting I2S clocks.
+        let i2c = BitBangI2c::new(core_clock_hz, 200_000);
+        let dac_addr = if i2c.probe(ES8156_I2C_8BIT) {
+            Some(ES8156_I2C_8BIT)
+        } else if i2c.probe(ES8156_ALT_I2C_8BIT) {
+            Some(ES8156_ALT_I2C_8BIT)
+        } else {
+            None
+        };
+        if let Some(addr) = dac_addr {
+            // reg 0x13 = 0x16 (DAC soft mute + SDOUT mute), reg 0x14 = 0x00 (-95.5 dB).
+            let _ = i2c.write_reg(addr, 0x13, 0x16);
+            let _ = i2c.write_reg(addr, 0x14, 0x00);
+            delay_us(core_clock_hz, 2_000);
+        }
+
+        // 2) Stop SAI1 eDMA requests and clear pending interrupts.
+        edma::disable_request(SAI1_TX_EDMA_CH);
+        edma::disable_request(SAI1_RX_EDMA_CH);
+        edma::clear_interrupt(SAI1_TX_EDMA_CH);
+        edma::clear_interrupt(SAI1_RX_EDMA_CH);
+
+        // 3) Disable SAI1 TX/RX + BCE + DMA requests, wait for frame end, then reset FIFOs.
+        mmio_modify32(SAI_TCSR, |v| v & !((1 << 31) | (1 << 28) | 1));
+        mmio_modify32(SAI_RCSR, |v| v & !((1 << 31) | (1 << 28) | 1));
+        let _ = crate::hal::spin_wait_mask32(SAI_TCSR, 1 << 31, false, 64_000);
+        let _ = crate::hal::spin_wait_mask32(SAI_RCSR, 1 << 31, false, 64_000);
+        mmio_modify32(SAI_TCSR, |v| v | (1 << 25) | (0x7 << 18));
+        mmio_modify32(SAI_RCSR, |v| v | (1 << 25) | (0x7 << 18));
+        mmio_modify32(SAI_TCSR, |v| v & !(1 << 25));
+        mmio_modify32(SAI_RCSR, |v| v & !(1 << 25));
+        dsb();
+    }
+}
+
 /// Captures a 32-byte snapshot of live codec probe flags, headphone/BT/USB/PMU state, SAI1 FIFOs, and eDMA state.
 pub unsafe fn audio_hw_diag_bytes(
     codec: CodecProbeStatus,

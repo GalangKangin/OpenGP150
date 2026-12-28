@@ -398,15 +398,19 @@ internal fun CustomLcdMakerDialog(
     onDismiss: () -> Unit,
 ) {
     val pal = LocalStudioColors.current
-    val remoteLayout by vm.customLcdLayout.collectAsState()
-    var draft by remember(remoteLayout) { mutableStateOf(remoteLayout) }
+    val screens by vm.customLcdScreens.collectAsState()
+    var activeScreenId by remember { mutableIntStateOf(0) }
+    val remoteLayout = screens.getOrElse(activeScreenId) { CustomLcdLayout.factoryTemplate(0, activeScreenId) }
+    var draft by remember(activeScreenId, remoteLayout) { mutableStateOf(remoteLayout) }
     var selectedIdx by remember { mutableIntStateOf(0) }
     var addMenuExpanded by remember { mutableStateOf(false) }
     var pickingSingleParam by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
 
     val selWidget = draft.widgets.getOrNull(selectedIdx)
-    if (pickingSingleParam && selWidget != null && selWidget.kind == LcdWidgetKind.SingleParam) {
+    if (pickingSingleParam && selWidget != null &&
+        (selWidget.kind == LcdWidgetKind.SingleParam || selWidget.kind == LcdWidgetKind.RotaryKnob)
+    ) {
         ParameterPickerDialog(
             vm = vm,
             title = "Single Param Widget Target",
@@ -485,7 +489,40 @@ internal fun CustomLcdMakerDialog(
                     }
                 }
 
-                // 4 Factory Templates
+                // Multi-Screen Selector (Home | FX Edit | Stomp Deck)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CustomLcdLayout.SCREEN_NAMES.forEachIndexed { sid, sName ->
+                        val sel = activeScreenId == sid
+                        Surface(
+                            color = if (sel) pal.teal else pal.cardDark,
+                            border = BorderStroke(1.dp, if (sel) pal.teal else pal.border),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    activeScreenId = sid
+                                    selectedIdx = 0
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(4.dp)) {
+                                Text(
+                                    sName,
+                                    color = if (sel) pal.canvas else pal.text,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 7 Neutral Starter Templates
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -493,7 +530,7 @@ internal fun CustomLcdMakerDialog(
                     CustomLcdLayout.TEMPLATE_NAMES.forEachIndexed { tIdx, tName ->
                         OutlinedButton(
                             onClick = {
-                                draft = CustomLcdLayout.factoryTemplate(tIdx)
+                                draft = CustomLcdLayout.factoryTemplate(tIdx, activeScreenId)
                                 selectedIdx = 0
                                 statusMsg = "Loaded template: $tName"
                             },
@@ -662,7 +699,31 @@ internal fun CustomLcdMakerDialog(
                                     onClick = { patch(selWidget.withStyle(border = !selWidget.hasBorder)) },
                                     modifier = Modifier.heightIn(min = 44.dp),
                                 ) { Text(if (selWidget.hasBorder) "Border: ON" else "Border: OFF", color = pal.text, style = MaterialTheme.typography.labelSmall) }
-                                if (selWidget.kind == LcdWidgetKind.SingleParam) {
+                                OutlinedButton(
+                                    onClick = { patch(selWidget.withStyle(fill = !selWidget.hasFill)) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text(if (selWidget.hasFill) "Fill: ON" else "Fill: OFF", color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                OutlinedButton(
+                                    onClick = { patch(selWidget.withLayoutFlags(hidden = !selWidget.hidden)) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text(if (selWidget.hidden) "Hidden" else "Visible", color = if (selWidget.hidden) pal.amber else pal.green, style = MaterialTheme.typography.labelSmall) }
+                                OutlinedButton(
+                                    onClick = { patch(selWidget.withLayoutFlags(page = (selWidget.page + 1) % 8)) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text(if (selWidget.page == 0) "Page: All" else "Page: ${selWidget.page}", color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                OutlinedButton(
+                                    onClick = { patch(selWidget.withStyle(fontScale = (selWidget.fontScale + 1) % 4)) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text("Font: ${selWidget.fontScale}", color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                OutlinedButton(
+                                    onClick = { patch(selWidget.withLayoutFlags(align = (selWidget.align + 1) % 3)) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text(listOf("Left", "Center", "Right").getOrElse(selWidget.align) { "Left" }, color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                OutlinedButton(
+                                    onClick = { patch(selWidget.withLayoutFlags(radius = (selWidget.radius + 1) % 4)) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) { Text("R:${selWidget.radius}", color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                if (selWidget.kind == LcdWidgetKind.SingleParam || selWidget.kind == LcdWidgetKind.RotaryKnob) {
                                     val (pName, _) = resolveQuickKnobDisplay(vm, selWidget.arg0)
                                     OutlinedButton(
                                         onClick = { pickingSingleParam = true },
@@ -676,30 +737,16 @@ internal fun CustomLcdMakerDialog(
                                 }
                                 OutlinedButton(
                                     onClick = {
-                                        if (selectedIdx > 0) {
-                                            val next = draft.widgets.toMutableList()
-                                            val tmp = next[selectedIdx - 1]
-                                            next[selectedIdx - 1] = next[selectedIdx]
-                                            next[selectedIdx] = tmp
-                                            draft = draft.copy(widgets = next)
-                                            selectedIdx -= 1
-                                        }
+                                        patch(selWidget.copy(zOrder = (selWidget.zOrder - 1).coerceAtLeast(0)))
                                     },
                                     modifier = Modifier.heightIn(min = 44.dp),
-                                ) { Text("Down", color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                ) { Text("Z- (${selWidget.zOrder})", color = pal.text, style = MaterialTheme.typography.labelSmall) }
                                 OutlinedButton(
                                     onClick = {
-                                        if (selectedIdx < draft.widgets.lastIndex) {
-                                            val next = draft.widgets.toMutableList()
-                                            val tmp = next[selectedIdx + 1]
-                                            next[selectedIdx + 1] = next[selectedIdx]
-                                            next[selectedIdx] = tmp
-                                            draft = draft.copy(widgets = next)
-                                            selectedIdx += 1
-                                        }
+                                        patch(selWidget.copy(zOrder = (selWidget.zOrder + 1).coerceAtMost(255)))
                                     },
                                     modifier = Modifier.heightIn(min = 44.dp),
-                                ) { Text("Up", color = pal.text, style = MaterialTheme.typography.labelSmall) }
+                                ) { Text("Z+", color = pal.text, style = MaterialTheme.typography.labelSmall) }
                                 OutlinedButton(
                                     onClick = {
                                         val next = draft.widgets.toMutableList()
@@ -739,17 +786,17 @@ internal fun CustomLcdMakerDialog(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            vm.resetCustomLcdLayout(1)
-                            draft = CustomLcdLayout.factoryTemplate(1)
+                            vm.resetCustomLcdLayout(0, activeScreenId)
+                            draft = CustomLcdLayout.factoryTemplate(0, activeScreenId)
                             selectedIdx = 0
-                            statusMsg = "Reset to Simplified Stage template."
+                            statusMsg = "Reset ${CustomLcdLayout.SCREEN_NAMES[activeScreenId]} to Compact 3-Knob."
                         },
                         modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                     ) { Text("Reset Factory", color = pal.text) }
                     Button(
                         onClick = {
-                            vm.saveCustomLcdLayout(draft)
-                            statusMsg = "Applied & saved to GP-150."
+                            vm.saveCustomLcdLayout(draft.copy(screenId = activeScreenId), activateCustom = true)
+                            statusMsg = "Applied ${CustomLcdLayout.SCREEN_NAMES[activeScreenId]} & activated Custom View."
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = pal.accentOrange, contentColor = pal.canvas),
                         modifier = Modifier.weight(1.3f).heightIn(min = 44.dp),

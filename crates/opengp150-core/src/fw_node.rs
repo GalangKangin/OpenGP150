@@ -49,6 +49,16 @@ const DSP_CMD_SELECT: u16 = 0x0032;
 const DSP_CMD_PARAM: u16 = 0x0033;
 const DSP_CMD_ORDER: u16 = 0x0034;
 
+#[cfg(target_os = "none")]
+struct SdramCustomLcdExtra(core::cell::UnsafeCell<[CustomLcdLayout; 2]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramCustomLcdExtra {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_CUSTOM_LCD_EXTRA: SdramCustomLcdExtra = SdramCustomLcdExtra(
+    core::cell::UnsafeCell::new([CustomLcdLayout::zeroed(), CustomLcdLayout::zeroed()]),
+);
+
 #[derive(Clone, Copy)]
 pub struct LibSlotMeta {
     pub occupied: bool,
@@ -324,7 +334,10 @@ pub struct FwNode {
 
     pub global: GlobalSettings,
     pub custom_lcd: CustomLcdLayout,
+    #[cfg(not(target_os = "none"))]
+    custom_lcd_extra: [CustomLcdLayout; 2],
     pub pending_lcd_layout_save: bool,
+    pub pending_lcd_view_activate: bool,
     pub tuner: TunerState,
     pub drum: DrumState,
     pub ctrl_map: PresetControlMap,
@@ -483,7 +496,10 @@ impl FwNode {
             setlist_bank: crate::SetlistBank::empty(),
             global: GlobalSettings::zeroed(),
             custom_lcd: CustomLcdLayout::zeroed(),
+            #[cfg(not(target_os = "none"))]
+            custom_lcd_extra: [CustomLcdLayout::zeroed(), CustomLcdLayout::zeroed()],
             pending_lcd_layout_save: false,
+            pending_lcd_view_activate: false,
             tuner: TunerState::zeroed(),
             drum: DrumState::zeroed(),
             ctrl_map: PresetControlMap::zeroed(),
@@ -655,8 +671,13 @@ impl FwNode {
             self.setlist_bank = crate::SetlistBank::defaults();
         }
         self.bt_enabled_req = None;
-        self.custom_lcd = CustomLcdLayout::factory_template(1);
+        self.custom_lcd = CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_HOME);
+        *self.custom_lcd_screen_mut(crate::CUSTOM_LCD_SCREEN_FX_EDIT) =
+            CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_FX_EDIT);
+        *self.custom_lcd_screen_mut(crate::CUSTOM_LCD_SCREEN_STOMP) =
+            CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_STOMP);
         self.pending_lcd_layout_save = false;
+        self.pending_lcd_view_activate = false;
         self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
         let base_scenes = PresetScenes::from_preset_bytes(&self.active_preset);
         self.active_scenes = base_scenes;
@@ -701,16 +722,16 @@ impl FwNode {
         for s in self.dsp.slots.iter_mut() {
             s.enabled = false;
         }
-        put(&mut self.dsp, 2, 0xE402_000B, false, &[(0, 12.0), (1, 62.0), (2, 62.0)]);
+        put(&mut self.dsp, 2, 0xE402_000B, false, &[(0, 0.0), (1, 62.0), (2, 72.0)]);
         put(
             &mut self.dsp,
             4,
             0xE40C_0001,
             true,
             &[
-                (0, 2.0), (1, 66.0), (2, 56.0), (3, 44.0), (4, 68.0), (5, 70.0),
-                (6, 7.0), (7, 68.0), (8, 52.0), (9, 46.0), (10, 50.0), (11, 66.0),
-                (12, 46.0), (13, 0.0), (14, 0.0), (15, 0.0),
+                (0, 2.0), (1, 66.0), (2, 58.0), (3, 64.0), (4, 72.0), (5, 62.0),
+                (6, 7.0), (7, 70.0), (8, 58.0), (9, 68.0), (10, 48.0), (11, 64.0),
+                (12, 50.0), (13, 0.0), (14, 0.0), (15, 0.0),
             ],
         );
         put(
@@ -718,7 +739,7 @@ impl FwNode {
             5,
             0xE405_0001,
             true,
-            &[(0, -54.0), (1, 55.0), (2, 4.0), (3, 0.0), (4, -60.0)],
+            &[(0, -50.0), (1, 45.0), (2, 4.0), (3, 0.0), (4, -60.0)],
         );
         put(
             &mut self.dsp,
@@ -726,9 +747,9 @@ impl FwNode {
             0xE406_0001,
             true,
             &[
-                (0, 56.0), (1, 105.0), (2, 9200.0), (3, 0.0), (4, 86.0), (5, 54.0), (6, 3.0),
-                (7, 0.0), (8, 20.0), (9, 18.0), (10, 1.0), (11, 42.0), (12, 34.0), (13, 0.0),
-                (14, 10.0), (15, 0.0),
+                (0, 58.0), (1, 72.0), (2, 9500.0), (3, 0.0), (4, 88.0), (5, 68.0), (6, 3.0),
+                (7, 0.0), (8, 22.0), (9, 12.0), (10, 1.0), (11, 32.0), (12, 18.0), (13, 0.0),
+                (14, 14.0), (15, 0.0),
             ],
         );
         put(
@@ -737,9 +758,9 @@ impl FwNode {
             0xE407_0001,
             true,
             &[
-                (0, 95.0), (1, 120.0), (2, -1.8), (3, 1.2), (4, 340.0), (5, -2.4), (6, 1.4),
-                (7, 1500.0), (8, 2.2), (9, 1.1), (10, 3600.0), (11, 0.8), (12, 1.6),
-                (13, 7500.0), (14, -0.8), (15, 0.9), (16, 10500.0), (17, 0.0),
+                (0, 70.0), (1, 140.0), (2, 1.4), (3, 1.0), (4, 380.0), (5, -0.8), (6, 1.3),
+                (7, 1650.0), (8, 1.6), (9, 1.1), (10, 3600.0), (11, 0.8), (12, 1.4),
+                (13, 7800.0), (14, -1.2), (15, 0.9), (16, 11000.0), (17, 0.0),
             ],
         );
         put(&mut self.dsp, 8, 0xE408_0001, false, &[(0, 38.0), (1, 0.85), (2, 52.0)]);
@@ -755,9 +776,9 @@ impl FwNode {
             10,
             0xE40A_0001,
             true,
-            &[(0, 8.0), (1, 580.0), (2, 10.0), (3, 5200.0), (7, 200.0), (8, 6800.0), (15, 1.0)],
+            &[(0, 8.0), (1, 520.0), (2, 12.0), (3, 5200.0), (7, 180.0), (8, 6800.0), (15, 1.0)],
         );
-        put(&mut self.dsp, 11, 0xE40B_0000, true, &[(0, 75.0)]);
+        put(&mut self.dsp, 11, 0xE40B_0000, true, &[(0, 78.0)]);
         self.dsp.order = [5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11];
         self.write_preset_snapshot(PRESET_SLOT_MIN, b"Punky");
         let p1 = self.active_preset;
@@ -1412,13 +1433,21 @@ impl FwNode {
         }
         if self.tuner.enabled {
             #[cfg(not(target_os = "none"))]
-            if (self.dsp.blocks_processed & 15) == 0
-                && let Some((freq, note, oct, cents)) = self.dsp.detect_tuner_pitch(self.tuner.a4_hz)
-            {
-                self.tuner.freq_hz = freq;
-                self.tuner.note_idx = note;
-                self.tuner.octave = oct;
-                self.tuner.cents = cents;
+            if (self.dsp.blocks_processed & 15) == 0 {
+                let mut dec = [0.0f32; crate::dsp::TUNER_DEC4_LEN];
+                self.dsp.snapshot_tuner_decimated4(&mut dec);
+                if let Some((freq, note, oct, cents)) = crate::dsp::DspEngine::detect_pitch_decimated4_ext(
+                    &dec,
+                    self.dsp.sample_rate,
+                    self.tuner.a4_hz,
+                    self.tuner.offset_cents,
+                    self.tuner.flat_semitones,
+                ) {
+                    self.tuner.freq_hz = freq;
+                    self.tuner.note_idx = note;
+                    self.tuner.octave = oct;
+                    self.tuner.cents = cents;
+                }
             }
             if self.tuner.mode == 2 {
                 left.fill(0.0);
@@ -1979,7 +2008,11 @@ impl FwNode {
         match scope {
             0 => {
                 self.global = GlobalSettings::defaults();
-                self.custom_lcd = CustomLcdLayout::factory_template(1);
+                self.custom_lcd = CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_HOME);
+                *self.custom_lcd_screen_mut(crate::CUSTOM_LCD_SCREEN_FX_EDIT) =
+                    CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_FX_EDIT);
+                *self.custom_lcd_screen_mut(crate::CUSTOM_LCD_SCREEN_STOMP) =
+                    CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_STOMP);
                 self.pending_lcd_layout_save = true;
                 self.dsp.no_cab_left = self.global.no_cab_left;
                 self.dsp.no_cab_right = self.global.no_cab_right;
@@ -2325,7 +2358,7 @@ impl FwNode {
             && effect_model_from_id(self.dsp.slots[s].effect_id, s) == 7
             && p == 2
         {
-            // Auto Mix: 100% for Whammy/DiveBomb (0..=9), 50% for Harmony/Detune (10..=15)
+            // Auto Mix: 100% for PitchBend/DiveBomb (0..=9), 50% for Harmony/Detune (10..=15)
             let mode = (safe_val.clamp(0.0, 15.0) + 0.5) as usize;
             let auto_mix = if mode >= 10 { 50.0 } else { 100.0 };
             self.dsp.slots[s].params[0] = auto_mix;
@@ -3007,6 +3040,10 @@ impl FwNode {
             let old_p = self.dsp.slots[s].params;
             self.dsp.slots[s].effect_id = effect_id;
             self.dsp.clear_slot_state(s);
+            if s == 4 && new_cat == 4 {
+                self.dsp.whitebox.spec.active_schematic_id =
+                    (new_m as u8).min((crate::whitebox::BUILTIN_AMP_COUNT - 1) as u8);
+            }
 
             let layout_differs = old_empty
                 || old_cat != new_cat
@@ -4045,11 +4082,35 @@ impl FwNode {
     /// - `1-B -> 1-A`: bypasses the linked `EXP 1-B` slot(s) cleanly and returns sweep control to
     ///   `EXP 1-A` with smooth ramping.
     pub fn toggle_exp1_ab(&mut self) -> bool {
-        let mask: u16 = match self.ctrl_map.exp1_b_auto_action {
+        let mut mask: u16 = match self.ctrl_map.exp1_b_auto_action {
             0 => 1u16 << (self.ctrl_map.exp[1].slot as usize).min(BLOCK_COUNT - 1),
             1 => self.ctrl_map.exp1_b_toggle_mask & 0x0FFF,
             _ => 0,
         };
+        // Also auto-engage/bypass the quick target block when EXP 1-B uses a direct effect target.
+        let b_tgt_slot: Option<usize> = match self.global.exp1_b_target {
+            1 => self.find_slot_by_category(1),
+            4 => self.find_slot_by_category(4).or_else(|| self.find_slot_by_category(3)),
+            5 => self.find_slot_by_category(9),
+            7 => self
+                .dsp
+                .slots
+                .iter()
+                .enumerate()
+                .find(|&(i, sl)| {
+                    !crate::is_effect_empty(sl.effect_id)
+                        && effect_category_from_id(sl.effect_id, i) == 8
+                        && effect_model_from_id(sl.effect_id, i) == 7
+                })
+                .map(|(i, _)| i)
+                .or_else(|| self.find_slot_by_category(8)),
+            _ => None,
+        };
+        if let Some(s) = b_tgt_slot {
+            if self.ctrl_map.exp1_b_auto_action != 2 {
+                mask |= 1u16 << s;
+            }
+        }
         if !self.exp1_b_active {
             self.exp1_a_frozen_pct = self.exp1_last_pct;
             self.dsp.trigger_scene_ramp();
@@ -4195,7 +4256,11 @@ impl FwNode {
             }
         };
         let quick_target = match exp_idx {
-            0 => Some(self.global.exp_target),
+            0 => Some(if self.exp1_b_active {
+                self.global.exp1_b_target
+            } else {
+                self.global.exp_target
+            }),
             2 => Some(self.global.exp2_target),
             _ => None,
         };
@@ -4276,7 +4341,7 @@ impl FwNode {
                 }
                 6 => return, // Off
                 7 => {
-                    // Whammy Pedal target: prefers any MOD slot loaded with `Red Bend` (`model == 7`)
+                    // Pitch Bend Pedal target: prefers any MOD slot loaded with `Red Bend` (`model == 7`)
                     let target = self
                         .dsp
                         .slots
@@ -4639,7 +4704,7 @@ impl FwNode {
 
         match cmd {
             CMD_SESSION_OPEN => {
-                // Match Valeton's USB-MIDI session-open reply (`[0x70, 0x10, 0x08, 0x00, 1, 0, 0, 0]`).
+                // Match Stock GP-150 USB-MIDI session-open reply (`[0x70, 0x10, 0x08, 0x00, 1, 0, 0, 0]`).
                 self.emit_packet(
                     3,
                     CMD_SESSION_OPEN,
@@ -5181,17 +5246,7 @@ impl FwNode {
                 self.emit_packet(3, CMD_CUSTOM_AUDIO_CFG, &reply, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_WHITEBOX => {
-                if body.first() == Some(&1)
-                    && let Some(spec) = WhiteboxSpec::decode(&body[1..])
-                {
-                    self.dsp.whitebox.load_spec(spec);
-                    self.dsp.slots[4].enabled = spec.enabled;
-                    self.active_preset[0x84 + 4 * 0x44] = u8::from(spec.enabled);
-                    self.save_active_to_bank_if_auto();
-                }
-                let mut reply = [0u8; OWBX_WIRE_LEN];
-                self.dsp.whitebox.spec.encode(&mut reply);
-                self.emit_packet(3, CMD_CUSTOM_WHITEBOX, &reply, tag, &mut emit_sysex);
+                self.handle_custom_whitebox_cmd(body, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_SLOT_ROUTES => {
                 if body.first() == Some(&1) && body.len() > BLOCK_COUNT {
@@ -5493,7 +5548,7 @@ impl FwNode {
                 self.emit_packet(3, CMD_CUSTOM_SLOT_NAMES, &reply, tag, &mut emit_sysex);
             }
             CMD_SUITE_FW_HEAD => {
-                // Valeton Suite and Mode 2 flashers send `cmd=0x00070` (HTFirmwareHead) to enter bootloader.
+                // Stock GP-150 Suite and Mode 2 flashers send `cmd=0x00070` (HTFirmwareHead) to enter bootloader.
                 self.apply_htfw_cmd(CMD_FW_UPDATE_START, body);
                 emit_ack(tag, true, &mut emit_sysex);
                 if sub != 0x00 {
@@ -5507,9 +5562,9 @@ impl FwNode {
                 }
             }
             0x001080 | CMD_DEVICE_INFO => {
-                // Sent exclusively by Valeton Suite (original) immediately after CMD_SESSION_OPEN;
+                // Sent exclusively by Stock GP-150 Suite (original) immediately after CMD_SESSION_OPEN;
                 // OpenGP150 custom suite never sends 0x011080. Reboot straight into the stock bootloader
-                // so Valeton Suite enters its Firmware Recovery page ready to flash V1.1.1 directly.
+                // so Stock GP-150 Suite enters its Firmware Recovery page ready to flash V1.1.1 directly.
                 self.apply_htfw_cmd(CMD_FW_UPDATE_START, &[]);
                 emit_ack(tag, true, &mut emit_sysex);
             }
@@ -5873,24 +5928,127 @@ impl FwNode {
         self.emit_packet(3, CMD_CUSTOM_BULK_XFER, &wire, 0, &mut emit_sysex);
     }
 
+    /// Returns the `CustomLcdLayout` for target screen `0=Home, 1=FX Edit, 2=Stomp Deck`.
+    /// Screens `1..=2` live in `.sdram_bss` on bare-metal (`0 B` DTCM / `0 B` `.ocram_bss`).
+    #[inline]
+    pub fn custom_lcd_screen(&self, screen_id: u8) -> &CustomLcdLayout {
+        match screen_id {
+            1 => {
+                #[cfg(target_os = "none")]
+                unsafe { &(&*SDRAM_CUSTOM_LCD_EXTRA.0.get())[0] }
+                #[cfg(not(target_os = "none"))]
+                { &self.custom_lcd_extra[0] }
+            }
+            2 => {
+                #[cfg(target_os = "none")]
+                unsafe { &(&*SDRAM_CUSTOM_LCD_EXTRA.0.get())[1] }
+                #[cfg(not(target_os = "none"))]
+                { &self.custom_lcd_extra[1] }
+            }
+            _ => &self.custom_lcd,
+        }
+    }
+
+    #[inline]
+    pub fn custom_lcd_screen_mut(&mut self, screen_id: u8) -> &mut CustomLcdLayout {
+        match screen_id {
+            1 => {
+                #[cfg(target_os = "none")]
+                unsafe { &mut (&mut *SDRAM_CUSTOM_LCD_EXTRA.0.get())[0] }
+                #[cfg(not(target_os = "none"))]
+                { &mut self.custom_lcd_extra[0] }
+            }
+            2 => {
+                #[cfg(target_os = "none")]
+                unsafe { &mut (&mut *SDRAM_CUSTOM_LCD_EXTRA.0.get())[1] }
+                #[cfg(not(target_os = "none"))]
+                { &mut self.custom_lcd_extra[1] }
+            }
+            _ => &mut self.custom_lcd,
+        }
+    }
+
+    #[inline]
+    pub fn set_custom_lcd_screen(&mut self, screen_id: u8, mut layout: CustomLcdLayout) {
+        let sid = screen_id.min((crate::CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        layout.screen_id = sid;
+        *self.custom_lcd_screen_mut(sid) = layout;
+    }
+
     #[inline(never)]
     fn handle_custom_lcd_layout_cmd<F>(&mut self, body: &[u8], tag: u8, emit_sysex: &mut F)
     where
         F: FnMut(&[u8]),
     {
         let op = body.first().copied().unwrap_or(0);
-        if op == 1 && body.len() >= 1 + CUSTOM_LCD_WIRE_LEN {
-            if let Some(layout) = CustomLcdLayout::decode(&body[1..1 + CUSTOM_LCD_WIRE_LEN]) {
-                self.custom_lcd = layout;
+        let mut reply_screen = crate::CUSTOM_LCD_SCREEN_HOME;
+        if op == 1 && body.len() > crate::CUSTOM_LCD_V1_WIRE_LEN {
+            if let Some(layout) = CustomLcdLayout::decode(&body[1..]) {
+                reply_screen = layout.screen_id;
+                let activate = layout.activate_custom_view();
+                self.set_custom_lcd_screen(reply_screen, layout);
                 self.pending_lcd_layout_save = true;
+                if activate {
+                    self.global.startup_view = crate::STARTUP_VIEW_CUSTOM;
+                    self.pending_lcd_view_activate = true;
+                }
             }
         } else if op == 2 && body.len() >= 2 {
-            self.custom_lcd = CustomLcdLayout::factory_template(body[1]);
+            let tpl = body[1];
+            reply_screen = body
+                .get(2)
+                .copied()
+                .unwrap_or(crate::CUSTOM_LCD_SCREEN_HOME)
+                .min((crate::CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+            let mut layout = CustomLcdLayout::factory_template_for_screen(tpl, reply_screen);
+            layout.flags |= crate::CUSTOM_LCD_FLAG_ENABLED;
+            self.set_custom_lcd_screen(reply_screen, layout);
             self.pending_lcd_layout_save = true;
+        } else if op == 0 {
+            reply_screen = body
+                .get(1)
+                .copied()
+                .unwrap_or(crate::CUSTOM_LCD_SCREEN_HOME)
+                .min((crate::CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
         }
         let mut reply = [0u8; CUSTOM_LCD_WIRE_LEN];
-        self.custom_lcd.encode(&mut reply);
+        self.custom_lcd_screen(reply_screen).encode(&mut reply);
         self.emit_packet(3, CMD_CUSTOM_LCD_LAYOUT, &reply, tag, emit_sysex);
+    }
+
+    /// Outlined `CMD_CUSTOM_WHITEBOX` (`0x330FA`) handler: keeps Slot 4 active when returning to
+    /// a built-in schematic amp (`spec.enabled == false`), syncs Slot 4's built-in schematic amp
+    /// from `spec.active_schematic_id`, and preserves `handle_command`'s Thumb-2 stack headroom.
+    #[inline(never)]
+    fn handle_custom_whitebox_cmd<F>(&mut self, body: &[u8], tag: u8, emit_sysex: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
+        if body.first() == Some(&1)
+            && let Some(spec) = WhiteboxSpec::decode(&body[1..])
+        {
+            self.dsp.whitebox.load_spec(spec);
+            let slot4_is_amp = !crate::is_effect_empty(self.dsp.slots[4].effect_id)
+                && effect_category_from_id(self.dsp.slots[4].effect_id, 4) == 4;
+            if spec.enabled {
+                self.dsp.slots[4].enabled = true;
+                self.active_preset[0x84 + 4 * 0x44] = 1;
+                self.record_scene_power(4, true);
+            } else if slot4_is_amp {
+                let amp_eid = effect_id_for_model(4, spec.active_schematic_id as usize);
+                if self.dsp.slots[4].effect_id != amp_eid {
+                    self.set_slot_effect_id(4, amp_eid);
+                }
+                self.dsp.slots[4].enabled = true;
+                self.active_preset[0x84 + 4 * 0x44] = 1;
+                self.record_scene_power(4, true);
+                self.sync_cab_match_for_amp(4);
+            }
+            self.save_active_to_bank_if_auto();
+        }
+        let mut reply = [0u8; OWBX_WIRE_LEN];
+        self.dsp.whitebox.spec.encode(&mut reply);
+        self.emit_packet(3, CMD_CUSTOM_WHITEBOX, &reply, tag, emit_sysex);
     }
 
     /// Polled `CMD_CUSTOM_SCENE_SYNC` (`0x330E1`, `sub=0`) handler — outlined with `#[inline(never)]`
@@ -6099,7 +6257,7 @@ impl FwSysExReceiver {
     }
 
     /// Feeds one SysEx packet `[0xF0, ..., 0xF7]`, supporting both standard GP-150 nibble chunks
-    /// (`0xF0 0x7F ...`) and Valeton `5868USB` HTFW firmware stream packets (`0xF0 [nibbles] 0xF7`).
+    /// (`0xF0 0x7F ...`) and GP-150 `5868USB` HTFW firmware stream packets (`0xF0 [nibbles] 0xF7`).
     pub fn process_sysex<F>(
         &mut self,
         node: &mut FwNode,
@@ -6191,7 +6349,7 @@ impl FwSysExReceiver {
     where
         F: FnMut(&[u8]),
     {
-        // Valeton 5868USB nibble-encoded HTFW packet: [F0, hi/lo..., F7] -> [crc8, param2, param3, len, payload...]
+        // GP-150 5868USB nibble-encoded HTFW packet: [F0, hi/lo..., F7] -> [crc8, param2, param3, len, payload...]
         let nibs = &sysex[1..sysex.len() - 1];
         if (nibs.len() & 1) != 0 || nibs.len() < 8 || nibs.len() / 2 > 128 {
             return Err("invalid HTFW nibble length");
@@ -6269,7 +6427,7 @@ impl FwSysExReceiver {
 }
 
 /// Staged draft state for the hardware `EXP PEDAL` menu so scrolling through targets
-/// (e.g. `Wah Pos` -> `AmpGain` -> `Whammy`) never mutates intermediate parameters until applied.
+/// (e.g. `Wah Pos` -> `AmpGain` -> `Pitch Bend`) never mutates intermediate parameters until applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpMenuDraft {
     pub draft: GlobalSettings,
@@ -6324,16 +6482,17 @@ impl ExpMenuDraft {
                 }
             }
             2 => g.exp_target = (g.exp_target as i32 + d).rem_euclid(8) as u8,
-            3 => g.exp_cal_min = (g.exp_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
-            4 => g.exp_cal_max = (g.exp_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
-            6 => g.exp2_target = (g.exp2_target as i32 + d).rem_euclid(8) as u8,
-            7 => g.exp2_cal_min = (g.exp2_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
-            8 => g.exp2_cal_max = (g.exp2_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
-            10 => g.exp_curve = (g.exp_curve as i32 + d).rem_euclid(4) as u8,
-            11 => g.exp_invert = !g.exp_invert,
-            12 => g.exp_auto_engage = (g.exp_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
-            13 => g.exp2_auto_engage = (g.exp2_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
-            14 => g.exp1_toe_thresh = (g.exp1_toe_thresh as i32 + d * 5).clamp(0, 100) as u8,
+            3 => g.exp1_b_target = (g.exp1_b_target as i32 + d).rem_euclid(8) as u8,
+            4 => g.exp_cal_min = (g.exp_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
+            5 => g.exp_cal_max = (g.exp_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
+            7 => g.exp2_target = (g.exp2_target as i32 + d).rem_euclid(8) as u8,
+            8 => g.exp2_cal_min = (g.exp2_cal_min as i32 + d * 16).clamp(0, 4095) as u16,
+            9 => g.exp2_cal_max = (g.exp2_cal_max as i32 + d * 16).clamp(0, 4095) as u16,
+            11 => g.exp_curve = (g.exp_curve as i32 + d).rem_euclid(4) as u8,
+            12 => g.exp_invert = !g.exp_invert,
+            13 => g.exp_auto_engage = (g.exp_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
+            14 => g.exp2_auto_engage = (g.exp2_auto_engage as i32 + d * 5).clamp(0, 95) as u8,
+            15 => g.exp1_toe_thresh = (g.exp1_toe_thresh as i32 + d * 5).clamp(0, 100) as u8,
             _ => return false,
         }
         self.dirty = true;
@@ -6351,6 +6510,7 @@ impl ExpMenuDraft {
         let exp1_changed = shared_changed
             || self.draft.exp_source != live.exp_source
             || self.draft.exp_target != live.exp_target
+            || self.draft.exp1_b_target != live.exp1_b_target
             || self.draft.exp_cal_min != live.exp_cal_min
             || self.draft.exp_cal_max != live.exp_cal_max
             || self.draft.exp_auto_engage != live.exp_auto_engage
@@ -6370,6 +6530,7 @@ impl ExpMenuDraft {
         node.global.exp_source = self.draft.exp_source;
         node.global.ext_jack_mode = self.draft.ext_jack_mode;
         node.global.exp_target = self.draft.exp_target;
+        node.global.exp1_b_target = self.draft.exp1_b_target;
         node.global.exp_cal_min = self.draft.exp_cal_min;
         node.global.exp_cal_max = self.draft.exp_cal_max;
         node.global.exp2_target = self.draft.exp2_target;
@@ -6408,24 +6569,30 @@ impl Default for ExpMenuDraft {
 pub struct ExpToeDetector {
     press_start_ms: Option<u32>,
     latched: bool,
+    last_toggle_ms: Option<u32>,
 }
 
 impl ExpToeDetector {
-    pub const DEBOUNCE_MS: u32 = 120;
+    pub const DEBOUNCE_MS: u32 = 35;
+    pub const COOLDOWN_MS: u32 = 350;
 
     pub const fn new() -> Self {
         Self {
             press_start_ms: None,
             latched: false,
+            last_toggle_ms: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.press_start_ms = None;
         self.latched = false;
+        self.last_toggle_ms = None;
     }
 
     /// Feeds a smoothed ADC sample `raw` (`0..=4095`) and returns `true` once on each heavy toe press.
+    /// Release hysteresis is strictly positive so relaxing back to resting `100%` unlatches reliably
+    /// without ever requiring rocking the pedal back down to `0%`.
     pub fn poll(
         &mut self,
         raw: u16,
@@ -6446,26 +6613,75 @@ impl ExpToeDetector {
         let inc = cal_max > cal_min;
         let max_i = cal_max as i32;
         let raw_i = raw as i32;
+        let sens = sensitivity_pct.clamp(1, 100) as i32;
 
         // Distance past calibrated toe position in the toe-ward direction (positive = overshoot).
         let over = if inc { raw_i - max_i } else { max_i - raw_i };
-        let trigger_over = if toe_cal_raw != 0 {
+        let mut trigger_over = if toe_cal_raw != 0 {
             let cal_over = if inc {
                 toe_cal_raw as i32 - max_i
             } else {
                 max_i - toe_cal_raw as i32
             };
-            if cal_over > 12 {
-                (cal_over / 2).max(8)
+            if cal_over > 4 {
+                // Higher sensitivity (100) -> 35% of calibrated overshoot; lower (1) -> 90%.
+                let scale_pct = 90 - ((sens - 1) * 55) / 99;
+                ((cal_over * scale_pct) / 100).max(6)
             } else {
-                ((span * (105 - sensitivity_pct.clamp(1, 100) as i32)) / 1000).max(20)
+                let margin_pct = 24 - (sens * 20) / 100;
+                ((span * margin_pct.max(3)) / 1000).max(8)
             }
         } else {
-            // Auto margin: higher sensitivity (100) -> ~3% past max; lower (1) -> ~12% past max.
-            let margin_pct = 30 + ((100 - sensitivity_pct.clamp(1, 100) as i32) * 90) / 100;
-            ((span * margin_pct) / 1000).max(20)
+            // Auto margin: higher sensitivity (100) -> ~0.4% past max; lower (1) -> ~2.4% past max.
+            let margin_pct = 24 - (sens * 20) / 100;
+            ((span * margin_pct.max(3)) / 1000).max(8)
         };
-        let release_over = (trigger_over - (span * 8) / 100).min(trigger_over / 2);
+        // Keep trigger reachable inside the 12-bit ADC rail [5..4090].
+        if inc {
+            if cal_max >= 4088 {
+                let triggered = raw >= 4092;
+                let released = raw <= cal_max.saturating_sub(6);
+                if self.latched {
+                    if released {
+                        self.latched = false;
+                        self.press_start_ms = None;
+                    }
+                    return false;
+                }
+                if triggered {
+                    if self
+                        .last_toggle_ms
+                        .is_some_and(|prev| now_ms.wrapping_sub(prev) < Self::COOLDOWN_MS)
+                    {
+                        return false;
+                    }
+                    match self.press_start_ms {
+                        None => {
+                            self.press_start_ms = Some(now_ms);
+                            return false;
+                        }
+                        Some(t0) if now_ms.wrapping_sub(t0) >= Self::DEBOUNCE_MS => {
+                            self.latched = true;
+                            self.press_start_ms = None;
+                            self.last_toggle_ms = Some(now_ms);
+                            return true;
+                        }
+                        Some(_) => return false,
+                    }
+                }
+                self.press_start_ms = None;
+                return false;
+            }
+            if max_i + trigger_over > 4090 {
+                trigger_over = (4090 - max_i).max(4);
+            }
+        } else if max_i - trigger_over < 5 {
+            trigger_over = (max_i - 5).max(4);
+        }
+        // Strictly positive release hysteresis so resting at 100% (`over ~= 0`) always unlatches.
+        let release_over = ((trigger_over * 45) / 100)
+            .max(2)
+            .min(trigger_over.saturating_sub(2).max(2));
 
         if self.latched {
             if over <= release_over {
@@ -6475,6 +6691,12 @@ impl ExpToeDetector {
             return false;
         }
         if over >= trigger_over {
+            if self
+                .last_toggle_ms
+                .is_some_and(|prev| now_ms.wrapping_sub(prev) < Self::COOLDOWN_MS)
+            {
+                return false;
+            }
             match self.press_start_ms {
                 None => {
                     self.press_start_ms = Some(now_ms);
@@ -6483,6 +6705,7 @@ impl ExpToeDetector {
                 Some(t0) if now_ms.wrapping_sub(t0) >= Self::DEBOUNCE_MS => {
                     self.latched = true;
                     self.press_start_ms = None;
+                    self.last_toggle_ms = Some(now_ms);
                     true
                 }
                 Some(_) => false,

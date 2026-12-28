@@ -79,23 +79,25 @@ import org.opengp150.suite.transport.TransportKind
 
 internal val SETTINGS_FILTER_LABELS = listOf("All", "Audio", "Control", "Engine", "Looper", "System")
 
-internal fun ledColorForCode(code: Int, pal: StudioPalette): Color = when (code.coerceIn(0, 6)) {
+internal fun ledColorForCode(code: Int, pal: StudioPalette): Color = when (code.coerceIn(0, 7)) {
     1 -> pal.red
     2 -> pal.green
     3 -> pal.amber
     4 -> pal.accent
     5 -> pal.magenta
     6 -> pal.teal
+    7 -> pal.text
     else -> pal.muted
 }
 
-internal fun ledNameForCode(code: Int): String = when (code.coerceIn(0, 6)) {
+internal fun ledNameForCode(code: Int): String = when (code.coerceIn(0, 7)) {
     1 -> "Red"
     2 -> "Grn"
     3 -> "Amb"
     4 -> "Blu"
     5 -> "Mag"
     6 -> "Cyn"
+    7 -> "Wht"
     else -> "Auto"
 }
 
@@ -878,7 +880,7 @@ internal fun ControlSettingsBlock(
             ) { Text("Quick: VOL <-> WAH", style = MaterialTheme.typography.labelSmall, color = pal.text) }
         }
 
-        Text("EXP1 Target", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        Text("EXP1-A Target", style = MaterialTheme.typography.labelMedium, color = pal.muted)
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -887,6 +889,21 @@ internal fun ControlSettingsBlock(
                 FilterChip(
                     selected = g.expTarget == idx,
                     onClick = { vm.updateGlobal(g.copy(expTarget = idx)) },
+                    label = { Text(lbl) },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                )
+            }
+        }
+
+        Text("EXP1-B Target", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            BlockCatalog.EXP_TARGETS.forEachIndexed { idx, lbl ->
+                FilterChip(
+                    selected = g.exp1BTarget == idx,
+                    onClick = { vm.updateGlobal(g.copy(exp1BTarget = idx)) },
                     label = { Text(lbl) },
                     modifier = Modifier.heightIn(min = 44.dp),
                 )
@@ -1161,7 +1178,7 @@ internal fun ControlSettingsBlock(
                 val assign = vm.stomps.getOrElse(fsIdx) { StompAssign() }
                 val col = ledColorForCode(assign.ledColor, pal)
                 OutlinedButton(
-                    onClick = { vm.saveStompSlot(fsIdx, assign.copy(ledColor = (assign.ledColor + 1) % 7)) },
+                    onClick = { vm.saveStompSlot(fsIdx, assign.copy(ledColor = (assign.ledColor + 1) % 8)) },
                     border = BorderStroke(1.dp, col),
                     modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                 ) {
@@ -1176,12 +1193,12 @@ internal fun ControlSettingsBlock(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val scColors = g.sceneLedColors
             for (sIdx in 0..3) {
-                val code = scColors.getOrElse(sIdx) { 0 }.coerceIn(0, 6)
+                val code = scColors.getOrElse(sIdx) { 0 }.coerceIn(0, 7)
                 val col = ledColorForCode(code, pal)
                 OutlinedButton(
                     onClick = {
-                        val next = MutableList(4) { i -> scColors.getOrElse(i) { 0 }.coerceIn(0, 6) }
-                        next[sIdx] = (next[sIdx] + 1) % 7
+                        val next = MutableList(4) { i -> scColors.getOrElse(i) { 0 }.coerceIn(0, 7) }
+                        next[sIdx] = (next[sIdx] + 1) % 8
                         vm.updateGlobal(g.copy(sceneLedColors = next))
                     },
                     border = BorderStroke(1.dp, col),

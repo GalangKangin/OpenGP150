@@ -114,6 +114,8 @@ impl FootswitchCtrl {
             2 => b"MODE: SCENE",
             3 => b"MODE: HYBRID",
             4 => b"MODE: SETLIST",
+            10 => b"GAIN APPLIED",
+            11 => b"STRUM GUITAR",
             _ => b"MODE: PRESET",
         }
     }

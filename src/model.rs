@@ -11,7 +11,10 @@ use opengp150_core::nam::{
     A2_LITE_WEIGHT_COUNT, NAM_MAX_CHANNELS, NAM_MAX_LAYERS, NamA2LiteEngine, NamActivation,
     OPNM_MAGIC, OPNM_WIRE_LEN,
 };
-use opengp150_core::whitebox::OWBX_MAGIC;
+use opengp150_core::whitebox::{
+    BUILTIN_AMP_COUNT, BUILTIN_AMP_METAS, OWBX_MAGIC, WB_STAGE_POWER, WB_STAGE_PRE,
+    WB_STAGE_PREAMP, WB_STAGE_TONESTACK, WhiteboxRoutingPreset, parse_builtin_amp_name,
+};
 pub use opengp150_core::{PRESET_LEN, ParamTaper, ParamUnit};
 
 pub const IMPORT_RECORD_LEN: usize = 0x201c; // 8220 bytes
@@ -357,7 +360,7 @@ fn build_effects_db() -> EffectsDb {
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::WhammyMode => [
+                                ParamUnit::PitchBendMode => [
                                     "+2 Oct (+24st)",
                                     "+1 Oct (+12st)",
                                     "+5th (+7st)",
@@ -378,11 +381,11 @@ fn build_effects_db() -> EffectsDb {
                                 .into_iter()
                                 .map(str::to_string)
                                 .collect(),
-                                ParamUnit::WhammyFeel => ["Classic", "Smooth"]
+                                ParamUnit::PitchBendFeel => ["Classic", "Smooth"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
-                                ParamUnit::WhammyDir => ["Normal", "Invert"]
+                                ParamUnit::PitchBendDir => ["Normal", "Invert"]
                                     .into_iter()
                                     .map(str::to_string)
                                     .collect(),
@@ -4395,13 +4398,120 @@ fn parse_numeric_with_unit(raw: &str, line_no: usize, key: &str) -> Result<f32, 
         .map_err(|_| format!("line {line_no}: invalid number '{raw}' for '{key}'"))
 }
 
+pub fn whitebox_stage_token(stage: u8) -> &'static str {
+    match stage {
+        WB_STAGE_PRE => "pre",
+        WB_STAGE_PREAMP => "preamp",
+        WB_STAGE_TONESTACK => "tonestack",
+        WB_STAGE_POWER => "power",
+        _ => "pre",
+    }
+}
+
+pub fn whitebox_stage_label(stage: u8) -> &'static str {
+    match stage {
+        WB_STAGE_PRE => "Pre-EQ",
+        WB_STAGE_PREAMP => "Preamp",
+        WB_STAGE_TONESTACK => "Tone Stack",
+        WB_STAGE_POWER => "Power & Out",
+        _ => "Pre-EQ",
+    }
+}
+
+pub fn parse_whitebox_stage_token(raw: &str) -> Option<u8> {
+    let low = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    match low.as_str() {
+        "pre" | "input" | "pre_eq" | "hpf" | "0" => Some(WB_STAGE_PRE),
+        "preamp" | "gain" | "clip" | "drive" | "1" => Some(WB_STAGE_PREAMP),
+        "tonestack" | "tone_stack" | "eq" | "tone" | "stack" | "2" => Some(WB_STAGE_TONESTACK),
+        "power" | "poweramp" | "power_amp" | "tx" | "sag" | "output" | "3" => Some(WB_STAGE_POWER),
+        _ => None,
+    }
+}
+
+pub fn whitebox_routing_order_csv(order: [u8; 4]) -> String {
+    format!(
+        "{}, {}, {}, {}",
+        whitebox_stage_token(order[0]),
+        whitebox_stage_token(order[1]),
+        whitebox_stage_token(order[2]),
+        whitebox_stage_token(order[3]),
+    )
+}
+
+pub fn parse_whitebox_routing_order(raw: &str, line_no: usize) -> Result<[u8; 4], String> {
+    let cleaned = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '[' || c == ']');
+    let parts: Vec<&str> = cleaned
+        .split(|c| c == ',' || c == '>' || c == '|')
+        .map(|p| p.trim().trim_start_matches('-').trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "line {line_no}: routing order must contain 4 distinct stages (pre, preamp, tonestack, power), got '{raw}'"
+        ));
+    }
+    let mut out = [0u8; 4];
+    let mut seen = [false; 4];
+    for (i, tok) in parts.iter().enumerate() {
+        let Some(st) = parse_whitebox_stage_token(tok) else {
+            return Err(format!(
+                "line {line_no}: unknown routing stage '{tok}' (expected pre, preamp, tonestack, power)"
+            ));
+        };
+        if seen[st as usize] {
+            return Err(format!(
+                "line {line_no}: duplicate routing stage '{tok}' in order '{raw}'"
+            ));
+        }
+        seen[st as usize] = true;
+        out[i] = st;
+    }
+    Ok(out)
+}
+
+pub fn whitebox_schematic_token(id: u8) -> &'static str {
+    let idx = (id as usize).min(BUILTIN_AMP_COUNT - 1);
+    match idx {
+        0 => "dblcal",
+        1 => "chim30",
+        2 => "stk800",
+        3 => "ct120",
+        4 => "sol100",
+        5 => "trdch1",
+        6 => "trdch2",
+        _ => "trdch3",
+    }
+}
+
+pub fn parse_whitebox_schematic_token(raw: &str) -> Option<u8> {
+    let cleaned = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if let Ok(n) = cleaned.parse::<usize>()
+        && n < BUILTIN_AMP_COUNT
+    {
+        return Some(n as u8);
+    }
+    parse_builtin_amp_name(cleaned).map(|id| id as u8)
+}
+
 /// Formats a `WhiteboxSpec` as a human-editable Whitebox Netlist circuit config text file.
 pub fn export_whitebox_netlist_text(spec: &WhiteboxSpec) -> String {
     let s = (*spec).clamped();
     let name_raw = if s.name_str().is_empty() { "Custom Circuit" } else { s.name_str() };
     let name = name_raw.replace('"', "'");
+    let preset_tok = s.routing_preset().token();
+    let order_csv = whitebox_routing_order_csv(s.routing_order);
+    let schem_tok = whitebox_schematic_token(s.active_schematic_id);
     format!(
         "# OpenGP150 Whitebox Netlist Circuit Definition\n\
+[routing]\n\
+preset = {preset_tok}   # classic | mid_stack | post_preamp_eq | pre_stack | custom\n\
+order = {order_csv}\n\
+schematic = {schem_tok}   # dblcal | chim30 | stk800 | ct120 | sol100 | trdch1 | trdch2 | trdch3\n\n\
 [amp]\n\
 name = \"{name}\"\n\
 enabled = {}\n\
@@ -4467,6 +4577,8 @@ fn strip_netlist_comment(raw: &str) -> &str {
 pub fn parse_whitebox_netlist_text(text: &str) -> Result<WhiteboxSpec, String> {
     let mut spec = WhiteboxSpec::preset(0);
     let mut seen_fields = 0usize;
+    let mut explicit_preset: Option<WhiteboxRoutingPreset> = None;
+    let mut explicit_order: Option<[u8; 4]> = None;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -4477,7 +4589,7 @@ pub fn parse_whitebox_netlist_text(text: &str) -> Result<WhiteboxSpec, String> {
         if line.starts_with('[') && line.ends_with(']') {
             let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
             match sec.as_str() {
-                "amp" | "preamp" | "power" | "tonestack" | "output" => continue,
+                "routing" | "amp" | "preamp" | "power" | "tonestack" | "output" => continue,
                 _ => return Err(format!("line {line_no}: unknown section '[{sec}]'")),
             }
         }
@@ -4490,6 +4602,33 @@ pub fn parse_whitebox_netlist_text(text: &str) -> Result<WhiteboxSpec, String> {
         seen_fields += 1;
 
         match key.as_str() {
+            "preset" | "routing_preset" => {
+                let cleaned = val.trim_matches(|c| c == '"' || c == '\'');
+                let Some(p) = WhiteboxRoutingPreset::from_token(cleaned) else {
+                    return Err(format!(
+                        "line {line_no}: unknown routing preset '{cleaned}' (expected classic, mid_stack, post_preamp_eq, pre_stack, custom)"
+                    ));
+                };
+                explicit_preset = Some(p);
+            }
+            "order" | "routing_order" => {
+                explicit_order = Some(parse_whitebox_routing_order(val, line_no)?);
+            }
+            "schematic" | "active_schematic" | "builtin_amp" => {
+                let Some(id) = parse_whitebox_schematic_token(val) else {
+                    return Err(format!(
+                        "line {line_no}: unknown schematic amp '{val}' (expected dblcal..trdch3)"
+                    ));
+                };
+                spec.active_schematic_id = id;
+            }
+            "routing_code" => {
+                let code = val
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .parse::<u8>()
+                    .map_err(|_| format!("line {line_no}: invalid routing_code '{val}'"))?;
+                spec.apply_routing_code(code);
+            }
             "name" | "model" => spec.set_name(val.trim_matches(|c| c == '"' || c == '\'')),
             "enabled" | "active" => {
                 let low = val.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
@@ -4541,6 +4680,23 @@ pub fn parse_whitebox_netlist_text(text: &str) -> Result<WhiteboxSpec, String> {
     if seen_fields == 0 {
         return Err("whitebox netlist text config contains no parameters".to_string());
     }
+    if explicit_preset == Some(WhiteboxRoutingPreset::MidStack)
+        && (explicit_order.is_none()
+            || explicit_order
+                == Some([
+                    WB_STAGE_PRE,
+                    WB_STAGE_PREAMP,
+                    WB_STAGE_TONESTACK,
+                    WB_STAGE_POWER,
+                ]))
+    {
+        spec.set_routing_preset(WhiteboxRoutingPreset::MidStack);
+    } else if let Some(ord) = explicit_order {
+        spec.routing_order = ord;
+        spec.mid_stack_split = false;
+    } else if let Some(preset) = explicit_preset {
+        spec.set_routing_preset(preset);
+    }
     Ok(spec.clamped())
 }
 
@@ -4585,6 +4741,46 @@ pub fn prepare_whitebox_effect(bytes: &[u8]) -> Result<Vec<u8>, String> {
         spec.presence = f("presence", spec.presence);
         spec.mix = f("mix", spec.mix);
         spec.level_db = f("level_db", spec.level_db);
+        if let Some(p_str) = v.get("routing_preset").and_then(|x| x.as_str())
+            && let Some(p) = WhiteboxRoutingPreset::from_token(p_str)
+        {
+            spec.set_routing_preset(p);
+        }
+        if let Some(arr) = v.get("routing_order").and_then(|x| x.as_array())
+            && arr.len() == 4
+        {
+            let mut ord = [0u8; 4];
+            let mut ok = true;
+            let mut seen = [false; 4];
+            for (i, item) in arr.iter().enumerate() {
+                let st = item
+                    .as_u64()
+                    .and_then(|n| if n < 4 { Some(n as u8) } else { None })
+                    .or_else(|| item.as_str().and_then(parse_whitebox_stage_token));
+                if let Some(s_id) = st
+                    && !seen[s_id as usize]
+                {
+                    seen[s_id as usize] = true;
+                    ord[i] = s_id;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                spec.routing_order = ord;
+            }
+        }
+        if let Some(ms) = v.get("mid_stack_split").and_then(|x| x.as_bool()) {
+            spec.mid_stack_split = ms;
+        }
+        if let Some(sc) = v.get("active_schematic_id").and_then(|x| x.as_u64()) {
+            spec.active_schematic_id = (sc as usize).min(BUILTIN_AMP_COUNT - 1) as u8;
+        } else if let Some(sc_str) = v.get("active_schematic").and_then(|x| x.as_str())
+            && let Some(id) = parse_whitebox_schematic_token(sc_str)
+        {
+            spec.active_schematic_id = id;
+        }
 
         let mut out = vec![0u8; OWBX_WIRE_LEN];
         spec.clamped().encode(out.as_mut_slice().try_into().unwrap());
@@ -4604,6 +4800,11 @@ pub fn export_whitebox_json(spec: &WhiteboxSpec) -> String {
         "format": "opengp150-whitebox-v1",
         "name": s.name_str(),
         "topology": s.topology,
+        "routing_preset": s.routing_preset().token(),
+        "routing_order": s.routing_order.iter().map(|&st| whitebox_stage_token(st)).collect::<Vec<_>>(),
+        "mid_stack_split": s.mid_stack_split,
+        "active_schematic_id": s.active_schematic_id,
+        "active_schematic": whitebox_schematic_token(s.active_schematic_id),
         "pre_hpf_hz": s.pre_hpf_hz,
         "bright_db": s.bright_db,
         "drive_db": s.drive_db,
@@ -4682,59 +4883,105 @@ pub fn inspect_custom_whitebox(spec: &WhiteboxSpec) -> WhiteboxCircuitReport {
     };
     let hpf_c_nf = 1.0e9 / (2.0 * std::f32::consts::PI * 100_000.0 * s.pre_hpf_hz.max(1.0));
     let miller_c_pf = 1.0e12 / (2.0 * std::f32::consts::PI * 50_000.0 * s.miller_lpf_hz.max(100.0));
-    let stages = vec![
-        WhiteboxStageInspectRow {
-            index: 1,
-            name: "Input Coupling HPF + Bright Shelf".to_string(),
-            primitive: "rc_filter".to_string(),
-            components: format!("R=100k, C_in={hpf_c_nf:.2}nF, Bright={:+.2}dB", s.bright_db),
-            fc_or_bias: format!("fc={:.1} Hz HPF, Drive={:.1} dB", s.pre_hpf_hz, s.drive_db),
-            est_cycles_64: 1800,
+
+    let pre_row = WhiteboxStageInspectRow {
+        index: 0,
+        name: "Input Coupling HPF + Bright Shelf".to_string(),
+        primitive: "rc_filter".to_string(),
+        components: format!("R=100k, C_in={hpf_c_nf:.2}nF, Bright={:+.2}dB", s.bright_db),
+        fc_or_bias: format!("fc={:.1} Hz HPF, Drive={:.1} dB", s.pre_hpf_hz, s.drive_db),
+        est_cycles_64: 1800,
+    };
+    let preamp_row = WhiteboxStageInspectRow {
+        index: 0,
+        name: if s.mid_stack_split {
+            "Preamp Stage 1 (Input Gain)".to_string()
+        } else {
+            "Preamp Nonlinear Stage".to_string()
         },
-        WhiteboxStageInspectRow {
-            index: 2,
-            name: "Preamp Nonlinear Stage".to_string(),
-            primitive: prim.to_string(),
-            components: format!("Knee={:.2}x, Sag_mod={:.2}", s.hardness, s.psu_sag),
-            fc_or_bias: format!("Asym_bias={:+.3}, Coupling HPF~110Hz (2x OS)", s.bias_asym),
-            est_cycles_64: nl_cycles,
+        primitive: prim.to_string(),
+        components: format!("Knee={:.2}x, Sag_mod={:.2}", s.hardness, s.psu_sag),
+        fc_or_bias: format!("Asym_bias={:+.3}, Coupling HPF~110Hz (2x OS)", s.bias_asym),
+        est_cycles_64: nl_cycles,
+    };
+    let miller_row = WhiteboxStageInspectRow {
+        index: 0,
+        name: if s.mid_stack_split {
+            "Preamp Stage 2 + Miller LPF / DC Block".to_string()
+        } else {
+            "Miller Slew LPF + 11 Hz DC Blocker".to_string()
         },
-        WhiteboxStageInspectRow {
-            index: 3,
-            name: "Miller Slew LPF + 11 Hz DC Blocker".to_string(),
-            primitive: "rc_filter".to_string(),
-            components: format!("Req=50k, C_miller={miller_c_pf:.0}pF, R_dc=0.9985"),
-            fc_or_bias: format!("Miller fc={:.0} Hz LPF, DC fc=11.5 Hz", s.miller_lpf_hz),
-            est_cycles_64: 1600,
-        },
-        WhiteboxStageInspectRow {
-            index: 4,
-            name: "Output Transformer + Rectifier Sag".to_string(),
-            primitive: "power_amp".to_string(),
-            components: format!("Sag={:.2}, Tx_sat={:.2}", s.psu_sag, s.tx_sat),
-            fc_or_bias: "B+ compression + core hysteresis".to_string(),
-            est_cycles_64: 2400,
-        },
-        WhiteboxStageInspectRow {
-            index: 5,
-            name: "3-Band Tone Stack + Blend/Trim".to_string(),
-            primitive: "tonestack".to_string(),
-            components: format!(
-                "B={:.0}% M={:.0}% T={:.0}% Pres={:.0}%",
-                s.bass, s.mid, s.treble, s.presence
-            ),
-            fc_or_bias: format!("260Hz/2.2kHz, Mix={:.0}%, Trim={:+.1}dB", s.mix, s.level_db),
-            est_cycles_64: 2200,
-        },
-    ];
+        primitive: "rc_filter".to_string(),
+        components: format!("Req=50k, C_miller={miller_c_pf:.0}pF, R_dc=0.9985"),
+        fc_or_bias: format!("Miller fc={:.0} Hz LPF, DC fc=11.5 Hz", s.miller_lpf_hz),
+        est_cycles_64: 1600,
+    };
+    let tone_row = WhiteboxStageInspectRow {
+        index: 0,
+        name: "3-Band Tone Stack + Presence".to_string(),
+        primitive: "tonestack".to_string(),
+        components: format!(
+            "B={:.0}% M={:.0}% T={:.0}% Pres={:.0}%",
+            s.bass, s.mid, s.treble, s.presence
+        ),
+        fc_or_bias: format!("260Hz/2.2kHz, Mix={:.0}%, Trim={:+.1}dB", s.mix, s.level_db),
+        est_cycles_64: 2200,
+    };
+    let power_row = WhiteboxStageInspectRow {
+        index: 0,
+        name: "Output Transformer + Rectifier Sag".to_string(),
+        primitive: "power_amp".to_string(),
+        components: format!("Sag={:.2}, Tx_sat={:.2}", s.psu_sag, s.tx_sat),
+        fc_or_bias: "B+ compression + core hysteresis".to_string(),
+        est_cycles_64: 2400,
+    };
+
+    let mut stages = Vec::with_capacity(5);
+    if s.mid_stack_split {
+        stages.push(pre_row);
+        stages.push(preamp_row);
+        stages.push(tone_row);
+        stages.push(miller_row);
+        stages.push(power_row);
+    } else {
+        for &st in &s.routing_order {
+            match st {
+                WB_STAGE_PRE => stages.push(pre_row.clone()),
+                WB_STAGE_PREAMP => {
+                    stages.push(preamp_row.clone());
+                    stages.push(miller_row.clone());
+                }
+                WB_STAGE_TONESTACK => stages.push(tone_row.clone()),
+                WB_STAGE_POWER => stages.push(power_row.clone()),
+                _ => {}
+            }
+        }
+    }
+    for (i, row) in stages.iter_mut().enumerate() {
+        row.index = i + 1;
+    }
+
     let total: u32 = stages.iter().map(|r| r.est_cycles_64).sum();
+    let route_desc = if s.mid_stack_split {
+        "Mid-Stack (Pre -> Gain S1 -> Tone Stack -> Gain S2 -> Power)".to_string()
+    } else {
+        format!(
+            "{} ({} -> {} -> {} -> {})",
+            s.routing_preset().label(),
+            whitebox_stage_label(s.routing_order[0]),
+            whitebox_stage_label(s.routing_order[1]),
+            whitebox_stage_label(s.routing_order[2]),
+            whitebox_stage_label(s.routing_order[3]),
+        )
+    };
+    let active_schem = BUILTIN_AMP_METAS[(s.active_schematic_id as usize).min(BUILTIN_AMP_COUNT - 1)].short_name;
     WhiteboxCircuitReport {
         title: format!(
             "{} [Custom Whitebox/OWBX, {}]",
             if s.name_str().is_empty() { "Unnamed Whitebox" } else { s.name_str() },
             if s.enabled { "ACTIVE" } else { "Bypassed" }
         ),
-        topology: topo.label().to_string(),
+        topology: format!("{} | Routing: {} | Schematic: {}", topo.label(), route_desc, active_schem),
         oversampling: 2,
         est_total_cycles_64: total,
         est_cpu_pct: (total as f32) * (100.0 / 800_000.0),

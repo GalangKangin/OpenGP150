@@ -145,12 +145,37 @@ pub const SW_FS_A: u16 = 1 << 10;     // GPIO3[2] Left Footswitch A
 pub const SW_FS_B: u16 = 1 << 11;     // GPIO3[3] Right Footswitch B
 pub const SW_PARA_PUSH: u16 = 1 << 12;// GPIO2[26] PARA rotary push
 
-// 74HC595 active-high bitmask constants (inverted at `shift_reg_exchange`)
+// 74HC595 active-high bitmask constants (inverted at `shift_reg_exchange`).
+// Verified against stock GP-150 V1.1.1 ITCM `0x0000cde8` + RGB bit table at `0x00033658`:
+//   LED 3 (FS A): R=bit 0, G=bit 1, B=bit 2
+//   LED 4 (FS B): R=bit 3, G=bit 4, B=bit 5
 pub const LED_FS_A_R: u8 = 1 << 0;
 pub const LED_FS_A_G: u8 = 1 << 1;
+pub const LED_FS_A_B: u8 = 1 << 2;
 pub const LED_FS_B_R: u8 = 1 << 3;
 pub const LED_FS_B_G: u8 = 1 << 4;
 pub const LED_FS_B_B: u8 = 1 << 5;
+
+/// Encodes active-high 74HC595 RGB bits for footswitch `fs_idx` (`0 = FS A`, `1 = FS B`)
+/// and `color_id` (`0=Off, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan, 7=White`).
+#[inline]
+pub const fn encode_fs_led_bits(fs_idx: u8, color_id: u8) -> u8 {
+    let (r, g, b) = if fs_idx == 0 {
+        (LED_FS_A_R, LED_FS_A_G, LED_FS_A_B)
+    } else {
+        (LED_FS_B_R, LED_FS_B_G, LED_FS_B_B)
+    };
+    match color_id {
+        1 => r,         // Red
+        2 => g,         // Green
+        3 => r | g,     // Amber (R+G)
+        4 => b,         // Blue
+        5 => r | b,     // Magenta (R+B)
+        6 => g | b,     // Cyan (G+B)
+        7 => r | g | b, // White (R+G+B: FS A = 0x07, FS B = 0x38)
+        _ => 0,         // Off
+    }
+}
 
 /// Hardware rotary quadrature encoder bases (`ENC1`..`ENC4` = PARA, Quick Knob 1..3).
 const ENC_BASES: [usize; 4] = [0x403C_8000, 0x403C_C000, 0x403D_0000, 0x403D_4000];

@@ -413,8 +413,23 @@ class MainViewModel : ViewModel() {
         private set
     private val sceneSyncReducer = SceneSyncReducer(preset)
     val sceneSyncState: StateFlow<SceneSyncState> = sceneSyncReducer.state
-    private val _customLcdLayout = MutableStateFlow(org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(1))
+    private val _customLcdScreens = MutableStateFlow(
+        List(3) { sid ->
+            org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(if (sid == 0) 0 else if (sid == 1) 2 else 4, sid)
+        },
+    )
+    val customLcdScreens: StateFlow<List<org.opengp150.suite.protocol.CustomLcdLayout>> = _customLcdScreens.asStateFlow()
+    private val _customLcdLayout = MutableStateFlow(_customLcdScreens.value[0])
     val customLcdLayout: StateFlow<org.opengp150.suite.protocol.CustomLcdLayout> = _customLcdLayout.asStateFlow()
+    private val _whiteboxSpec = MutableStateFlow(org.opengp150.suite.protocol.WhiteboxSpec())
+    val whiteboxSpec: StateFlow<org.opengp150.suite.protocol.WhiteboxSpec> = _whiteboxSpec.asStateFlow()
+    private val _namDiag = MutableStateFlow<org.opengp150.suite.protocol.NamDiagSnapshot?>(null)
+    val namDiag: StateFlow<org.opengp150.suite.protocol.NamDiagSnapshot?> = _namDiag.asStateFlow()
+    private val _wbCycles = MutableStateFlow(0L)
+    val wbCycles: StateFlow<Long> = _wbCycles.asStateFlow()
+    var whiteboxInspectIdx by mutableIntStateOf(0)
+    var whiteboxAutoSeed by mutableStateOf(false)
+    var whiteboxNetlistText by mutableStateOf(org.opengp150.suite.protocol.WhiteboxSpec().toAmpNetlist())
     var looper by mutableStateOf(LooperStatus())
         private set
 
@@ -812,7 +827,16 @@ class MainViewModel : ViewModel() {
             refreshGlobalSettings()
             if (generation != connectionGeneration) return@launch
             transport.getTuner()?.let { tuner = it }
-            transport.getCustomLcdLayout()?.let { _customLcdLayout.value = it }
+            for (sid in 0 until 3) {
+                transport.getCustomLcdLayout(sid)?.let { lay ->
+                    val next = _customLcdScreens.value.toMutableList()
+                    next[sid] = lay
+                    _customLcdScreens.value = next
+                    if (sid == 0) _customLcdLayout.value = lay
+                }
+            }
+            transport.getWhitebox()?.let { applyRemoteWhitebox(it) }
+            transport.getNamDiag()?.let { applyRemoteNamDiag(it) }
             transport.getDrum()?.let { drum = it }
             transport.getActiveScene()?.let { activeScene = it }
             transport.getLooperStatus()?.let { looper = it }
@@ -1227,19 +1251,138 @@ class MainViewModel : ViewModel() {
         return true
     }
 
-    fun saveCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout) {
-        _customLcdLayout.value = layout
+    fun saveCustomLcdLayout(
+        layout: org.opengp150.suite.protocol.CustomLcdLayout,
+        activateCustom: Boolean = false,
+    ) {
+        val sid = layout.screenId.coerceIn(0, 2)
+        val nextFlags = if (activateCustom) {
+            layout.flags or org.opengp150.suite.protocol.CustomLcdLayout.FLAG_ACTIVATE_CUSTOM_VIEW or
+                org.opengp150.suite.protocol.CustomLcdLayout.FLAG_SCREEN_ENABLED
+        } else {
+            layout.flags
+        }
+        val stamped = layout.copy(screenId = sid, flags = nextFlags)
+        val list = _customLcdScreens.value.toMutableList()
+        list[sid] = stamped
+        _customLcdScreens.value = list
+        if (sid == 0) _customLcdLayout.value = stamped
+        if (activateCustom) {
+            updateGlobal(global.copy(startupView = GlobalSettings.STARTUP_VIEW_CUSTOM))
+        }
         viewModelScope.launch {
-            transport.setCustomLcdLayout(layout)?.let { _customLcdLayout.value = it }
+            transport.setCustomLcdLayout(stamped)?.let { ack ->
+                val ackList = _customLcdScreens.value.toMutableList()
+                ackList[ack.screenId.coerceIn(0, 2)] = ack
+                _customLcdScreens.value = ackList
+                if (ack.screenId == 0) _customLcdLayout.value = ack
+            }
         }
     }
 
-    fun resetCustomLcdLayout(templateIdx: Int) {
-        val fallback = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(templateIdx)
-        _customLcdLayout.value = fallback
+    fun resetCustomLcdLayout(templateIdx: Int, screenId: Int = 0) {
+        val sid = screenId.coerceIn(0, 2)
+        val fallback = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(templateIdx, sid)
+        val list = _customLcdScreens.value.toMutableList()
+        list[sid] = fallback
+        _customLcdScreens.value = list
+        if (sid == 0) _customLcdLayout.value = fallback
         viewModelScope.launch {
-            transport.resetCustomLcdLayout(templateIdx)?.let { _customLcdLayout.value = it }
+            transport.resetCustomLcdLayout(templateIdx, sid)?.let { ack ->
+                val ackList = _customLcdScreens.value.toMutableList()
+                ackList[sid] = ack
+                _customLcdScreens.value = ackList
+                if (sid == 0) _customLcdLayout.value = ack
+            }
         }
+    }
+
+    /** Silent one-way telemetry apply — never echoes writes back to pedal. */
+    fun applyRemoteWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec) {
+        val clean = spec.clamped()
+        _whiteboxSpec.value = clean
+        whiteboxNetlistText = clean.toAmpNetlist()
+        if (!clean.enabled) {
+            whiteboxInspectIdx = clean.activeSchematicId
+        }
+    }
+
+    /** Silent one-way M7F cycle telemetry apply — never echoes writes back to pedal. */
+    fun applyRemoteNamDiag(diag: org.opengp150.suite.protocol.NamDiagSnapshot) {
+        _namDiag.value = diag
+        _wbCycles.value = diag.wbCycles
+    }
+
+    fun refreshWhitebox() {
+        val generation = connectionGeneration
+        viewModelScope.launch {
+            transport.getWhitebox()?.let {
+                if (generation != connectionGeneration) return@launch
+                applyRemoteWhitebox(it)
+            }
+            transport.getNamDiag()?.let {
+                if (generation != connectionGeneration) return@launch
+                applyRemoteNamDiag(it)
+            }
+        }
+    }
+
+    fun pushWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec) {
+        val clean = spec.clamped()
+        _whiteboxSpec.value = clean
+        whiteboxNetlistText = clean.toAmpNetlist()
+        // Keep Slot 4 enabled when custom mode is toggled OFF so built-in schematic amp runs.
+        val updatedMods = preset.modules.map { m ->
+            if (m.slot == 4) m.copy(enabled = true) else m
+        }
+        preset = preset.copy(modules = updatedMods)
+        val generation = connectionGeneration
+        viewModelScope.launch {
+            transport.setWhitebox(clean)?.let { ack ->
+                if (generation != connectionGeneration) return@launch
+                applyRemoteWhitebox(ack)
+            }
+        }
+    }
+
+    fun selectBuiltinSchematic(ampId: Int) {
+        val id = ampId.coerceIn(0, 7)
+        whiteboxInspectIdx = id
+        val cur = _whiteboxSpec.value
+        val next = if (whiteboxAutoSeed) {
+            org.opengp150.suite.protocol.WhiteboxSpec.fromBuiltin(id, enabled = false)
+                .copy(routingOrder = cur.routingOrder, midStackSplit = cur.midStackSplit)
+        } else {
+            cur.copy(enabled = false, activeSchematicId = id)
+        }
+        val ampFxId = BlockCatalog.effectIdForModel(4, id)
+        val updatedMods = preset.modules.map { m ->
+            if (m.slot == 4) m.copy(effectId = ampFxId, enabled = true) else m
+        }
+        preset = preset.copy(modules = updatedMods)
+        pushWhitebox(next)
+        viewModelScope.launch {
+            transport.setBlockEffect(4, ampFxId)
+            transport.setBlockPower(4, true)
+        }
+    }
+
+    fun seedCustomFromInspected() {
+        val id = whiteboxInspectIdx.coerceIn(0, 7)
+        val cur = _whiteboxSpec.value
+        val seeded = org.opengp150.suite.protocol.WhiteboxSpec.fromBuiltin(id, enabled = cur.enabled)
+            .copy(routingOrder = cur.routingOrder, midStackSplit = cur.midStackSplit)
+        pushWhitebox(seeded)
+    }
+
+    fun applyWhiteboxNetlist(text: String) {
+        whiteboxNetlistText = text
+        val parsed = org.opengp150.suite.protocol.WhiteboxSpec.fromAmpNetlist(text, _whiteboxSpec.value)
+        pushWhitebox(parsed)
+    }
+
+    fun resetWhiteboxNetlistFromSliders() {
+        whiteboxNetlistText = _whiteboxSpec.value.toAmpNetlist()
     }
 
     fun updateTuner(next: TunerState) {

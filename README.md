@@ -2,14 +2,14 @@
 
 # OpenGP150
 
-Open-source bare-metal firmware, real-time guitar DSP engine, NAM A2-Lite / Whitebox / UPOLS IR processor, and cross-platform controller suite for the **Valeton GP-150** (NXP i.MX RT1062 Cortex-M7F).
+Open-source bare-metal firmware, real-time guitar DSP engine, NAM A2-Lite / Whitebox / UPOLS IR processor, and cross-platform controller suite for the **GP-150** (NXP i.MX RT1062 Cortex-M7F).
 
-[![Release](https://img.shields.io/badge/Release-v0.6.0--hotfix.3-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.6.0--hotfix.4-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 [![Live Web Simulator](https://img.shields.io/badge/Live_Sim-Rust_WASM-2ea44f.svg?style=flat-square)](https://galangkangin.github.io/OpenGP150/)
 ![Platforms](https://img.shields.io/badge/Suite-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20Qt6%20%C2%B7%20Android-4c566a.svg?style=flat-square)
 
-**Status:** Release `0.6.0-hotfix.3` (`Build #2026122801`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.6.0-hotfix.4` (`Build #2026122901`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 [Website & Live Web Sim](https://galangkangin.github.io/OpenGP150/) · [Releases](https://github.com/GalangKangin/OpenGP150/releases) · [Hardware Safety](docs/HARDWARE_SAFETY.md) · [Changelog](CHANGELOG.md) · [Custom FX SDK](docs/CUSTOM_FX_SDK.md) · [External USB Host](docs/EXTERNAL_HOST.md)
 
@@ -39,6 +39,8 @@ Try the real compiled `opengp150-core` firmware UI & DSP engine directly in your
   - 1:1 analog/studio circuit topologies across Overdrive/Distortion/Fuzz (`720.5 Hz` non-inverting soft-clipper & `+20 dB` boost taper, ganged clean-blend, reverse-filter slew-limited distortion, passive/active tone stacks), 2-stage Opto/VCA/FET dynamics, inductor Wah, **`Poly Drop`** polyphonic down-tuning pitch shifter (`-1..-12 st` & `Oct+Dry`), BBD Chorus/Flanger/Delay, Spring/FDN Reverb, `<1 ms` Noise Gate, **`AMP MIX`** (Dual Amp / Dual NAM A+B), **`5-Band Parametric EQ`**, **`Stereo Delay`**, **4 Gapless Scenes (`S1..S4`) with SDRAM NAM pre-staging**, and a **`3-Minute` (`180 s`) SEMC SDRAM Hardware Looper** (`Pre-FX | Post-FX`).
   - Hardware-safe **`AUTO` (`528–792 MHz`)** + session **`EXTREME` (`864 MHz @ 1.400 V`)** DVFS with `TEMPMON` thermal/battery safety guard, glitch-free Bluetooth A2DP stereo alignment (`BtStereoAligner`), debounced `Norm 1.0` / `Fine 0.1` encoder stepping (`EncoderFilter`), and stock-matched `Main Out` (`Stereo | Mono Sum (L+R) | Left Only`) headroom.
 - **Lossless DTCM-Accelerated `NAM A2-Lite`:** ARMv7E-M tap-outer single-stream kernel (`a2lite_conv_lrelu_head_tap_outer`) with zero-wait `792 MHz` DTCM weight mirror (`7,488 B`) cutting NAM compute by **`-18.3%`** (`283,964 cyc`) at exact **`<= 1e-5` `f32` parity**.
+- **Studio-Level USB Capture & Clickless DFU Cutoff (`v0.6.0-hotfix.4`):** USB recording stays at full studio level (`usb_rec_vol = 80` unity, `100 = +6 dB`) completely decoupled from the physical Master Volume pot, and entering DFU / bootloader cleanly fades and mutes audio before switching with an unmistakable `"ENTERING DFU MODE / AUDIO MUTED - SAFE TO FLASH"` confirmation screen.
+- **Stage & Expression Upgrades (`v0.6.0-hotfix.4`):** Repeat-friendly `EXP 1-A <-> EXP 1-B` toe-switch with configurable **`EXP 1-B Target`** and sensitivity, prominent **`L+R / L ONLY / R ONLY`** routing pill on the `Simplified` rotary block-edit LCD, 2-page **Precision Tuner** quick knobs (`INPUT`, `REF HZ 430–450`, `OFFSET ±50¢`, `OUTPUT`, `DROP 0–4`, `IN GAIN`), fixed **Gain Calibration** apply/post-trim `CLIP`, and **`Master` tube warmth + clean `Output` dB trim** across all 8 Whitebox amps.
 - **Whitebox Schematic Amps & Dual-Mic Cab (`OWBX` v1 / `.amp`):**
   - **8 built-in schematic amp models** across 6 classic topologies: `CaliDoubleClean`, `BritChime30`, `BritStack800`, `CitrusRoar120`, `SoloLead100`, plus 3 channels of `DualTread` (`Ch1`, `Ch2`, `Ch3`), with selectable reactive cabinet impedance loads. Supports user-editable `.amp` netlists — see [examples/Citrus_Roar120_Whitebox.amp](examples/Citrus_Roar120_Whitebox.amp) and [examples/README.md](examples/README.md).
   - **`Matched Cab`** plus 7 enclosure voicings (`4x12 Brit V-Cone`, `4x12 Green Cone`, `4x12 Oversized`, `4x12 Citrus Heavy`, `2x12 Cali Silver`, `2x12 Cobalt Bell`, `1x12 Tweed Pine`), dual blendable studio mics (`Dyn 57`, `Rib 121`, `Cond 87`, `Dyn 421`) with `Position`, `Distance`, `45° Off-Axis`, & `180° Phase`, **`Mono | Stereo`** cab mode, and stereo **Room Mic** depth.
@@ -233,7 +235,7 @@ Unit-impulse measurement across 48 blocks (`48 kHz`) in `DspEngine`:
 | `UPOLS` `2048`-tap FFT Cabinet IR | `0` samples (`0.000 ms`) | `0` samples (`0.000 ms`) | Uniformly partitioned zero-delay FFT convolution |
 | `NAM A2-Lite` (`3ch × 23L` WaveNet) | `0` samples (`0.000 ms`) | `14` samples (`0.292 ms`) | Causal sample-by-sample dilated convolution (zero block buffering) |
 | Oversampled Analog (`Green Skreamer 9` + `Citrus Roar 120` + `5-Band PEQ`) | `8` samples (`0.167 ms`) | `18` samples (`0.375 ms`) | Oversampling anti-aliasing filter group delay |
-| `Whammy WSOLA` Pitch Shifter (`+1 Oct`) | `723` samples (`15.062 ms`) | — | WSOLA pitch-tracking lookahead window when active (`0` when bypassed) |
+| `Pitch Bend WSOLA` Pitch Shifter (`+1 Oct`) | `723` samples (`15.062 ms`) | — | WSOLA pitch-tracking lookahead window when active (`0` when bypassed) |
 
 ### Measured Live GP-150 Hardware Compute & Optimization Progression (`P001`)
 
@@ -269,7 +271,7 @@ Download prebuilt binaries from [GitHub Releases](https://github.com/GalangKangi
 
 | Asset | Platform | Notes |
 | :--- | :--- | :--- |
-| `OpenGP150-FW-<ver>.bin` | Valeton GP-150 | Verified `HTFW` v1 firmware package; always verify with `--verify-fw` before flashing. |
+| `OpenGP150-FW-<ver>.bin` | GP-150 | Verified `HTFW` v1 firmware package; always verify with `--verify-fw` before flashing. |
 | `OpenGP150-Suite-<ver>-macos-arm64.zip` | macOS (Apple Silicon) | Contains ad-hoc signed `GP-150 Custom Suite.app` (`gp150-suite`, `opengp150`, `gp150`). |
 | `OpenGP150-Suite-<ver>-windows-x64.zip` | Windows 10/11 (x64) | Contains windowless GUI (`gp150-suite.exe`), CLI (`opengp150.exe`), `README_WINDOWS.txt`, and `Citrus_Roar120_Whitebox.amp`. |
 | `OpenGP150-Suite-<ver>-linux-x64-qt.tar.gz` | Linux (x64, Qt6) | Contains native Qt6 wrapper (`opengp150-qt`), `opengp150` CLI, `gp150-suite`, `.desktop`, `99-opengp150.rules`, and `install-linux.sh`. |
@@ -347,17 +349,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.6.0-hotfix.3.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.6.0-hotfix.4.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.6.0-hotfix.3.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.6.0-hotfix.4.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.6.0-hotfix.3.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.0-hotfix.3.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.6.0-hotfix.4.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.0-hotfix.4.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.0-hotfix.3.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.0-hotfix.4.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite

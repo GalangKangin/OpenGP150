@@ -71,6 +71,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -92,6 +93,7 @@ import org.opengp150.suite.ui.StudioBottomNav
 import org.opengp150.suite.ui.StudioColors
 import org.opengp150.suite.ui.StudioTopBar
 import org.opengp150.suite.ui.VaultScreen
+import org.opengp150.suite.ui.WhiteboxScreen
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -133,6 +135,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 var tab by rememberSaveable { mutableIntStateOf(0) }
+                var showWhitebox by rememberSaveable { mutableStateOf(false) }
                 val blePermLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
                 ) { grants ->
@@ -223,8 +226,10 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             }
-                            when (tab) {
-                                0 -> RigScreen(vm)
+                            if (showWhitebox) {
+                                WhiteboxScreen(vm = vm, onBack = { showWhitebox = false })
+                            } else when (tab) {
+                                0 -> RigScreen(vm, onOpenWhitebox = { showWhitebox = true })
                                 1 -> StompDeckScreen(vm)
                                 2 -> MidiMapperScreen(vm)
                                 3 -> VaultScreen(vm)

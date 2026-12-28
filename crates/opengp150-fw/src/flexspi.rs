@@ -715,20 +715,17 @@ const SAVE_MAGIC_PRESET: [u8; 4] = *b"OGP1";
 const SAVE_MAGIC_CAB: [u8; 4] = *b"OGC1";
 const SAVE_MAGIC_NAM: [u8; 4] = *b"OGN1";
 
-/// Idles and resets FlexSPI1 cleanly into standard AHB read mode (ITCM-resident) before SoC reset.
+/// Idles and resets FlexSPI1 cleanly into standard Seq 0 (`0x03`) AHB read mode (ITCM-resident) before SoC reset.
 #[unsafe(link_section = ".text.itcm")]
 pub unsafe fn prepare_for_soc_reset() {
     unsafe {
+        let _ = wait_wip_clear();
         let _ = wait_bus_idle();
         mmio_write32(INTR, 0xFFFF_FFFF);
         mmio_write32(IPRXFCR, 1);
         mmio_write32(IPTXFCR, 1);
-        let a1_seq = if check_quad_enabled_sr2() == Some(true) {
-            LutSeq::FastReadQuadIo as u32
-        } else {
-            LutSeq::FastReadSingle as u32
-        };
-        mmio_write32(FLSHA1CR2, a1_seq);
+        // Hand FlexSPI1 to Boot ROM on Seq 0 (universal standard 0x03 Read, valid for any LUT/QE state).
+        mmio_write32(FLSHA1CR2, 0);
         mmio_modify32(MCR0, |v| (v & !(1 << 1)) | (1 << 0)); // Clear MDIS, trigger SWRESET
         let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
         mmio_modify32(MCR0, |v| v & !(1 << 1));
@@ -794,13 +791,51 @@ pub unsafe fn save_globals_with_whitebox_to_flash(
 }
 
 /// Persists `active_slot`, global settings (`<= 156 B`), optional `OWBX` Whitebox (`80 B`) at `FLASH_SAVE_BASE` (`0x00F0_0000`),
-/// and optional `CustomLcdLayout` (`223 B`) atomically at `FLASH_SAVE_BASE + 256` (`0x00F0_0100..0x00F0_01FF`) within the same 4 KB sector.
+/// and optional single-screen `CustomLcdLayout` (`0x00F0_0100`).
+#[allow(dead_code)]
 #[inline(never)]
 pub unsafe fn save_globals_full_to_flash(
     active_slot: u16,
     global_bytes: &[u8],
     whitebox_bytes: Option<&[u8]>,
     custom_lcd: Option<&[u8]>,
+) -> bool {
+    let mut screens = [[0u8; opengp150_core::CUSTOM_LCD_WIRE_LEN]; opengp150_core::CUSTOM_LCD_SCREEN_COUNT];
+    let has_s0 = if let Some(lcd) = custom_lcd {
+        if let Some(decoded) = opengp150_core::CustomLcdLayout::decode(lcd) {
+            decoded.encode(&mut screens[0]);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if has_s0 {
+        // Preserve existing Screens 1..2 if valid in flash before erasing sector.
+        for sid in 1..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+            let mut page = [0u8; 256];
+            if unsafe { ip_read(FLASH_SAVE_BASE + ((sid as u32 + 1) * 256), &mut page) }
+                && let Some(dec) = opengp150_core::CustomLcdLayout::decode(&page[..opengp150_core::CUSTOM_LCD_WIRE_LEN])
+            {
+                dec.encode(&mut screens[sid]);
+            }
+        }
+        unsafe { save_globals_with_lcd_screens_to_flash(active_slot, global_bytes, whitebox_bytes, Some(&screens)) }
+    } else {
+        unsafe { save_globals_with_lcd_screens_to_flash(active_slot, global_bytes, whitebox_bytes, None) }
+    }
+}
+
+/// Persists `active_slot`, global settings (`<= 156 B`), optional `OWBX` Whitebox (`80 B`) at `0x00F0_0000`,
+/// and all 3 `OGL2` `CustomLcdLayout` screens atomically inside the same 4 KB sector (`0x00F0_0100..0x00F0_03FF`).
+/// ZERO new flash sectors and ZERO SPI NOR status register writes.
+#[inline(never)]
+pub unsafe fn save_globals_with_lcd_screens_to_flash(
+    active_slot: u16,
+    global_bytes: &[u8],
+    whitebox_bytes: Option<&[u8]>,
+    custom_screens: Option<&[[u8; opengp150_core::CUSTOM_LCD_WIRE_LEN]; opengp150_core::CUSTOM_LCD_SCREEN_COUNT]>,
 ) -> bool {
     let len = global_bytes.len();
     if len > 156 {
@@ -824,21 +859,22 @@ pub unsafe fn save_globals_full_to_flash(
     let crc = opengp150_core::crc16_modbus(&buf[0..254]);
     buf[254..256].copy_from_slice(&crc.to_le_bytes());
 
-    let mut lcd_page = [0u8; 256];
-    let has_lcd_page = if let Some(lcd) = custom_lcd {
-        if lcd.len() == opengp150_core::CUSTOM_LCD_WIRE_LEN {
-            lcd_page[..lcd.len()].copy_from_slice(lcd);
-            true
-        } else {
-            false
+    let mut lcd_pages = [[0u8; 256]; opengp150_core::CUSTOM_LCD_SCREEN_COUNT];
+    let mut has_page = [false; opengp150_core::CUSTOM_LCD_SCREEN_COUNT];
+    for sid in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+        if let Some(sc) = custom_screens {
+            let src = &sc[sid];
+            if &src[0..4] == &opengp150_core::CUSTOM_LCD_MAGIC {
+                lcd_pages[sid][..opengp150_core::CUSTOM_LCD_WIRE_LEN].copy_from_slice(src);
+                has_page[sid] = true;
+            }
+        } else if unsafe { ip_read(FLASH_SAVE_BASE + ((sid as u32 + 1) * 256), &mut lcd_pages[sid]) }
+            && (lcd_pages[sid][0..4] == opengp150_core::CUSTOM_LCD_MAGIC
+                || lcd_pages[sid][0..4] == opengp150_core::CUSTOM_LCD_MAGIC_V1)
+        {
+            has_page[sid] = true;
         }
-    } else if unsafe { ip_read(FLASH_SAVE_BASE + 256, &mut lcd_page) }
-        && lcd_page[0..4] == opengp150_core::CUSTOM_LCD_MAGIC
-    {
-        true
-    } else {
-        false
-    };
+    }
 
     for _attempt in 0..2 {
         let ok0 = unsafe {
@@ -849,12 +885,17 @@ pub unsafe fn save_globals_full_to_flash(
         if !ok0 {
             continue;
         }
-        if !has_lcd_page
-            || unsafe {
-                program_span(FLASH_SAVE_BASE + 256, &lcd_page)
-                    && verify_span_ip(FLASH_SAVE_BASE + 256, &lcd_page)
+        let mut all_ok = true;
+        for sid in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+            if has_page[sid] {
+                let addr = FLASH_SAVE_BASE + ((sid as u32 + 1) * 256);
+                if !unsafe { program_span(addr, &lcd_pages[sid]) && verify_span_ip(addr, &lcd_pages[sid]) } {
+                    all_ok = false;
+                    break;
+                }
             }
-        {
+        }
+        if all_ok {
             return true;
         }
     }
@@ -867,16 +908,39 @@ pub unsafe fn load_globals_with_whitebox_from_flash(
     global_bytes: &mut [u8],
     whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
 ) -> Option<(u16, usize)> {
-    unsafe { load_globals_full_from_flash(global_bytes, whitebox_out, None) }
+    unsafe { load_globals_with_lcd_screens_from_flash(global_bytes, whitebox_out, None) }
 }
 
 /// Loads persisted `(active_slot, global_len)`, global settings, optional `OWBX` Whitebox (`0x00F0_0000`),
-/// and optional `CustomLcdLayout` (`0x00F0_0100`, 223 B; left untouched/zeroed if absent or invalid).
+/// and optional Screen 0 `CustomLcdLayout` (`0x00F0_0100`, auto-migrating legacy `OGL1`).
+#[allow(dead_code)]
 #[inline(never)]
 pub unsafe fn load_globals_full_from_flash(
     global_bytes: &mut [u8],
     whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
     custom_lcd_out: Option<&mut [u8; opengp150_core::CUSTOM_LCD_WIRE_LEN]>,
+) -> Option<(u16, usize)> {
+    let mut screens = [[0u8; opengp150_core::CUSTOM_LCD_WIRE_LEN]; opengp150_core::CUSTOM_LCD_SCREEN_COUNT];
+    let res = unsafe {
+        load_globals_with_lcd_screens_from_flash(
+            global_bytes,
+            whitebox_out,
+            if custom_lcd_out.is_some() { Some(&mut screens) } else { None },
+        )
+    };
+    if let Some(dst) = custom_lcd_out {
+        *dst = screens[0];
+    }
+    res
+}
+
+/// Loads persisted `(active_slot, global_len)`, global settings, optional `OWBX` Whitebox (`0x00F0_0000`),
+/// and all 3 `OGL2` `CustomLcdLayout` screens (`0x00F0_0100..0x00F0_03FF`, auto-migrating legacy `OGL1` at `0x00F0_0100`).
+#[inline(never)]
+pub unsafe fn load_globals_with_lcd_screens_from_flash(
+    global_bytes: &mut [u8],
+    whitebox_out: Option<&mut [u8; opengp150_core::whitebox::OWBX_WIRE_LEN]>,
+    custom_screens_out: Option<&mut [[u8; opengp150_core::CUSTOM_LCD_WIRE_LEN]; opengp150_core::CUSTOM_LCD_SCREEN_COUNT]>,
 ) -> Option<(u16, usize)> {
     let mut buf = [0u8; 256];
     if !unsafe { ip_read(FLASH_SAVE_BASE, &mut buf) } {
@@ -905,15 +969,28 @@ pub unsafe fn load_globals_full_from_flash(
     {
         wb_dst.copy_from_slice(&buf[64..64 + opengp150_core::whitebox::OWBX_WIRE_LEN]);
     }
-    if let Some(lcd_dst) = custom_lcd_out {
+    if let Some(screens_dst) = custom_screens_out {
         let mut lcd_page = [0u8; 256];
-        if unsafe { ip_read(FLASH_SAVE_BASE + 256, &mut lcd_page) }
-            && opengp150_core::CustomLcdLayout::decode(
-                &lcd_page[..opengp150_core::CUSTOM_LCD_WIRE_LEN],
-            )
-            .is_some()
-        {
-            lcd_dst.copy_from_slice(&lcd_page[..opengp150_core::CUSTOM_LCD_WIRE_LEN]);
+        for sid in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+            let addr = FLASH_SAVE_BASE + ((sid as u32 + 1) * 256);
+            if unsafe { ip_read(addr, &mut lcd_page) } {
+                // Accept both OGL2 (252 B) and legacy OGL1 (223 B on screen 0) cleanly!
+                let decoded = opengp150_core::CustomLcdLayout::decode(
+                    &lcd_page[..opengp150_core::CUSTOM_LCD_WIRE_LEN],
+                )
+                .or_else(|| {
+                    if sid == 0 {
+                        opengp150_core::CustomLcdLayout::decode(
+                            &lcd_page[..opengp150_core::CUSTOM_LCD_V1_WIRE_LEN],
+                        )
+                    } else {
+                        None
+                    }
+                });
+                if let Some(layout) = decoded {
+                    layout.encode(&mut screens_dst[sid]);
+                }
+            }
         }
     }
     Some((u16::from_le_bytes([buf[4], buf[5]]), len))

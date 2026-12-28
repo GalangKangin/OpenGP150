@@ -76,11 +76,11 @@ pub struct PortPair {
     pub is_gp150: bool,
 }
 
-/// True for any port name the stock Valeton or OpenGP150 firmware can enumerate under
-/// (case-insensitive: "GP-150", "GP150", "OpenGP150", "Valeton GP-150 MIDI" ...).
+/// True for any port name the stock GP-150 or OpenGP150 firmware can enumerate under
+/// (case-insensitive: "GP-150", "GP150", "OpenGP150", "GP-150 MIDI" ...).
 pub fn looks_like_gp150(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["gp-1", "gp1", "valeton", "opengp", "open gp"].iter().any(|k| n.contains(k))
+    ["gp-1", "gp1", "opengp", "open gp"].iter().any(|k| n.contains(k))
 }
 
 /// Normalizes CoreMIDI/ALSA/WinMM port names so that "GP-150 MIDI In" and "GP-150 MIDI Out" match.
@@ -1505,7 +1505,12 @@ impl TargetLink {
     }
 
     pub fn get_custom_lcd_layout(&mut self) -> Result<CustomLcdLayout, String> {
-        self.custom_exchange(CMD_CUSTOM_LCD_LAYOUT, &[0], CustomLcdLayout::decode)
+        self.get_custom_lcd_layout_screen(opengp150_core::CUSTOM_LCD_SCREEN_HOME)
+    }
+
+    pub fn get_custom_lcd_layout_screen(&mut self, screen_id: u8) -> Result<CustomLcdLayout, String> {
+        let sid = screen_id.min((opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        self.custom_exchange(CMD_CUSTOM_LCD_LAYOUT, &[0, sid], CustomLcdLayout::decode)
     }
 
     pub fn set_custom_lcd_layout(
@@ -1524,11 +1529,17 @@ impl TargetLink {
         &mut self,
         template_idx: u8,
     ) -> Result<CustomLcdLayout, String> {
-        self.custom_exchange(
-            CMD_CUSTOM_LCD_LAYOUT,
-            &[2, template_idx.min(3)],
-            CustomLcdLayout::decode,
-        )
+        self.reset_custom_lcd_layout_screen(template_idx, opengp150_core::CUSTOM_LCD_SCREEN_HOME)
+    }
+
+    pub fn reset_custom_lcd_layout_screen(
+        &mut self,
+        template_idx: u8,
+        screen_id: u8,
+    ) -> Result<CustomLcdLayout, String> {
+        let tpl = template_idx.min((opengp150_core::CUSTOM_LCD_TEMPLATE_COUNT - 1) as u8);
+        let sid = screen_id.min((opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        self.custom_exchange(CMD_CUSTOM_LCD_LAYOUT, &[2, tpl, sid], CustomLcdLayout::decode)
     }
 
     pub fn get_tuner(&mut self) -> Result<TunerState, String> {
@@ -2319,7 +2330,7 @@ where
         })();
 
         if let Err(err) = region_res {
-            // Valeton Suite (0x2047c4..0x204838) sends CMD_MODE2_FW_CLOSE (0x00040) ONLY on failure to abort.
+            // Stock GP-150 Suite (0x2047c4..0x204838) sends CMD_MODE2_FW_CLOSE (0x00040) ONLY on failure to abort.
             let _ = send_cmd(
                 0,
                 CMD_MODE2_FW_CLOSE,

@@ -72,7 +72,7 @@ data class OgpSharePayload(
         val raw = ByteArray(bodyLen + 4)
         var off = 0
         raw[off++] = version.toByte()
-        for (i in 0 until 4) raw[off++] = sceneLedColors.getOrElse(i) { 2 }.coerceIn(0, 6).toByte()
+        for (i in 0 until 4) raw[off++] = sceneLedColors.getOrElse(i) { 2 }.coerceIn(0, GlobalSettings.FS_LED_MAX).toByte()
         System.arraycopy(preset, 0, raw, off, PRESET_LEN); off += PRESET_LEN
         System.arraycopy(ctrl, 0, raw, off, ctrl.size); off += ctrl.size
         System.arraycopy(midi, 0, raw, off, midi.size); off += midi.size
@@ -127,7 +127,7 @@ data class OgpSharePayload(
             val version = raw[0].toInt() and 0xFF
             require(version == 1) { "Unsupported OGP version $version" }
             var off = 1
-            val leds = List(4) { i -> (raw[off + i].toInt() and 0xFF).coerceIn(0, 6) }
+            val leds = List(4) { i -> (raw[off + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.FS_LED_MAX) }
             off += 4
             val preset = raw.copyOfRange(off, off + PRESET_LEN); off += PRESET_LEN
             val ctrl = PresetControlMap.decode(raw.copyOfRange(off, off + PresetControlMap.WIRE_LEN))

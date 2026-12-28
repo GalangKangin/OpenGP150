@@ -194,7 +194,7 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
     let mut cache = UiRenderCache::new();
     let mut fb = TestFb::new();
     for page in [UiPage::StompGig, UiPage::Home] {
-        let state = LcdUiState {
+        let mut state = LcdUiState {
             slot: 1,
             preset_name: b"Stage Rig",
             active_mask: node.dsp.active_mask(),
@@ -213,6 +213,11 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
             tuner_midi_note: 4,
             tuner_octave: 2,
             tuner_cents: 0,
+            tuner_a4_hz: 440,
+            tuner_input_src: 0,
+            tuner_offset_cents: 0,
+            tuner_flat_semitones: 0,
+            tuner_page: 0,
             drum_enabled: false,
             drum_bpm: 128,
             drum_style: 0,
@@ -305,40 +310,89 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
             assert!(top_lit > 100, "top-edge meter should draw pixels on Simplified/FSSD");
             assert!(dock_lit > 5000, "3-column bar dock should draw pixels on Simplified/FSSD");
         } else {
-            // Classic Rig View keeps TOP_BG header (no top-edge split meter) and body meter + text deck
-            let body_meter_start = 178usize * (LCD_WIDTH as usize) + 12;
-            let meter_lit = fb.pixels[body_meter_start..body_meter_start + 134]
+            // Default `node.global.startup_view == STARTUP_VIEW_SIMPLIFIED` renders the Full
+            // Simplified Home Screen: slim top bar + meter, left active block badge, 3 large
+            // circular rotary Quick Knobs, and bottom compact 12-slot FX chain strip.
+            assert_eq!(node.global.startup_view, STARTUP_VIEW_SIMPLIFIED);
+            let s_top_lit = fb.pixels[0..(LCD_WIDTH as usize * TOP_METER_H as usize)]
                 .iter()
                 .filter(|&&p| p != 0)
                 .count();
-            let param_line_lit = fb.pixels[197usize * (LCD_WIDTH as usize) + 12..197usize * (LCD_WIDTH as usize) + 300]
+            let s_rotary_lit = fb.pixels[(64 * LCD_WIDTH as usize)..(150 * LCD_WIDTH as usize)]
+                .iter()
+                .filter(|&&p| p != 0)
+                .count();
+            let s_chain_lit = fb.pixels[(184 * LCD_WIDTH as usize)..(232 * LCD_WIDTH as usize)]
+                .iter()
+                .filter(|&&p| p != 0)
+                .count();
+            assert!(s_top_lit > 100, "top-edge meter should draw pixels on Simplified Home");
+            assert!(s_rotary_lit > 2000, "3 circular rotary knobs should draw pixels on Simplified Home (got {s_rotary_lit})");
+            assert!(s_chain_lit > 3000, "bottom 12-slot FX chain strip should draw pixels on Simplified Home (got {s_chain_lit})");
+
+            // Classic Rig View (`startup_view == STARTUP_VIEW_RIG_VIEW`) keeps 2x6 icon grid + body meter + text deck
+            let mut rig_g = node.global;
+            rig_g.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+            let mut rfb = TestFb::new();
+            let mut rcache = UiRenderCache::new();
+            state.global = &rig_g;
+            render_ui_frame(&mut rfb, &mut rcache, &state, true);
+            let body_meter_start = 178usize * (LCD_WIDTH as usize) + 12;
+            let meter_lit = rfb.pixels[body_meter_start..body_meter_start + 134]
+                .iter()
+                .filter(|&&p| p != 0)
+                .count();
+            let param_line_lit = rfb.pixels[197usize * (LCD_WIDTH as usize) + 12..197usize * (LCD_WIDTH as usize) + 300]
                 .iter()
                 .filter(|&&p| p != 0)
                 .count();
             assert!(meter_lit > 100, "classic body meter should draw pixels on Rig View");
             assert!(param_line_lit > 20, "classic 3-param text row should draw pixels on Rig View");
 
-            // Simplified Rig View (UiPage::Home + startup_view == STARTUP_VIEW_SIMPLIFIED)
-            // renders top-edge split meter + ONLY the 3-parameter bar dock in the bottom area.
-            let mut simp_g = node.global;
-            simp_g.startup_view = STARTUP_VIEW_SIMPLIFIED;
-            let mut sfb = TestFb::new();
-            let mut scache = UiRenderCache::new();
-            let mut s_state = state;
-            s_state.global = &simp_g;
-            s_state.fssd_knobs = knobs;
-            render_ui_frame(&mut sfb, &mut scache, &s_state, true);
-            let s_top_lit = sfb.pixels[0..(LCD_WIDTH as usize * TOP_METER_H as usize)]
+            // Simplified Block Quick-Knob Edit (`UiPage::BlockParams` + `STARTUP_VIEW_SIMPLIFIED`)
+            // renders 3 circular rotary knobs + page indicator dots.
+            let mut bfb = TestFb::new();
+            let mut bcache = UiRenderCache::new();
+            state.global = &node.global;
+            state.page = UiPage::BlockParams;
+            render_ui_frame(&mut bfb, &mut bcache, &state, true);
+            let b_rotary_lit = bfb.pixels[(76 * LCD_WIDTH as usize)..(184 * LCD_WIDTH as usize)]
                 .iter()
                 .filter(|&&p| p != 0)
                 .count();
-            let s_dock_start = (QUICK_DOCK_Y as usize) * (LCD_WIDTH as usize);
-            let s_dock_lit = sfb.pixels[s_dock_start..]
-                .iter()
-                .filter(|&&p| p != 0)
-                .count();
-            assert!(s_top_lit > 100, "top-edge meter should draw pixels on Simplified Rig View");
-            assert!(s_dock_lit > 5000, "3-column bar dock should draw pixels on Simplified Rig View");
+            assert!(b_rotary_lit > 2000, "Simplified BlockParams rotary knobs should render (got {b_rotary_lit})");
+
+            // Unified Full-Screen Precision Tuner must render pixel-identically across ALL modes:
+            // Rig View (Home), Simplified (Home), Custom (CustomMain), and Stomp/FSSD (StompGig).
+            let mut custom_g = node.global;
+            custom_g.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+            let mut stomp_g = node.global;
+            stomp_g.footswitch_mode = 1;
+            let tuner_modes: [(&opengp150_core::GlobalSettings, UiPage); 4] = [
+                (&rig_g, UiPage::Home),
+                (&node.global, UiPage::Home),
+                (&custom_g, UiPage::CustomMain),
+                (&stomp_g, UiPage::StompGig),
+            ];
+            let mut ref_tuner_fb: Option<Vec<u16>> = None;
+            for (g_ref, t_page) in tuner_modes {
+                let mut tfb = TestFb::new();
+                let mut tcache = UiRenderCache::new();
+                state.global = g_ref;
+                state.page = t_page;
+                state.tuner_enabled = true;
+                state.tuner_midi_note = 10; // A#
+                state.tuner_octave = 1;
+                state.tuner_cents = 0;
+                render_ui_frame(&mut tfb, &mut tcache, &state, true);
+                let lit = tfb.pixels.iter().filter(|&&p| p != 0).count();
+                assert!(lit > 4000, "full-screen precision tuner must render visibly on {t_page:?}");
+                if let Some(ref expected) = ref_tuner_fb {
+                    assert_eq!(&tfb.pixels, expected, "precision tuner must be pixel-identical on {t_page:?}");
+                } else {
+                    ref_tuner_fb = Some(tfb.pixels);
+                }
+            }
         }
     }
 
@@ -361,8 +415,8 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
     );
     assert!(direct_knobs[0].label[..4] == *b"AMP:" || direct_knobs[0].label[..4] == *b"NAM:");
 
-    // Verify all 4 CustomLcdLayout factory templates render cleanly within 320x240
-    for tmpl_idx in 0..4u8 {
+    // Verify all 7 CustomLcdLayout factory templates render cleanly within 320x240
+    for tmpl_idx in 0..(opengp150_core::CUSTOM_LCD_TEMPLATE_COUNT as u8) {
         let layout = CustomLcdLayout::factory_template(tmpl_idx);
         let mut cfb = TestFb::new();
         let mut ccache = UiRenderCache::new();
@@ -385,6 +439,11 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
             tuner_midi_note: 4,
             tuner_octave: 2,
             tuner_cents: 0,
+            tuner_a4_hz: 440,
+            tuner_input_src: 0,
+            tuner_offset_cents: 0,
+            tuner_flat_semitones: 0,
+            tuner_page: 0,
             drum_enabled: false,
             drum_bpm: 128,
             drum_style: 0,
@@ -465,7 +524,134 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
         };
         render_ui_frame(&mut cfb, &mut ccache, &state, true);
         let lit = cfb.pixels.iter().filter(|&&p| p != layout.bg_rgb565).count();
-        assert!(lit > 1000, "custom template {tmpl_idx} should render visible widgets (got {lit} px)");
+        if tmpl_idx == 6 {
+            assert_eq!(lit, 0, "Blank Canvas template 6 should render pure background");
+        } else {
+            assert!(lit > 1000, "custom template {tmpl_idx} should render visible widgets (got {lit} px)");
+        }
+    }
+
+    // Verify Multi-Screen Custom LCD dispatch across Screen 0 (CustomMain), Screen 1 (BlockParams),
+    // and Screen 2 (StompGig) when `startup_view == STARTUP_VIEW_CUSTOM` and `screen_enabled()`.
+    let mut custom_g = node.global;
+    custom_g.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+    for (sid, page) in [
+        (0u8, UiPage::CustomMain),
+        (1u8, UiPage::BlockParams),
+        (2u8, UiPage::StompGig),
+    ] {
+        let mut layout = CustomLcdLayout::default_for_screen(sid);
+        layout.flags |= opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+        layout.bg_rgb565 = 0x1082; // distinctive dark slate bg to confirm Custom renderer ran
+        let mut sfb = TestFb::new();
+        let mut scache = UiRenderCache::new();
+        let state = LcdUiState {
+            slot: 1,
+            preset_name: b"Stage Rig",
+            active_mask: node.dsp.active_mask(),
+            empty_mask: node.dsp.empty_mask(),
+            amp_mix_mask: 0,
+            amp_mix_active: false,
+            order: &node.dsp.order,
+            block_categories: &cats,
+            block_routes: &node.dsp.routes,
+            sample_rate: 48_000,
+            usb_configured: true,
+            cpu_pct: 48,
+            dsp_warn: 0,
+            tuner_enabled: false,
+            tuner_mode: 0,
+            tuner_midi_note: 4,
+            tuner_octave: 2,
+            tuner_cents: 0,
+            tuner_a4_hz: 440,
+            tuner_input_src: 0,
+            tuner_offset_cents: 0,
+            tuner_flat_semitones: 0,
+            tuner_page: 0,
+            drum_enabled: false,
+            drum_bpm: 128,
+            drum_style: 0,
+            drum_subdivision: 0,
+            drum_volume: 60,
+            drum_sync: false,
+            drum_cursor: 0,
+            bootloader_mode: false,
+            page,
+            selected_block: 4,
+            selected_effect_id: node.dsp.slots[4].effect_id,
+            selected_model_label: &model_lbl,
+            block_params: &node.dsp.slots[4].params,
+            param_cursor: 0,
+            param_scroll: 0,
+            param_editing: false,
+            global: &custom_g,
+            usb_loop_status: 0,
+            usb_loop_diag: (0, 0),
+            ext_host: opengp150_core::ext_host::HostView::EMPTY,
+            ext_host_cursor: 0,
+            global_subpage: None,
+            global_cursor: 0,
+            global_eq_cursor: 0,
+            exp_cursor: 0,
+            exp_pct: 50,
+            exp_raw: 2048,
+            exp2_pct: 0,
+            exp2_raw: 0,
+            exp_cal_step: 0,
+            exp_cal_target: 0,
+            exp_draft_dirty: false,
+            save_banner: false,
+            bt_active: false,
+            save_name: &save_name,
+            save_cursor: 0,
+            meter_level: 72,
+            meter_clip: false,
+            input_meter_level: 58,
+            input_meter_peak: 68,
+            input_meter_clip: false,
+            output_meter_peak: 82,
+            fssd_knobs: direct_knobs,
+            active_knob_flash: 0xFF,
+            custom_lcd: &layout,
+            custom_eids: Some(&eids),
+            custom_params: Some(&params),
+            preset_dirty: false,
+            gr_db_x10: 0,
+            battery_pct: 90,
+            battery_charging: false,
+            stomp_active_mask: 0x03,
+            midi_learn_active: false,
+            clock_bpm: 128,
+            midi_cfg: &node.midi_cfg,
+            ota_pct: None,
+            active_scene: 0,
+            looper: node.looper.status(48_000, opengp150_core::looper::LOOPER_MAX_SAMPLES),
+            cpu_guard_banner: false,
+            stomp_help_open: false,
+            help_page: 0,
+            mode_toast: None,
+            tap_tempo_active: false,
+            tap_blink_on: false,
+            exp1_b_active: false,
+            setlist_name: b"",
+            setlist_song_idx: 0,
+            setlist_song_count: 0,
+            setlist_now_name: b"",
+            setlist_next_name: b"",
+            setlist_preset_idx: 1,
+            setlist_scene_idx: 0,
+            auto_trim_rem_ms: 0,
+            auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
+            auto_trim_rec_db: 0,
+            factory_reset_arm: false,
+        };
+        render_ui_frame(&mut sfb, &mut scache, &state, true);
+        let bg_px = sfb.pixels.iter().filter(|&&p| p == layout.bg_rgb565).count();
+        let fg_px = sfb.pixels.iter().filter(|&&p| p != layout.bg_rgb565).count();
+        assert!(bg_px > 20000, "custom screen {sid} ({page:?}) should use custom bg (got {bg_px})");
+        assert!(fg_px > 1000, "custom screen {sid} ({page:?}) should render widgets (got {fg_px})");
     }
 
     // Verify step_valid_quick_knob_target skips empty slots/unused params and wraps cleanly
@@ -508,6 +694,11 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
         tuner_midi_note: 4,
         tuner_octave: 2,
         tuner_cents: 0,
+        tuner_a4_hz: 440,
+        tuner_input_src: 0,
+        tuner_offset_cents: 0,
+        tuner_flat_semitones: 0,
+        tuner_page: 0,
         drum_enabled: false,
         drum_bpm: 128,
         drum_style: 0,
@@ -680,4 +871,664 @@ fn fssd_home_para_back_turn_and_tuner_navigation_roundtrip() {
     rig_nav.record_enter_tuner(UiPage::Home);
     assert_eq!(rig_nav.pop_tuner_return(), UiPage::Home);
     assert_eq!(rig_nav.back_from_home(1), Some(UiPage::StompGig));
+}
+
+#[test]
+fn whitebox_cab_air_push_and_steep_hf_rolloff() {
+    use opengp150_core::cab_sim::{CabMicModel, DualMicCabConfig, WhiteboxCabEngine, WhiteboxCabId};
+
+    let run_ir = |dist_b: f32| -> Vec<f32> {
+        let mut eng = WhiteboxCabEngine::zeroed();
+        let mut baffle_l = [0.0f32; 256];
+        let mut baffle_r = [0.0f32; 256];
+        let cfg = DualMicCabConfig {
+            cab: WhiteboxCabId::Oversized4x12,
+            mic_a: CabMicModel::Dyn57,
+            vol_a: 0.80,
+            pos_a: 0.25,
+            dist_a: 0.20,
+            off_axis_a: false,
+            mic_b: CabMicModel::Rib121,
+            vol_b: 0.50,
+            pos_b: 0.55,
+            dist_b,
+            off_axis_b: false,
+            phase_b_inv: false,
+        };
+        let mut out = Vec::with_capacity(2048);
+        for blk in 0..32 {
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            if blk == 0 {
+                l[0] = 1.0;
+                r[0] = 1.0;
+            }
+            eng.process_dual_mic(
+                &cfg,
+                1.0,
+                48_000.0,
+                &mut l,
+                &mut r,
+                &mut baffle_l,
+                &mut baffle_r,
+                true,
+                false,
+            );
+            out.extend_from_slice(&l);
+        }
+        out
+    };
+
+    let ir1 = run_ir(0.30);
+    let ir2 = run_ir(0.75);
+    assert!(ir1.iter().all(|v| v.is_finite()), "cab IR must be finite");
+
+    let mag_db = |ir: &[f32], freq_hz: f32| -> f32 {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let sr = 48_000.0f64;
+        for (i, &s) in ir.iter().enumerate() {
+            let ang = -std::f64::consts::TAU * (freq_hz as f64) * (i as f64) / sr;
+            re += (s as f64) * ang.cos();
+            im += (s as f64) * ang.sin();
+        }
+        20.0 * (re * re + im * im).sqrt().max(1e-9).log10() as f32
+    };
+
+    let ref_1k = mag_db(&ir1, 1000.0);
+    for f in [140.0f32, 180.0, 250.0] {
+        let rel = mag_db(&ir1, f) - ref_1k;
+        assert!(
+            rel >= 1.0 && rel <= 8.5,
+            "expected thick air-push low end at {f} Hz, got {rel:+.2} dB vs 1 kHz"
+        );
+    }
+    for f in [2000.0f32, 2800.0, 3600.0] {
+        let rel = mag_db(&ir1, f) - ref_1k;
+        assert!(
+            rel <= 2.5,
+            "expected controlled upper-mids at {f} Hz (no harsh spike), got {rel:+.2} dB vs 1 kHz"
+        );
+    }
+    for f in [7000.0f32, 9000.0] {
+        let rel = mag_db(&ir1, f) - ref_1k;
+        assert!(
+            rel <= -22.0,
+            "expected steep 24 dB/oct rolloff at {f} Hz, got {rel:+.2} dB vs 1 kHz"
+        );
+    }
+
+    // Confirm baffle micro-reflection tail exists beyond 1 ms (> 48 samples)
+    let tail_energy: f32 = ir1[48..256].iter().map(|v| v * v).sum();
+    assert!(
+        tail_energy > 1e-4,
+        "expected non-trivial baffle micro-reflection tail beyond 1 ms, got {tail_energy}"
+    );
+
+    // Confirm shifting Mic B distance alters arrival-delay phase interaction
+    let dist_diff: f32 = ir1.iter().zip(ir2.iter()).map(|(a, b)| (a - b).abs()).sum();
+    assert!(
+        dist_diff > 0.5,
+        "expected measurable mic-distance propagation delay diff, got {dist_diff}"
+    );
+}
+
+#[test]
+fn post_trim_input_block_peak_and_gain_calibration() {
+    let mut node: Box<FwNode> = unsafe {
+        let layout = std::alloc::Layout::new::<FwNode>();
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut FwNode;
+        assert!(!ptr.is_null());
+        Box::from_raw(ptr)
+    };
+    node.init_defaults();
+
+    let mut run_sine = |trim_db: i8| -> (f32, f32) {
+        node.global.input_level_db = trim_db;
+        node.dsp.raw_adc_peak = 0.0;
+        node.dsp.input_block_peak = 0.0;
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let s = 0.5 * (std::f32::consts::TAU * 440.0 * (i as f32) / 48_000.0).sin();
+            l[i] = s;
+            r[i] = s;
+        }
+        node.service_stereo_audio_block(&mut l, &mut r);
+        (node.dsp.raw_adc_peak, node.dsp.input_block_peak)
+    };
+
+    let (raw0, post0) = run_sine(0);
+    let (raw9, post9) = run_sine(-9);
+    assert!((raw0 - 0.5).abs() < 0.02, "raw0={raw0}");
+    assert!((raw9 - 0.5).abs() < 0.02, "raw9={raw9}");
+    assert!((post0 - 0.5).abs() < 0.02, "post0={post0}");
+    // -9 dB = 10^(-9/20) = 0.3548 -> 0.5 * 0.3548 = 0.1774
+    assert!(
+        (post9 - 0.1774).abs() < 0.02,
+        "expected input_block_peak ~0.1774 at -9 dB trim, got {post9}"
+    );
+    assert_eq!(
+        opengp150_core::recommend_gain_calibration_db(0.501187, -9),
+        0,
+        "raw -6 dBFS peak should recommend 0 dB trim"
+    );
+}
+
+#[test]
+fn tuner_ext_pitch_and_two_page_render() {
+    use opengp150_core::dsp::{DspEngine, TUNER_DEC4_LEN};
+
+    let gen_dec4 = |freq_hz: f32| -> [f32; TUNER_DEC4_LEN] {
+        let mut buf = [0.0f32; TUNER_DEC4_LEN];
+        let eff_sr = 12_000.0f32;
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = 0.4 * (std::f32::consts::TAU * freq_hz * (i as f32) / eff_sr).sin();
+        }
+        buf
+    };
+
+    // 1. A4=432 Hz reference: 432 Hz should read A4 within +/- 2 cents
+    let dec_432 = gen_dec4(432.0);
+    let (_, n, o, c) = DspEngine::detect_pitch_decimated4_ext(&dec_432, 48_000, 432, 0, 0)
+        .expect("detect 432 Hz");
+    assert_eq!((n, o), (9, 4), "432 Hz @ A4=432 must be A4");
+    assert!(c.abs() <= 2, "expected <=2c error, got {c}c");
+
+    // 2. Offset +10c: A4=440 Hz shifted by +10c target reads -10c flat
+    let dec_440 = gen_dec4(440.0);
+    let (_, n2, o2, c2) = DspEngine::detect_pitch_decimated4_ext(&dec_440, 48_000, 440, 10, 0)
+        .expect("detect 440 Hz with +10c offset");
+    assert_eq!((n2, o2), (9, 4));
+    assert!((c2 + 10).abs() <= 2, "expected ~-10c, got {c2}c");
+
+    // 3. Flat/Drop -1b: Eb4 (311.13 Hz) displays as E4 within +/- 2 cents
+    let dec_eb4 = gen_dec4(311.127);
+    let (_, n3, o3, c3) = DspEngine::detect_pitch_decimated4_ext(&dec_eb4, 48_000, 440, 0, 1)
+        .expect("detect Eb4 with flat=1");
+    assert_eq!((n3, o3), (4, 4), "Eb4 with -1b drop should display as E4");
+    assert!(c3.abs() <= 2, "expected <=2c error, got {c3}c");
+
+    // 4. Full-screen Tuner renders distinct Page 1 (Input/Ref/Offset) vs Page 2 (Output/Drop/InGain)
+    let mut node: Box<FwNode> = unsafe {
+        let layout = std::alloc::Layout::new::<FwNode>();
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut FwNode;
+        assert!(!ptr.is_null());
+        Box::from_raw(ptr)
+    };
+    node.init_defaults();
+    let cats = [0u8; 12];
+    let model_lbl = *b"AMP                     ";
+    let render_page = |tuner_page: u8| -> Vec<u16> {
+        let mut fb = TestFb::new();
+        let mut cache = UiRenderCache::new();
+        let st = LcdUiState {
+            slot: 1,
+            preset_name: b"OpenGP150 Bank  ",
+            active_mask: 0x04DC,
+            empty_mask: 0,
+            amp_mix_mask: 0,
+            amp_mix_active: false,
+            order: &node.dsp.order,
+            block_categories: &cats,
+            block_routes: &node.dsp.routes,
+            sample_rate: 48_000,
+            usb_configured: true,
+            cpu_pct: 48,
+            dsp_warn: 0,
+            tuner_enabled: true,
+            tuner_mode: 2,
+            tuner_midi_note: 4,
+            tuner_octave: 4,
+            tuner_cents: 0,
+            tuner_a4_hz: 432,
+            tuner_input_src: 1,
+            tuner_offset_cents: -5,
+            tuner_flat_semitones: 1,
+            tuner_page,
+            drum_enabled: false,
+            drum_bpm: 120,
+            drum_style: 0,
+            drum_subdivision: 0,
+            drum_volume: 60,
+            drum_sync: false,
+            drum_cursor: 0,
+            bootloader_mode: false,
+            page: UiPage::StompGig,
+            selected_block: 4,
+            selected_effect_id: node.dsp.slots[4].effect_id,
+            selected_model_label: &model_lbl,
+            block_params: &node.dsp.slots[4].params,
+            param_cursor: 0,
+            param_scroll: 0,
+            param_editing: false,
+            global: &node.global,
+            usb_loop_status: 0,
+            usb_loop_diag: (0, 0),
+            ext_host: opengp150_core::ext_host::HostView::EMPTY,
+            ext_host_cursor: 0,
+            global_subpage: None,
+            global_cursor: 0,
+            global_eq_cursor: 0,
+            exp_cursor: 0,
+            exp_pct: 50,
+            exp_raw: 2048,
+            exp2_pct: 0,
+            exp2_raw: 0,
+            exp_cal_step: 0,
+            exp_cal_target: 0,
+            exp_draft_dirty: false,
+            save_banner: false,
+            bt_active: false,
+            save_name: b"OpenGP150 Bank  ",
+            save_cursor: 0,
+            meter_level: 0,
+            meter_clip: false,
+            input_meter_level: 0,
+            input_meter_peak: 0,
+            input_meter_clip: false,
+            output_meter_peak: 0,
+            fssd_knobs: [opengp150_core::lcd_ui::QuickKnobView::EMPTY; 3],
+            active_knob_flash: 0xFF,
+            custom_lcd: &node.custom_lcd,
+            custom_eids: None,
+            custom_params: None,
+            preset_dirty: false,
+            gr_db_x10: 0,
+            battery_pct: 90,
+            battery_charging: false,
+            stomp_active_mask: 0,
+            midi_learn_active: false,
+            clock_bpm: 120,
+            midi_cfg: &node.midi_cfg,
+            ota_pct: None,
+            active_scene: 0,
+            looper: node.looper.status(48_000, opengp150_core::looper::LOOPER_MAX_SAMPLES),
+            cpu_guard_banner: false,
+            stomp_help_open: false,
+            help_page: 0,
+            mode_toast: None,
+            tap_tempo_active: false,
+            tap_blink_on: false,
+            exp1_b_active: false,
+            setlist_name: b"Default Setlist ",
+            setlist_song_idx: 0,
+            setlist_song_count: 1,
+            setlist_now_name: b"",
+            setlist_next_name: b"",
+            setlist_preset_idx: 1,
+            setlist_scene_idx: 0,
+            auto_trim_rem_ms: 0,
+            auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
+            auto_trim_rec_db: 0,
+            factory_reset_arm: false,
+        };
+        render_ui_frame(&mut fb, &mut cache, &st, true);
+        fb.pixels
+    };
+
+    let p0 = render_page(0);
+    let p1 = render_page(1);
+    let diff = p0.iter().zip(p1.iter()).filter(|(a, b)| a != b).count();
+    assert!(diff > 500, "Tuner Page 1 and Page 2 must render distinct bottom knob decks (diff={diff})");
+}
+
+#[test]
+fn exp_toe_detector_toggles_repeatedly_from_100_pct_without_rocking_to_zero() {
+    use opengp150_core::fw_node::ExpToeDetector;
+
+    // Test across sensitivities (30%, 60%, 95%) including near-rail cal_max = 4065.
+    for (cal_max, toe_cal, sens, rest_100, press_raw) in [
+        (3900u16, 0u16, 30u8, 3900u16, 4050u16),
+        (3900u16, 0u16, 60u8, 3900u16, 4020u16),
+        (3900u16, 0u16, 95u8, 3900u16, 3960u16),
+        (4065u16, 0u16, 60u8, 4065u16, 4092u16),
+        (3950u16, 4060u16, 60u8, 3950u16, 4035u16),
+    ] {
+        let mut det = ExpToeDetector::new();
+        let mut t = 1000u32;
+        let mut fires = 0usize;
+        // 3 consecutive hard presses separated ONLY by relaxing back to resting 100% (never 0%!).
+        for _ in 0..3 {
+            assert!(!det.poll(press_raw, 32, cal_max, toe_cal, sens, t));
+            t += 50;
+            if det.poll(press_raw, 32, cal_max, toe_cal, sens, t) {
+                fires += 1;
+            }
+            // Relax foot back to resting 100% (NOT down to 0%).
+            t += 120;
+            assert!(!det.poll(rest_100, 32, cal_max, toe_cal, sens, t));
+            t += 400; // Wait past 350ms cooldown before next hard press.
+        }
+        assert_eq!(
+            fires, 3,
+            "expected 3 toggles from resting 100% (cal_max={cal_max}, toe_cal={toe_cal}, sens={sens})"
+        );
+    }
+}
+
+#[test]
+fn exp1_b_target_wire_roundtrip_legacy_compat_and_routing() {
+    use opengp150_core::GlobalSettings;
+
+    // 1. Round-trip every exp_target (0..=7) and exp1_b_target (0..=7) within unchanged 87-byte wire.
+    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    for a in 0..=7u8 {
+        for b in 0..=7u8 {
+            let mut g = GlobalSettings::defaults();
+            g.exp_target = a;
+            g.exp1_b_target = b;
+            let mut wire = [0u8; GlobalSettings::WIRE_LEN];
+            g.encode(&mut wire);
+            let dec = GlobalSettings::decode(&wire).expect("decode GlobalSettings");
+            assert_eq!(dec.exp_target, a);
+            assert_eq!(dec.exp1_b_target, b);
+        }
+    }
+
+    // 2. Legacy packet with upper nibble == 0 decodes to default 1 (Wah Pos).
+    let mut legacy = [0u8; GlobalSettings::WIRE_LEN];
+    GlobalSettings::defaults().encode(&mut legacy);
+    legacy[21] = 2; // exp_target = Vol Blk, high nibble = 0 (legacy)
+    let dec_leg = GlobalSettings::decode(&legacy).expect("decode legacy");
+    assert_eq!(dec_leg.exp_target, 2);
+    assert_eq!(dec_leg.exp1_b_target, 1);
+
+    // 3. Sweeping EXP 1 while in 1-B drives exp1_b_target (Amp Gain = 4) independently of EXP 1-A (Vol = 2).
+    let mut node = FwNode::new();
+    node.global.exp_target = 2; // Vol Blk
+    node.global.exp1_b_target = 4; // Amp Gain
+    node.global.exp_auto_engage = 0;
+    let vol_slot = node
+        .dsp
+        .slots
+        .iter()
+        .enumerate()
+        .find(|&(i, s)| !opengp150_core::is_effect_empty(s.effect_id) && opengp150_core::effect_category_from_id(s.effect_id, i) == 11)
+        .map(|(i, _)| i)
+        .expect("vol slot");
+    let amp_slot = node
+        .dsp
+        .slots
+        .iter()
+        .enumerate()
+        .find(|&(i, s)| !opengp150_core::is_effect_empty(s.effect_id) && opengp150_core::effect_category_from_id(s.effect_id, i) == 4)
+        .map(|(i, _)| i)
+        .expect("amp slot");
+    node.dsp.slots[vol_slot].enabled = true;
+    node.dsp.slots[amp_slot].enabled = false;
+    node.apply_exp_pedal(0, 100);
+    let vol_at_toe = node.dsp.slots[vol_slot].params[0];
+    assert!(vol_at_toe > 98.0, "EXP 1-A should drive Vol Blk to ~100% (got {vol_at_toe})");
+
+    // Toggle to EXP 1-B -> auto-engages Amp slot and sweeps Gain instead of Vol.
+    assert!(node.toggle_exp1_ab());
+    assert!(node.dsp.slots[amp_slot].enabled, "EXP 1-B toggle must auto-engage target block");
+    node.apply_exp_pedal(0, 20);
+    let amp_at_20 = node.dsp.slots[amp_slot].params[0];
+    assert!(
+        (node.dsp.slots[vol_slot].params[0] - vol_at_toe).abs() < 1e-3,
+        "EXP 1-B sweep must keep EXP 1-A Vol frozen"
+    );
+    node.apply_exp_pedal(0, 85);
+    let amp_at_85 = node.dsp.slots[amp_slot].params[0];
+    assert!(amp_at_85 > amp_at_20 + 20.0, "EXP 1-B must drive Amp Gain ({amp_at_20} -> {amp_at_85})");
+
+    // Toggle back to EXP 1-A -> bypasses Amp slot and resumes Vol sweep.
+    assert!(!node.toggle_exp1_ab());
+    assert!(!node.dsp.slots[amp_slot].enabled, "returning to EXP 1-A must bypass EXP 1-B block");
+}
+
+#[test]
+fn block_params_rotary_renders_lr_routing_indicator_below_efx_name() {
+    let mut node = FwNode::new();
+    node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+    let params = [50.0f32; 18];
+    let all_params = [[50.0f32; 18]; 12];
+    let eids = [0xE404_0000u32; 12];
+    let cats = [0u8; 12];
+    let model_lbl = *b"Brit Stack 800          ";
+    let render_route = |route: u8| -> Vec<u16> {
+        let mut routes = node.dsp.routes;
+        routes[4] = route;
+        let mut fb = TestFb::new();
+        let mut cache = UiRenderCache::new();
+        let st = LcdUiState {
+            slot: 1,
+            preset_name: b"Test            ",
+            active_mask: 0x0FFF,
+            empty_mask: 0,
+            amp_mix_mask: 0,
+            amp_mix_active: false,
+            order: &node.dsp.order,
+            block_categories: &cats,
+            block_routes: &routes,
+            sample_rate: 48_000,
+            usb_configured: true,
+            cpu_pct: 40,
+            dsp_warn: 0,
+            tuner_enabled: false,
+            tuner_mode: 0,
+            tuner_midi_note: 0,
+            tuner_octave: 2,
+            tuner_cents: 0,
+            tuner_a4_hz: 440,
+            tuner_input_src: 0,
+            tuner_offset_cents: 0,
+            tuner_flat_semitones: 0,
+            tuner_page: 0,
+            drum_enabled: false,
+            drum_bpm: 120,
+            drum_style: 0,
+            drum_subdivision: 0,
+            drum_volume: 70,
+            drum_sync: false,
+            drum_cursor: 0,
+            bootloader_mode: false,
+            page: UiPage::BlockParams,
+            selected_block: 4,
+            selected_effect_id: 0xE404_0000,
+            selected_model_label: &model_lbl,
+            block_params: &params,
+            param_cursor: 0,
+            param_scroll: 0,
+            param_editing: false,
+            global: &node.global,
+            usb_loop_status: 0,
+            usb_loop_diag: (0, 0),
+            ext_host: opengp150_core::ext_host::HostView::EMPTY,
+            ext_host_cursor: 0,
+            global_subpage: None,
+            global_cursor: 0,
+            global_eq_cursor: 0,
+            exp_cursor: 0,
+            exp_pct: 50,
+            exp_raw: 2048,
+            exp2_pct: 0,
+            exp2_raw: 0,
+            exp_cal_step: 0,
+            exp_cal_target: 0,
+            exp_draft_dirty: false,
+            save_banner: false,
+            bt_active: false,
+            save_name: b"Test            ",
+            save_cursor: 0,
+            meter_level: 0,
+            meter_clip: false,
+            input_meter_level: 0,
+            input_meter_peak: 0,
+            input_meter_clip: false,
+            output_meter_peak: 0,
+            fssd_knobs: [opengp150_core::lcd_ui::QuickKnobView::EMPTY; 3],
+            active_knob_flash: 0xFF,
+            custom_lcd: &node.custom_lcd,
+            custom_eids: Some(&eids),
+            custom_params: Some(&all_params),
+            preset_dirty: false,
+            gr_db_x10: 0,
+            battery_pct: 90,
+            battery_charging: false,
+            stomp_active_mask: 0,
+            midi_learn_active: false,
+            clock_bpm: 120,
+            midi_cfg: &node.midi_cfg,
+            ota_pct: None,
+            active_scene: 0,
+            looper: node.looper.status(48_000, opengp150_core::looper::LOOPER_MAX_SAMPLES),
+            cpu_guard_banner: false,
+            stomp_help_open: false,
+            help_page: 0,
+            mode_toast: None,
+            tap_tempo_active: false,
+            tap_blink_on: false,
+            exp1_b_active: false,
+            setlist_name: b"",
+            setlist_song_idx: 0,
+            setlist_song_count: 0,
+            setlist_now_name: b"",
+            setlist_next_name: b"",
+            setlist_preset_idx: 1,
+            setlist_scene_idx: 0,
+            auto_trim_rem_ms: 0,
+            auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
+            auto_trim_rec_db: 0,
+            factory_reset_arm: false,
+        };
+        render_ui_frame(&mut fb, &mut cache, &st, true);
+        fb.pixels
+    };
+
+    let lr = render_route(0);
+    let l_only = render_route(1);
+    let r_only = render_route(2);
+    let band_diff = |a: &[u16], b: &[u16]| -> usize {
+        let s = 66usize * (LCD_WIDTH as usize);
+        let e = 80usize * (LCD_WIDTH as usize);
+        a[s..e].iter().zip(b[s..e].iter()).filter(|(x, y)| x != y).count()
+    };
+    let d_lr_l = band_diff(&lr, &l_only);
+    let d_lr_r = band_diff(&lr, &r_only);
+    let d_l_r = band_diff(&l_only, &r_only);
+    assert!(d_lr_l > 80, "L+R vs L ONLY routing pill must differ in y=66..80 ({d_lr_l})");
+    assert!(d_lr_r > 80, "L+R vs R ONLY routing pill must differ in y=66..80 ({d_lr_r})");
+    assert!(d_l_r > 40, "L ONLY vs R ONLY routing pill must differ in y=66..80 ({d_l_r})");
+}
+
+#[test]
+fn whitebox_master_drives_tube_warmth_while_output_scales_cleanly() {
+    use opengp150_core::whitebox::WhiteboxEngine;
+
+    let run = |master: f32, out_db: f32| -> (f32, f32) {
+        let mut eng = WhiteboxEngine::zeroed();
+        let mut p = [0.0f32; 18];
+        p[0] = 22.0; // Clean preamp so power-tube saturation from Master is measured directly
+        p[1] = master;
+        p[2] = 50.0;
+        p[3] = 55.0;
+        p[4] = 55.0;
+        p[5] = 55.0;
+        p[11] = out_db;
+        let mut buf = [0.0f32; 64];
+        let mut sum_sq = 0.0f64;
+        let mut sum_f1_cos = 0.0f64;
+        let mut sum_f1_sin = 0.0f64;
+        let freq = 220.0f64;
+        let sr = 48_000.0f64;
+        let total = 64 * 48usize;
+        let skip = 64 * 16usize;
+        let mut idx = 0usize;
+        for blk in 0..48 {
+            for s in 0..64 {
+                let t = ((blk * 64 + s) as f64) / sr;
+                buf[s] = (0.28 * (core::f64::consts::TAU * freq * t).sin()) as f32;
+            }
+            eng.process_builtin_channel_block(0, 2, 0, &mut buf, &p); // Brit Stack 800
+            for &y in &buf {
+                if idx >= skip && idx < total {
+                    let t = (idx as f64) / sr;
+                    let w = core::f64::consts::TAU * freq * t;
+                    sum_sq += (y as f64) * (y as f64);
+                    sum_f1_cos += (y as f64) * w.cos();
+                    sum_f1_sin += (y as f64) * w.sin();
+                }
+                idx += 1;
+            }
+        }
+        let n = (total - skip) as f64;
+        let rms = (sum_sq / n).sqrt() as f32;
+        let f1_rms = (2.0 * (sum_f1_cos * sum_f1_cos + sum_f1_sin * sum_f1_sin)).sqrt() / n;
+        let thd_ratio = ((sum_sq / n - f1_rms * f1_rms).max(0.0).sqrt() / f1_rms.max(1e-9)) as f32;
+        (rms, thd_ratio)
+    };
+
+    // Cranking Master increases power-tube saturation / harmonic warmth while staying loudness-controlled.
+    let (rms_m20, thd_m20) = run(20.0, 0.0);
+    let (rms_m85, thd_m85) = run(85.0, 0.0);
+    assert!(
+        thd_m85 > thd_m20 * 1.15,
+        "Master=85 must add tube harmonic saturation over Master=20 (thd {thd_m20:.4} -> {thd_m85:.4})"
+    );
+    let ratio_m = rms_m85 / rms_m20.max(1e-6);
+    assert!(
+        ratio_m < 2.3,
+        "Master loudness auto-compensation must prevent extreme jump ({rms_m20:.4} -> {rms_m85:.4}, ratio={ratio_m:.2})"
+    );
+
+    // Output dB scales cleanly and linearly with identical harmonic ratio!
+    let (rms_n6, thd_n6) = run(55.0, -6.0);
+    let (rms_0, thd_0) = run(55.0, 0.0);
+    let (rms_p6, thd_p6) = run(55.0, 6.0);
+    let g_down = rms_n6 / rms_0.max(1e-6);
+    let g_up = rms_p6 / rms_0.max(1e-6);
+    assert!((g_down - 0.5012).abs() < 0.02, "Output -6dB should halve RMS (got {g_down:.4})");
+    assert!((g_up - 1.9953).abs() < 0.05, "Output +6dB should double RMS (got {g_up:.4})");
+    assert!((thd_n6 - thd_0).abs() < 0.002, "Output -6dB must keep THD unchanged ({thd_n6:.4} vs {thd_0:.4})");
+    assert!((thd_p6 - thd_0).abs() < 0.002, "Output +6dB must keep THD unchanged ({thd_p6:.4} vs {thd_0:.4})");
+}
+
+#[test]
+fn dsp_skip_output_vol_keeps_usb_wet_full_scale_when_master_is_low() {
+    let run = |skip: bool, out_vol: u8| -> f32 {
+        let mut node = Box::new(FwNode::new());
+        node.init_defaults();
+        node.dsp.skip_output_vol_in_dsp = skip;
+        node.global.output_vol = out_vol;
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        let mut sq = 0.0f64;
+        let mut n = 0usize;
+        for blk in 0..32 {
+            for s in 0..64 {
+                let t = ((blk * 64 + s) as f64) / 48_000.0;
+                let v = (0.25 * (core::f64::consts::TAU * 220.0 * t).sin()) as f32;
+                l[s] = v;
+                r[s] = v;
+            }
+            node.service_stereo_audio_block(&mut l, &mut r);
+            if blk >= 8 {
+                for &y in &l {
+                    sq += (y as f64) * (y as f64);
+                    n += 1;
+                }
+            }
+        }
+        (sq / n.max(1) as f64).sqrt() as f32
+    };
+
+    let rms_full = run(true, 80);
+    let rms_low_decoupled = run(true, 6);
+    let rms_zero_decoupled = run(true, 0);
+    let rms_low_coupled = run(false, 6);
+
+    assert!(rms_full > 0.05, "expected healthy wet signal (got {rms_full})");
+    assert!(
+        (rms_low_decoupled - rms_full).abs() < 1e-4 && (rms_zero_decoupled - rms_full).abs() < 1e-4,
+        "decoupled USB wet bus must ignore Master pot (full={rms_full}, vol6={rms_low_decoupled}, vol0={rms_zero_decoupled})"
+    );
+    assert!(
+        rms_low_coupled < rms_full * 0.15,
+        "default coupled mode must still scale by output_vol (full={rms_full}, vol6={rms_low_coupled})"
+    );
 }

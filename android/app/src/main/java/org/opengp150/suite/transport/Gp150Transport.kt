@@ -136,9 +136,12 @@ interface Gp150Transport {
     suspend fun getCustomInfo(): CustomFwInfoSnapshot?
     suspend fun getTelemetry(grSlot: Int? = null): TelemetrySnapshot?
     suspend fun getExtDiag(): org.opengp150.suite.protocol.ExtDiagSnapshot? = null
-    suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout? = null
+    suspend fun getCustomLcdLayout(screenId: Int = 0): org.opengp150.suite.protocol.CustomLcdLayout? = null
     suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout? = null
-    suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout? = null
+    suspend fun resetCustomLcdLayout(templateIdx: Int, screenId: Int = 0): org.opengp150.suite.protocol.CustomLcdLayout? = null
+    suspend fun getWhitebox(): org.opengp150.suite.protocol.WhiteboxSpec? = null
+    suspend fun setWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec): org.opengp150.suite.protocol.WhiteboxSpec? = null
+    suspend fun getNamDiag(): org.opengp150.suite.protocol.NamDiagSnapshot? = null
     suspend fun readPresetNamesBatch(startSlot: Int, count: Int = 16): List<Pair<Int, String>>
     suspend fun getLibrarySlots(isNam: Boolean): List<Pair<Int, String>>
     suspend fun listUserFx(): List<UserFxSlot> = List(BlockCatalog.USER_FX_SLOTS) { UserFxSlot.empty(it) }
@@ -497,16 +500,32 @@ class DemoTransport : Gp150Transport {
 
     private var demoScene = 0
     private var demoLooper = org.opengp150.suite.protocol.LooperStatus()
-    private var demoCustomLcd = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(1)
-
-    override suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout = demoCustomLcd
-    override suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout {
-        demoCustomLcd = layout
-        return demoCustomLcd
+    private var demoCustomLcdScreens = MutableList(3) { sid ->
+        org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(if (sid == 0) 0 else if (sid == 1) 2 else 4, sid)
     }
-    override suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout {
-        demoCustomLcd = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(templateIdx)
-        return demoCustomLcd
+    private var demoWhitebox = org.opengp150.suite.protocol.WhiteboxSpec()
+
+    override suspend fun getWhitebox(): org.opengp150.suite.protocol.WhiteboxSpec = demoWhitebox
+    override suspend fun setWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec): org.opengp150.suite.protocol.WhiteboxSpec {
+        demoWhitebox = spec.clamped()
+        return demoWhitebox
+    }
+    override suspend fun getNamDiag(): org.opengp150.suite.protocol.NamDiagSnapshot =
+        org.opengp150.suite.protocol.NamDiagSnapshot(cpuMhz = 600, wbCycles = 28300L, dieTempC = 48)
+
+    override suspend fun getCustomLcdLayout(screenId: Int): org.opengp150.suite.protocol.CustomLcdLayout =
+        demoCustomLcdScreens[screenId.coerceIn(0, 2)]
+    override suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout {
+        val sid = layout.screenId.coerceIn(0, 2)
+        val stamped = layout.copy(screenId = sid)
+        demoCustomLcdScreens[sid] = stamped
+        return stamped
+    }
+    override suspend fun resetCustomLcdLayout(templateIdx: Int, screenId: Int): org.opengp150.suite.protocol.CustomLcdLayout {
+        val sid = screenId.coerceIn(0, 2)
+        val reset = org.opengp150.suite.protocol.CustomLcdLayout.factoryTemplate(templateIdx, sid)
+        demoCustomLcdScreens[sid] = reset
+        return reset
     }
 
     override suspend fun getActiveScene(): Int = demoScene

@@ -43,6 +43,7 @@ data class GlobalSettings(
     val expCalMin: Int = 32,
     val expCalMax: Int = 4060,
     val expTarget: Int = 0,
+    val exp1BTarget: Int = 1,
     val cpuMode: Int = 0,         // 0=Auto
     val lcdBrightness: Int = 75,
     val expSource: Int = 0,
@@ -108,7 +109,7 @@ data class GlobalSettings(
         out[18] = (expCalMax and 0xFF).toByte()
         out[19] = ((expCalMax ushr 8) and 0xFF).toByte()
         out[20] = usbCharge.coerceIn(0, 2).toByte()
-        out[21] = expTarget.coerceIn(0, 7).toByte()
+        out[21] = ((expTarget.coerceIn(0, 7)) or ((exp1BTarget.coerceIn(0, 7) + 1) shl 4)).toByte()
         out[22] = cpuMode.coerceIn(0, 5).toByte()
         out[23] = lcdBrightness.coerceIn(10, 100).toByte()
         out[24] = expSource.coerceIn(0, 2).toByte()
@@ -156,10 +157,10 @@ data class GlobalSettings(
         out[65] = (calRaw and 0xFF).toByte()
         out[66] = ((calRaw ushr 8) and 0xFF).toByte()
         out[67] = irTapsPref.coerceIn(0, 2).toByte()
-        val sc0 = sceneLedColors.getOrElse(0) { 2 }.coerceIn(0, 6)
-        val sc1 = sceneLedColors.getOrElse(1) { 3 }.coerceIn(0, 6)
-        val sc2 = sceneLedColors.getOrElse(2) { 5 }.coerceIn(0, 6)
-        val sc3 = sceneLedColors.getOrElse(3) { 6 }.coerceIn(0, 6)
+        val sc0 = sceneLedColors.getOrElse(0) { 2 }.coerceIn(0, FS_LED_MAX)
+        val sc1 = sceneLedColors.getOrElse(1) { 3 }.coerceIn(0, FS_LED_MAX)
+        val sc2 = sceneLedColors.getOrElse(2) { 5 }.coerceIn(0, FS_LED_MAX)
+        val sc3 = sceneLedColors.getOrElse(3) { 6 }.coerceIn(0, FS_LED_MAX)
         out[68] = (sc0 or (sc1 shl 4)).toByte()
         out[69] = (sc2 or (sc3 shl 4)).toByte()
         out[70] = ((if (reampDryMonitor) 1 else 0) or
@@ -189,6 +190,8 @@ data class GlobalSettings(
 
     companion object {
         const val WIRE_LEN = 87
+        const val FS_LED_WHITE = 7
+        const val FS_LED_MAX = 7
         const val USB_MODE_FX_LOOP = 3
         const val TRRS_MIC_ROUTE_PHONE_CAM = 0
         const val TRRS_MIC_ROUTE_MONITOR_LIVE = 1
@@ -300,7 +303,11 @@ data class GlobalSettings(
                 usbCharge = (bytes[20].toInt() and 0xFF).coerceIn(0, 2),
                 expCalMin = leU16(bytes, 16),
                 expCalMax = leU16(bytes, 18),
-                expTarget = if (bytes.size > 21) (bytes[21].toInt() and 0xFF).coerceIn(0, 7) else 0,
+                expTarget = if (bytes.size > 21) (bytes[21].toInt() and 0x0F).coerceIn(0, 7) else 0,
+                exp1BTarget = if (bytes.size > 21) {
+                    val hi = (bytes[21].toInt() ushr 4) and 0x0F
+                    if (hi == 0) 1 else (hi - 1).coerceIn(0, 7)
+                } else 1,
                 cpuMode = if (bytes.size > 22) (bytes[22].toInt() and 0xFF).coerceIn(0, 5) else 0,
                 lcdBrightness = brt,
                 expSource = if (bytes.size > 24) (bytes[24].toInt() and 0xFF).coerceIn(0, 2) else 0,
@@ -341,10 +348,10 @@ data class GlobalSettings(
                 irTapsPref = if (bytes.size >= 68) (bytes[67].toInt() and 0xFF).coerceIn(0, 2) else 0,
                 sceneLedColors = if (bytes.size >= 70) {
                     listOf(
-                        (bytes[68].toInt() and 0x0F).coerceIn(0, 6),
-                        ((bytes[68].toInt() ushr 4) and 0x0F).coerceIn(0, 6),
-                        (bytes[69].toInt() and 0x0F).coerceIn(0, 6),
-                        ((bytes[69].toInt() ushr 4) and 0x0F).coerceIn(0, 6),
+                        (bytes[68].toInt() and 0x0F).coerceIn(0, FS_LED_MAX),
+                        ((bytes[68].toInt() ushr 4) and 0x0F).coerceIn(0, FS_LED_MAX),
+                        (bytes[69].toInt() and 0x0F).coerceIn(0, FS_LED_MAX),
+                        ((bytes[69].toInt() ushr 4) and 0x0F).coerceIn(0, FS_LED_MAX),
                     )
                 } else {
                     listOf(2, 3, 5, 6)
@@ -421,7 +428,7 @@ data class StompAssign(
     val midiCh: Int = 0,
     val triggerNum: Int = 20,
     val behavior: Int = 0,    // 0=Toggle on Press, 1=Momentary, 2=Follow CC Threshold
-    val ledColor: Int = 0,    // 0=AutoCat, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan
+    val ledColor: Int = 0,    // 0=AutoCat, 1=Red, 2=Green, 3=Amber, 4=Blue, 5=Magenta, 6=Cyan, 7=White
     val blockMask: Int = 0,   // Multi-block toggle bitmask (bits 0..11)
     val targets: List<StompTarget> = listOf(StompTarget(), StompTarget(), StompTarget()),
 ) {
@@ -432,7 +439,7 @@ data class StompAssign(
         out[2] = midiCh.coerceIn(0, 16).toByte()
         out[3] = (triggerNum and 0x7F).toByte()
         out[4] = behavior.coerceIn(0, 2).toByte()
-        out[5] = ledColor.coerceIn(0, 6).toByte()
+        out[5] = ledColor.coerceIn(0, GlobalSettings.FS_LED_MAX).toByte()
         val masked = blockMask and 0x0FFF
         out[6] = (masked and 0xFF).toByte()
         out[7] = ((masked ushr 8) and 0x0F).toByte()
@@ -454,7 +461,7 @@ data class StompAssign(
                 midiCh = (bytes[off + 2].toInt() and 0xFF).coerceIn(0, 16),
                 triggerNum = bytes[off + 3].toInt() and 0x7F,
                 behavior = (bytes[off + 4].toInt() and 0xFF).coerceIn(0, 2),
-                ledColor = (bytes[off + 5].toInt() and 0xFF).coerceIn(0, 6),
+                ledColor = (bytes[off + 5].toInt() and 0xFF).coerceIn(0, GlobalSettings.FS_LED_MAX),
                 blockMask = mask,
                 targets = t,
             )
@@ -907,7 +914,10 @@ enum class LcdWidgetKind(val code: Int, val label: String) {
     ActiveModel(11, "Active Model"),
     FooterHints(12, "Footer Hints"),
     TunerStrip(13, "Tuner Strip"),
-    CustomText(14, "Custom Text");
+    CustomText(14, "Custom Text"),
+    RotaryKnob(15, "Rotary Knob"),
+    LooperMini(16, "Looper Mini"),
+    ShapePrim(17, "Shape / Divider");
 
     companion object {
         fun fromCode(code: Int): LcdWidgetKind =
@@ -923,16 +933,46 @@ data class LcdWidget(
     val h: Int = 24,
     val arg0: Int = 0,
     val arg1: Int = 0,
+    val arg2: Int = 0,
+    val zOrder: Int = 0,
 ) {
-    val colorIdx: Int get() = arg1 and 0x07
+    val colorIdx: Int get() = arg1 and 0x0F
+    val fontScale: Int get() = (arg1 ushr 4) and 0x03
+    val hasFill: Boolean get() = (arg1 and 0x40) != 0
     val hasBorder: Boolean get() = (arg1 and 0x80) != 0
+    val align: Int get() = arg2 and 0x03
+    val radius: Int get() = (arg2 ushr 2) and 0x03
+    val hidden: Boolean get() = (arg2 and 0x10) != 0
+    /** 0 = All pages, 1..7 = Page 0..6. */
+    val page: Int get() = (arg2 ushr 5) and 0x07
 
-    fun withStyle(colorIdx: Int = this.colorIdx, border: Boolean = this.hasBorder): LcdWidget {
-        val nextArg1 = (colorIdx.coerceIn(0, 7)) or (if (border) 0x80 else 0)
+    fun withStyle(
+        colorIdx: Int = this.colorIdx,
+        fontScale: Int = this.fontScale,
+        fill: Boolean = this.hasFill,
+        border: Boolean = this.hasBorder,
+    ): LcdWidget {
+        val nextArg1 = (colorIdx.coerceIn(0, 15)) or
+            ((fontScale.coerceIn(0, 3)) shl 4) or
+            (if (fill) 0x40 else 0) or
+            (if (border) 0x80 else 0)
         return copy(arg1 = nextArg1)
     }
 
-    fun encodeTo(out: ByteArray, off: Int) {
+    fun withLayoutFlags(
+        align: Int = this.align,
+        radius: Int = this.radius,
+        hidden: Boolean = this.hidden,
+        page: Int = this.page,
+    ): LcdWidget {
+        val nextArg2 = (align.coerceIn(0, 3)) or
+            ((radius.coerceIn(0, 3)) shl 2) or
+            (if (hidden) 0x10 else 0) or
+            ((page.coerceIn(0, 7)) shl 5)
+        return copy(arg2 = nextArg2)
+    }
+
+    fun encodeToV2(out: ByteArray, off: Int) {
         val cx = x.coerceIn(0, 320)
         val cy = y.coerceIn(0, 240)
         val cw = w.coerceIn(4, 320)
@@ -948,12 +988,15 @@ data class LcdWidget(
         out[off + 8] = ((ch ushr 8) and 0xFF).toByte()
         out[off + 9] = (arg0 and 0xFF).toByte()
         out[off + 10] = (arg1 and 0xFF).toByte()
-        out[off + 11] = 0
+        out[off + 11] = (arg2 and 0xFF).toByte()
+        out[off + 12] = (zOrder and 0xFF).toByte()
     }
 
     companion object {
-        const val WIRE_LEN = 12
-        fun decode(bytes: ByteArray, off: Int): LcdWidget = LcdWidget(
+        const val V1_WIRE_LEN = 12
+        const val WIRE_LEN = 13
+
+        fun decodeV1(bytes: ByteArray, off: Int, idx: Int): LcdWidget = LcdWidget(
             kind = LcdWidgetKind.fromCode(bytes[off].toInt() and 0xFF),
             x = leU16(bytes, off + 1).coerceIn(0, 320),
             y = leU16(bytes, off + 3).coerceIn(0, 240),
@@ -961,38 +1004,59 @@ data class LcdWidget(
             h = leU16(bytes, off + 7).coerceIn(2, 240),
             arg0 = bytes[off + 9].toInt() and 0xFF,
             arg1 = bytes[off + 10].toInt() and 0xFF,
+            arg2 = 0,
+            zOrder = idx,
+        )
+
+        fun decodeV2(bytes: ByteArray, off: Int): LcdWidget = LcdWidget(
+            kind = LcdWidgetKind.fromCode(bytes[off].toInt() and 0xFF),
+            x = leU16(bytes, off + 1).coerceIn(0, 320),
+            y = leU16(bytes, off + 3).coerceIn(0, 240),
+            w = leU16(bytes, off + 5).coerceIn(4, 320),
+            h = leU16(bytes, off + 7).coerceIn(2, 240),
+            arg0 = bytes[off + 9].toInt() and 0xFF,
+            arg1 = bytes[off + 10].toInt() and 0xFF,
+            arg2 = bytes[off + 11].toInt() and 0xFF,
+            zOrder = bytes[off + 12].toInt() and 0xFF,
         )
     }
 }
 
 data class CustomLcdLayout(
+    val screenId: Int = 0, // 0=Home, 1=FX Edit, 2=Stomp Deck
+    val flags: Int = FLAG_SCREEN_ENABLED,
     val bgRgb565: Int = 0x0842,
     val accentRgb565: Int = 0x053D,
     val knobTargets: List<Int> = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
     val customBanner: String = "",
     val widgets: List<LcdWidget> = emptyList(),
 ) {
+    val screenEnabled: Boolean get() = (flags and FLAG_SCREEN_ENABLED) != 0
+    val activateCustomView: Boolean get() = (flags and FLAG_ACTIVATE_CUSTOM_VIEW) != 0
+
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
-        out[0] = 'O'.code.toByte(); out[1] = 'G'.code.toByte(); out[2] = 'L'.code.toByte(); out[3] = '1'.code.toByte()
-        out[4] = 1
+        out[0] = 'O'.code.toByte(); out[1] = 'G'.code.toByte(); out[2] = 'L'.code.toByte(); out[3] = '2'.code.toByte()
+        out[4] = VERSION.toByte()
+        out[5] = screenId.coerceIn(0, SCREEN_COUNT - 1).toByte()
+        out[6] = (flags and 0xFF).toByte()
         val bg = bgRgb565 and 0xFFFF
         val ac = accentRgb565 and 0xFFFF
-        out[5] = (bg and 0xFF).toByte()
-        out[6] = ((bg ushr 8) and 0xFF).toByte()
-        out[7] = (ac and 0xFF).toByte()
-        out[8] = ((ac ushr 8) and 0xFF).toByte()
+        out[7] = (bg and 0xFF).toByte()
+        out[8] = ((bg ushr 8) and 0xFF).toByte()
+        out[9] = (ac and 0xFF).toByte()
+        out[10] = ((ac ushr 8) and 0xFF).toByte()
         for (i in 0 until 3) {
             val k = knobTargets.getOrElse(i) { GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS[i] }
                 .coerceIn(0, GlobalSettings.QK_DIRECT_MAX)
-            out[9 + i] = k.toByte()
+            out[11 + i] = k.toByte()
         }
         val bannerBytes = customBanner.take(16).toByteArray(Charsets.US_ASCII)
-        System.arraycopy(bannerBytes, 0, out, 12, bannerBytes.size.coerceAtMost(16))
+        System.arraycopy(bannerBytes, 0, out, 14, bannerBytes.size.coerceAtMost(16))
         val wc = widgets.size.coerceAtMost(MAX_WIDGETS)
-        out[28] = wc.toByte()
+        out[30] = wc.toByte()
         for (i in 0 until wc) {
-            widgets[i].encodeTo(out, 29 + i * LcdWidget.WIRE_LEN)
+            widgets[i].encodeToV2(out, 31 + i * LcdWidget.WIRE_LEN)
         }
         val crc = Crc.crc16Modbus(out, 0, WIRE_LEN - 2)
         out[WIRE_LEN - 2] = (crc and 0xFF).toByte()
@@ -1001,100 +1065,160 @@ data class CustomLcdLayout(
     }
 
     companion object {
-        const val WIRE_LEN = 223
+        const val VERSION = 2
+        const val V1_WIRE_LEN = 223
+        const val WIRE_LEN = 252
+        const val SCREEN_COUNT = 3
         const val MAX_WIDGETS = 16
-        val TEMPLATE_NAMES = listOf("Classic Rig", "Simplified Stage", "Big Stage", "Tone Dashboard")
+        const val FLAG_SCREEN_ENABLED = 0x01
+        const val FLAG_ACTIVATE_CUSTOM_VIEW = 0x02
+        val SCREEN_NAMES = listOf("Home", "FX Edit", "Stomp Deck")
+        val TEMPLATE_NAMES = listOf(
+            "Compact 3-Knob",
+            "Block Matrix",
+            "FX Chain Grid",
+            "Classic Rig",
+            "Stage Deck",
+            "Big Stage",
+            "Blank Canvas",
+        )
 
         fun decode(bytes: ByteArray): CustomLcdLayout? {
-            if (bytes.size < WIRE_LEN) return null
-            if (bytes[0] != 'O'.code.toByte() || bytes[1] != 'G'.code.toByte() || bytes[2] != 'L'.code.toByte() || bytes[3] != '1'.code.toByte()) {
-                return null
+            if (bytes.size >= WIRE_LEN &&
+                bytes[0] == 'O'.code.toByte() && bytes[1] == 'G'.code.toByte() &&
+                bytes[2] == 'L'.code.toByte() && bytes[3] == '2'.code.toByte()
+            ) {
+                if ((bytes[4].toInt() and 0xFF) != VERSION) return null
+                val expectedCrc = leU16(bytes, WIRE_LEN - 2)
+                if (Crc.crc16Modbus(bytes, 0, WIRE_LEN - 2) != expectedCrc) return null
+                val wc = bytes[30].toInt() and 0xFF
+                if (wc > MAX_WIDGETS) return null
+                val rawBanner = bytes.copyOfRange(14, 30)
+                val nul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
+                return CustomLcdLayout(
+                    screenId = (bytes[5].toInt() and 0xFF).coerceIn(0, SCREEN_COUNT - 1),
+                    flags = bytes[6].toInt() and 0xFF,
+                    bgRgb565 = leU16(bytes, 7),
+                    accentRgb565 = leU16(bytes, 9),
+                    knobTargets = List(3) { i -> (bytes[11 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) },
+                    customBanner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim(),
+                    widgets = List(wc) { i -> LcdWidget.decodeV2(bytes, 31 + i * LcdWidget.WIRE_LEN) },
+                )
             }
-            if ((bytes[4].toInt() and 0xFF) != 1) return null
-            val expectedCrc = leU16(bytes, WIRE_LEN - 2)
-            if (Crc.crc16Modbus(bytes, 0, WIRE_LEN - 2) != expectedCrc) return null
-            val wc = bytes[28].toInt() and 0xFF
-            if (wc > MAX_WIDGETS) return null
-            val bg = leU16(bytes, 5)
-            val ac = leU16(bytes, 7)
-            val knobs = List(3) { i -> (bytes[9 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) }
-            val rawBanner = bytes.copyOfRange(12, 28)
-            val nul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
-            val banner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim()
-            val widgets = List(wc) { i -> LcdWidget.decode(bytes, 29 + i * LcdWidget.WIRE_LEN) }
-            return CustomLcdLayout(
-                bgRgb565 = bg,
-                accentRgb565 = ac,
-                knobTargets = knobs,
-                customBanner = banner,
-                widgets = widgets,
-            )
+            // Backward-compatible decode of legacy OGL1 (223 B) -> Screen 0 OGL2
+            if (bytes.size >= V1_WIRE_LEN &&
+                bytes[0] == 'O'.code.toByte() && bytes[1] == 'G'.code.toByte() &&
+                bytes[2] == 'L'.code.toByte() && bytes[3] == '1'.code.toByte()
+            ) {
+                if ((bytes[4].toInt() and 0xFF) != 1) return null
+                val expectedCrc = leU16(bytes, V1_WIRE_LEN - 2)
+                if (Crc.crc16Modbus(bytes, 0, V1_WIRE_LEN - 2) != expectedCrc) return null
+                val wc = bytes[28].toInt() and 0xFF
+                if (wc > MAX_WIDGETS) return null
+                val rawBanner = bytes.copyOfRange(12, 28)
+                val nul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
+                return CustomLcdLayout(
+                    screenId = 0,
+                    flags = FLAG_SCREEN_ENABLED,
+                    bgRgb565 = leU16(bytes, 5),
+                    accentRgb565 = leU16(bytes, 7),
+                    knobTargets = List(3) { i -> (bytes[9 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) },
+                    customBanner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim(),
+                    widgets = List(wc) { i -> LcdWidget.decodeV1(bytes, 29 + i * LcdWidget.V1_WIRE_LEN, i) },
+                )
+            }
+            return null
         }
 
-        fun factoryTemplate(idx: Int): CustomLcdLayout = when (idx.coerceIn(0, 3)) {
-            0 -> CustomLcdLayout(
-                bgRgb565 = 0x0000,
-                accentRgb565 = 0x053D,
-                knobTargets = GlobalSettings.DEFAULT_HOME_QUICK_KNOBS,
-                customBanner = "",
-                widgets = listOf(
-                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 6, 204, 24, arg0 = 2, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.StatusIcons, 218, 6, 94, 22, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.BodyMeter, 8, 34, 210, 14, arg0 = 0, arg1 = 0x80),
-                    LcdWidget(LcdWidgetKind.ExpVolBadge, 224, 34, 88, 16, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.SignalChain, 8, 56, 304, 110, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 174, 320, 44, arg0 = 1, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.FooterHints, 0, 222, 320, 18, arg0 = 0, arg1 = 0),
-                ),
-            )
-            1 -> CustomLcdLayout(
-                bgRgb565 = 0x0842,
-                accentRgb565 = 0x053D,
-                knobTargets = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
-                customBanner = "",
-                widgets = listOf(
-                    LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 10, 210, 26, arg0 = 2, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.StatusIcons, 222, 10, 90, 22, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.ScenePills, 8, 40, 220, 22, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.BpmBadge, 236, 40, 76, 22, arg0 = 0, arg1 = 0x83),
-                    LcdWidget(LcdWidgetKind.StompTiles, 8, 68, 304, 102, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 177, 320, 62, arg0 = 0, arg1 = 0),
-                ),
-            )
-            2 -> CustomLcdLayout(
-                bgRgb565 = 0x0000,
-                accentRgb565 = 0xF2A0,
-                knobTargets = listOf(0, 1, 2),
-                customBanner = "LIVE STAGE",
-                widgets = listOf(
-                    LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 6, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.CustomText, 8, 10, 140, 16, arg0 = 1, arg1 = 3),
-                    LcdWidget(LcdWidgetKind.StatusIcons, 216, 10, 96, 18, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 34, 304, 42, arg0 = 3, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.ScenePills, 8, 86, 304, 36, arg0 = 0, arg1 = 0x83),
-                    LcdWidget(LcdWidgetKind.TunerStrip, 8, 132, 304, 30, arg0 = 0, arg1 = 0x80),
-                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 176, 320, 64, arg0 = 0, arg1 = 0),
-                ),
-            )
-            else -> CustomLcdLayout(
-                bgRgb565 = 0x0842,
-                accentRgb565 = 0x2673,
-                knobTargets = listOf(2, 9, 11),
-                customBanner = "TONE DASH",
-                widgets = listOf(
-                    LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, arg0 = 0, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.PresetTitle, 8, 10, 200, 22, arg0 = 2, arg1 = 0),
-                    LcdWidget(LcdWidgetKind.ActiveModel, 212, 10, 100, 22, arg0 = 0, arg1 = 0x86),
-                    LcdWidget(LcdWidgetKind.SingleParam, 8, 40, 98, 60, arg0 = 2, arg1 = 0x83),
-                    LcdWidget(LcdWidgetKind.SingleParam, 111, 40, 98, 60, arg0 = 4, arg1 = 0x84),
-                    LcdWidget(LcdWidgetKind.SingleParam, 214, 40, 98, 60, arg0 = 9, arg1 = 0x82),
-                    LcdWidget(LcdWidgetKind.SingleParam, 8, 108, 98, 60, arg0 = 11, arg1 = 0x85),
-                    LcdWidget(LcdWidgetKind.BpmBadge, 111, 108, 98, 60, arg0 = 0, arg1 = 0x81),
-                    LcdWidget(LcdWidgetKind.ExpVolBadge, 214, 108, 98, 60, arg0 = 0, arg1 = 0x86),
-                    LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 177, 320, 62, arg0 = 0, arg1 = 0),
-                ),
-            )
+        fun factoryTemplate(idx: Int, screenId: Int = 0): CustomLcdLayout {
+            val sid = screenId.coerceIn(0, SCREEN_COUNT - 1)
+            return when (idx.coerceIn(0, 6)) {
+                0 -> CustomLcdLayout( // Compact 3-Knob
+                    screenId = sid, bgRgb565 = 0x0842, accentRgb565 = 0x053D,
+                    knobTargets = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+                    widgets = listOf(
+                        LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, zOrder = 0),
+                        LcdWidget(LcdWidgetKind.PresetTitle, 8, 8, 206, 24, arg0 = 2, zOrder = 1),
+                        LcdWidget(LcdWidgetKind.StatusIcons, 218, 8, 94, 22, zOrder = 2),
+                        LcdWidget(LcdWidgetKind.ActiveModel, 8, 40, 82, 114, arg1 = 0x86, zOrder = 3),
+                        LcdWidget(LcdWidgetKind.RotaryKnob, 98, 44, 68, 102, arg0 = 2, arg1 = 0x83, zOrder = 4),
+                        LcdWidget(LcdWidgetKind.RotaryKnob, 172, 44, 68, 102, arg0 = 0, arg1 = 0x84, zOrder = 5),
+                        LcdWidget(LcdWidgetKind.RotaryKnob, 246, 44, 68, 102, arg0 = 1, arg1 = 0x82, zOrder = 6),
+                        LcdWidget(LcdWidgetKind.SignalChain, 8, 166, 304, 64, arg0 = 0, arg1 = 0x80, zOrder = 7),
+                    ),
+                )
+                1 -> CustomLcdLayout( // Block Matrix
+                    screenId = sid, bgRgb565 = 0x0842, accentRgb565 = 0x2673,
+                    knobTargets = listOf(2, 9, 11), customBanner = "MATRIX",
+                    widgets = listOf(
+                        LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, zOrder = 0),
+                        LcdWidget(LcdWidgetKind.PresetTitle, 8, 10, 200, 22, arg0 = 2, zOrder = 1),
+                        LcdWidget(LcdWidgetKind.ActiveModel, 212, 10, 100, 22, arg1 = 0x86, zOrder = 2),
+                        LcdWidget(LcdWidgetKind.SingleParam, 8, 40, 98, 60, arg0 = 2, arg1 = 0x83, zOrder = 3),
+                        LcdWidget(LcdWidgetKind.SingleParam, 111, 40, 98, 60, arg0 = 4, arg1 = 0x84, zOrder = 4),
+                        LcdWidget(LcdWidgetKind.SingleParam, 214, 40, 98, 60, arg0 = 9, arg1 = 0x82, zOrder = 5),
+                        LcdWidget(LcdWidgetKind.SingleParam, 8, 108, 98, 60, arg0 = 11, arg1 = 0x85, zOrder = 6),
+                        LcdWidget(LcdWidgetKind.BpmBadge, 111, 108, 98, 60, arg1 = 0x81, zOrder = 7),
+                        LcdWidget(LcdWidgetKind.LooperMini, 214, 108, 98, 60, arg1 = 0x86, zOrder = 8),
+                        LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 177, 320, 62, arg0 = 0, zOrder = 9),
+                    ),
+                )
+                2 -> CustomLcdLayout( // FX Chain Grid
+                    screenId = sid, bgRgb565 = 0x0842, accentRgb565 = 0x053D,
+                    knobTargets = GlobalSettings.DEFAULT_HOME_QUICK_KNOBS,
+                    widgets = listOf(
+                        LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, zOrder = 0),
+                        LcdWidget(LcdWidgetKind.PresetTitle, 8, 8, 212, 22, arg0 = 2, zOrder = 1),
+                        LcdWidget(LcdWidgetKind.StatusIcons, 222, 8, 90, 20, zOrder = 2),
+                        LcdWidget(LcdWidgetKind.SignalChain, 8, 36, 304, 134, arg0 = 1, arg1 = 0x80, zOrder = 3),
+                        LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 176, 320, 62, arg0 = 2, zOrder = 4),
+                    ),
+                )
+                3 -> CustomLcdLayout( // Classic Rig
+                    screenId = sid, bgRgb565 = 0x0000, accentRgb565 = 0x053D,
+                    knobTargets = GlobalSettings.DEFAULT_HOME_QUICK_KNOBS,
+                    widgets = listOf(
+                        LcdWidget(LcdWidgetKind.PresetTitle, 8, 6, 204, 24, arg0 = 2, zOrder = 0),
+                        LcdWidget(LcdWidgetKind.StatusIcons, 218, 6, 94, 22, zOrder = 1),
+                        LcdWidget(LcdWidgetKind.BodyMeter, 8, 34, 210, 14, arg1 = 0x80, zOrder = 2),
+                        LcdWidget(LcdWidgetKind.ExpVolBadge, 224, 34, 88, 16, zOrder = 3),
+                        LcdWidget(LcdWidgetKind.SignalChain, 8, 56, 304, 110, arg0 = 0, zOrder = 4),
+                        LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 174, 320, 44, arg0 = 1, zOrder = 5),
+                        LcdWidget(LcdWidgetKind.FooterHints, 0, 222, 320, 18, zOrder = 6),
+                    ),
+                )
+                4 -> CustomLcdLayout( // Stage Deck
+                    screenId = sid, bgRgb565 = 0x0842, accentRgb565 = 0x053D,
+                    knobTargets = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+                    widgets = listOf(
+                        LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 4, zOrder = 0),
+                        LcdWidget(LcdWidgetKind.PresetTitle, 8, 10, 210, 26, arg0 = 2, zOrder = 1),
+                        LcdWidget(LcdWidgetKind.StatusIcons, 222, 10, 90, 22, zOrder = 2),
+                        LcdWidget(LcdWidgetKind.ScenePills, 8, 40, 220, 22, zOrder = 3),
+                        LcdWidget(LcdWidgetKind.BpmBadge, 236, 40, 76, 22, arg1 = 0x83, zOrder = 4),
+                        LcdWidget(LcdWidgetKind.StompTiles, 8, 68, 304, 102, zOrder = 5),
+                        LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 177, 320, 62, arg0 = 0, zOrder = 6),
+                    ),
+                )
+                5 -> CustomLcdLayout( // Big Stage
+                    screenId = sid, bgRgb565 = 0x0000, accentRgb565 = 0xF2A0,
+                    knobTargets = listOf(0, 1, 2), customBanner = "LIVE STAGE",
+                    widgets = listOf(
+                        LcdWidget(LcdWidgetKind.TopMeter, 0, 0, 320, 6, zOrder = 0),
+                        LcdWidget(LcdWidgetKind.CustomText, 8, 10, 140, 16, arg0 = 1, arg1 = 3, zOrder = 1),
+                        LcdWidget(LcdWidgetKind.StatusIcons, 216, 10, 96, 18, zOrder = 2),
+                        LcdWidget(LcdWidgetKind.PresetTitle, 8, 34, 304, 42, arg0 = 3, zOrder = 3),
+                        LcdWidget(LcdWidgetKind.ScenePills, 8, 86, 304, 36, arg1 = 0x83, zOrder = 4),
+                        LcdWidget(LcdWidgetKind.TunerStrip, 8, 132, 304, 30, arg1 = 0x80, zOrder = 5),
+                        LcdWidget(LcdWidgetKind.QuickKnobDock, 0, 176, 320, 64, arg0 = 0, zOrder = 6),
+                    ),
+                )
+                else -> CustomLcdLayout( // Blank Canvas
+                    screenId = sid, bgRgb565 = 0x0842, accentRgb565 = 0x053D,
+                    knobTargets = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
+                    widgets = emptyList(),
+                )
+            }
         }
     }
 }

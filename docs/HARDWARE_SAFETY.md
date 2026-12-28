@@ -1,6 +1,6 @@
-# OpenGP150 Hardware Safety Guide (Valeton GP-150 / NXP i.MX RT1062)
+# OpenGP150 Hardware Safety Guide (GP-150 / NXP i.MX RT1062)
 
-Before compiling, modifying, or flashing custom firmware onto a physical **Valeton GP-150**, read and uphold every invariant below. Always run the preflight check first:
+Before compiling, modifying, or flashing custom firmware onto a physical **GP-150**, read and uphold every invariant below. Always run the preflight check first:
 
 ```bash
 ./target/release/opengp150 --verify-fw OpenGP150-FW-0.5.1.bin
@@ -11,7 +11,7 @@ Only proceed to `--flash-fw` when the verdict prints `SAFE FOR PHYSICAL GP-150 H
 ## Mandatory Hardware & Flash Safety Rules
 
 1. **Never write SPI NOR status registers (`0x01`, `0x31`, `0x11`).**
-   - Stock Valeton hardware depends on the SPI NOR status/protection bits (`SR1`/`SR2`/`SR3`) programmed at the factory.
+   - Stock GP-150 hardware depends on the SPI NOR status/protection bits (`SR1`/`SR2`/`SR3`) programmed at the factory.
    - `crates/opengp150-fw/src/flexspi.rs` (`GP150_FLEXSPI_LUT`) leaves `Seq 5` (Write SR2 `0x31`) and `Seq 7` (Chip Erase `0x60`) blank (`0`) so runtime firmware cannot alter flash status/protection registers or bulk-erase the chip.
    - Never add status-register write commands (`0x01`, `0x31`, `0x11`) into FlexSPI LUT sequences or runtime flash paths.
 

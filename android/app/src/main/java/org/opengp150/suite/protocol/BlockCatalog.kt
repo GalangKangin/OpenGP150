@@ -326,6 +326,7 @@ object BlockCatalog {
                 } else {
                     add(ParamSpec(8, "Cab Match", 0f, 1f, 1f, "", true))
                 }
+                add(ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"))
             }
             5 -> listOf(
                 ParamSpec(0, "Thresh", -80f, -10f, 0.1f, "dB"),

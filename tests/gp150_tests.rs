@@ -5294,7 +5294,7 @@ fn pro_modulation_decorrelation_and_rotary_ramp() {
                 }
             }
         }
-        // MOD model 7 (Red Bend Pitch Whammy) is a dual-mono pitch shifter, not a stereo-phase LFO mod
+        // MOD model 7 (Red Bend Pitch Shift) is a dual-mono pitch shifter, not a stereo-phase LFO mod
         if m != 7 {
             assert!(diff_lr > 1e-3, "MOD model {m} failed stereo decorrelation ({diff_lr})");
         }
@@ -7652,7 +7652,7 @@ fn exp_menu_draft_does_not_overwrite_intermediate_params_until_apply() {
     node.init_defaults();
     node.set_slot_effect_id(1, default_effect_id_for_category(1)); // Wah
     node.set_slot_effect_id(4, default_effect_id_for_category(4)); // Amp
-    node.set_slot_effect_id(8, effect_id_for_model(8, 7)); // Red Bend Pitch Whammy
+    node.set_slot_effect_id(8, effect_id_for_model(8, 7)); // Red Bend Pitch Shift
     node.set_slot_effect_id(9, default_effect_id_for_category(9)); // Delay
     node.set_slot_effect_id(11, default_effect_id_for_category(11)); // Vol
 
@@ -7662,7 +7662,7 @@ fn exp_menu_draft_does_not_overwrite_intermediate_params_until_apply() {
 
     node.set_slot_param(1, 0, 50.0); // Wah Pos
     node.set_slot_param(4, 0, 6.5);  // Amp Gain
-    node.set_slot_param(8, 1, 0.0);  // Whammy Pedal
+    node.set_slot_param(8, 1, 0.0);  // Pitch Bend Pedal
     node.set_slot_param(9, 0, 25.0); // Delay Mix
     node.set_slot_param(11, 0, 80.0); // Vol Block
     node.global.output_vol = 42;
@@ -7675,7 +7675,7 @@ fn exp_menu_draft_does_not_overwrite_intermediate_params_until_apply() {
     let mut draft = ExpMenuDraft::new();
     draft.begin(&node.global);
 
-    // Scroll one click at a time from Wah Pos (1) -> Vol Blk (2) -> Out Vol (3) -> Amp Gain (4) -> Delay Mix (5) -> Off (6) -> Whammy (7).
+    // Scroll one click at a time from Wah Pos (1) -> Vol Blk (2) -> Out Vol (3) -> Amp Gain (4) -> Delay Mix (5) -> Off (6) -> Pitch Bend (7).
     for expected_tgt in 2u8..=7u8 {
         assert!(draft.step_item(2, 1));
         assert!(draft.dirty);
@@ -7699,7 +7699,7 @@ fn exp_menu_draft_does_not_overwrite_intermediate_params_until_apply() {
     assert_eq!(node.global.exp_target, 1);
     assert!((node.dsp.slots[4].params[0] - 6.5).abs() < 1e-4);
 
-    // Commit staged Whammy (7) at 100% pedal: applies ONLY to Whammy, leaving Amp Gain & others intact.
+    // Commit staged Pitch Bend (7) at 100% pedal: applies ONLY to Pitch Bend, leaving Amp Gain & others intact.
     let (changed, pins_changed, applied_pedal) = draft.commit_into(&mut node, 100, 0);
     assert!(changed);
     assert!(!pins_changed);
@@ -9402,7 +9402,7 @@ fn pass1_graphic_7band_guitar_and_bass_eq() {
 }
 
 #[test]
-fn pass1_pitch_whammy_sweep_and_isolation() {
+fn pass1_pitch_pitch_bend_sweep_and_isolation() {
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
 
@@ -9411,7 +9411,7 @@ fn pass1_pitch_whammy_sweep_and_isolation() {
     for s in 0..BLOCK_COUNT {
         dsp.slots[s].enabled = s == 8;
     }
-    let eid = effect_id_for_model(8, 7); // Red Bend Pitch Whammy
+    let eid = effect_id_for_model(8, 7); // Red Bend Pitch Shift
     dsp.slots[8].effect_id = eid;
     dsp.slots[8].params = default_params_for_effect(eid, 8);
     dsp.slots[8].params[0] = 100.0; // 100% wet
@@ -9431,20 +9431,20 @@ fn pass1_pitch_whammy_sweep_and_isolation() {
             }
             dsp.process_stereo_block(&mut l, &mut r);
             for &v in l.iter().chain(r.iter()) {
-                assert!(v.is_finite() && v.abs() < 4.0, "Whammy mode {mode} produced invalid sample {v}");
+                assert!(v.is_finite() && v.abs() < 4.0, "Pitch Bend mode {mode} produced invalid sample {v}");
                 energy += v * v;
             }
         }
-        assert!(energy > 0.5, "Whammy mode {mode} output silent");
+        assert!(energy > 0.5, "Pitch Bend mode {mode} output silent");
     }
 }
 
 #[test]
-fn whammy_wsola_pitch_accuracy_and_spectral_purity() {
+fn pitch_bend_wsola_pitch_accuracy_and_spectral_purity() {
     use opengp150_core::dsp::DspEngine;
     use opengp150_core::{BLOCK_COUNT, default_params_for_effect, effect_id_for_model};
 
-    fn run_whammy_dft(
+    fn run_pitch_bend_dft(
         mode: f32,
         pedal_pct: f32,
         smooth: f32,
@@ -9455,7 +9455,7 @@ fn whammy_wsola_pitch_accuracy_and_spectral_purity() {
         for s in 0..BLOCK_COUNT {
             dsp.slots[s].enabled = s == 8;
         }
-        let eid = effect_id_for_model(8, 7); // Red Bend Pitch Whammy
+        let eid = effect_id_for_model(8, 7); // Red Bend Pitch Shift
         dsp.slots[8].effect_id = eid;
         dsp.slots[8].params = default_params_for_effect(eid, 8);
         dsp.slots[8].params[0] = 100.0; // Mix 100% wet
@@ -9563,33 +9563,33 @@ fn whammy_wsola_pitch_accuracy_and_spectral_purity() {
         (9.0f32, 880.0f32, 110.0f64, 14.0f64, "Dive Bomb -3 Oct"),
     ];
     for (mode, in_hz, exp_hz, min_snr_db, label) in cases {
-        let (out, _) = run_whammy_dft(mode, 100.0, 0.0, &[in_hz]);
+        let (out, _) = run_pitch_bend_dft(mode, 100.0, 0.0, &[in_hz]);
         let (meas_hz, snr_db) = peak_freq_and_snr(&out, 48_000.0);
         let rel_err = (meas_hz - exp_hz).abs() / exp_hz;
         assert!(
             rel_err <= 0.015,
-            "Whammy {label} pitch mismatch: got {meas_hz:.2} Hz, expected {exp_hz:.2} Hz (err {:.2}%)",
+            "Pitch Bend {label} pitch mismatch: got {meas_hz:.2} Hz, expected {exp_hz:.2} Hz (err {:.2}%)",
             rel_err * 100.0
         );
         assert!(
             snr_db >= min_snr_db,
-            "Whammy {label} spectral purity too low (splice/comb artifacting): SNR = {snr_db:.2} dB < {min_snr_db:.1} dB"
+            "Pitch Bend {label} spectral purity too low (splice/comb artifacting): SNR = {snr_db:.2} dB < {min_snr_db:.1} dB"
         );
     }
 
     // 2. Pre-shift anti-aliasing check: 9 kHz input shifted +2 Oct (alias @ 12 kHz without LPF)
-    let (aa_out, aa_in_rms) = run_whammy_dft(0.0, 100.0, 0.0, &[9_000.0]);
+    let (aa_out, aa_in_rms) = run_pitch_bend_dft(0.0, 100.0, 0.0, &[9_000.0]);
     let aa_out_rms = (aa_out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
         / aa_out.len() as f64)
         .sqrt() as f32;
     let aa_atten_db = 20.0 * (aa_out_rms / aa_in_rms.max(1e-9)).log10();
     assert!(
         aa_atten_db <= -14.0,
-        "Whammy +2 Oct failed pre-shift anti-aliasing attenuation on 9 kHz tone: {aa_atten_db:.2} dB"
+        "Pitch Bend +2 Oct failed pre-shift anti-aliasing attenuation on 9 kHz tone: {aa_atten_db:.2} dB"
     );
 
     // 3. Polyphonic Smooth chord test (220 Hz + 330 Hz -> 440 Hz + 660 Hz in +1 Oct Smooth)
-    let (chord_out, _) = run_whammy_dft(1.0, 100.0, 1.0, &[220.0, 330.0]);
+    let (chord_out, _) = run_pitch_bend_dft(1.0, 100.0, 1.0, &[220.0, 330.0]);
     let chord_pwr = dft_power_bins(&chord_out);
     let band_pwr = |target_hz: f64| -> f64 {
         let c = (target_hz * chord_out.len() as f64 / 48_000.0).round() as usize;
@@ -9608,7 +9608,7 @@ fn whammy_wsola_pitch_accuracy_and_spectral_purity() {
     );
 
     // 4. Harmonic-rich Low-A2 guitar waveform (110 + 220 + 330 + 440 Hz -> 440 + 880 + 1320 + 1760 Hz in +2 Oct Classic)
-    let (gtr_out, _) = run_whammy_dft(0.0, 100.0, 0.0, &[110.0, 220.0, 330.0, 440.0]);
+    let (gtr_out, _) = run_pitch_bend_dft(0.0, 100.0, 0.0, &[110.0, 220.0, 330.0, 440.0]);
     let gtr_pwr = dft_power_bins(&gtr_out);
     let gtr_band = |target_hz: f64| -> f64 {
         let c = (target_hz * gtr_out.len() as f64 / 48_000.0).round() as usize;
@@ -9621,18 +9621,18 @@ fn whammy_wsola_pitch_accuracy_and_spectral_purity() {
     let gtr_snr_db = 10.0 * (sig_harm / (total_gtr - sig_harm).max(1e-18)).log10();
     assert!(
         gtr_snr_db >= 14.0 && gtr_band(440.0) > 0.0 && gtr_band(880.0) > 0.0,
-        "Whammy +2 Oct harmonic-rich guitar clarity failed: SNR = {gtr_snr_db:.2} dB"
+        "Pitch Bend +2 Oct harmonic-rich guitar clarity failed: SNR = {gtr_snr_db:.2} dB"
     );
 
     // 5. Heel-down (0% pedal) passes clean dry signal without pitch shift or comb artifacts
-    let (heel_out, heel_in_rms) = run_whammy_dft(0.0, 0.0, 0.0, &[220.0]);
+    let (heel_out, heel_in_rms) = run_pitch_bend_dft(0.0, 0.0, 0.0, &[220.0]);
     let (heel_hz, heel_snr) = peak_freq_and_snr(&heel_out, 48_000.0);
     let heel_out_rms = (heel_out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
         / heel_out.len() as f64)
         .sqrt() as f32;
     assert!(
         (heel_hz - 220.0).abs() <= 2.0 && heel_snr >= 35.0 && (heel_out_rms - heel_in_rms).abs() < 0.02,
-        "Whammy heel-down dry pass failed: freq={heel_hz:.2} Hz, SNR={heel_snr:.2} dB, rms={heel_out_rms:.4}/{heel_in_rms:.4}"
+        "Pitch Bend heel-down dry pass failed: freq={heel_hz:.2} Hz, SNR={heel_snr:.2} dB, rms={heel_out_rms:.4}/{heel_in_rms:.4}"
     );
 }
 
@@ -10151,8 +10151,8 @@ fn pass3_fine_step_global_and_cab_ir_display_name() {
     assert_eq!(node.cab_slot_display_name(0), "Whitebox Cab");
     assert_eq!(node.cab_slot_display_name(1), "IR Slot 1 (Empty)");
     node.cab_slots[0].occupied = true;
-    sanitize_model_display_name(b"OwnHammer_V30.wav", &mut node.cab_long_names[0]);
-    assert_eq!(node.cab_slot_display_name(1), "OwnHammer_V30");
+    sanitize_model_display_name(b"StudioCab_4x12.wav", &mut node.cab_long_names[0]);
+    assert_eq!(node.cab_slot_display_name(1), "StudioCab_4x12");
     assert_eq!(node.dsp.slots[6].params[CAB_IR_SLOT_PARAM_IDX], 0.0);
 }
 
@@ -11067,31 +11067,33 @@ fn dual_mic_cab_blending_isolation_mute_phase_and_trademarks() {
     let banned = [
         "SM57", "R-121", "R121", "MD421", "Shure", "Royer", "Neumann", "Sennheiser",
         "4x12 Brit V30", "Red Bend Pitch Whammy", "Whammy Pedal",
+        "Valeton", "DigiTech", "NeuralDSP", "Marshall", "JCM800", "OwnHammer",
+        "Tom DeLonge", "Tom Morello", "TOYPAJ",
     ];
     for rel in [
         "crates/opengp150-core/src/cab_sim.rs",
         "crates/opengp150-core/src/lib.rs",
         "crates/opengp150-core/src/lcd_ui.rs",
+        "crates/opengp150-core/src/dsp.rs",
+        "crates/opengp150-core/src/whitebox.rs",
+        "crates/opengp150-core/src/fw_node.rs",
+        "crates/opengp150-fw/Cargo.toml",
+        "crates/opengp150-fw/src/main.rs",
+        "crates/opengp150-fw/src/usb1.rs",
         "src/model.rs",
         "src/ui.rs",
         "android/app/src/main/java/org/opengp150/suite/protocol/BlockCatalog.kt",
+        "android/app/src/main/java/org/opengp150/suite/transport/BleMidiTransport.kt",
+        "README.md",
+        "CHANGELOG.md",
+        "docs/index.html",
     ] {
         let src = std::fs::read_to_string(rel).expect(rel);
         let lower = src.to_ascii_lowercase();
         for term in banned {
-            assert!(!lower.contains(&term.to_ascii_lowercase()), "Banned mic trademark `{term}` found in {rel}");
+            assert!(!lower.contains(&term.to_ascii_lowercase()), "Banned trademark `{term}` found in {rel}");
         }
     }
-    let lcd_src = std::fs::read_to_string("crates/opengp150-core/src/lcd_ui.rs").expect("lcd_ui.rs");
-    assert!(
-        !lcd_src.to_ascii_lowercase().contains("valeton"),
-        "Third-party brand name found in lcd_ui.rs"
-    );
-    let fw_cargo = std::fs::read_to_string("crates/opengp150-fw/Cargo.toml").expect("opengp150-fw/Cargo.toml");
-    assert!(
-        !fw_cargo.to_ascii_lowercase().contains("valeton"),
-        "Third-party brand name found in opengp150-fw/Cargo.toml"
-    );
 }
 
 #[test]
@@ -12089,7 +12091,7 @@ fn mod_and_reverb_mono_vs_stereo_mode_toggle() {
         );
     }
 
-    // Whammy asymmetric stereo input (L=signal, R=0): Mono sums to L==R; Stereo keeps 0 bleed into R
+    // Pitch Bend asymmetric stereo input (L=signal, R=0): Mono sums to L==R; Stereo keeps 0 bleed into R
     {
         let mut eng_m = Box::new(DspEngine::zeroed());
         let mut eng_s = Box::new(DspEngine::zeroed());
@@ -12128,10 +12130,10 @@ fn mod_and_reverb_mono_vs_stereo_mode_toggle() {
                 }
             }
         }
-        assert!(m_pk > 0.05 && m_diff < 1e-6, "Whammy Mono asym failed: pk={m_pk} diff={m_diff}");
+        assert!(m_pk > 0.05 && m_diff < 1e-6, "Pitch Bend Mono asym failed: pk={m_pk} diff={m_diff}");
         assert!(
             s_l_pk > 0.05 && s_r_bleed < 1e-6,
-            "Whammy Stereo asym failed: l_pk={s_l_pk} bleed={s_r_bleed}"
+            "Pitch Bend Stereo asym failed: l_pk={s_l_pk} bleed={s_r_bleed}"
         );
     }
 }
@@ -14203,7 +14205,7 @@ fn nam_a2_lite_loud_pluck_ood_guard_and_zero_raw_bleed() {
 }
 
 #[test]
-fn exp2_auto_engage_activates_wah_and_whammy_and_never_bypasses_vol() {
+fn exp2_auto_engage_activates_wah_and_pitch_bend_and_never_bypasses_vol() {
     use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
     use opengp150_core::{GlobalSettings, default_effect_id_for_category, effect_id_for_model};
 
@@ -14232,7 +14234,7 @@ fn exp2_auto_engage_activates_wah_and_whammy_and_never_bypasses_vol() {
     let mut node = FwNode::new();
     node.init_defaults();
     node.set_slot_effect_id(1, default_effect_id_for_category(1)); // Wah
-    node.set_slot_effect_id(8, effect_id_for_model(8, 7)); // Red Bend Whammy
+    node.set_slot_effect_id(8, effect_id_for_model(8, 7)); // Red Bend Pitch Shift
     node.set_slot_effect_id(11, default_effect_id_for_category(11)); // Vol
     node.dsp.slots[1].enabled = false;
     node.dsp.slots[8].enabled = false;
@@ -14248,8 +14250,8 @@ fn exp2_auto_engage_activates_wah_and_whammy_and_never_bypasses_vol() {
     node.apply_exp_pedal(2, 1);
     assert!(!node.dsp.slots[1].enabled);
 
-    // EXP2 Whammy auto-engage activates & bypasses Red Bend.
-    node.global.exp2_target = 7; // Whammy
+    // EXP2 Pitch Bend auto-engage activates & bypasses Red Bend.
+    node.global.exp2_target = 7; // Pitch Bend
     node.apply_exp_pedal(2, 18);
     assert!(node.dsp.slots[8].enabled);
     node.apply_exp_pedal(2, 0);
@@ -14987,17 +14989,17 @@ fn dsp_algorithmic_latency_all_stages() {
     assert_eq!(cab_on, 0, "UPOLS FFT IR should add 0 samples latency");
     assert_eq!(cab_pk, 0);
 
-    // 5. Whammy WSOLA Pitch Shifter (+1 Oct, slot 8 model 7) on sustained tone
-    let mut whammy_eng = Box::new(DspEngine::zeroed());
-    whammy_eng.reset_defaults();
+    // 5. Pitch Bend WSOLA Pitch Shifter (+1 Oct, slot 8 model 7) on sustained tone
+    let mut pitch_bend_eng = Box::new(DspEngine::zeroed());
+    pitch_bend_eng.reset_defaults();
     for s in 0..BLOCK_COUNT {
-        whammy_eng.slots[s].enabled = s == 8;
-        whammy_eng.routes[s] = 0;
+        pitch_bend_eng.slots[s].enabled = s == 8;
+        pitch_bend_eng.routes[s] = 0;
     }
-    whammy_eng.slots[8].effect_id = effect_id_for_model(8, 7);
-    whammy_eng.slots[8].params = default_params_for_effect(whammy_eng.slots[8].effect_id, 8);
-    whammy_eng.slots[8].params[0] = 100.0; // +1 Oct toe down
-    whammy_eng.slots[8].params[2] = 100.0; // 100% wet
+    pitch_bend_eng.slots[8].effect_id = effect_id_for_model(8, 7);
+    pitch_bend_eng.slots[8].params = default_params_for_effect(pitch_bend_eng.slots[8].effect_id, 8);
+    pitch_bend_eng.slots[8].params[0] = 100.0; // +1 Oct toe down
+    pitch_bend_eng.slots[8].params[2] = 100.0; // 100% wet
     let mut w_all = Vec::with_capacity(48 * 64);
     for b in 0..48usize {
         let mut l = [0.0f32; 64];
@@ -15009,16 +15011,16 @@ fn dsp_algorithmic_latency_all_stages() {
                 r[i] = l[i];
             }
         }
-        whammy_eng.process_stereo_block(&mut l, &mut r);
+        pitch_bend_eng.process_stereo_block(&mut l, &mut r);
         w_all.extend_from_slice(&l);
     }
     let w_onset_abs = w_all.iter().position(|&s| s.abs() > 1e-4).unwrap_or(usize::MAX);
     let w_latency_samp = w_onset_abs.saturating_sub(64);
-    assert!(w_latency_samp <= 1024, "WSOLA Whammy latency too high: {w_latency_samp} samples");
+    assert!(w_latency_samp <= 1024, "WSOLA Pitch Bend latency too high: {w_latency_samp} samples");
 
     let ms = |s: usize| (s as f64) * 1000.0 / (SAMPLE_RATE as f64);
     println!(
-        "LATENCY_DSP: dry=({dry_on}/{dry_pk} samp, {:.3} ms) | od_amp_peq=({wb_on}/{wb_pk} samp, {:.3} ms) | nam_a2=({nam_on}/{nam_pk} samp, {:.3} ms) | upols_2048=({cab_on}/{cab_pk} samp, {:.3} ms) | whammy_wsola=({w_latency_samp} samp, {:.3} ms)",
+        "LATENCY_DSP: dry=({dry_on}/{dry_pk} samp, {:.3} ms) | od_amp_peq=({wb_on}/{wb_pk} samp, {:.3} ms) | nam_a2=({nam_on}/{nam_pk} samp, {:.3} ms) | upols_2048=({cab_on}/{cab_pk} samp, {:.3} ms) | pitch_bend_wsola=({w_latency_samp} samp, {:.3} ms)",
         ms(dry_pk), ms(wb_pk), ms(nam_on), ms(cab_pk), ms(w_latency_samp)
     );
 }
@@ -17103,12 +17105,14 @@ fn punky_opening_preset_uses_r121_tight_lows_and_syncs_scenes() {
     node.seed_opening_preset = true;
     node.init_defaults();
     assert_eq!(&node.active_preset[0x2c..0x2c + 5], b"Punky");
-    // CAB Mic A = Dyn 57 (0), Mic B = Rib 121 (1), Lo Cut >= 100 Hz
+    // CAB Mic A = Dyn 57 (0), Mic B = Rib 121 (1), Cab = Oversized4x12 (3), tight Lo Cut (65..=85 Hz)
+    assert_eq!(node.dsp.slots[6].params[6] as u8, 3);
     assert_eq!(node.dsp.slots[6].params[7] as u8, 0);
     assert_eq!(node.dsp.slots[6].params[10] as u8, 1);
-    assert!(node.dsp.slots[6].params[1] >= 100.0);
-    // EQ B1 trims low-end mud rather than boosting it
-    assert!(node.dsp.slots[7].params[2] < 0.0);
+    assert!((65.0..=85.0).contains(&node.dsp.slots[6].params[1]));
+    // EQ B1 adds chest punch (> 0 dB at 140 Hz) while EQ B2 cleans boxiness (< 0 dB at 380 Hz)
+    assert!(node.dsp.slots[7].params[2] > 0.0);
+    assert!(node.dsp.slots[7].params[5] < 0.0);
     // Active scene & bank scenes for P001 must match Punky's enabled mask (slots 4,5,6,7,10,11)
     let expected_mask: u16 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11);
     assert_eq!(node.active_scenes.scenes[0].bypass_mask, expected_mask);
@@ -17773,21 +17777,25 @@ fn direct_quick_knobs_and_custom_lcd_layout_protocol_roundtrip() {
     assert_eq!(gdec.fssd_quick_knobs, g.fssd_quick_knobs);
     assert_eq!(gdec.home_quick_knobs, g.home_quick_knobs);
 
-    // 3. CustomLcdLayout encode/decode/CRC validation + all 4 factory templates.
-    assert_eq!(CUSTOM_LCD_WIRE_LEN, 223);
+    // 3. CustomLcdLayout v2 (`OGL2`, 252 B) encode/decode/CRC validation + all 7 factory templates.
+    assert_eq!(CUSTOM_LCD_WIRE_LEN, 252);
     let mut lwire = [0u8; CUSTOM_LCD_WIRE_LEN];
     for t in 0..CUSTOM_LCD_TEMPLATE_COUNT as u8 {
         let tpl = CustomLcdLayout::factory_template(t);
-        assert!(tpl.widget_count > 0 && (tpl.widget_count as usize) <= CUSTOM_LCD_MAX_WIDGETS);
+        if t < 6 {
+            assert!(tpl.widget_count > 0 && (tpl.widget_count as usize) <= CUSTOM_LCD_MAX_WIDGETS);
+        } else {
+            assert_eq!(tpl.widget_count, 0, "Blank Canvas template has 0 widgets");
+        }
         tpl.encode(&mut lwire);
         assert_eq!(&lwire[0..4], &CUSTOM_LCD_MAGIC);
-        assert_eq!(lwire[4], 1);
+        assert_eq!(lwire[4], opengp150_core::CUSTOM_LCD_VERSION);
         let dec = CustomLcdLayout::decode(&lwire).expect("decode factory template");
         assert_eq!(dec, tpl);
         assert_eq!(dec.content_hash(), tpl.content_hash());
         // Corrupt CRC must reject cleanly.
         let mut bad = lwire;
-        bad[221] ^= 0x55;
+        bad[CUSTOM_LCD_WIRE_LEN - 2] ^= 0x55;
         assert!(CustomLcdLayout::decode(&bad).is_none());
     }
 
@@ -17796,7 +17804,7 @@ fn direct_quick_knobs_and_custom_lcd_layout_protocol_roundtrip() {
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
             let mut node = FwNode::default();
-            assert_eq!(node.custom_lcd, CustomLcdLayout::factory_template(1));
+            assert_eq!(node.custom_lcd, CustomLcdLayout::default_for_screen(0));
             assert!(!node.pending_lcd_layout_save);
 
             // sub 0 = get
@@ -17804,7 +17812,7 @@ fn direct_quick_knobs_and_custom_lcd_layout_protocol_roundtrip() {
             node.handle_command(3, CMD_CUSTOM_LCD_LAYOUT, &[0], 1, |s| frames.push(s.to_vec()));
             let pkt = decode_frames(&frames);
             assert_eq!(pkt.cmd, CMD_CUSTOM_LCD_LAYOUT);
-            assert_eq!(CustomLcdLayout::decode(&pkt.body), Some(CustomLcdLayout::factory_template(1)));
+            assert_eq!(CustomLcdLayout::decode(&pkt.body), Some(CustomLcdLayout::default_for_screen(0)));
 
             // sub 1 = set custom layout with direct knob target & SingleParam widget
             let mut custom = CustomLcdLayout::factory_template(3);
@@ -17891,4 +17899,416 @@ fn emulator_fssd_home_para_back_turn_and_tuner_parity() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn desktop_whitebox_routing_presets_reorder_amp_roundtrip_and_slot4_non_bypass() {
+    use opengp150::model::{
+        ModuleState, export_whitebox_json, export_whitebox_netlist_text, inspect_custom_whitebox,
+        parse_whitebox_netlist_text, prepare_whitebox_effect,
+    };
+    use opengp150::ui::{
+        apply_whitebox_builtin_click, apply_whitebox_fw_ack, apply_whitebox_seed_from_inspected,
+    };
+    use opengp150_core::effect_id_for_model;
+    use opengp150_core::whitebox::{
+        BUILTIN_AMP_COUNT, OWBX_WIRE_LEN, ROUTING_CODE_MID_STACK, WB_STAGE_POWER, WB_STAGE_PRE,
+        WB_STAGE_PREAMP, WB_STAGE_TONESTACK, WhiteboxRoutingPreset, WhiteboxSpec,
+    };
+
+    // 1. All 4 named presets + custom swap round-trip cleanly through `.amp`, `.json`, and 80-byte OWBX.
+    for (preset, schem) in [
+        (WhiteboxRoutingPreset::Classic, 0u8),
+        (WhiteboxRoutingPreset::MidStack, 3u8),
+        (WhiteboxRoutingPreset::PreStack, 2u8),
+        (WhiteboxRoutingPreset::PostPreampEq, 7u8),
+    ] {
+        let mut spec = WhiteboxSpec::preset(0);
+        spec.enabled = true;
+        spec.set_name("Route Test");
+        spec.set_routing_preset(preset);
+        spec.active_schematic_id = schem;
+
+        let txt = export_whitebox_netlist_text(&spec);
+        assert!(txt.contains("[routing]"), "exported .amp must include [routing] section");
+        let parsed = parse_whitebox_netlist_text(&txt).expect("parse exported .amp with [routing]");
+        assert_eq!(parsed.routing_preset(), preset);
+        assert_eq!(parsed.routing_order, spec.routing_order);
+        assert_eq!(parsed.mid_stack_split, spec.mid_stack_split);
+        assert_eq!(parsed.active_schematic_id, schem);
+
+        let mut wire = [0u8; OWBX_WIRE_LEN];
+        parsed.encode(&mut wire);
+        let decoded = WhiteboxSpec::decode(&wire).expect("decode 80-byte OWBX");
+        assert_eq!(decoded.routing_code(), spec.routing_code());
+        assert_eq!(decoded.mid_stack_split, preset == WhiteboxRoutingPreset::MidStack);
+        assert_eq!(decoded.active_schematic_id, schem);
+        if preset == WhiteboxRoutingPreset::MidStack {
+            assert_eq!(decoded.routing_code(), ROUTING_CODE_MID_STACK);
+        }
+
+        let json = export_whitebox_json(&spec);
+        let owbx_from_json = prepare_whitebox_effect(json.as_bytes()).expect("prepare JSON OWBX");
+        let dec_json = WhiteboxSpec::decode(&owbx_from_json).expect("decode JSON OWBX");
+        assert_eq!(dec_json.routing_preset(), preset);
+        assert_eq!(dec_json.active_schematic_id, schem);
+
+        // Inspector report always exposes 5 ordered stages reflecting the active routing.
+        let rep = inspect_custom_whitebox(&decoded);
+        assert_eq!(rep.stages.len(), 5);
+    }
+
+    // 2. Interactive ◀ / ▶ stage swap produces a custom permutation and reflects in `.amp` + Inspector.
+    let mut swapped = WhiteboxSpec::preset(0);
+    swapped.enabled = true;
+    swapped.set_routing_preset(WhiteboxRoutingPreset::Classic);
+    assert_eq!(
+        swapped.routing_order,
+        [WB_STAGE_PRE, WB_STAGE_PREAMP, WB_STAGE_TONESTACK, WB_STAGE_POWER]
+    );
+    swapped.swap_routing_stages(2, 3);
+    assert_eq!(
+        swapped.routing_order,
+        [WB_STAGE_PRE, WB_STAGE_PREAMP, WB_STAGE_POWER, WB_STAGE_TONESTACK]
+    );
+    assert!(!swapped.mid_stack_split);
+    let swapped_txt = export_whitebox_netlist_text(&swapped);
+    let swapped_parsed = parse_whitebox_netlist_text(&swapped_txt).expect("parse swapped .amp");
+    assert_eq!(swapped_parsed.routing_order, swapped.routing_order);
+    let swapped_rep = inspect_custom_whitebox(&swapped_parsed);
+    assert_eq!(swapped_rep.stages.len(), 5);
+    assert!(swapped_rep.stages[4].primitive == "tonestack");
+
+    // Legacy `.amp` without `[routing]` defaults cleanly to Classic + schematic 0.
+    let legacy_amp = "[amp]\nname = \"Legacy\"\nenabled = true\ntopology = triode_12ax7\n[preamp]\ndrive = 18.0 dB\n";
+    let legacy = parse_whitebox_netlist_text(legacy_amp).expect("legacy .amp without [routing]");
+    assert_eq!(legacy.routing_preset(), WhiteboxRoutingPreset::Classic);
+    assert_eq!(legacy.active_schematic_id, 0);
+
+    // 3. Clicking any of the 8 built-in schematic buttons (auto_seed=false) updates active_schematic_id,
+    //    highlights inspector, bypasses custom whitebox, and KEEPS Slot 4 enabled even after FW ACK.
+    let mut spec = WhiteboxSpec::preset(0);
+    spec.enabled = true;
+    let mut wb_name = "SD-Asym Drive".to_string();
+    let mut inspect_choice = BUILTIN_AMP_COUNT;
+    let mut slot4 = ModuleState {
+        effect_id: effect_id_for_model(4, 0),
+        enabled: true,
+        params: [50.0; 18],
+    };
+
+    for idx in 0..BUILTIN_AMP_COUNT {
+        let msg = apply_whitebox_builtin_click(
+            &mut spec,
+            &mut wb_name,
+            &mut inspect_choice,
+            &mut slot4,
+            idx,
+            false,
+        );
+        assert!(!spec.enabled, "auto_seed=false must bypass custom whitebox");
+        assert_eq!(spec.active_schematic_id as usize, idx);
+        assert_eq!(inspect_choice, idx);
+        assert_eq!(slot4.effect_id, effect_id_for_model(4, idx));
+        assert!(slot4.enabled, "Slot 4 must remain ON for built-in schematic {idx}");
+        assert!(msg.contains("Built-in Schematic"));
+
+        // Simulate FW ACK returning enabled=false: Slot 4 must STILL remain ON (regression fix for src/ui.rs:8419).
+        let mut ack = spec;
+        ack.enabled = false;
+        let ack_msg = apply_whitebox_fw_ack(&mut spec, &wb_name, &mut slot4, ack);
+        assert!(slot4.enabled, "FW ACK with enabled=false must NOT disable Slot 4");
+        assert!(ack_msg.contains("Custom Whitebox bypassed"));
+    }
+
+    // 4. Seed Custom from Inspected & auto_seed=true both populate custom sliders and activate Slot 4.
+    let seed_msg =
+        apply_whitebox_seed_from_inspected(&mut spec, &mut wb_name, &mut inspect_choice, &mut slot4);
+    assert!(spec.enabled);
+    assert_eq!(inspect_choice, BUILTIN_AMP_COUNT);
+    assert!(slot4.enabled);
+    assert!(seed_msg.contains("ACTIVE on Slot 4"));
+
+    let auto_msg = apply_whitebox_builtin_click(
+        &mut spec,
+        &mut wb_name,
+        &mut inspect_choice,
+        &mut slot4,
+        3, // CT120
+        true,
+    );
+    assert!(spec.enabled);
+    assert_eq!(spec.active_schematic_id, 3);
+    assert_eq!(inspect_choice, BUILTIN_AMP_COUNT);
+    assert!(slot4.enabled);
+    assert!(auto_msg.contains("CT120"));
+}
+
+#[test]
+fn desktop_view_modes_white_fs_led_tuner_parity_and_multiscreen_custom_lcd() {
+    use opengp150::emulator::{
+        emu_fs_led_bitmask, emu_fs_led_rgb, render_emulator_screen_for_test,
+    };
+    use opengp150::ui::{
+        LCD_MAKER_TEMPLATE_LABELS, export_custom_lcd_json, import_custom_lcd_json,
+    };
+    use opengp150_core::dsp::{DspEngine, TUNER_DEC4_LEN};
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::lcd_ui::{LcdNavState, UiPage, render_ui_frame};
+    use opengp150_core::{
+        CMD_CUSTOM_LCD_LAYOUT, CUSTOM_LCD_FLAG_ACTIVATE_VIEW, CUSTOM_LCD_FLAG_ENABLED,
+        CUSTOM_LCD_SCREEN_COUNT, CUSTOM_LCD_SCREEN_FX_EDIT, CUSTOM_LCD_SCREEN_HOME,
+        CUSTOM_LCD_SCREEN_STOMP, CUSTOM_LCD_TEMPLATE_COUNT, CUSTOM_LCD_WIRE_LEN, CustomLcdLayout,
+        FS_LED_BLUE, FS_LED_CYAN, FS_LED_MAGENTA, FS_LED_WHITE, GlobalSettings, LcdWidget,
+        LcdWidgetKind, STARTUP_VIEW_CUSTOM, STARTUP_VIEW_RIG_VIEW, STARTUP_VIEW_SIMPLIFIED,
+    };
+
+    // 1. Fresh default config boots to Simplified mode.
+    let def_g = GlobalSettings::defaults();
+    assert_eq!(def_g.startup_view, STARTUP_VIEW_SIMPLIFIED);
+    let _boot_nav = LcdNavState::new_for_boot(def_g.startup_view, def_g.footswitch_mode);
+
+    // 2. FS A and FS B encode matching RGB bits for Blue, Mag, Cyan, and White (A=0x07, B=0x38).
+    for (cid, expected_rgb) in [
+        (FS_LED_BLUE, 0b100u8),
+        (FS_LED_MAGENTA, 0b101u8),
+        (FS_LED_CYAN, 0b110u8),
+        (FS_LED_WHITE, 0b111u8),
+    ] {
+        let a_bits = emu_fs_led_bitmask(0, cid);
+        let b_bits = emu_fs_led_bitmask(1, cid);
+        assert_eq!(a_bits, expected_rgb, "FS A RGB mismatch for color {cid}");
+        assert_eq!(b_bits >> 3, expected_rgb, "FS B RGB mismatch for color {cid}");
+        assert_eq!(a_bits, b_bits >> 3, "FS A & FS B RGB mismatch for color {cid}");
+    }
+    assert_eq!(emu_fs_led_bitmask(0, FS_LED_WHITE), 0x07);
+    assert_eq!(emu_fs_led_bitmask(1, FS_LED_WHITE), 0x38);
+    assert_eq!(emu_fs_led_rgb(FS_LED_WHITE), eframe::egui::Color32::from_rgb(245, 248, 255));
+
+    // 3. Precision Tuner tracks 58.27 Hz (A#1) sine AND renders identically across all 4 modes.
+    let mut dec = [0.0f32; TUNER_DEC4_LEN];
+    let eff_sr = 48_000.0f32 / 4.0;
+    let freq = 58.27047f32; // A#1
+    for (i, slot) in dec.iter_mut().enumerate() {
+        *slot = 0.6 * (std::f32::consts::TAU * freq * (i as f32) / eff_sr).sin();
+    }
+    let (det_hz, note_idx, octave, cents) =
+        DspEngine::detect_pitch_decimated4(&dec, 48_000, 440).expect("detect 58.27 Hz A#1");
+    assert!(det_hz > 57.5 && det_hz < 59.0, "expected ~58.27Hz, got {det_hz}");
+    assert_eq!(note_idx, 10, "58.27 Hz must map to A# (note_idx=10)");
+    assert_eq!(octave, 1, "58.27 Hz must map to octave 1");
+    assert!(cents.abs() <= 5, "58.27 Hz cents off: {cents}");
+
+    // Identical full-screen Tuner rendering across Rig View, Simplified, Custom, and FSSD (StompGig).
+    struct SimpleFb(Vec<u16>);
+    impl opengp150_core::lcd_ui::LcdSink for SimpleFb {
+        fn fill_solid(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
+            let x1 = (x + w).min(320);
+            let y1 = (y + h).min(240);
+            for yy in y..y1 {
+                for xx in x..x1 {
+                    self.0[(yy as usize) * 320 + (xx as usize)] = color;
+                }
+            }
+        }
+    }
+    let mut tuner_frames: Vec<Vec<u16>> = Vec::new();
+    let custom_def = CustomLcdLayout::default_for_screen(0);
+    let midi_def = opengp150_core::midi::PresetMidiConfig::defaults();
+    let eids = [0u32; 12];
+    let params = [[50.0f32; opengp150_core::MAX_SLOT_PARAMS]; 12];
+    let order = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let cats = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let routes = [0u8; 12];
+    for (view, page) in [
+        (STARTUP_VIEW_RIG_VIEW, UiPage::Home),
+        (STARTUP_VIEW_SIMPLIFIED, UiPage::Home),
+        (STARTUP_VIEW_CUSTOM, UiPage::CustomMain),
+        (STARTUP_VIEW_SIMPLIFIED, UiPage::StompGig),
+    ] {
+        let mut g = GlobalSettings::defaults();
+        g.startup_view = view;
+        let mut fb = SimpleFb(vec![0u16; 320 * 240]);
+        let mut cache = opengp150_core::lcd_ui::UiRenderCache::new();
+        let st = opengp150_core::lcd_ui::LcdUiState {
+            slot: 1,
+            preset_name: b"OpenGP150 Bank",
+            active_mask: 0x0FF,
+            empty_mask: 0,
+            amp_mix_mask: 0,
+            amp_mix_active: false,
+            order: &order,
+            block_categories: &cats,
+            block_routes: &routes,
+            sample_rate: 48_000,
+            usb_configured: true,
+            cpu_pct: 40,
+            dsp_warn: 0,
+            tuner_enabled: true,
+            tuner_mode: 2,
+            tuner_midi_note: 10,
+            tuner_octave: 1,
+            tuner_cents: 0,
+            tuner_a4_hz: 440,
+            tuner_input_src: 0,
+            tuner_offset_cents: 0,
+            tuner_flat_semitones: 0,
+            tuner_page: 0,
+            drum_enabled: false,
+            drum_bpm: 120,
+            drum_style: 0,
+            drum_subdivision: 0,
+            drum_volume: 60,
+            drum_sync: false,
+            drum_cursor: 0,
+            bootloader_mode: false,
+            page,
+            selected_block: 4,
+            selected_effect_id: 0,
+            selected_model_label: b"AMP                     ",
+            block_params: &params[4],
+            param_cursor: 0,
+            param_scroll: 0,
+            param_editing: false,
+            global: &g,
+            usb_loop_status: 0,
+            usb_loop_diag: (0, 0),
+            ext_host: opengp150_core::ext_host::HostView::EMPTY,
+            ext_host_cursor: 0,
+            global_subpage: None,
+            global_cursor: 0,
+            global_eq_cursor: 0,
+            exp_cursor: 0,
+            exp_pct: 50,
+            exp_raw: 2048,
+            exp2_pct: 0,
+            exp2_raw: 0,
+            exp_cal_step: 0,
+            exp_cal_target: 0,
+            exp_draft_dirty: false,
+            save_banner: false,
+            bt_active: false,
+            save_name: b"                ",
+            save_cursor: 0,
+            meter_level: 40,
+            meter_clip: false,
+            input_meter_level: 30,
+            input_meter_peak: 36,
+            input_meter_clip: false,
+            output_meter_peak: 42,
+            fssd_knobs: [opengp150_core::lcd_ui::QuickKnobView::EMPTY; 3],
+            active_knob_flash: 0xFF,
+            custom_lcd: &custom_def,
+            custom_eids: Some(&eids),
+            custom_params: Some(&params),
+            preset_dirty: false,
+            gr_db_x10: 0,
+            battery_pct: 90,
+            battery_charging: false,
+            stomp_active_mask: 0,
+            midi_learn_active: false,
+            clock_bpm: 120,
+            midi_cfg: &midi_def,
+            ota_pct: None,
+            active_scene: 0,
+            looper: opengp150_core::looper::LooperStatus::default(),
+            cpu_guard_banner: false,
+            stomp_help_open: false,
+            help_page: 0,
+            mode_toast: None,
+            tap_tempo_active: false,
+            tap_blink_on: false,
+            exp1_b_active: false,
+            setlist_name: b"MAIN",
+            setlist_song_idx: 0,
+            setlist_song_count: 1,
+            setlist_now_name: b"SONG 1",
+            setlist_next_name: b"",
+            setlist_preset_idx: 1,
+            setlist_scene_idx: 0,
+            auto_trim_rem_ms: 0,
+            auto_trim_peak: 0.0,
+            auto_trim_live_peak: 0.0,
+            auto_trim_rec_db: 0,
+            factory_reset_arm: false,
+        };
+        render_ui_frame(&mut fb, &mut cache, &st, true);
+        tuner_frames.push(fb.0);
+    }
+    assert_eq!(tuner_frames[0], tuner_frames[1], "Rig vs Simplified Tuner frame must be pixel-identical");
+    assert_eq!(tuner_frames[0], tuner_frames[2], "Rig vs Custom Tuner frame must be pixel-identical");
+    assert_eq!(tuner_frames[0], tuner_frames[3], "Rig vs FSSD Tuner frame must be pixel-identical");
+
+    // 4. 7 neutral starter templates + JSON import/export + Multi-Screen OGL2 FwNode round-trip.
+    assert_eq!(LCD_MAKER_TEMPLATE_LABELS.len(), CUSTOM_LCD_TEMPLATE_COUNT);
+    assert_eq!(CUSTOM_LCD_TEMPLATE_COUNT, 7);
+    assert_eq!(LCD_MAKER_TEMPLATE_LABELS[0], "Compact 3-Knob");
+    assert_eq!(LCD_MAKER_TEMPLATE_LABELS[6], "Blank Canvas");
+
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let mut node = FwNode::default();
+            for sid in 0..CUSTOM_LCD_SCREEN_COUNT as u8 {
+                let mut lay = CustomLcdLayout::factory_template_for_screen(sid, sid);
+                lay.flags = CUSTOM_LCD_FLAG_ENABLED | CUSTOM_LCD_FLAG_ACTIVATE_VIEW;
+                if (lay.widget_count as usize) < 16 {
+                    let wi = lay.widget_count as usize;
+                    lay.widgets[wi] = LcdWidget::new(
+                        LcdWidgetKind::RotaryKnob,
+                        20,
+                        80,
+                        72,
+                        76,
+                        0,
+                        0xC5,
+                    )
+                    .with_ext(0x21, 12);
+                    lay.widget_count += 1;
+                }
+                let json = export_custom_lcd_json(&lay);
+                let from_json = import_custom_lcd_json(&json).expect("import exported Custom LCD JSON");
+                assert_eq!(from_json.screen_id, sid);
+                assert_eq!(from_json.widget_count, lay.widget_count);
+                assert_eq!(from_json.widgets[0], lay.widgets[0]);
+
+                let mut body = vec![1u8];
+                let mut wire = [0u8; CUSTOM_LCD_WIRE_LEN];
+                from_json.encode(&mut wire);
+                body.extend_from_slice(&wire);
+                let mut frames = Vec::new();
+                node.handle_command(3, CMD_CUSTOM_LCD_LAYOUT, &body, 10 + sid, |s| {
+                    frames.push(s.to_vec())
+                });
+                assert_eq!(*node.custom_lcd_screen(sid), from_json);
+                assert_eq!(node.global.startup_view, STARTUP_VIEW_CUSTOM);
+                assert!(node.pending_lcd_view_activate);
+            }
+
+            // 5. Headless emulator renders distinct non-blank frames for Simplified, FX Grid, FX Edit Knobs, Tuner, and Custom LCD screens.
+            let fb_rig = render_emulator_screen_for_test("fx_grid");
+            let fb_simp = render_emulator_screen_for_test("simplified");
+            let fb_edit = render_emulator_screen_for_test("fx_edit_knobs");
+            let fb_tuner = render_emulator_screen_for_test("tuner_fs");
+            let fb_custom = render_emulator_screen_for_test("custom_lcd");
+            let fb_custom_fx = render_emulator_screen_for_test("custom_fx_edit");
+            let fb_custom_stomp = render_emulator_screen_for_test("custom_stomp");
+            for (name, fb) in [
+                ("fx_grid", &fb_rig),
+                ("simplified", &fb_simp),
+                ("fx_edit_knobs", &fb_edit),
+                ("tuner_fs", &fb_tuner),
+                ("custom_lcd", &fb_custom),
+                ("custom_fx_edit", &fb_custom_fx),
+                ("custom_stomp", &fb_custom_stomp),
+            ] {
+                assert_eq!(fb.len(), 320 * 240, "{name} frame size");
+                assert!(fb.iter().any(|&px| px != fb[0]), "{name} frame must not be blank");
+            }
+            assert_ne!(fb_custom, fb_rig, "Custom LCD must never fall back to RIG VIEW");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let _ = (CUSTOM_LCD_SCREEN_HOME, CUSTOM_LCD_SCREEN_FX_EDIT, CUSTOM_LCD_SCREEN_STOMP);
 }

@@ -125,7 +125,7 @@ const fn utf16_desc<const N: usize>(ascii: &[u8]) -> [u8; N] {
 }
 
 static STR_0_LANGID: [u8; 4] = [0x04, 0x03, 0x09, 0x04];
-static STR_1_MFR: [u8; 16] = utf16_desc(b"Valeton");
+static STR_1_MFR: [u8; 20] = utf16_desc(b"OpenGP150");
 static STR_2_PROD: [u8; 14] = utf16_desc(b"GP-150");
 static STR_3_SER: [u8; 18] = utf16_desc(b"20241224");
 static STR_4_CFG: [u8; 34] = utf16_desc(b"GP-150 HS Config");
@@ -301,7 +301,7 @@ pub fn request_bootloader_reboot() {
 }
 
 /// Drops the USB1 High-Speed D+ pull-up (`USBCMD[RS] = 0`) so the host cleanly sees disconnect
-/// before `SYSRESETREQ` hands control back to the stock Valeton bootloader.
+/// before `SYSRESETREQ` hands control back to the stock GP-150 bootloader.
 pub unsafe fn detach_bus() {
     CONFIGURED.store(false, Ordering::Release);
     unsafe {

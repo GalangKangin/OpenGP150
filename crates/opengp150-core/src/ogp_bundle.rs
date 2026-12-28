@@ -148,10 +148,10 @@ impl OgpSharePayload {
         }
         let mut off = 1;
         let scene_led_colors = [
-            body[off].min(6),
-            body[off + 1].min(6),
-            body[off + 2].min(6),
-            body[off + 3].min(6),
+            body[off].min(crate::FS_LED_MAX),
+            body[off + 1].min(crate::FS_LED_MAX),
+            body[off + 2].min(crate::FS_LED_MAX),
+            body[off + 3].min(crate::FS_LED_MAX),
         ];
         off += 4;
         let mut preset = [0u8; PRESET_LEN];

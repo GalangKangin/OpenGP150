@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// OpenGP150 — Clean-room Valeton GP-150 USB-MIDI SysEx protocol implementation.
+// OpenGP150 — Clean-room GP-150 USB-MIDI SysEx protocol implementation.
 
 use std::collections::BTreeMap;
 
@@ -602,7 +602,7 @@ pub fn encode_custom_write<const N: usize>(encode: impl FnOnce(&mut [u8; N])) ->
     out
 }
 
-/// Encodes a Valeton `5868USB` nibble-framed SysEx message `[0xF0, hi/lo..., 0xF7]`.
+/// Encodes a GP-150 `5868USB` nibble-framed SysEx message `[0xF0, hi/lo..., 0xF7]`.
 ///
 /// Matches `HTFirmware::timerCallback` / `getMidiMessage` framing (`chan=0x01` ctrl, `0xFF` chunk).
 /// Chunk size used by `5868USB` when HTFW SysEx nibble-encoding (`+0x88 == 1`) is enabled
@@ -684,7 +684,7 @@ pub fn parse_ht_midi_ack(sysex: &[u8]) -> Option<bool> {
     None
 }
 
-/// Valeton Mode 2 bootloader firmware-update commands (`0x84EF:0x0187`).
+/// GP-150 Mode 2 bootloader firmware-update commands (`0x84EF:0x0187`).
 pub const CMD_MODE2_FW_HEAD: u32 = 0x00070; // sub = 0
 pub const CMD_MODE2_FW_SPEC: u32 = 0x00020; // sub = 1
 pub const CMD_MODE2_FW_BLOCK: u32 = 0x00030; // sub = 1

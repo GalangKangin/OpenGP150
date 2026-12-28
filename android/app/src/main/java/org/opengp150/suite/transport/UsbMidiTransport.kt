@@ -672,17 +672,29 @@ class UsbMidiTransport private constructor(
         return org.opengp150.suite.protocol.ExtDiagSnapshot.decode(pkt.body)
     }
 
-    override suspend fun getCustomLcdLayout(): org.opengp150.suite.protocol.CustomLcdLayout? =
-        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(0))
+    override suspend fun getCustomLcdLayout(screenId: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(0, screenId.coerceIn(0, 2).toByte()))
             ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
 
     override suspend fun setCustomLcdLayout(layout: org.opengp150.suite.protocol.CustomLcdLayout): org.opengp150.suite.protocol.CustomLcdLayout? =
         exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(1) + layout.encode())
             ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
 
-    override suspend fun resetCustomLcdLayout(templateIdx: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
-        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(2, templateIdx.coerceIn(0, 3).toByte()))
+    override suspend fun resetCustomLcdLayout(templateIdx: Int, screenId: Int): org.opengp150.suite.protocol.CustomLcdLayout? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_LCD_LAYOUT, byteArrayOf(2, templateIdx.coerceIn(0, 6).toByte(), screenId.coerceIn(0, 2).toByte()))
             ?.let { org.opengp150.suite.protocol.CustomLcdLayout.decode(it.body) }
+
+    override suspend fun getWhitebox(): org.opengp150.suite.protocol.WhiteboxSpec? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_WHITEBOX, byteArrayOf(0))
+            ?.let { org.opengp150.suite.protocol.WhiteboxSpec.decode(it.body) }
+
+    override suspend fun setWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec): org.opengp150.suite.protocol.WhiteboxSpec? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_WHITEBOX, byteArrayOf(1) + spec.encode())
+            ?.let { org.opengp150.suite.protocol.WhiteboxSpec.decode(it.body) }
+
+    override suspend fun getNamDiag(): org.opengp150.suite.protocol.NamDiagSnapshot? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_NAM_DIAG, byteArrayOf())
+            ?.let { org.opengp150.suite.protocol.NamDiagSnapshot.decode(it.body) }
 
     override suspend fun readPresetNamesBatch(startSlot: Int, count: Int): List<Pair<Int, String>> {
         val s = startSlot.coerceIn(1, 99)
