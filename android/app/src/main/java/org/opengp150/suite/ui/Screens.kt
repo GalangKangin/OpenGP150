@@ -623,7 +623,7 @@ fun RigScreen(vm: MainViewModel) {
                                 val blockTitle = when {
                                     isEmpty -> "Empty"
                                     cat == 3 -> {
-                                        val ns = (mod.params.getOrElse(6) { 0f }.coerceIn(0f, 10f) + 0.5f).toInt()
+                                        val ns = (mod.params.getOrElse(6) { 1f }.coerceIn(1f, BlockCatalog.NAM_BANK.toFloat()) + 0.5f).toInt()
                                         vm.namSlotDisplayName(ns)
                                     }
                                     cat == 6 -> {
@@ -1625,17 +1625,41 @@ fun StompDeckScreen(vm: MainViewModel) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        swTitle,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (idx < 2) StudioColors.Amber else StudioColors.Text,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        val targetCat = st.targets.firstOrNull()?.let { tgt ->
+                                            when (tgt.kind) {
+                                                1, 15, 16 -> {
+                                                    val mod = vm.preset.modules.getOrNull(tgt.slot.coerceIn(0, 11))
+                                                    if (mod != null && !BlockCatalog.isEmptyEffect(mod.effectId)) {
+                                                        BlockCatalog.categoryFromId(mod.slot, mod.effectId)
+                                                    } else {
+                                                        tgt.slot.coerceIn(0, 11)
+                                                    }
+                                                }
+                                                else -> -1
+                                            }
+                                        } ?: -1
+                                        val pal = LocalStudioColors.current
+                                        FxCategoryIcon(
+                                            cat = targetCat,
+                                            tint = if (!st.enabled) pal.muted else colTint,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            swTitle,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (idx < 2) pal.amber else pal.text,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                        )
+                                    }
                                     Text(
                                         trig,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = StudioColors.Accent,
+                                        color = LocalStudioColors.current.accent,
                                         maxLines = 1,
                                     )
                                 }
@@ -2312,7 +2336,7 @@ fun VaultScreen(vm: MainViewModel) {
             }
         }
         item {
-            Text("NAM A2-LITE VAULT (10 SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Red)
+            Text("NAM A2-LITE VAULT (${BlockCatalog.NAM_BANK} SLOTS)", fontWeight = FontWeight.Bold, color = StudioColors.Red)
         }
         items(vm.namSlots) { (slot, name) ->
             Card(
@@ -2844,6 +2868,74 @@ fun SettingsTunerScreen(
                         modifier = Modifier.padding(horizontal = 12.dp),
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FxCategoryIcon(cat: Int, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val sw = 1.4.dp.toPx()
+        val stroke = Stroke(width = sw)
+        when (cat) {
+            0 -> { // PRE/CMP: diamond
+                val p = Path().apply {
+                    moveTo(w * 0.5f, h * 0.1f)
+                    lineTo(w * 0.9f, h * 0.5f)
+                    lineTo(w * 0.5f, h * 0.9f)
+                    lineTo(w * 0.1f, h * 0.5f)
+                    close()
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            1 -> { // WAH: sweeping arc
+                val p = Path().apply {
+                    moveTo(w * 0.1f, h * 0.8f)
+                    quadraticTo(w * 0.5f, h * 0.05f, w * 0.9f, h * 0.8f)
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            2 -> { // DST: clipped wave
+                val p = Path().apply {
+                    moveTo(w * 0.1f, h * 0.75f)
+                    lineTo(w * 0.35f, h * 0.25f)
+                    lineTo(w * 0.65f, h * 0.25f)
+                    lineTo(w * 0.9f, h * 0.75f)
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            3, 4, BlockCatalog.CAT_AMP_MIX -> { // NAM/AMP/AMIX: amp head box + dial dots
+                drawRect(tint, topLeft = Offset(w * 0.1f, h * 0.2f), size = Size(w * 0.8f, h * 0.6f), style = stroke)
+                drawCircle(tint, radius = w * 0.08f, center = Offset(w * 0.35f, h * 0.5f))
+                drawCircle(tint, radius = w * 0.08f, center = Offset(w * 0.65f, h * 0.5f))
+            }
+            6 -> { // CAB: speaker circle
+                drawRect(tint, topLeft = Offset(w * 0.12f, h * 0.12f), size = Size(w * 0.76f, h * 0.76f), style = stroke)
+                drawCircle(tint, radius = w * 0.24f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+            }
+            7 -> { // EQ: 3 vertical sliders
+                for (fx in listOf(0.25f, 0.5f, 0.75f)) {
+                    drawLine(tint, Offset(w * fx, h * 0.15f), Offset(w * fx, h * 0.85f), strokeWidth = sw)
+                }
+                drawCircle(tint, radius = w * 0.09f, center = Offset(w * 0.25f, h * 0.35f))
+                drawCircle(tint, radius = w * 0.09f, center = Offset(w * 0.5f, h * 0.65f))
+                drawCircle(tint, radius = w * 0.09f, center = Offset(w * 0.75f, h * 0.45f))
+            }
+            9 -> { // DLY: echo bars
+                drawLine(tint, Offset(w * 0.2f, h * 0.2f), Offset(w * 0.2f, h * 0.85f), strokeWidth = sw)
+                drawLine(tint, Offset(w * 0.5f, h * 0.38f), Offset(w * 0.5f, h * 0.85f), strokeWidth = sw)
+                drawLine(tint, Offset(w * 0.8f, h * 0.56f), Offset(w * 0.8f, h * 0.85f), strokeWidth = sw)
+            }
+            10 -> { // RVB: concentric ripple arcs
+                drawCircle(tint, radius = w * 0.14f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+                drawCircle(tint, radius = w * 0.34f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+            }
+            else -> { // Generic system / mod / vol / gate node
+                drawCircle(tint, radius = w * 0.32f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+                drawCircle(tint, radius = w * 0.09f, center = Offset(w * 0.5f, h * 0.5f))
             }
         }
     }

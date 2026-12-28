@@ -86,7 +86,8 @@ mod bare_metal {
     static BLE_SYX_BATCH: StaticCell<([[u8; 512]; 4], [usize; 4])> =
         StaticCell::new(([[0u8; 512]; 4], [0usize; 4]));
     #[unsafe(link_section = ".sdram_bss")]
-    static TUNER_DEC4_BUF: StaticCell<[f32; 256]> = StaticCell::new([0.0; 256]);
+    static TUNER_DEC4_BUF: StaticCell<[f32; opengp150_core::dsp::TUNER_DEC4_LEN]> =
+        StaticCell::new([0.0; opengp150_core::dsp::TUNER_DEC4_LEN]);
     #[unsafe(link_section = ".sdram_bss")]
     static OTA_STAGE_BUF: StaticCell<[u8; opengp150_core::BULK_OTA_MAX_LEN]> =
         StaticCell::new([0u8; opengp150_core::BULK_OTA_MAX_LEN]);
@@ -1961,6 +1962,7 @@ mod bare_metal {
                         4 => lpspi::UiPage::SetlistDeck,
                         _ => lpspi::UiPage::Home,
                     };
+                    panel.nav.sync_main_page(panel.page);
                     panel.param_editing = false;
                     *full_clear_next = true;
                 }
@@ -2267,6 +2269,7 @@ mod bare_metal {
                 4 => lpspi::UiPage::SetlistDeck,
                 _ => lpspi::UiPage::Home,
             };
+            panel.nav.sync_main_page(panel.page);
             panel.param_editing = false;
             *full_clear_next = true;
             *global_save_due_ms = Some(now_ms.wrapping_add(500));
@@ -2595,7 +2598,8 @@ mod bare_metal {
                     *global_save_due_ms = Some(now_ms.wrapping_add(600));
                 }
                 lpspi::QuickKnobTarget::SlotParam { slot, desc_idx } => {
-                    let old_eid = unsafe { with_irq_off(|| node.dsp.slots[slot].effect_id) };
+                    let (old_eid, prev_ir_pref) =
+                        unsafe { with_irq_off(|| (node.dsp.slots[slot].effect_id, node.global.ir_taps_pref)) };
                     let p_idx = effect_param_descs(old_eid, slot)
                         .get(desc_idx)
                         .map(|d| d.param_idx as usize)
@@ -2607,9 +2611,9 @@ mod bare_metal {
                     let mut apply_one = || {
                         adjust_block_param(node, slot, desc_idx, dk);
                         node.save_active_to_bank_if_auto();
-                        node.dsp.slots[slot].effect_id
+                        (node.dsp.slots[slot].effect_id, node.global.ir_taps_pref)
                     };
-                    let new_eid = if needs_muted {
+                    let (new_eid, new_ir_pref) = if needs_muted {
                         let e = apply_one();
                         unsafe { finish_switch_fade_in(node) };
                         e
@@ -2620,6 +2624,9 @@ mod bare_metal {
                         sync_panel_param_menu_eid(panel, new_eid, false);
                     }
                     *pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                    if new_ir_pref != prev_ir_pref {
+                        *global_save_due_ms = Some(now_ms.wrapping_add(800));
+                    }
                 }
                 lpspi::QuickKnobTarget::Absent => continue,
             }
@@ -2720,7 +2727,7 @@ mod bare_metal {
                     node.user_fx_slot_display_name(ufx_slot)
                 } else if sel_c == 3 {
                         let nam_idx = (node.dsp.slots[sel].params[opengp150_core::NAM_SLOT_PARAM_IDX]
-                            .clamp(0.0, opengp150_core::NAM_BANK as f32)
+                            .clamp(1.0, opengp150_core::NAM_BANK as f32)
                             + 0.5) as usize;
                         node.nam_slot_display_name(nam_idx)
                     } else if sel_c == 6 {
@@ -2729,8 +2736,9 @@ mod bare_metal {
                             + 0.5) as usize;
                         node.cab_slot_display_name(cab_idx)
                     } else if opengp150_core::is_amp_mix_effect(sel_eid, sel) {
-                        let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
-                        let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, 17.0) + 0.5) as usize;
+                        let max_src = (7 + opengp150_core::NAM_BANK) as f32;
+                        let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, max_src) + 0.5) as usize;
+                        let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, max_src) + 0.5) as usize;
                         let name_a = if a_idx >= 8 {
                             node.nam_slot_display_name(a_idx - 7)
                         } else {
@@ -3404,6 +3412,9 @@ mod bare_metal {
                 HP_PLUGGED_STATE.load(Ordering::Relaxed) && node.global.hp_mode == 1,
             );
         }
+        if changed && item_idx == 18 && node.global.footswitch_mode == 1 {
+            panel.nav.set_main_view(lpspi::UiPage::StompGig);
+        }
         if changed && item_idx == 32 {
             panel.nav.set_main_view(match node.global.startup_view {
                 opengp150_core::STARTUP_VIEW_SIMPLIFIED => lpspi::UiPage::StompGig,
@@ -3643,7 +3654,10 @@ mod bare_metal {
             );
             BT_AUDIO_ACTIVE.store(false, Ordering::Release);
             controls_uart::set_panel_led(false);
-            let boot_nav = lpspi::LcdNavState::new(node.global.startup_view);
+            let boot_nav = lpspi::LcdNavState::new_for_boot(
+                node.global.startup_view,
+                node.global.footswitch_mode,
+            );
             let mut panel = PanelUiState {
                 page: boot_nav.main_view,
                 nav: boot_nav,
@@ -4322,6 +4336,7 @@ mod bare_metal {
                                         .get(panel.param_cursor as usize)
                                         .map(|d| d.param_idx as usize)
                                         .unwrap_or(usize::MAX);
+                                    let prev_ir_pref = with_irq_off(|| node.global.ir_taps_pref);
                                     let needs_muted = param_needs_muted_switch(
                                         eid,
                                         sel,
@@ -4338,9 +4353,9 @@ mod bare_metal {
                                             d_para,
                                         );
                                         node.save_active_to_bank_if_auto();
-                                        node.dsp.slots[sel].effect_id
+                                        (node.dsp.slots[sel].effect_id, node.global.ir_taps_pref)
                                     };
-                                    let new_eid = if needs_muted {
+                                    let (new_eid, new_ir_pref) = if needs_muted {
                                         let e = apply_para();
                                         finish_switch_fade_in(node);
                                         e
@@ -4349,6 +4364,9 @@ mod bare_metal {
                                     };
                                     sync_panel_param_menu_eid(&mut panel, new_eid, was_model);
                                     pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                                    if new_ir_pref != prev_ir_pref {
+                                        global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                    }
                                 } else if count > 0 {
                                     let (sel_cat, ir_val, nam_pwr_val) = with_irq_off(|| {
                                         (
@@ -4596,6 +4614,7 @@ mod bare_metal {
                                         was_model = true;
                                     }
                                 }
+                                let prev_ir_pref = with_irq_off(|| node.global.ir_taps_pref);
                                 let needs_muted = knob_deltas.iter().enumerate().any(|(k, &dk)| {
                                     dk != 0
                                         && param_needs_muted_switch(
@@ -4617,9 +4636,9 @@ mod bare_metal {
                                         }
                                     }
                                     node.save_active_to_bank_if_auto();
-                                    node.dsp.slots[sel].effect_id
+                                    (node.dsp.slots[sel].effect_id, node.global.ir_taps_pref)
                                 };
-                                let new_eid = if needs_muted {
+                                let (new_eid, new_ir_pref) = if needs_muted {
                                     let e = apply_knobs();
                                     finish_switch_fade_in(node);
                                     e
@@ -4628,6 +4647,9 @@ mod bare_metal {
                                 };
                                 sync_panel_param_menu_eid(&mut panel, new_eid, was_model);
                                 pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                                if new_ir_pref != prev_ir_pref {
+                                    global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                }
                             }
                             lpspi::UiPage::EditChain => {
                                 let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
@@ -5499,8 +5521,7 @@ mod bare_metal {
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::CustomMain => {
-                                            panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
-                                            panel.page = lpspi::UiPage::Home;
+                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
                                             full_clear_next = true;
                                             ui_dirty = true;
                                         }
@@ -5508,8 +5529,7 @@ mod bare_metal {
                                             if panel.stomp_help_open {
                                                 panel.stomp_help_open = false;
                                             } else {
-                                                panel.nav.record_enter_overlay(lpspi::UiPage::StompGig);
-                                                panel.page = lpspi::UiPage::Home;
+                                                panel.page = panel.nav.enter_home_from(lpspi::UiPage::StompGig);
                                             }
                                             full_clear_next = true;
                                             ui_dirty = true;
@@ -5529,6 +5549,11 @@ mod bare_metal {
                                     } else if panel.page == lpspi::UiPage::StompGig && panel.stomp_help_open {
                                         panel.stomp_help_open = false;
                                         full_clear_next = true;
+                                    } else if matches!(
+                                        panel.page,
+                                        lpspi::UiPage::StompGig | lpspi::UiPage::CustomMain
+                                    ) {
+                                        // Stay on FSSD / Custom Main — BACK must never jump into Home Rig View.
                                     } else if panel.page == lpspi::UiPage::ExpMenu
                                         && panel.exp_cal_step != 0
                                     {
@@ -5570,11 +5595,8 @@ mod bare_metal {
                                         panel.param_editing = false;
                                         full_clear_next = true;
                                     } else if panel.page == lpspi::UiPage::Home {
-                                        if matches!(
-                                            panel.nav.main_view,
-                                            lpspi::UiPage::StompGig | lpspi::UiPage::CustomMain
-                                        ) {
-                                            panel.page = panel.nav.main_view;
+                                        if let Some(target) = panel.nav.back_from_home(node.global.footswitch_mode) {
+                                            panel.page = target;
                                             panel.stomp_help_open = false;
                                             panel.param_editing = false;
                                             full_clear_next = true;
@@ -5605,8 +5627,7 @@ mod bare_metal {
                                     match panel.page {
                                         lpspi::UiPage::CustomMain => {
                                             panel.stomp_help_open = false;
-                                            panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
-                                            panel.page = lpspi::UiPage::Home;
+                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
                                             panel.param_editing = false;
                                             full_clear_next = true;
                                         }
@@ -5616,8 +5637,7 @@ mod bare_metal {
                                         }
                                         lpspi::UiPage::StompGig => {
                                             panel.stomp_help_open = false;
-                                            panel.nav.record_enter_overlay(lpspi::UiPage::StompGig);
-                                            panel.page = lpspi::UiPage::Home;
+                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::StompGig);
                                             panel.param_editing = false;
                                             full_clear_next = true;
                                         }
@@ -5928,6 +5948,7 @@ mod bare_metal {
                                 4 => lpspi::UiPage::SetlistDeck,
                                 _ => lpspi::UiPage::Home,
                             };
+                            panel.nav.sync_main_page(panel.page);
                             panel.mode_toast_code = eff_mode;
                             panel.mode_toast_until_ms = now_ms.wrapping_add(opengp150_core::fs_ctrl::MODE_TOAST_MS);
                             panel.stomp_help_open = false;
@@ -5948,6 +5969,7 @@ mod bare_metal {
                                 4 => lpspi::UiPage::SetlistDeck,
                                 _ => lpspi::UiPage::Home,
                             };
+                            panel.nav.sync_main_page(panel.page);
                             panel.mode_toast_code = next_mode;
                             panel.mode_toast_until_ms = now_ms.wrapping_add(opengp150_core::fs_ctrl::MODE_TOAST_MS);
                             panel.stomp_help_open = false;

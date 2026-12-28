@@ -580,7 +580,7 @@ impl Link {
             let remain = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(remain.min(Duration::from_millis(50))) {
                 Ok(Ok(RxEvent::Packet(pkt))) => {
-                    if self.record_if_scene_sync(&pkt) {
+                    if cmd != CMD_CUSTOM_SCENE_SYNC && self.record_if_scene_sync(&pkt) {
                         continue;
                     }
                     let rx_tag = self.last_rx_tag.load(Ordering::Relaxed);
@@ -1860,6 +1860,10 @@ impl TargetLink {
 
     pub fn get_scenes(&mut self) -> Result<PresetScenes, String> {
         self.custom_exchange(CMD_CUSTOM_SCENES, &[0], PresetScenes::decode)
+    }
+
+    pub fn get_scene_sync(&mut self) -> Result<SceneSyncEvent, String> {
+        self.custom_exchange(CMD_CUSTOM_SCENE_SYNC, &[0], SceneSyncEvent::decode)
     }
 
     pub fn select_scene(&mut self, scene_idx: u8) -> Result<PresetScenes, String> {

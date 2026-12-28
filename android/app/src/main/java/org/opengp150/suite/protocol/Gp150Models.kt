@@ -81,7 +81,7 @@ data class GlobalSettings(
     val trrsMicEnabled: Boolean = false,
     val trrsMicVol: Int = 80,           // 0..100
     val trrsMicRoute: Int = TRRS_MIC_ROUTE_PHONE_CAM, // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
-    val startupView: Int = STARTUP_VIEW_RIG_VIEW, // 0=Rig View (default), 1=Simplified (FSSD), 2=Custom
+    val startupView: Int = STARTUP_VIEW_SIMPLIFIED, // 0=Rig View, 1=Simplified (default for new users), 2=Custom
     val fssdQuickKnobs: List<Int> = DEFAULT_FSSD_QUICK_KNOBS,
     val homeQuickKnobs: List<Int> = DEFAULT_HOME_QUICK_KNOBS,
 ) {
@@ -1114,11 +1114,13 @@ data class SceneSyncEvent(
     val bypassMask: Int = 0,
     val hasModelOverrides: Boolean = false,
     val presetDirty: Boolean = false,
+    val overridesTruncated: Boolean = false,
     val overrides: List<SceneParamOverride> = emptyList(),
 ) {
     companion object {
         const val MIN_WIRE_LEN = 8
-        const val MAX_WIRE_LEN = 72
+        const val MAX_WIRE_LEN = 136
+        const val MAX_OVERRIDES = 32
 
         fun decode(bytes: ByteArray): SceneSyncEvent? {
             if (bytes.size < MIN_WIRE_LEN) return null
@@ -1128,7 +1130,7 @@ data class SceneSyncEvent(
             val activeSlot = leU16(bytes, 2).coerceIn(1, 99)
             val bypassMask = leU16(bytes, 4) and 0x0FFF
             val flags = bytes[6].toInt() and 0xFF
-            val count = (bytes[7].toInt() and 0xFF).coerceAtMost(16)
+            val count = (bytes[7].toInt() and 0xFF).coerceAtMost(MAX_OVERRIDES)
             val need = MIN_WIRE_LEN + count * 4
             if (bytes.size < need) return null
             val overrides = List(count) { i ->
@@ -1149,6 +1151,7 @@ data class SceneSyncEvent(
                 bypassMask = bypassMask,
                 hasModelOverrides = (flags and 0x01) != 0,
                 presetDirty = (flags and 0x02) != 0,
+                overridesTruncated = (flags and 0x04) != 0,
                 overrides = overrides,
             )
         }

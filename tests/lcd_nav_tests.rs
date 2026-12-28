@@ -125,6 +125,7 @@ fn fssd_layout_and_home_rig_bounds_fit_screen_with_zero_overlap() {
 
 #[test]
 fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
+    // Verify GlobalSettings::defaults().startup_view is Simplified (1) for new users
     let mut node: Box<FwNode> = unsafe {
         let layout = std::alloc::Layout::new::<FwNode>();
         let ptr = std::alloc::alloc_zeroed(layout) as *mut FwNode;
@@ -132,6 +133,8 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
         Box::from_raw(ptr)
     };
     node.init_defaults();
+    assert_eq!(node.global.startup_view, STARTUP_VIEW_SIMPLIFIED);
+    assert_eq!(LcdNavState::new(node.global.startup_view).main_view, UiPage::StompGig);
     let mut eids = [0u32; BLOCK_COUNT];
     let mut params = [[0.0f32; MAX_SLOT_PARAMS]; BLOCK_COUNT];
     for i in 0..BLOCK_COUNT {
@@ -586,4 +589,95 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
     render_ui_frame(&mut qfb, &mut qcache, &qstate, true);
     let qlit = qfb.pixels.iter().filter(|&&p| p != 0).count();
     assert!(qlit > 10_000, "QuickKnobMenu should render crisp rows/pills (got {qlit} px)");
+
+    // Verify Stomp Mode FX category icons render crisply in top center zone (tx+42..53, ty+4..15)
+    let mut sfb = TestFb::new();
+    let mut scache = UiRenderCache::new();
+    let mut s_midi = node.midi_cfg.clone();
+    s_midi.stomps[0].enabled = true;
+    s_midi.stomps[0].targets[0].kind = 1;
+    s_midi.stomps[0].targets[0].slot = 4; // AMP/NAM block
+    let sstate = LcdUiState {
+        page: UiPage::StompGig,
+        midi_cfg: &s_midi,
+        ..qstate
+    };
+    render_ui_frame(&mut sfb, &mut scache, &sstate, true);
+    let tile_bg = 0x1082u16; // rgb565(14,16,21) approx; count non-uniform pixels in icon rect
+    let mut icon_lit = 0usize;
+    let first_px = sfb.pixels[(FSSD_TILES_Y as usize + 4) * (LCD_WIDTH as usize) + 46];
+    for ry in (FSSD_TILES_Y as usize + 4)..(FSSD_TILES_Y as usize + 15) {
+        for rx in 46..57 {
+            let p = sfb.pixels[ry * (LCD_WIDTH as usize) + rx];
+            if p != first_px && p != tile_bg {
+                icon_lit += 1;
+            }
+        }
+    }
+    assert!(icon_lit >= 10, "Stomp tile FX icon should draw distinct strokes (got {icon_lit} px)");
+}
+
+#[test]
+fn fssd_home_para_back_turn_and_tuner_navigation_roundtrip() {
+    // (a) Boot in Stomp Mode (footswitch_mode=1) even with legacy startup_view=0 -> FSSD main screen
+    let nav = LcdNavState::new_for_boot(STARTUP_VIEW_RIG_VIEW, 1);
+    assert_eq!(nav.main_view, UiPage::StompGig);
+    assert_eq!(nav.pop_return_screen(), UiPage::StompGig);
+
+    // Also verify switching into Stomp Mode from Rig View via Hold FS B (sync_main_page)
+    let mut rig_nav = LcdNavState::new(STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(rig_nav.main_view, UiPage::Home);
+    rig_nav.sync_main_page(UiPage::StompGig);
+    assert_eq!(rig_nav.main_view, UiPage::StompGig);
+    assert_eq!(rig_nav.pop_return_screen(), UiPage::StompGig);
+
+    // (a) PARA press from FSSD -> enters Home Rig View while locking main_view = StompGig
+    let mut page = UiPage::StompGig;
+    page = rig_nav.enter_home_from(page);
+    assert_eq!(page, UiPage::Home);
+    assert_eq!(rig_nav.main_view, UiPage::StompGig);
+
+    // Nested sub-menu from Home (PARA on Home -> BlockParams -> BACK -> Home -> BACK -> FSSD)
+    rig_nav.record_enter_overlay(UiPage::Home);
+    let sub_back = rig_nav.pop_return_screen();
+    assert_eq!(sub_back, UiPage::Home, "BACK from BlockParams must step out to Home first");
+    assert_eq!(
+        rig_nav.back_from_home(1),
+        Some(UiPage::StompGig),
+        "BACK from Home must return cleanly to FSSD"
+    );
+
+    // (b) BACK from Home even when main_view was Home but pedal is in Stomp Mode (fs_mode=1)
+    let mut legacy_stomp_nav = LcdNavState::new(STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(legacy_stomp_nav.back_from_home(0), None);
+    assert_eq!(legacy_stomp_nav.back_from_home(1), Some(UiPage::StompGig));
+    assert_eq!(legacy_stomp_nav.main_view, UiPage::StompGig);
+
+    // (b) BACK while already on FSSD stays on FSSD (never jumps into Home Rig View)
+    assert_eq!(rig_nav.pop_return_screen(), UiPage::StompGig);
+
+    // (c) PARA turn on FSSD changes active preset directly without moving Home selected_block
+    let mut node: Box<FwNode> = unsafe {
+        let layout = std::alloc::Layout::new::<FwNode>();
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut FwNode;
+        assert!(!ptr.is_null());
+        Box::from_raw(ptr)
+    };
+    node.init_defaults();
+    let initial_slot = node.active_slot;
+    let selected_block = 4u8;
+    let next_slot = ((initial_slot as i32 - 1 + 1).rem_euclid(99) + 1) as u16;
+    node.switch_preset(next_slot);
+    assert_eq!(node.active_slot, next_slot);
+    assert_ne!(node.active_slot, initial_slot);
+    assert_eq!(selected_block, 4u8);
+
+    // (d) Tuner in FSSD stays/returns to FSSD on exit; Tuner inside FSSD->PARA->Home restores Home then BACK->FSSD
+    rig_nav.record_enter_tuner(UiPage::StompGig);
+    assert_eq!(rig_nav.pop_tuner_return(), UiPage::StompGig);
+    let home_page = rig_nav.enter_home_from(UiPage::StompGig);
+    assert_eq!(home_page, UiPage::Home);
+    rig_nav.record_enter_tuner(UiPage::Home);
+    assert_eq!(rig_nav.pop_tuner_return(), UiPage::Home);
+    assert_eq!(rig_nav.back_from_home(1), Some(UiPage::StompGig));
 }

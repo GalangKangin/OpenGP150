@@ -348,7 +348,7 @@ impl NamA2LiteEngine {
         let out_gain = if let Some(loud) = loudness_db {
             crate::dsp::exp10_db(-18.0 - loud).clamp(0.0625, 16.0)
         } else if let Some(odbu) = out_dbu {
-            crate::dsp::exp10_db(-odbu).clamp(0.0625, 16.0)
+            crate::dsp::exp10_db(odbu - 12.0).clamp(0.0625, 16.0)
         } else {
             1.0
         };
@@ -369,8 +369,12 @@ impl NamA2LiteEngine {
         let out_cal = if norm_on {
             if (self.calib_flags & 4) != 0 {
                 crate::dsp::exp10_db(-18.0 - self.loudness_db).clamp(0.0625, 16.0)
-            } else if (self.calib_flags & 2) != 0 {
+            } else if (self.calib_flags & 2) != 0 && hw_out.abs() >= 1e-4 {
                 crate::dsp::exp10_db(self.output_level_dbu - hw_out).clamp(0.0625, 16.0)
+            } else if (self.calib_flags & 2) != 0 {
+                // `output_level_dbu` without `loudness` and uncalibrated `hw_out == 0.0`:
+                // keep unity (matches NeuralAmpModelerCore Normalize behavior when loudness is absent).
+                1.0
             } else {
                 (self.output_gain * crate::dsp::exp10_db(-hw_out)).clamp(0.0625, 16.0)
             }

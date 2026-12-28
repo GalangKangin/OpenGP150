@@ -282,8 +282,9 @@ fn build_selected_model_label(node: &FwNode, sel: usize) -> [u8; 24] {
                 + 0.5) as usize;
             node.cab_slot_display_name(cab_idx)
         } else if is_amp_mix_effect(sel_eid, sel) {
-            let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
-            let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, 17.0) + 0.5) as usize;
+            let max_amix = (7 + opengp150_core::NAM_BANK) as f32;
+            let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, max_amix) + 0.5) as usize;
+            let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, max_amix) + 0.5) as usize;
             let name_a = if a_idx >= 8 {
                 node.nam_slot_display_name(a_idx - 7)
             } else {
@@ -941,7 +942,7 @@ struct EmulatorApp {
 impl EmulatorApp {
     fn new() -> Self {
         let node = build_demo_node();
-        let boot_nav = LcdNavState::new(node.global.startup_view);
+        let boot_nav = LcdNavState::new_for_boot(node.global.startup_view, node.global.footswitch_mode);
         let mut exp_draft = ExpMenuDraft::new();
         exp_draft.begin(&node.global);
         let save_name = copy_preset_name_for_edit(&node.active_preset[0x2c..0x3c]);
@@ -1322,6 +1323,7 @@ impl EmulatorApp {
     fn apply_para_push(&mut self, now_ms: u32) {
         match self.page {
             UiPage::Home => {
+                self.nav.record_enter_overlay(UiPage::Home);
                 self.page = UiPage::BlockParams;
                 self.param_editing = false;
                 self.clamp_param_menu(false);
@@ -1471,16 +1473,14 @@ impl EmulatorApp {
                 self.dirty_full = true;
             }
             UiPage::CustomMain => {
-                self.nav.record_enter_overlay(UiPage::CustomMain);
-                self.page = UiPage::Home;
+                self.page = self.nav.enter_home_from(UiPage::CustomMain);
                 self.dirty_full = true;
             }
             UiPage::StompGig => {
                 if self.stomp_help_open {
                     self.stomp_help_open = false;
                 } else {
-                    self.nav.record_enter_overlay(UiPage::StompGig);
-                    self.page = UiPage::Home;
+                    self.page = self.nav.enter_home_from(UiPage::StompGig);
                 }
                 self.dirty_full = true;
             }
@@ -1529,12 +1529,12 @@ impl EmulatorApp {
             self.param_editing = false;
             self.dirty_full = true;
         } else if self.page == UiPage::Home {
-            if matches!(self.nav.main_view, UiPage::StompGig | UiPage::CustomMain) {
-                self.page = self.nav.main_view;
+            if let Some(target) = self.nav.back_from_home(self.node.global.footswitch_mode) {
+                self.page = target;
                 self.dirty_full = true;
             }
         } else if self.page == UiPage::StompGig || self.page == UiPage::CustomMain {
-            // Stay on Stomp Deck / Custom Main
+            // Stay on Stomp Deck / Custom Main (never jump into Home Rig View on BACK)
         } else {
             self.page = self.nav.pop_return_screen();
             self.param_editing = false;
@@ -1665,12 +1665,13 @@ impl EmulatorApp {
             FsAction::TunerToggle => {
                 self.node.tuner.enabled = !self.node.tuner.enabled;
                 if self.node.tuner.enabled {
-                    self.page = UiPage::Home;
+                    self.nav.record_enter_tuner(self.page);
                     self.node.tuner.note_idx = 4;
                     self.node.tuner.octave = 2;
                     self.node.tuner.cents = 0;
                     self.status_msg = "Tuner ON ([A] Mute/Bypass, [B] Exit)".to_string();
                 } else {
+                    self.page = self.nav.pop_tuner_return();
                     self.status_msg = "Tuner OFF".to_string();
                 }
                 self.dirty_full = true;
@@ -1685,6 +1686,7 @@ impl EmulatorApp {
             }
             FsAction::TunerExit => {
                 self.node.tuner.enabled = false;
+                self.page = self.nav.pop_tuner_return();
                 self.status_msg = "Tuner Exit".to_string();
                 self.dirty_full = true;
             }
@@ -1698,6 +1700,7 @@ impl EmulatorApp {
                 };
                 self.node.global.footswitch_mode = eff_mode;
                 self.page = page_for_fs_mode(eff_mode);
+                self.nav.sync_main_page(self.page);
                 self.mode_toast_code = eff_mode;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
                 self.stomp_help_open = false;
@@ -1713,6 +1716,7 @@ impl EmulatorApp {
                 let m = (self.node.global.footswitch_mode + 1) % wrap;
                 self.node.global.footswitch_mode = m;
                 self.page = page_for_fs_mode(m);
+                self.nav.sync_main_page(self.page);
                 self.mode_toast_code = m;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
                 self.stomp_help_open = false;
@@ -1727,11 +1731,12 @@ impl EmulatorApp {
                 self.status_msg = "Tap Tempo timeout".to_string();
             }
             FsAction::ToggleLooperPage => {
-                self.page = if self.page == UiPage::Looper {
-                    UiPage::Home
+                if self.page == UiPage::Looper {
+                    self.page = self.nav.pop_return_screen();
                 } else {
-                    UiPage::Looper
-                };
+                    self.nav.record_enter_overlay(self.page);
+                    self.page = UiPage::Looper;
+                }
                 self.dirty_full = true;
             }
             FsAction::LooperAction(code) => {
@@ -1987,9 +1992,8 @@ impl eframe::App for EmulatorApp {
                     if ui.button("EDIT").clicked() {
                         if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
                             self.apply_para_push(now_ms);
-                        } else if self.page == UiPage::StompGig {
-                            self.nav.record_enter_overlay(UiPage::StompGig);
-                            self.page = UiPage::Home;
+                        } else if matches!(self.page, UiPage::StompGig | UiPage::CustomMain) {
+                            self.page = self.nav.enter_home_from(self.page);
                             self.dirty_full = true;
                         } else {
                             self.nav.record_enter_overlay(self.page);
@@ -2156,6 +2160,64 @@ impl eframe::App for EmulatorApp {
             });
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
+}
+
+/// Headless verification helper asserting 1:1 emulator FSSD <-> Home Rig View navigation parity.
+pub fn verify_emulator_fssd_home_navigation() {
+    let mut app = EmulatorApp::new();
+    // Default new-user startup_view is STARTUP_VIEW_SIMPLIFIED -> boots to StompGig (FSSD).
+    assert_eq!(app.page, UiPage::StompGig);
+
+    // BACK while already on FSSD stays on FSSD (never jumps to Home).
+    app.apply_back();
+    assert_eq!(app.page, UiPage::StompGig);
+
+    // PARA turn on FSSD switches presets directly without touching selected_block.
+    let orig_slot = app.node.active_slot;
+    let orig_block = app.selected_block;
+    app.apply_para_turn(1, 100);
+    assert_ne!(app.node.active_slot, orig_slot);
+    assert_eq!(app.selected_block, orig_block);
+    assert_eq!(app.page, UiPage::StompGig);
+
+    // PARA press from FSSD enters Home Rig View; nested PARA enters BlockParams;
+    // BACK steps BlockParams -> Home -> FSSD cleanly.
+    app.apply_para_push(200);
+    assert_eq!(app.page, UiPage::Home);
+    app.apply_para_push(300);
+    assert_eq!(app.page, UiPage::BlockParams);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::Home);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::StompGig);
+
+    // Entering Stomp Mode via CycleQuickMode(1) even from Rig View default still allows
+    // FSSD -> PARA -> Home -> BACK -> FSSD and BACK on FSSD stays on FSSD.
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+    app.nav = LcdNavState::new(opengp150_core::STARTUP_VIEW_RIG_VIEW);
+    app.page = UiPage::Home;
+    app.apply_fs_action(FsAction::CycleQuickMode(1), 400);
+    assert_eq!(app.page, UiPage::StompGig);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::StompGig);
+    app.apply_para_push(500);
+    assert_eq!(app.page, UiPage::Home);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::StompGig);
+
+    // Tuner in FSSD stays/returns to FSSD on TunerExit and on BACK.
+    app.apply_fs_action(FsAction::TunerToggle, 600);
+    assert!(app.node.tuner.enabled);
+    assert_eq!(app.page, UiPage::StompGig);
+    app.apply_fs_action(FsAction::TunerExit, 700);
+    assert!(!app.node.tuner.enabled);
+    assert_eq!(app.page, UiPage::StompGig);
+
+    app.apply_fs_action(FsAction::TunerToggle, 800);
+    assert!(app.node.tuner.enabled);
+    app.apply_back();
+    assert!(!app.node.tuner.enabled);
+    assert_eq!(app.page, UiPage::StompGig);
 }
 
 /// Opens the interactive 1:1 GP-150 Hardware Emulator window.

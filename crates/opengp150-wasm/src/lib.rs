@@ -11,8 +11,8 @@ use opengp150_core::fs_ctrl::{FootswitchCtrl, MODE_TOAST_MS};
 use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
 use opengp150_core::lcd_ui::{
     DRUM_MENU_ITEMS, EXP_MENU_ITEMS, GLOBAL_CATEGORY_COUNT, GLOBAL_EQ_MENU_ITEMS,
-    HELP_GUIDE_PAGES, LCD_HEIGHT, LCD_WIDTH, LcdSink, LcdUiState, UiPage, UiRenderCache,
-    global_category_items, global_subpage_item_idx, render_ui_frame,
+    HELP_GUIDE_PAGES, LCD_HEIGHT, LCD_WIDTH, LcdNavState, LcdSink, LcdUiState, UiPage,
+    UiRenderCache, global_category_items, global_subpage_item_idx, render_ui_frame,
 };
 use opengp150_core::looper::{LOOPER_MAX_SAMPLES, LooperState};
 use opengp150_core::{
@@ -89,6 +89,7 @@ struct SimState {
     exp_draft: ExpMenuDraft,
     now_ms: u32,
     page: UiPage,
+    nav: LcdNavState,
     save_prev_page: UiPage,
     selected_block: u8,
     param_cursor: u8,
@@ -446,7 +447,7 @@ fn build_selected_model_label(node: &FwNode, sel: usize) -> [u8; 24] {
             node.user_fx_slot_display_name(ufx_slot)
         } else if sel_c == 3 {
             let nam_idx = (node.dsp.slots[sel].params[opengp150_core::NAM_SLOT_PARAM_IDX]
-                .clamp(0.0, opengp150_core::NAM_BANK as f32)
+                .clamp(1.0, opengp150_core::NAM_BANK as f32)
                 + 0.5) as usize;
             node.nam_slot_display_name(nam_idx)
         } else if sel_c == 6 {
@@ -455,8 +456,9 @@ fn build_selected_model_label(node: &FwNode, sel: usize) -> [u8; 24] {
                 + 0.5) as usize;
             node.cab_slot_display_name(cab_idx)
         } else if is_amp_mix_effect(sel_eid, sel) {
-            let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, 17.0) + 0.5) as usize;
-            let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, 17.0) + 0.5) as usize;
+            let max_amix = (7 + opengp150_core::NAM_BANK) as f32;
+            let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, max_amix) + 0.5) as usize;
+            let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, max_amix) + 0.5) as usize;
             let name_a = if a_idx >= 8 {
                 node.nam_slot_display_name(a_idx - 7)
             } else {
@@ -502,14 +504,17 @@ impl SimState {
         let mut exp_draft = ExpMenuDraft::new();
         exp_draft.begin(&node.global);
         let save_name = copy_preset_name_for_edit(&node.active_preset[0x2c..0x3c]);
+        let nav = LcdNavState::new_for_boot(node.global.startup_view, node.global.footswitch_mode);
+        let boot_page = nav.main_view;
         let mut st = Box::new(Self {
             node,
             fb: WasmFb::new_boxed(),
             cache: Box::new(UiRenderCache::new()),
             exp_draft,
             now_ms: 0,
-            page: UiPage::Home,
-            save_prev_page: UiPage::Home,
+            page: boot_page,
+            nav,
+            save_prev_page: boot_page,
             selected_block: 4, // AMP slot on Welcome preset
             param_cursor: 0,
             param_scroll: 0,
@@ -812,7 +817,13 @@ impl SimState {
             return;
         }
         match self.page {
-            UiPage::Home | UiPage::StompGig | UiPage::CustomMain => {
+            UiPage::StompGig => {
+                self.node.step_preset(delta);
+                self.clamp_param_menu(false);
+                self.preset_dirty = false;
+                self.dirty_full = true;
+            }
+            UiPage::Home | UiPage::CustomMain => {
                 self.selected_block =
                     step_selected_in_order(&self.node.dsp.order, self.selected_block, delta);
                 self.clamp_param_menu(false);
@@ -1017,6 +1028,7 @@ impl SimState {
         }
         match self.page {
             UiPage::Home => {
+                self.nav.record_enter_overlay(UiPage::Home);
                 self.page = UiPage::BlockParams;
                 self.param_editing = false;
                 self.clamp_param_menu(false);
@@ -1093,7 +1105,11 @@ impl SimState {
                             self.node.perform_factory_reset(2);
                             apply_web_welcome_preset(&mut self.node);
                             self.node.setlist_bank = SetlistBank::defaults();
-                            self.page = UiPage::Home;
+                            self.nav = LcdNavState::new_for_boot(
+                                self.node.global.startup_view,
+                                self.node.global.footswitch_mode,
+                            );
+                            self.page = self.nav.main_view;
                             self.global_subpage = None;
                             self.selected_block = 4;
                             self.param_editing = false;
@@ -1110,6 +1126,9 @@ impl SimState {
                             self.bt_active = !self.bt_active;
                         } else {
                             let _ = adjust_global_item(&mut self.node, cur, 1);
+                            if cur == 18 && self.node.global.footswitch_mode == 1 {
+                                self.nav.set_main_view(UiPage::StompGig);
+                            }
                         }
                     }
                     _ => {
@@ -1160,11 +1179,15 @@ impl SimState {
                 self.dirty_full = true;
             }
             UiPage::CustomMain => {
-                self.page = UiPage::Home;
+                self.page = self.nav.enter_home_from(UiPage::CustomMain);
                 self.dirty_full = true;
             }
             UiPage::StompGig => {
-                self.stomp_help_open = !self.stomp_help_open;
+                if self.stomp_help_open {
+                    self.stomp_help_open = false;
+                } else {
+                    self.page = self.nav.enter_home_from(UiPage::StompGig);
+                }
                 self.dirty_full = true;
             }
         }
@@ -1173,12 +1196,13 @@ impl SimState {
     fn press_back(&mut self) {
         if self.node.tuner.enabled {
             self.node.tuner.enabled = false;
+            self.page = self.nav.pop_tuner_return();
             self.dirty_full = true;
             return;
         }
         if self.is_on_usb_loop_page() {
             self.restore_usb_loop_slot_if_needed();
-            self.page = UiPage::Home;
+            self.page = self.nav.pop_return_screen();
             self.param_editing = false;
             self.dirty_full = true;
             return;
@@ -1186,6 +1210,8 @@ impl SimState {
         if self.page == UiPage::StompGig && self.stomp_help_open {
             self.stomp_help_open = false;
             self.dirty_full = true;
+        } else if matches!(self.page, UiPage::StompGig | UiPage::CustomMain) {
+            // Explicit no-op guard: BACK while already on FSSD / Custom stays on FSSD / Custom.
         } else if self.page == UiPage::GlobalMenu && self.factory_reset_arm {
             self.factory_reset_arm = false;
         } else if self.page == UiPage::GlobalMenu && self.param_editing {
@@ -1217,10 +1243,12 @@ impl SimState {
             self.param_editing = false;
             self.dirty_full = true;
         } else if self.page == UiPage::Home {
-            self.page = UiPage::StompGig;
-            self.dirty_full = true;
+            if let Some(target) = self.nav.back_from_home(self.node.global.footswitch_mode) {
+                self.page = target;
+                self.dirty_full = true;
+            }
         } else {
-            self.page = UiPage::Home;
+            self.page = self.nav.pop_return_screen();
             self.param_editing = false;
             self.dirty_full = true;
         }
@@ -1230,8 +1258,9 @@ impl SimState {
         self.restore_usb_loop_slot_if_needed();
         self.node.tuner.enabled = false;
         if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
-            self.page = UiPage::Home;
+            self.page = self.nav.pop_return_screen();
         } else {
+            self.nav.record_enter_overlay(self.page);
             self.page = UiPage::GlobalMenu;
             self.global_subpage = None;
             self.global_cursor = 0;
@@ -1314,20 +1343,24 @@ impl SimState {
             self.restore_usb_loop_slot_if_needed();
             if long_press {
                 self.node.tuner.enabled = false;
-                self.page = if self.page == UiPage::Looper {
-                    UiPage::Home
+                if self.page == UiPage::Looper {
+                    self.page = self.nav.pop_return_screen();
                 } else {
-                    UiPage::Looper
-                };
+                    self.nav.record_enter_overlay(self.page);
+                    self.page = UiPage::Looper;
+                }
             } else {
                 self.node.tuner.enabled = !self.node.tuner.enabled;
                 if self.node.tuner.enabled {
+                    self.nav.record_enter_tuner(self.page);
                     self.page = UiPage::Home;
                     self.node.tuner.mode = 2; // MUTED
                     self.node.tuner.note_idx = 4;
                     self.node.tuner.octave = 2;
                     self.node.tuner.cents = 0;
                     self.node.tuner.freq_hz = 82.41;
+                } else {
+                    self.page = self.nav.pop_tuner_return();
                 }
             }
             self.dirty_full = true;
@@ -1339,6 +1372,7 @@ impl SimState {
                 self.node.tuner.mode = if self.node.tuner.mode == 2 { 0 } else { 2 };
             } else {
                 self.node.tuner.enabled = false;
+                self.page = self.nav.pop_tuner_return();
                 self.dirty_full = true;
             }
             return;
@@ -1381,6 +1415,7 @@ impl SimState {
                 self.restore_usb_loop_slot_if_needed();
                 self.node.global.footswitch_mode = next_mode;
                 self.page = page_for_fs_mode(next_mode);
+                self.nav.sync_main_page(self.page);
                 self.mode_toast_code = next_mode;
                 self.mode_toast_until_ms = self.now_ms.wrapping_add(MODE_TOAST_MS);
                 self.stomp_help_open = false;
@@ -1443,6 +1478,7 @@ impl SimState {
                 // Home
                 self.node.global.footswitch_mode = 0;
                 self.page = UiPage::Home;
+                self.nav.sync_main_page(UiPage::Home);
                 self.selected_block = 4;
                 self.meter_level = self.meter_level.max(38);
             }
@@ -1450,9 +1486,11 @@ impl SimState {
                 // Stomp Deck
                 self.node.global.footswitch_mode = 1;
                 self.page = UiPage::StompGig;
+                self.nav.sync_main_page(UiPage::StompGig);
             }
             2 => {
                 // Block Params (CAB slot showcasing Dual Mics + IR Res)
+                self.nav.record_enter_overlay(self.page);
                 self.page = UiPage::BlockParams;
                 self.selected_block = 6;
                 self.node.set_slot_power(6, true);
@@ -1462,11 +1500,13 @@ impl SimState {
             }
             3 => {
                 // Chain Editor
+                self.nav.record_enter_overlay(self.page);
                 self.page = UiPage::EditChain;
                 self.selected_block = 4;
             }
             4 => {
                 // Global 2x3 Grid
+                self.nav.record_enter_overlay(self.page);
                 self.page = UiPage::GlobalMenu;
                 self.global_subpage = None;
                 self.global_cursor = 0;
@@ -1478,6 +1518,7 @@ impl SimState {
             }
             6 => {
                 // Drums
+                self.nav.record_enter_overlay(self.page);
                 self.node.drum.enabled = true;
                 self.node.drum.style = 14; // Odd 5/4
                 self.node.drum.bpm = 132;
@@ -1487,6 +1528,7 @@ impl SimState {
             }
             7 => {
                 // Looper
+                self.nav.record_enter_overlay(self.page);
                 self.page = UiPage::Looper;
                 if self.node.looper.loop_len == 0 {
                     let sr = self.node.dsp.sample_rate as usize;
@@ -1497,6 +1539,7 @@ impl SimState {
             }
             8 => {
                 // Tuner
+                self.nav.record_enter_tuner(self.page);
                 self.page = UiPage::Home;
                 self.node.tuner.enabled = true;
                 self.node.tuner.mode = 2; // MUTED
@@ -1507,6 +1550,7 @@ impl SimState {
             }
             9 => {
                 // Gain Calibration (5s "Strum Hard")
+                self.nav.record_enter_overlay(self.page);
                 self.page = UiPage::AutoTrimWizard;
                 self.auto_trim_until_ms = self.now_ms.wrapping_add(5000);
                 self.auto_trim_peak = 0.58;
@@ -1515,6 +1559,7 @@ impl SimState {
             }
             10 => {
                 // USB FX Loop Co-Host screen
+                self.nav.record_enter_overlay(self.page);
                 let slot = 3usize;
                 if self.usb_loop_saved_slot.is_none() {
                     self.usb_loop_saved_slot = Some((
@@ -1533,6 +1578,7 @@ impl SimState {
             }
             _ => {
                 self.page = UiPage::Home;
+                self.nav.sync_main_page(UiPage::Home);
             }
         }
         self.dirty_full = true;

@@ -199,6 +199,49 @@ class ProtocolTest {
     }
 
     @Test
+    fun sceneSyncEvent32OverridesAndTruncatedFlagAndDefaultStartupSimplified() {
+        // Item 6: new users default to STARTUP_VIEW_SIMPLIFIED (1); legacy <81 B stays 0 (Rig View).
+        assertEquals(GlobalSettings.STARTUP_VIEW_SIMPLIFIED, GlobalSettings().startupView)
+        val wire80 = GlobalSettings(startupView = GlobalSettings.STARTUP_VIEW_SIMPLIFIED).encode().copyOfRange(0, 80)
+        assertEquals(GlobalSettings.STARTUP_VIEW_RIG_VIEW, GlobalSettings.decode(wire80)!!.startupView)
+
+        // Item 1: 15-NAM slot param is strictly 1..15 (15 entries, never 0..15).
+        val namSpec = BlockCatalog.paramSpecs(3, BlockCatalog.effectIdForModel(3, 0)).first { it.idx == 6 }
+        assertEquals(1f, namSpec.min, 1e-4f)
+        assertEquals(15f, namSpec.max, 1e-4f)
+        assertEquals(15, BlockCatalog.NAM_BANK)
+
+        // Item 3: SceneSyncEvent supports up to 32 overrides (MAX_WIRE_LEN = 136) and flags bit 2 (overridesTruncated).
+        assertEquals(136, SceneSyncEvent.MAX_WIRE_LEN)
+        assertEquals(32, SceneSyncEvent.MAX_OVERRIDES)
+        val buf = ByteArray(8 + 32 * 4)
+        buf[0] = 1 // version
+        buf[1] = 2 // S3
+        buf[2] = 3; buf[3] = 0 // P003
+        buf[4] = 0x55; buf[5] = 0x05 // bypassMask = 0x0555
+        buf[6] = 0x06 // presetDirty (0x02) + overridesTruncated (0x04)
+        buf[7] = 32 // override_count = 32
+        for (i in 0 until 32) {
+            val off = 8 + i * 4
+            buf[off] = (i % 12).toByte()
+            buf[off + 1] = (i % 18).toByte()
+            val tenths = -120 + i * 10
+            buf[off + 2] = (tenths and 0xFF).toByte()
+            buf[off + 3] = ((tenths ushr 8) and 0xFF).toByte()
+        }
+        val dec = SceneSyncEvent.decode(buf)
+        assertNotNull(dec)
+        assertEquals(2, dec!!.activeScene)
+        assertEquals(3, dec.activeSlot)
+        assertEquals(0x0555, dec.bypassMask)
+        assertTrue(dec.presetDirty)
+        assertTrue(dec.overridesTruncated)
+        assertEquals(32, dec.overrides.size)
+        assertEquals(-12.0f, dec.overrides[0].value, 1e-4f)
+        assertEquals(19.0f, dec.overrides[31].value, 1e-4f)
+    }
+
+    @Test
     fun globalSettingsRoundtripAndLegacy34ByteMigration() {
         val g = GlobalSettings(
             outputVol = 72,

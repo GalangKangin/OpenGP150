@@ -288,9 +288,13 @@ class BleMidiTransport private constructor(
                         when (ev) {
                             is RxEvent.Packet -> {
                                 if (ev.cmd == ProtocolConst.CMD_CUSTOM_SCENE_SYNC) {
+                                    val isUnsolicitedPush = parser.lastPacketTag == 0
                                     org.opengp150.suite.protocol.SceneSyncEvent.decode(ev.body)?.let { syncEv ->
                                         onSceneSync?.invoke(syncEv)
                                     }
+                                    if (isUnsolicitedPush) return@feed
+                                    // Polled reply (tag != 0): fall through to offer to rxEventQueue without spurious ACK.
+                                    rxEventQueue.offer(ev)
                                     return@feed
                                 }
                                 Log.d(TAG, "RX PKT sub=${ev.sub} cmd=0x${ev.cmd.toString(16)} body=${ev.body.size}B tag=${parser.lastPacketTag}")
@@ -781,6 +785,10 @@ class BleMidiTransport private constructor(
 
     override suspend fun getActiveScene() =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(0))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun getSceneSync(): org.opengp150.suite.protocol.SceneSyncEvent? =
+        exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENE_SYNC, byteArrayOf(0), timeoutMs = 800L)
+            ?.let { org.opengp150.suite.protocol.SceneSyncEvent.decode(it.body) }
 
     override suspend fun selectScene(sceneIdx: Int) =
         exchangePacket(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(1, sceneIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }

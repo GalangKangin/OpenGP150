@@ -1059,6 +1059,7 @@ impl OpenGp150App {
                 Ok(ack) => {
                     self.audio_cfg = ack;
                     self.custom_info = link.custom_info().ok();
+                    self.poll_custom_telemetry();
                     self.status_msg = format!(
                         "IR Precision switched -> {} Hz ({}t FIR Cab).",
                         ack.sample_rate, ack.ir_taps
@@ -1076,8 +1077,40 @@ impl OpenGp150App {
         }
     }
 
+    fn set_cab_ir_taps(&mut self, taps: u16) -> bool {
+        let (norm_taps, pref) = match taps {
+            1024 => (1024u16, 1u8),
+            2048 => (2048u16, 2u8),
+            _ => (512u16, 0u8),
+        };
+        self.global.ir_taps_pref = pref;
+        let mut next_cfg = self.audio_cfg;
+        next_cfg.ir_taps = norm_taps;
+        self.audio_cfg = next_cfg;
+        if let Some(link) = self.link.as_mut() {
+            match link.set_audio_cfg(next_cfg) {
+                Ok(ack) => {
+                    self.audio_cfg = ack;
+                    self.custom_info = link.custom_info().ok();
+                    self.poll_custom_telemetry();
+                    self.status_msg = format!(
+                        "IR Resolution switched -> {} samples @ {} Hz.",
+                        ack.ir_taps, ack.sample_rate
+                    );
+                }
+                Err(e) => self.status_msg = format!("IR Resolution switch failed: {e}"),
+            }
+        } else {
+            self.status_msg = format!("IR Resolution set -> {} samples.", norm_taps);
+        }
+        true
+    }
+
     fn nam_display_name(&self, slot_param: usize) -> String {
-        let idx = if slot_param == 0 { 0 } else { slot_param - 1 };
+        if slot_param == 0 {
+            return "Built-In Clean".to_string();
+        }
+        let idx = slot_param - 1;
         if let Some((occ, nm)) = self.nam_slot_names.get(idx) {
             if *occ && !nm.trim().is_empty() {
                 return nm.trim().to_string();
@@ -1540,6 +1573,7 @@ impl OpenGp150App {
                 if !ui_busy {
                     self.preset_dirty = t.preset_dirty;
                 }
+                let prev_active_scene = self.scenes.active_scene;
                 let telem_applied = Self::apply_remote_telemetry_scene_to(
                     &mut self.scenes,
                     &mut self.preset,
@@ -1547,7 +1581,22 @@ impl OpenGp150App {
                     recent_local_edit,
                 );
                 scene_sync_applied |= telem_applied;
-                if t.scene_valid && t.active_scene != self.scenes.active_scene {
+                if t.scene_valid && t.active_scene != prev_active_scene {
+                    // Scene changed on hardware: poll authoritative CMD_CUSTOM_SCENE_SYNC
+                    // (active_scene + bypass_mask + effective overrides) in case an unsolicited
+                    // push was missed over BLE, and refresh preset/scenes metadata.
+                    if let Ok(ev) = link.get_scene_sync() {
+                        let (applied, refresh_p) = Self::apply_remote_scene_sync_to(
+                            &mut self.scenes,
+                            &mut self.preset,
+                            &mut self.preset_dirty,
+                            &ev,
+                        );
+                        scene_sync_applied |= applied;
+                        need_preset_refresh |= refresh_p;
+                    } else {
+                        need_preset_refresh = true;
+                    }
                     need_scenes_refresh = true;
                 } else if !t.scene_valid && hw_state_changed {
                     need_scenes_refresh = true;
@@ -1853,7 +1902,10 @@ impl OpenGp150App {
             }
             *preset_dirty = ev.preset_dirty;
         }
-        let needs_preset_refresh = !same_slot || ev.has_model_overrides;
+        let needs_preset_refresh = !same_slot
+            || ev.has_model_overrides
+            || ev.overrides_truncated
+            || (ev.override_count as usize) >= opengp150_core::SCENE_MAX_OVERRIDES;
         (ui_changed, needs_preset_refresh)
     }
 
@@ -3641,25 +3693,21 @@ impl OpenGp150App {
                     }) {
                         let cur_nam = self.scenes.scenes[cur_scene as usize].nam_slot_idx(nam_slot);
                         let lbl = match cur_nam {
-                            None => "NAM: Base".to_string(),
-                            Some(0) => "NAM: Built-In".to_string(),
-                            Some(n) => format!("NAM: #{n}"),
+                            Some(n) if n >= 1 => format!("NAM: #{n}"),
+                            _ => "NAM: Preset".to_string(),
                         };
                         egui::ComboBox::from_id_salt(("scene_nam_slot", cur_scene))
-                            .width(96.0)
+                            .width(116.0)
                             .selected_text(lbl)
                             .show_ui(ui, |ui| {
                                 let mut dirty = false;
-                                if ui.selectable_label(cur_nam.is_none(), "Base Preset").clicked() {
+                                if ui.selectable_label(cur_nam.is_none(), "Follow Preset").clicked() {
                                     self.scenes.scenes[cur_scene as usize].set_nam_slot_idx(nam_slot, None);
                                     dirty = true;
                                 }
-                                if ui.selectable_label(cur_nam == Some(0), "Built-In Clean").clicked() {
-                                    self.scenes.scenes[cur_scene as usize].set_nam_slot_idx(nam_slot, Some(0));
-                                    dirty = true;
-                                }
                                 for n in 1..=(opengp150_core::NAM_BANK as u8) {
-                                    if ui.selectable_label(cur_nam == Some(n), format!("User NAM {n}")).clicked() {
+                                    let entry_lbl = format!("#{n} {}", self.nam_display_name(n as usize));
+                                    if ui.selectable_label(cur_nam == Some(n), entry_lbl).clicked() {
                                         self.scenes.scenes[cur_scene as usize].set_nam_slot_idx(nam_slot, Some(n));
                                         dirty = true;
                                     }
@@ -3880,7 +3928,7 @@ impl OpenGp150App {
                                 "Amp Mix".to_string()
                             } else if cat == 3 {
                                 let ns = (mod_state.params[opengp150_core::NAM_SLOT_PARAM_IDX]
-                                    .clamp(0.0, NAM_BANK as f32)
+                                    .clamp(1.0, NAM_BANK as f32)
                                     + 0.5) as usize;
                                 self.nam_display_name(ns)
                             } else if cat == 6 {
@@ -4391,16 +4439,12 @@ impl OpenGp150App {
                                     });
                                 });
                         } else if cat == 3 {
-                            // Show real loaded `.nam` display name + [NAM #N] badge instead of generic "NAM A2 Lite Loader"
+                            // Show real loaded `.nam` display name + [NAM #N] badge (`1..=NAM_BANK`)
                             let ns = (mod_state.params[opengp150_core::NAM_SLOT_PARAM_IDX]
-                                .clamp(0.0, NAM_BANK as f32)
+                                .clamp(1.0, NAM_BANK as f32)
                                 + 0.5) as usize;
                             let nam_nm = self.nam_display_name(ns);
-                            let slot_badge = if ns == 0 {
-                                "[BUILT-IN]".to_string()
-                            } else {
-                                format!("[NAM #{ns}]")
-                            };
+                            let slot_badge = format!("[NAM #{ns}]");
                             Frame::new()
                                 .fill(pal.card)
                                 .corner_radius(CornerRadius::same(4))
@@ -4639,7 +4683,7 @@ impl OpenGp150App {
                             let (cols, card_w) = compute_param_grid_layout(ui.available_width());
                             let model_idx = opengp150_core::effect_model_from_id(mod_state.effect_id, slot_idx);
                             let nam_names: Vec<String> =
-                                (0..=NAM_BANK).map(|i| self.nam_display_name(i)).collect();
+                                (1..=NAM_BANK).map(|i| self.nam_display_name(i)).collect();
                             let cab_names: Vec<String> =
                                 (0..=CAB_IR_BANK).map(|i| self.cab_display_name(i)).collect();
                             let ampmix_models: Vec<String> = opengp150_core::MODELS[4]
@@ -5134,8 +5178,10 @@ impl OpenGp150App {
                                     .stroke(Stroke::new(1.0_f32, pal.border))
                                     .inner_margin(Margin::same(10))
                                     .show(ui, |ui| {
-                                        let src_a_idx = mod_params[0].round().clamp(0.0, 17.0) as usize;
-                                        let src_b_idx = mod_params[6].round().clamp(0.0, 17.0) as usize;
+                                        let max_amix_src = (opengp150_core::MODELS[4].len() + NAM_BANK)
+                                            .saturating_sub(1) as f32;
+                                        let src_a_idx = mod_params[0].round().clamp(0.0, max_amix_src) as usize;
+                                        let src_b_idx = mod_params[6].round().clamp(0.0, max_amix_src) as usize;
                                         let src_a_lbl = ampmix_models.get(src_a_idx).map(|s| s.as_str()).unwrap_or("Amp A");
                                         let src_b_lbl = ampmix_models.get(src_b_idx).map(|s| s.as_str()).unwrap_or("Amp B");
                                         let flags_u8 = (mod_params[14].clamp(0.0, 3.0) + 0.5) as u8;
@@ -5590,6 +5636,67 @@ impl OpenGp150App {
         }
     }
 
+    fn draw_stomp_target_icon(
+        &self,
+        p: &egui::Painter,
+        center: Pos2,
+        size: f32,
+        st: &StompAssign,
+        col: Color32,
+    ) {
+        let kind = StompTargetKind::from_u8(st.targets[0].kind);
+        let st_stroke = Stroke::new(1.4_f32, col);
+        let r = size * 0.42;
+        match kind {
+            StompTargetKind::BlockBypass
+            | StompTargetKind::MultiBlockBypass
+            | StompTargetKind::AmpMixAB
+            | StompTargetKind::AmpModeSwitch
+            | StompTargetKind::SlotABSwap => {
+                let s = (st.targets[0].slot as usize).min(11);
+                let eid = self.preset.modules[s].effect_id;
+                draw_block_icon(
+                    p,
+                    center,
+                    size,
+                    eid,
+                    s,
+                    col,
+                    opengp150_core::is_effect_empty(eid),
+                    false,
+                );
+            }
+            StompTargetKind::TapTempo => {
+                p.circle_stroke(center, r, st_stroke);
+                p.line_segment([center, Pos2::new(center.x, center.y - r * 0.65)], st_stroke);
+                p.line_segment([center, Pos2::new(center.x + r * 0.5, center.y + r * 0.25)], st_stroke);
+            }
+            StompTargetKind::Tuner => {
+                p.circle_stroke(Pos2::new(center.x, center.y + r * 0.1), r * 0.85, st_stroke);
+                p.line_segment(
+                    [Pos2::new(center.x, center.y + r * 0.1), Pos2::new(center.x + r * 0.45, center.y - r * 0.7)],
+                    st_stroke,
+                );
+            }
+            StompTargetKind::DrumToggle => {
+                p.rect_stroke(
+                    Rect::from_center_size(center, Vec2::new(r * 1.6, r * 1.2)),
+                    2.0,
+                    st_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                p.line_segment(
+                    [Pos2::new(center.x - r * 0.7, center.y), Pos2::new(center.x + r * 0.7, center.y)],
+                    st_stroke,
+                );
+            }
+            _ => {
+                p.circle_stroke(center, r * 0.75, st_stroke);
+                p.circle_filled(center, r * 0.28, col);
+            }
+        }
+    }
+
     fn stomp_tile_color(&self, st: &StompAssign, pal: Palette) -> Color32 {
         match st.led_color {
             1 => Color32::from_rgb(229, 57, 53),
@@ -6002,6 +6109,13 @@ impl OpenGp150App {
                                 pal.muted,
                             );
                             let pill = truncate_label(&this.stomp_target_summary(&st), 14);
+                            this.draw_stomp_target_icon(
+                                ui.painter(),
+                                Pos2::new(rect.right() - 16.0, rect.top() + 20.0),
+                                18.0,
+                                &st,
+                                if st.enabled && active { led_col } else if st.enabled { pal.muted } else { pal.empty },
+                            );
                             ui.painter().text(
                                 Pos2::new(rect.left() + 8.0, rect.top() + 47.0),
                                 Align2::LEFT_TOP,
@@ -6479,11 +6593,21 @@ impl OpenGp150App {
                                             );
                                         });
                                         ui.add_space(2.0);
-                                        ui.label(
-                                            RichText::new(truncate_label(&self.stomp_target_summary(&st), 20))
-                                                .strong()
-                                                .color(if active { pal.text } else { pal.muted }),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                            self.draw_stomp_target_icon(
+                                                ui.painter(),
+                                                ic_r.center(),
+                                                15.0,
+                                                &st,
+                                                if active { led_col } else if st.enabled { pal.muted } else { pal.empty },
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_label(&self.stomp_target_summary(&st), 18))
+                                                    .strong()
+                                                    .color(if active { pal.text } else { pal.muted }),
+                                            );
+                                        });
                                         let trig_txt = if st.trigger_kind == 0 && idx < 2 {
                                             "HW Sw".to_string()
                                         } else if st.trigger_kind == 2 {
@@ -7675,9 +7799,8 @@ impl OpenGp150App {
         ui.separator();
 
         // Shared Cab IR Precision (44.1 kHz / 48.0 kHz) & persistent FIR Cab Length (512 / 1024 / 2048 samples)
-        let mut cfg_changed = false;
-        let mut next_cfg = self.audio_cfg;
         let is_44k_ir = self.audio_cfg.sample_rate < 46_000;
+        let mut ir_taps_req: Option<u16> = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("IR Precision:").strong());
             if ui.selectable_label(is_44k_ir, "44.1 kHz").clicked() && !is_44k_ir {
@@ -7690,27 +7813,16 @@ impl OpenGp150App {
             ui.label(RichText::new("Cab IR Window:").strong());
             for taps in [512u16, 1024, 2048] {
                 if ui
-                    .selectable_label(next_cfg.ir_taps == taps, format!("{taps} samples"))
+                    .selectable_label(self.audio_cfg.ir_taps == taps, format!("{taps} samples"))
                     .clicked()
                 {
-                    next_cfg.sample_rate = self.audio_cfg.sample_rate;
-                    next_cfg.ir_taps = taps;
-                    cfg_changed = true;
+                    ir_taps_req = Some(taps);
                 }
             }
         });
-        if cfg_changed && let Some(link) = self.link.as_mut() {
-            match link.set_audio_cfg(next_cfg) {
-                Ok(ack) => {
-                    self.audio_cfg = ack;
-                    self.custom_info = link.custom_info().ok();
-                    self.poll_custom_telemetry();
-                    self.status_msg = format!(
-                        "Realtime FW switched -> {} Hz | {} samples FIR Cab.",
-                        ack.sample_rate, ack.ir_taps
-                    );
-                }
-                Err(e) => self.status_msg = format!("Audio engine switch failed: {e}"),
+        if let Some(taps) = ir_taps_req {
+            if self.set_cab_ir_taps(taps) {
+                self.sync_global();
             }
         }
         ui.separator();
@@ -10718,27 +10830,9 @@ impl OpenGp150App {
                         _ => 512,
                     }
                 };
-                for (taps, pref) in [(512u16, 0u8), (1024, 1), (2048, 2)] {
+                for taps in [512u16, 1024, 2048] {
                     if ui.selectable_label(cur_taps == taps, format!("{taps}")).clicked() {
-                        self.global.ir_taps_pref = pref;
-                        changed = true;
-                        let mut next_cfg = self.audio_cfg;
-                        next_cfg.ir_taps = taps;
-                        self.audio_cfg = next_cfg;
-                        if let Some(link) = self.link.as_mut() {
-                            match link.set_audio_cfg(next_cfg) {
-                                Ok(ack) => {
-                                    self.audio_cfg = ack;
-                                    self.custom_info = link.custom_info().ok();
-                                    self.poll_custom_telemetry();
-                                    self.status_msg = format!(
-                                        "IR Resolution switched -> {} samples @ {} Hz.",
-                                        ack.ir_taps, ack.sample_rate
-                                    );
-                                }
-                                Err(e) => self.status_msg = format!("IR Resolution switch failed: {e}"),
-                            }
-                        }
+                        changed |= self.set_cab_ir_taps(taps);
                     }
                 }
             });
@@ -14461,6 +14555,24 @@ fn render_cab_dual_mic_panel(
     });
 }
 
+pub const LCD_MAKER_TEMPLATE_LABELS: [&str; opengp150_core::CUSTOM_LCD_TEMPLATE_COUNT] = [
+    "Classic Rig",
+    "Stage Deck",
+    "Big Stage",
+    "Tone Dashboard",
+];
+
+/// Computes clamped `(default_size, max_size)` for the Custom LCD GUI Maker window so its
+/// title bar, close button, 320×240 preview pane, and right inspector always fit inside the
+/// active viewport with zero overflow.
+pub fn compute_lcd_maker_window_size(viewport: Vec2) -> (Vec2, Vec2) {
+    let max_w = (viewport.x - 32.0).max(560.0);
+    let max_h = (viewport.y - 48.0).max(420.0);
+    let def_w = 920.0_f32.min(max_w);
+    let def_h = 620.0_f32.min(max_h);
+    (Vec2::new(def_w, def_h), Vec2::new(max_w, max_h))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamPickerTarget {
     HomeKnob(usize),
@@ -14856,18 +14968,21 @@ impl OpenGp150App {
         let mut sel_idx = ctx.data(|d| d.get_temp::<usize>(sel_id).unwrap_or(0));
         let mut drag_resize = ctx.data(|d| d.get_temp::<bool>(drag_mode_id).unwrap_or(false));
         let tex = self.render_custom_lcd_preview_texture(ctx);
+        let (def_sz, max_sz) = compute_lcd_maker_window_size(ctx.screen_rect().size());
 
         let mut close_now = false;
         egui::Window::new("Custom LCD GUI Maker (320×240)")
             .open(&mut open)
+            .default_size(def_sz)
+            .max_size(max_sz)
+            .constrain(true)
             .resizable(true)
-            .default_width(1020.0)
-            .default_height(600.0)
+            .collapsible(false)
             .show(ctx, |ui| {
-                // Top template & Default View strip
+                // Top deduplicated Templates & Default View strip
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Templates:").small().strong().color(pal.muted));
-                    for (idx, &tname) in opengp150_core::CUSTOM_LCD_TEMPLATE_NAMES.iter().enumerate() {
+                    for (idx, &tname) in LCD_MAKER_TEMPLATE_LABELS.iter().enumerate() {
                         if ui.small_button(tname).clicked() {
                             self.custom_lcd = CustomLcdLayout::factory_template(idx as u8);
                             sel_idx = 0;
@@ -14893,104 +15008,144 @@ impl OpenGp150App {
                     sel_idx = count - 1;
                 }
 
+                let avail_w = ui.available_width().max(680.0);
+                let body_h = ui.available_height().max(320.0);
+                let left_w = 344.0_f32;
+                let right_w = (avail_w - left_w - 16.0).max(320.0);
+
                 ui.horizontal_top(|ui| {
-                    // Left: live 640x480 interactive canvas (2x pixel-exact 320x240)
-                    ui.vertical(|ui| {
-                        let scale = 2.0_f32;
-                        let canvas_sz = Vec2::new(320.0 * scale, 240.0 * scale);
-                        let (rect, resp) = ui.allocate_exact_size(canvas_sz, Sense::click_and_drag());
-                        ui.painter().image(
-                            tex.id(),
-                            rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            0.0,
-                            Stroke::new(1.5_f32, pal.border),
-                            egui::StrokeKind::Outside,
-                        );
+                    // Left: explicit fixed-width 344 px bezel with crisp 1:1 320x240 preview
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(left_w);
+                            ui.set_min_width(left_w);
+                            Frame::new()
+                                .fill(pal.canvas)
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .inner_margin(Margin::same(11))
+                                .show(ui, |ui| {
+                                    let scale = 1.0_f32;
+                                    let canvas_sz = Vec2::new(320.0 * scale, 240.0 * scale);
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(canvas_sz, Sense::click_and_drag());
+                                    ui.painter().image(
+                                        tex.id(),
+                                        rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        0.0,
+                                        Stroke::new(1.0_f32, pal.border),
+                                        egui::StrokeKind::Outside,
+                                    );
 
-                        // Widget outlines & selected resize handle
-                        for i in 0..count {
-                            let w = self.custom_lcd.widgets[i];
-                            let wr = Rect::from_min_size(
-                                Pos2::new(rect.left() + w.x as f32 * scale, rect.top() + w.y as f32 * scale),
-                                Vec2::new(w.w as f32 * scale, w.h as f32 * scale),
-                            );
-                            if i == sel_idx {
-                                ui.painter().rect_stroke(
-                                    wr,
-                                    0.0,
-                                    Stroke::new(2.0_f32, pal.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let hr = Rect::from_center_size(wr.right_bottom(), Vec2::splat(10.0));
-                                ui.painter().rect_filled(hr, 2.0, pal.accent);
-                            }
-                        }
-
-                        if resp.clicked() || resp.drag_started() {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 319.0);
-                                let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 239.0);
-                                // Check resize handle of currently selected widget first
-                                drag_resize = false;
-                                if sel_idx < count {
-                                    let sw = self.custom_lcd.widgets[sel_idx];
-                                    let rx = (sw.x + sw.w) as f32;
-                                    let ry = (sw.y + sw.h) as f32;
-                                    if (lx - rx).abs() <= 8.0 && (ly - ry).abs() <= 8.0 {
-                                        drag_resize = true;
-                                    }
-                                }
-                                if !drag_resize {
-                                    // Hit-test topmost widget first
-                                    for i in (0..count).rev() {
+                                    // Widget outlines & selected resize handle
+                                    for i in 0..count {
                                         let w = self.custom_lcd.widgets[i];
-                                        if lx >= w.x as f32
-                                            && lx <= (w.x + w.w) as f32
-                                            && ly >= w.y as f32
-                                            && ly <= (w.y + w.h) as f32
-                                        {
-                                            sel_idx = i;
-                                            break;
+                                        let wr = Rect::from_min_size(
+                                            Pos2::new(
+                                                rect.left() + w.x as f32 * scale,
+                                                rect.top() + w.y as f32 * scale,
+                                            ),
+                                            Vec2::new(w.w as f32 * scale, w.h as f32 * scale),
+                                        );
+                                        if i == sel_idx {
+                                            ui.painter().rect_stroke(
+                                                wr,
+                                                0.0,
+                                                Stroke::new(1.5_f32, pal.accent),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let hr = Rect::from_center_size(
+                                                wr.right_bottom(),
+                                                Vec2::splat(8.0),
+                                            );
+                                            ui.painter().rect_filled(hr, 1.5, pal.accent);
                                         }
                                     }
-                                }
-                            }
-                        }
-                        if resp.dragged() && sel_idx < count {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 320.0);
-                                let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 240.0);
-                                let snap = |v: f32| (((v / 4.0).round() * 4.0).max(0.0)) as u16;
-                                let w = &mut self.custom_lcd.widgets[sel_idx];
-                                if drag_resize {
-                                    w.w = snap(lx - w.x as f32).clamp(16, 320u16.saturating_sub(w.x));
-                                    w.h = snap(ly - w.y as f32).clamp(4, 240u16.saturating_sub(w.y));
-                                } else {
-                                    let max_x = 320u16.saturating_sub(w.w);
-                                    let max_y = 240u16.saturating_sub(w.h);
-                                    w.x = snap(lx - w.w as f32 * 0.5).min(max_x);
-                                    w.y = snap(ly - w.h as f32 * 0.5).min(max_y);
-                                }
-                            }
-                        }
-                        ui.label(
-                            RichText::new("Click widget to select · Drag body to move (4 px snap) · Drag corner square to resize")
-                                .small()
-                                .color(pal.muted),
-                        );
-                    });
 
-                    ui.add_space(10.0);
+                                    if resp.clicked() || resp.drag_started() {
+                                        if let Some(pos) = resp.interact_pointer_pos() {
+                                            let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 319.0);
+                                            let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 239.0);
+                                            drag_resize = false;
+                                            if sel_idx < count {
+                                                let sw = self.custom_lcd.widgets[sel_idx];
+                                                let rx = (sw.x + sw.w) as f32;
+                                                let ry = (sw.y + sw.h) as f32;
+                                                if (lx - rx).abs() <= 8.0 && (ly - ry).abs() <= 8.0 {
+                                                    drag_resize = true;
+                                                }
+                                            }
+                                            if !drag_resize {
+                                                for i in (0..count).rev() {
+                                                    let w = self.custom_lcd.widgets[i];
+                                                    if lx >= w.x as f32
+                                                        && lx <= (w.x + w.w) as f32
+                                                        && ly >= w.y as f32
+                                                        && ly <= (w.y + w.h) as f32
+                                                    {
+                                                        sel_idx = i;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if resp.dragged() && sel_idx < count {
+                                        if let Some(pos) = resp.interact_pointer_pos() {
+                                            let lx = ((pos.x - rect.left()) / scale).clamp(0.0, 320.0);
+                                            let ly = ((pos.y - rect.top()) / scale).clamp(0.0, 240.0);
+                                            let snap = |v: f32| (((v / 4.0).round() * 4.0).max(0.0)) as u16;
+                                            let w = &mut self.custom_lcd.widgets[sel_idx];
+                                            if drag_resize {
+                                                w.w = snap(lx - w.x as f32)
+                                                    .clamp(16, 320u16.saturating_sub(w.x));
+                                                w.h = snap(ly - w.y as f32)
+                                                    .clamp(4, 240u16.saturating_sub(w.y));
+                                            } else {
+                                                let max_x = 320u16.saturating_sub(w.w);
+                                                let max_y = 240u16.saturating_sub(w.h);
+                                                w.x = snap(lx - w.w as f32 * 0.5).min(max_x);
+                                                w.y = snap(ly - w.h as f32 * 0.5).min(max_y);
+                                            }
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Click widget to select · Drag body to move (4 px snap) · Drag corner square to resize",
+                                    )
+                                    .small()
+                                    .color(pal.muted),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
 
-                    // Right: Widget list, Add menu, Property inspector, Custom Knobs
-                    egui::ScrollArea::vertical().id_salt("lcd_maker_inspector").show(ui, |ui| {
-                        ui.set_min_width(310.0);
-                        Self::global_sub_header(ui, "CUSTOM VIEW QUICK KNOBS", pal);
+                    ui.add_space(12.0);
+
+                    // Right: explicit remaining width inside ScrollArea so controls never wrap 1-char/line
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            ui.set_min_width(right_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt("lcd_maker_inspector")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width((right_w - 14.0).max(300.0));
+                                    Self::global_sub_header(ui, "CUSTOM VIEW QUICK KNOBS", pal);
                         for i in 0..3usize {
                             let id = self.custom_lcd.knob_targets[i];
                             let (nm, v) = self.resolve_qk_display(id);
@@ -15201,6 +15356,8 @@ impl OpenGp150App {
                             }
                         });
                     });
+                        },
+                    );
                 });
             });
 
@@ -15280,6 +15437,17 @@ mod scene_sync_tests {
             assert_eq!(app.undo_stack.len(), initial_undo);
             assert!(app.status_msg.is_empty());
         }
+
+        // Verify overrides_truncated flag triggers preset refresh and new-user default is Simplified.
+        let mut trunc_ev = SceneSyncEvent::zeroed();
+        trunc_ev.active_slot = 1;
+        trunc_ev.overrides_truncated = true;
+        let (_, refresh_preset) = app.apply_remote_scene_sync(&trunc_ev);
+        assert!(refresh_preset, "overrides_truncated must request preset refresh");
+        assert_eq!(
+            OpenGp150App::default().global.startup_view,
+            opengp150_core::STARTUP_VIEW_SIMPLIFIED
+        );
     }
 
     #[test]
@@ -15328,5 +15496,57 @@ mod scene_sync_tests {
             assert_eq!(last.active_scene, sc);
             assert_eq!(last.bypass_mask & 0x003F, expected_mask);
         }
+    }
+
+    #[test]
+    fn nam_display_name_maps_15_slots_without_slot_0_1_duplication() {
+        let mut app = make_test_app();
+        app.nam_slot_names = (0..NAM_BANK)
+            .map(|i| (true, format!("Model_{:02}", i + 1)))
+            .collect();
+        app.nam_slot_names[0] = (true, "dom_chan1_breakup".to_string());
+        app.nam_slot_names[1] = (true, "opt_comp_2a".to_string());
+        app.nam_slot_names[2] = (true, "app_5153".to_string());
+
+        assert_eq!(app.nam_display_name(0), "Built-In Clean");
+        assert_eq!(app.nam_display_name(1), "dom_chan1_breakup");
+        assert_eq!(app.nam_display_name(2), "opt_comp_2a");
+        assert_eq!(app.nam_display_name(3), "app_5153");
+        // Dropdown table for param 1..=NAM_BANK must have exactly 15 unique entries.
+        let dropdown: Vec<String> = (1..=NAM_BANK).map(|i| app.nam_display_name(i)).collect();
+        assert_eq!(dropdown.len(), 15);
+        assert_ne!(dropdown[0], dropdown[1]);
+        assert_eq!(dropdown[1], "opt_comp_2a");
+        assert_eq!(dropdown[2], "app_5153");
+        for label in &dropdown {
+            assert!(!label.contains("NAM: Base"), "unexpected legacy label: {label}");
+        }
+    }
+
+    #[test]
+    fn ir_length_persists_across_preset_switch_and_precision_shares_state() {
+        let mut app = make_test_app();
+        app.set_cab_ir_taps(1024);
+        assert_eq!(app.audio_cfg.ir_taps, 1024);
+        assert_eq!(app.global.ir_taps_pref, 1);
+
+        app.load_preset_slot(2);
+        app.load_preset_slot(5);
+        assert_eq!(app.audio_cfg.ir_taps, 1024);
+        assert_eq!(app.global.ir_taps_pref, 1);
+
+        app.set_cab_ir_taps(2048);
+        assert_eq!(app.audio_cfg.ir_taps, 2048);
+        assert_eq!(app.global.ir_taps_pref, 2);
+        app.load_preset_slot(1);
+        assert_eq!(app.audio_cfg.ir_taps, 2048);
+        assert_eq!(app.global.ir_taps_pref, 2);
+
+        app.set_cab_ir_precision_44k(true);
+        assert_eq!(app.audio_cfg.sample_rate, 44_100);
+        assert_eq!(app.audio_cfg.ir_taps, 2048);
+        app.set_cab_ir_precision_44k(false);
+        assert_eq!(app.audio_cfg.sample_rate, 48_000);
+        assert_eq!(app.audio_cfg.ir_taps, 2048);
     }
 }

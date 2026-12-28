@@ -1635,7 +1635,8 @@ pub struct DspEngine {
     pub spillover_st: crate::spillover::SpilloverEngine,
     pub spillover_enabled: bool,
     tuner_idx: usize,
-    tuner_buf: [f32; 1024],
+    #[cfg(not(target_os = "none"))]
+    tuner_buf: [f32; TUNER_RING_LEN],
     fx_lines: FxLinesHandle,
     hot_lines: HotFxLinesHandle,
     midi_smooth_active: [[bool; crate::MAX_SLOT_PARAMS]; BLOCK_COUNT],
@@ -1653,6 +1654,19 @@ pub struct DspEngine {
     #[cfg(not(target_os = "none"))]
     user_fx_host: Option<alloc::boxed::Box<crate::user_fx::UserFxBank>>,
 }
+
+pub const TUNER_RING_LEN: usize = 4096;
+const TUNER_RING_MASK: usize = TUNER_RING_LEN - 1;
+pub const TUNER_DEC4_LEN: usize = TUNER_RING_LEN / 4; // 1024 (~85.3 ms @ 48 kHz -> covers B0 30.87 Hz)
+
+#[cfg(target_os = "none")]
+struct SdramTunerBuf(core::cell::UnsafeCell<[f32; TUNER_RING_LEN]>);
+#[cfg(target_os = "none")]
+unsafe impl Sync for SdramTunerBuf {}
+#[cfg(target_os = "none")]
+#[unsafe(link_section = ".sdram_bss")]
+static SDRAM_TUNER_BUF: SdramTunerBuf =
+    SdramTunerBuf(core::cell::UnsafeCell::new([0.0; TUNER_RING_LEN]));
 
 pub const POLY_DROP_BUF_LEN: usize = 4096;
 const POLY_DROP_BUF_MASK: usize = POLY_DROP_BUF_LEN - 1;
@@ -2024,7 +2038,8 @@ impl DspEngine {
             spillover_st: crate::spillover::SpilloverEngine::new(),
             spillover_enabled: false,
             tuner_idx: 0,
-            tuner_buf: [0.0; 1024],
+            #[cfg(not(target_os = "none"))]
+            tuner_buf: [0.0; TUNER_RING_LEN],
             fx_lines: FxLinesHandle::zeroed(),
             hot_lines: HotFxLinesHandle::zeroed(),
             midi_smooth_active: [[false; crate::MAX_SLOT_PARAMS]; BLOCK_COUNT],
@@ -3315,8 +3330,9 @@ impl DspEngine {
                 in_clip = true;
             }
             let s = *l;
-            self.tuner_buf[self.tuner_idx] = s;
-            self.tuner_idx = (self.tuner_idx + 1) & 1023;
+            let ti = self.tuner_idx & TUNER_RING_MASK;
+            self.tuner_buf_mut()[ti] = s;
+            self.tuner_idx = (ti + 1) & TUNER_RING_MASK;
             let a = s.abs().max(r.abs());
             if a > in_pk {
                 in_pk = a;
@@ -8104,72 +8120,152 @@ impl DspEngine {
         self.rvb_tail_energy[bank] = blk_pk.max(self.rvb_tail_energy[bank] * 0.985);
     }
 
-    /// Snapshots and 4x-decimates the 1024-sample circular tuner history buffer into 256 samples.
-    pub fn snapshot_tuner_decimated4(&self, out: &mut [f32; 256]) {
-        let base = self.tuner_idx;
-        for (i, slot) in out.iter_mut().enumerate() {
-            let idx = (base + (i << 2)) & 1023;
-            *slot = 0.25
-                * (self.tuner_buf[idx]
-                    + self.tuner_buf[(idx + 1) & 1023]
-                    + self.tuner_buf[(idx + 2) & 1023]
-                    + self.tuner_buf[(idx + 3) & 1023]);
+    #[inline(always)]
+    fn tuner_buf_ref(&self) -> &[f32; TUNER_RING_LEN] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &*SDRAM_TUNER_BUF.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &self.tuner_buf
         }
     }
 
-    /// Runs McLeod NSDF first-peak + parabolic interpolation on a 256-sample 4x-decimated buffer.
+    #[inline(always)]
+    fn tuner_buf_mut(&mut self) -> &mut [f32; TUNER_RING_LEN] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            &mut *SDRAM_TUNER_BUF.0.get()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            &mut self.tuner_buf
+        }
+    }
+
+    /// Snapshots and 4x-decimates the 4096-sample circular tuner history buffer into 1024 samples
+    /// (`85.3 ms` @ 48 kHz -> detects low bass & baritone fundamentals down to `~27.3 Hz`, covering `B0 30.87 Hz` & `A#1 58.27 Hz`).
+    pub fn snapshot_tuner_decimated4(&self, out: &mut [f32; TUNER_DEC4_LEN]) {
+        let base = self.tuner_idx & TUNER_RING_MASK;
+        let ring = self.tuner_buf_ref();
+        for (i, slot) in out.iter_mut().enumerate() {
+            let idx = (base + (i << 2)) & TUNER_RING_MASK;
+            *slot = 0.25
+                * (ring[idx]
+                    + ring[(idx + 1) & TUNER_RING_MASK]
+                    + ring[(idx + 2) & TUNER_RING_MASK]
+                    + ring[(idx + 3) & TUNER_RING_MASK]);
+        }
+    }
+
+    /// Runs McLeod NSDF key-maximum + parabolic interpolation on a 1024-sample 4x-decimated buffer
+    /// (covers `~27.3 Hz` A0/B0 through `~1200 Hz` D#6 with minimal stack footprint).
+    #[inline(never)]
     pub fn detect_pitch_decimated4(
-        dec: &[f32; 256],
+        dec: &[f32; TUNER_DEC4_LEN],
         sample_rate: u32,
         a4_hz: u16,
     ) -> Option<(f32, u8, i8, i8)> {
-        const WIN: usize = 88;
+        const WIN: usize = 512;
         const MIN_LAG: usize = 10; // ~1200 Hz @ 12 kHz effective rate
-        const MAX_LAG: usize = 166; // ~72.3 Hz @ 12 kHz effective rate (covers Drop D 73.4 Hz)
-        let mut energy = 0.0f32;
-        for &s in &dec[..WIN] {
-            energy += s * s;
+        const MAX_LAG: usize = 440; // ~27.3 Hz @ 12 kHz effective rate (covers B0 30.87 Hz & A#1 58.27 Hz)
+        const MAX_PEAKS: usize = 32;
+
+        // Remove raw ADC DC bias so low-frequency zero-crossings are symmetric.
+        let mut dc_sum = 0.0f32;
+        for &s in dec.iter() {
+            dc_sum += s;
         }
-        if energy < 0.0045 {
+        let mean = dc_sum * (1.0 / TUNER_DEC4_LEN as f32);
+
+        // Anchor signal gate & NSDF window at the NEWEST tail of the circular buffer so plucks
+        // lock immediately (~21 ms for guitar notes) while still capturing full B0 (30.87 Hz) periods.
+        const GATE_WIN: usize = 256;
+        let mut energy = 0.0f32;
+        for &s in &dec[TUNER_DEC4_LEN - GATE_WIN..] {
+            let x = s - mean;
+            energy += x * x;
+        }
+        if energy < (GATE_WIN as f32) * 2.5e-5 {
             return None;
         }
 
-        let mut nsdf = [0.0f32; MAX_LAG + 1];
-        let mut global_max = 0.0f32;
-        for lag in MIN_LAG..=MAX_LAG {
+        let nsdf_at = |lag: usize| -> f32 {
             let mut acf = 0.0f32;
             let mut norm = 0.0f32;
+            let head = TUNER_DEC4_LEN - 1;
             for j in 0..WIN {
-                let a = dec[j];
-                let b = dec[j + lag];
+                let a = dec[head - j] - mean;
+                let b = dec[head - j - lag] - mean;
                 acf += a * b;
                 norm += a * a + b * b;
             }
-            let v = if norm > 1e-6 { 2.0 * acf / norm } else { 0.0 };
-            nsdf[lag] = v;
-            if v > global_max {
-                global_max = v;
+            if norm > 1e-6 { 2.0 * acf / norm } else { 0.0 }
+        };
+
+        // McLeod Pitch Method: skip the lag-0 main lobe (wait until NSDF crosses <= 0), then
+        // record the single key maximum of each positive lobe in a compact 256 B stack array.
+        let mut peaks = [(0u16, 0.0f32); MAX_PEAKS];
+        let mut peak_cnt = 0usize;
+        let mut global_max = 0.0f32;
+        let mut seen_neg = false;
+        let mut in_pos = false;
+        let mut lobe_best_lag = 0usize;
+        let mut lobe_best_val = 0.0f32;
+
+        for lag in 2..=MAX_LAG {
+            let v = nsdf_at(lag);
+            if !seen_neg {
+                if v <= 0.0 {
+                    seen_neg = true;
+                }
+                continue;
+            }
+            if v > 0.0 {
+                if !in_pos || v > lobe_best_val {
+                    in_pos = true;
+                    lobe_best_lag = lag;
+                    lobe_best_val = v;
+                }
+            } else if in_pos {
+                if lobe_best_lag >= MIN_LAG && lobe_best_lag < MAX_LAG && peak_cnt < MAX_PEAKS {
+                    peaks[peak_cnt] = (lobe_best_lag as u16, lobe_best_val);
+                    peak_cnt += 1;
+                    if lobe_best_val > global_max {
+                        global_max = lobe_best_val;
+                    }
+                }
+                in_pos = false;
+                lobe_best_val = 0.0;
             }
         }
-        if global_max < 0.45 {
+        if in_pos && lobe_best_lag >= MIN_LAG && lobe_best_lag < MAX_LAG && peak_cnt < MAX_PEAKS {
+            peaks[peak_cnt] = (lobe_best_lag as u16, lobe_best_val);
+            peak_cnt += 1;
+            if lobe_best_val > global_max {
+                global_max = lobe_best_val;
+            }
+        }
+        if global_max < 0.45 || peak_cnt == 0 {
             return None;
         }
 
         let thresh = global_max * 0.85;
         let mut best_lag = 0usize;
-        for lag in (MIN_LAG + 1)..MAX_LAG {
-            if nsdf[lag] >= thresh && nsdf[lag] >= nsdf[lag - 1] && nsdf[lag] >= nsdf[lag + 1] {
-                best_lag = lag;
+        for &(lag_u16, val) in &peaks[..peak_cnt] {
+            if val >= thresh {
+                best_lag = lag_u16 as usize;
                 break;
             }
         }
-        if best_lag == 0 {
+        if best_lag <= 1 || best_lag >= MAX_LAG {
             return None;
         }
 
-        let ym = nsdf[best_lag - 1];
-        let y0 = nsdf[best_lag];
-        let yp = nsdf[best_lag + 1];
+        let ym = nsdf_at(best_lag - 1);
+        let y0 = nsdf_at(best_lag);
+        let yp = nsdf_at(best_lag + 1);
         let denom = ym - 2.0 * y0 + yp;
         let delta = if denom.abs() > 1e-6 {
             (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5)
@@ -8191,7 +8287,7 @@ impl DspEngine {
     /// Estimates fundamental frequency `(freq_hz, note_idx 0..11, octave, cents)` from the
     /// circular tuner history buffer using 4x-decimated McLeod NSDF + parabolic refinement.
     pub fn detect_tuner_pitch(&self, a4_hz: u16) -> Option<(f32, u8, i8, i8)> {
-        let mut dec = [0.0f32; 256];
+        let mut dec = [0.0f32; TUNER_DEC4_LEN];
         self.snapshot_tuner_decimated4(&mut dec);
         Self::detect_pitch_decimated4(&dec, self.sample_rate, a4_hz)
     }

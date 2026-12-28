@@ -998,13 +998,14 @@ impl FwNode {
             self.dsp.set_ir_taps(target_taps);
         }
         let pref_f = self.global.ir_taps_pref.min(2) as f32;
-        if let Some(cab_pos) = (0..BLOCK_COUNT).find(|&i| {
-            !crate::is_effect_empty(self.dsp.slots[i].effect_id)
-                && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 6
-        }) {
-            self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX] = pref_f;
-            let off = preset_param_offset(cab_pos, crate::CAB_IR_RES_PARAM_IDX);
-            self.active_preset[off..off + 4].copy_from_slice(&pref_f.to_le_bytes());
+        for cab_pos in 0..BLOCK_COUNT {
+            if !crate::is_effect_empty(self.dsp.slots[cab_pos].effect_id)
+                && effect_category_from_id(self.dsp.slots[cab_pos].effect_id, cab_pos) == 6
+            {
+                self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX] = pref_f;
+                let off = preset_param_offset(cab_pos, crate::CAB_IR_RES_PARAM_IDX);
+                self.active_preset[off..off + 4].copy_from_slice(&pref_f.to_le_bytes());
+            }
         }
         self.select_nam_model(nam_a_idx);
         if let Some(nam_b_idx) = nam_chain_slots[1] {
@@ -1062,9 +1063,9 @@ impl FwNode {
             self.active_preset[off + 3],
         ]);
         let base_idx = if base_f.is_finite() {
-            (base_f.clamp(0.0, NAM_BANK as f32) + 0.5) as u8
+            (base_f.clamp(1.0, NAM_BANK as f32) + 0.5) as u8
         } else {
-            0
+            1
         };
         let mut wanted = [0u8; SCENE_COUNT];
         for i in 0..SCENE_COUNT {
@@ -1238,7 +1239,7 @@ impl FwNode {
             (
                 s.enabled,
                 self.dsp.routes[nam_idx].min(2),
-                (s.params[NAM_SLOT_PARAM_IDX].clamp(0.0, NAM_BANK as f32) + 0.5) as u8,
+                (s.params[NAM_SLOT_PARAM_IDX].clamp(1.0, NAM_BANK as f32) + 0.5) as u8,
             )
         } else {
             (false, 0, 0)
@@ -1755,6 +1756,12 @@ impl FwNode {
 
             let descs = effect_param_descs(target_eid, s);
             for p in 0..MAX_SLOT_PARAMS {
+                if cat == 6 && p == crate::CAB_IR_RES_PARAM_IDX {
+                    // Global persistent IR resolution stays authoritative across scene switches.
+                    let pref_f = self.global.ir_taps_pref.min(2) as f32;
+                    self.dsp.slots[s].params[p] = pref_f;
+                    continue;
+                }
                 let off = preset_param_offset(s, p);
                 let base_v = f32::from_le_bytes([
                     self.active_preset[off],
@@ -1767,6 +1774,13 @@ impl FwNode {
                     if ov.slot_idx as usize == s && ov.param_idx as usize == p {
                         val = (ov.value_tenths as f32) * 0.1;
                     }
+                }
+                if cat == 3 && p == NAM_SLOT_PARAM_IDX {
+                    val = if val.is_finite() {
+                        val.clamp(1.0, NAM_BANK as f32)
+                    } else {
+                        1.0
+                    };
                 }
                 if val.is_finite() && (self.dsp.slots[s].params[p] - val).abs() > 1e-4 {
                     let is_disc = descs
@@ -1826,19 +1840,102 @@ impl FwNode {
         self.scene_sync_pending
     }
 
-    /// Builds an authoritative snapshot of the active scene and live effective 12-bit block mask.
+    /// Builds an authoritative snapshot of the active scene, live 12-bit block mask, and the
+    /// union of all scene-modulated `(slot, param)` keys across `S1..S4` with each key's effective
+    /// value for the newly active scene (so switching `S2 -> S1` or `S2 -> S3` reverts overridden
+    /// parameters cleanly on Desktop & Android).
+    #[inline(never)]
     pub fn build_scene_sync_event(&self) -> SceneSyncEvent {
         let idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8);
         let sc = self.active_scenes.scenes[idx as usize];
-        let has_model_overrides = sc.slot_model_overrides.iter().any(|&m| m != 0xFF);
+        let has_model_overrides = self
+            .active_scenes
+            .scenes
+            .iter()
+            .any(|s| s.slot_model_overrides.iter().any(|&m| m != 0xFF));
+
+        let mut out_overrides = [crate::SceneParamOverride::empty(); crate::SCENE_MAX_OVERRIDES];
+        let mut out_cnt = 0usize;
+        let mut truncated = false;
+
+        let is_global_ir_res = |s: usize, p: usize| -> bool {
+            s < BLOCK_COUNT
+                && p == crate::CAB_IR_RES_PARAM_IDX
+                && !crate::is_effect_empty(self.dsp.slots[s].effect_id)
+                && effect_category_from_id(self.dsp.slots[s].effect_id, s) == 6
+        };
+
+        // 1. Emit active scene's explicit overrides first.
+        let act_cnt = (sc.override_count as usize).min(crate::SCENE_MAX_OVERRIDES);
+        for ov in &sc.overrides[..act_cnt] {
+            let s = ov.slot_idx as usize;
+            let p = ov.param_idx as usize;
+            if s >= BLOCK_COUNT || p >= MAX_SLOT_PARAMS || is_global_ir_res(s, p) {
+                continue;
+            }
+            if out_cnt < crate::SCENE_MAX_OVERRIDES {
+                out_overrides[out_cnt] = *ov;
+                out_cnt += 1;
+            } else {
+                truncated = true;
+            }
+        }
+
+        // 2. Include any `(slot, param)` overridden by OTHER scenes (`S1..S4`) with its effective
+        //    base-preset value for the active scene so hosts revert parameters when leaving S2..S4.
+        for (other_i, other_sc) in self.active_scenes.scenes.iter().enumerate() {
+            if other_i == idx as usize {
+                continue;
+            }
+            let ocnt = (other_sc.override_count as usize).min(crate::SCENE_MAX_OVERRIDES);
+            for ov in &other_sc.overrides[..ocnt] {
+                let s = ov.slot_idx as usize;
+                let p = ov.param_idx as usize;
+                if s >= BLOCK_COUNT || p >= MAX_SLOT_PARAMS || is_global_ir_res(s, p) {
+                    continue;
+                }
+                let already = out_overrides[..out_cnt]
+                    .iter()
+                    .any(|e| e.slot_idx == ov.slot_idx && e.param_idx == ov.param_idx);
+                if already {
+                    continue;
+                }
+                if out_cnt < crate::SCENE_MAX_OVERRIDES {
+                    let off = preset_param_offset(s, p);
+                    let base_v = f32::from_le_bytes([
+                        self.active_preset[off],
+                        self.active_preset[off + 1],
+                        self.active_preset[off + 2],
+                        self.active_preset[off + 3],
+                    ]);
+                    let scaled = base_v * 10.0;
+                    let tenths = if scaled.is_finite() {
+                        (scaled + if scaled >= 0.0 { 0.5 } else { -0.5 })
+                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                    } else {
+                        0
+                    };
+                    out_overrides[out_cnt] = crate::SceneParamOverride {
+                        slot_idx: ov.slot_idx,
+                        param_idx: ov.param_idx,
+                        value_tenths: tenths,
+                    };
+                    out_cnt += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+
         SceneSyncEvent {
             active_scene: idx,
             active_slot: normalize_preset_slot(self.active_slot),
             bypass_mask: self.dsp.active_mask(),
             has_model_overrides,
             preset_dirty: self.preset_dirty(),
-            override_count: sc.override_count.min(crate::SCENE_MAX_OVERRIDES as u8),
-            overrides: sc.overrides,
+            overrides_truncated: truncated,
+            override_count: out_cnt as u8,
+            overrides: out_overrides,
         }
     }
 
@@ -2167,24 +2264,41 @@ impl FwNode {
             return;
         }
         let p = param_idx.min(MAX_SLOT_PARAMS - 1);
-        self.dsp.slots[s].params[p] = safe_val;
-        if sc_idx == 0 {
-            let off = preset_param_offset(s, p);
-            self.active_preset[off..off + 4].copy_from_slice(&safe_val.to_le_bytes());
+        let eff_val = if cat == 3 && p == NAM_SLOT_PARAM_IDX {
+            safe_val.clamp(1.0, NAM_BANK as f32)
         } else {
-            self.record_scene_param(s, p, safe_val);
-        }
-        if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
-            self.select_cab_ir((safe_val.max(0.0) + 0.5) as usize);
-        } else if cat == 6 && p == crate::CAB_IR_RES_PARAM_IDX {
-            let taps = crate::ir_res_index_to_taps(safe_val);
-            self.global.ir_taps_pref = match taps {
-                512 => 0,
-                2048 => 2,
-                _ => 1,
+            safe_val
+        };
+        self.dsp.slots[s].params[p] = eff_val;
+        if cat == 6 && p == crate::CAB_IR_RES_PARAM_IDX {
+            // Global persistent IR length preference: update global + active preset and clear any
+            // stale per-scene override so preset/scene switches never revert to 512.
+            let taps = crate::ir_res_index_to_taps(eff_val);
+            let pref = match taps {
+                512 => 0u8,
+                2048 => 2u8,
+                _ => 1u8,
             };
+            self.global.ir_taps_pref = pref;
+            let pref_f = pref as f32;
+            self.dsp.slots[s].params[p] = pref_f;
+            let off = preset_param_offset(s, p);
+            self.active_preset[off..off + 4].copy_from_slice(&pref_f.to_le_bytes());
+            for sc in &mut self.active_scenes.scenes {
+                sc.remove_param_override(s as u8, p as u8);
+            }
             self.dsp.set_ir_taps(taps);
             self.dsp.ensure_ir_partitions_ready();
+            return;
+        }
+        if sc_idx == 0 {
+            let off = preset_param_offset(s, p);
+            self.active_preset[off..off + 4].copy_from_slice(&eff_val.to_le_bytes());
+        } else {
+            self.record_scene_param(s, p, eff_val);
+        }
+        if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
+            self.select_cab_ir((eff_val.max(0.0) + 0.5) as usize);
         } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
             let nam_ord = (0..BLOCK_COUNT)
                 .filter_map(|pos| {
@@ -2194,7 +2308,7 @@ impl FwNode {
                 })
                 .position(|si| si == s)
                 .unwrap_or(0);
-            let slot_idx_1 = (safe_val.max(0.0) + 0.5) as usize;
+            let slot_idx_1 = (eff_val.clamp(1.0, NAM_BANK as f32) + 0.5) as usize;
             if nam_ord == 0 {
                 self.select_nam_model(slot_idx_1);
             } else {
@@ -4568,6 +4682,15 @@ impl FwNode {
                         preset_copy[off..off + 4].copy_from_slice(&v.to_le_bytes());
                     }
                 }
+                // Keep global IR resolution authoritative in preset wire snapshot.
+                let pref_f = self.global.ir_taps_pref.min(2) as f32;
+                for s in 0..BLOCK_COUNT {
+                    let eid = self.dsp.slots[s].effect_id;
+                    if !crate::is_effect_empty(eid) && effect_category_from_id(eid, s) == 6 {
+                        let off = preset_param_offset(s, crate::CAB_IR_RES_PARAM_IDX);
+                        preset_copy[off..off + 4].copy_from_slice(&pref_f.to_le_bytes());
+                    }
+                }
                 self.emit_packet(3, CMD_PRESET_READ, &preset_copy, tag, &mut emit_sysex);
             }
             CMD_PRESET_SAVE if body.len() >= 24 => {
@@ -4942,6 +5065,21 @@ impl FwNode {
                         self.global = g;
                         self.dsp.no_cab_left = g.no_cab_left;
                         self.dsp.no_cab_right = g.no_cab_right;
+                        let target_taps = crate::ir_res_index_to_taps(g.ir_taps_pref as f32);
+                        if self.dsp.ir_taps != target_taps {
+                            self.dsp.set_ir_taps(target_taps);
+                            self.dsp.ensure_ir_partitions_ready();
+                        }
+                        let pref_f = g.ir_taps_pref.min(2) as f32;
+                        for cab_pos in 0..BLOCK_COUNT {
+                            if !crate::is_effect_empty(self.dsp.slots[cab_pos].effect_id)
+                                && effect_category_from_id(self.dsp.slots[cab_pos].effect_id, cab_pos) == 6
+                            {
+                                self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX] = pref_f;
+                                let off = preset_param_offset(cab_pos, crate::CAB_IR_RES_PARAM_IDX);
+                                self.active_preset[off..off + 4].copy_from_slice(&pref_f.to_le_bytes());
+                            }
+                        }
                     }
                 }
                 let mut reply = [0u8; GlobalSettings::WIRE_LEN];
@@ -5016,19 +5154,22 @@ impl FwNode {
                 {
                     self.dsp.set_sample_rate(cfg.sample_rate);
                     self.dsp.set_ir_taps(cfg.ir_taps);
+                    self.dsp.ensure_ir_partitions_ready();
                     let pref = match self.dsp.ir_taps {
                         512 => 0u8,
                         2048 => 2u8,
                         _ => 1u8,
                     };
                     self.global.ir_taps_pref = pref;
-                    if let Some(cab_pos) = (0..BLOCK_COUNT).find(|&i| {
-                        !crate::is_effect_empty(self.dsp.slots[i].effect_id)
-                            && effect_category_from_id(self.dsp.slots[i].effect_id, i) == 6
-                    }) {
-                        self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX] = pref as f32;
-                        let off = preset_param_offset(cab_pos, crate::CAB_IR_RES_PARAM_IDX);
-                        self.active_preset[off..off + 4].copy_from_slice(&(pref as f32).to_le_bytes());
+                    let pref_f = pref as f32;
+                    for cab_pos in 0..BLOCK_COUNT {
+                        if !crate::is_effect_empty(self.dsp.slots[cab_pos].effect_id)
+                            && effect_category_from_id(self.dsp.slots[cab_pos].effect_id, cab_pos) == 6
+                        {
+                            self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX] = pref_f;
+                            let off = preset_param_offset(cab_pos, crate::CAB_IR_RES_PARAM_IDX);
+                            self.active_preset[off..off + 4].copy_from_slice(&pref_f.to_le_bytes());
+                        }
                     }
                 }
                 let cfg = AudioEngineConfig {
@@ -5236,6 +5377,9 @@ impl FwNode {
                 let mut reply = [0u8; crate::PRESET_SCENES_WIRE_LEN];
                 self.active_scenes.encode(&mut reply);
                 self.emit_packet(3, CMD_CUSTOM_SCENES, &reply, tag, &mut emit_sysex);
+            }
+            CMD_CUSTOM_SCENE_SYNC => {
+                self.handle_custom_scene_sync_cmd(tag, &mut emit_sysex);
             }
             CMD_CUSTOM_LOOPER => {
                 match body.first().copied().unwrap_or(0) {
@@ -5747,6 +5891,21 @@ impl FwNode {
         let mut reply = [0u8; CUSTOM_LCD_WIRE_LEN];
         self.custom_lcd.encode(&mut reply);
         self.emit_packet(3, CMD_CUSTOM_LCD_LAYOUT, &reply, tag, emit_sysex);
+    }
+
+    /// Polled `CMD_CUSTOM_SCENE_SYNC` (`0x330E1`, `sub=0`) handler — outlined with `#[inline(never)]`
+    /// to keep `handle_command`'s Thumb-2 stack frame well below the `2,560 B` CI guard.
+    #[inline(never)]
+    fn handle_custom_scene_sync_cmd<F>(&mut self, tag: u8, emit_sysex: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
+        let ev = self.build_scene_sync_event();
+        let mut wire = [0u8; SceneSyncEvent::MAX_WIRE_LEN];
+        let len = ev.encode(&mut wire);
+        if len > 0 {
+            self.emit_packet(3, CMD_CUSTOM_SCENE_SYNC, &wire[..len], tag, emit_sysex);
+        }
     }
 
     fn emit_packet<F>(&mut self, sub: u8, cmd: u32, body: &[u8], tag: u8, emit_sysex: &mut F)

@@ -2,6 +2,18 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.0-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.2...v0.6.0-hotfix.3) (2026-12-28)
+
+### Fixes & Improvements
+
+* **lcd,fw,emu,wasm:** fix `FSSD` (`UiPage::StompGig`) ↔ **Home Rig View** (`UiPage::Home`) navigation via shared `LcdNavState` helpers (`new_for_boot`, `sync_main_page`, `enter_home_from`, `back_from_home`) — pressing **PARA** on FSSD enters Home Rig View/config, pressing **BACK** from Home returns cleanly to FSSD (nested sub-menus step out `sub-menu → Home → FSSD`), pressing **BACK** while already on FSSD stays on FSSD instead of jumping to Home, turning **PARA** in FSSD continues switching presets directly, and exiting **Tuner** restores FSSD; mirrored identically across Firmware (`fw/src/main.rs`), Desktop Emulator (`src/emulator.rs`), and Web WASM Simulator (`crates/opengp150-wasm`)
+* **ui,lcd-maker:** fix **Custom LCD GUI Maker (320×240)** viewport clipping, empty center gap, and vertical label collapse on Desktop (`src/ui.rs`) by clamping the window to the active viewport with fixed preview width + scrollable right editor pane, and deduplicate overlapping entries in the `Versions:` tab bar
+* **nam,core,fw,ui,android,wasm:** fix 15-NAM slot indexing (`1..=15` ↔ `0..14` bank) across Core, Firmware, Desktop, Android, and Web WASM — eliminate slot 0/1 duplication, off-by-one dropdown shifts, hardcoded `17.0` (`10`-NAM) `AMP MIX` cap (raised to `7 + NAM_BANK = 22`), and legacy `NAM: Base` resurrection; audit `nam.rs` against upstream `NeuralAmpModelerCore` v0.6.1 and fix `output_level_dbu` gain calibration when `loudness` is absent (preserving lossless `f32` parity `<= 1e-5`)
+* **ir,audio,fw,ui,android:** keep global Cab IR length (`512 | 1024 | 2048`, `GlobalSettings.ir_taps_pref`) authoritative across bank/preset/scene switches (with flash auto-save on panel IR resolution edits) and bind Engine Telemetry's `44.1 / 48.0 kHz` toggle to the shared context-menu handler on Desktop and Android
+* **scenes,proto,fw,ui,android:** fix BLE/USB Scene Mode (`S1–S4`) desync for chain-tile bypass states and open parameter controls — emit the union of all `(slot, param)` keys overridden across `S1..S4` with effective values in `SceneSyncEvent` v1 (`SCENE_MAX_OVERRIDES = 32`, `flags & 0x04` `overrides_truncated`), add `CMD_CUSTOM_SCENE_SYNC` (`sub = 0`) fallback polling, and apply remote scene updates immediately on Desktop and Android with zero TX echo write-back
+* **tuner,dsp,fw:** expand tuner pitch-detection ring to `4,096` samples in `.sdram_bss` (`TUNER_DEC4_LEN = 1024`, freeing `4 KiB` of `.ocram_bss`) with DC-removed McLeod Pitch Method down to `~27.3 Hz`, accurately detecting drop-tuned guitar/bass fundamentals (`A#1 = 58.27 Hz`, `B0 = 30.87 Hz`) with zero sub-70 Hz pre-tuner HPF
+* **lcd,ui,android:** default new users to **`Simplified`** Rig View (`STARTUP_VIEW_SIMPLIFIED = 1`, preserving legacy `< 81 B` saved configs at `0`) and add crisp native `1 px` FX category/action icons to Stomp Mode tiles across GP-150 LCD, Desktop Suite, and Android Suite
+
 ## [0.6.0-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.1...v0.6.0-hotfix.2) (2026-12-26)
 
 ### Fixes & Improvements

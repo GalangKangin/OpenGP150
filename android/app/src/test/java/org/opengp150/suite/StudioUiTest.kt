@@ -92,6 +92,56 @@ class StudioUiTest {
     }
 
     @Test
+    fun bleSceneTelemetryUpdatesBypassMaskAndOverriddenParamsWithoutEcho() {
+        val bc = org.opengp150.suite.protocol.BlockCatalog
+        var txEchoCount = 0
+        val guard = object : Gp150Transport by DemoTransport() {
+            override suspend fun setBlockPower(slot: Int, enabled: Boolean) { txEchoCount++ }
+            override suspend fun setBlockParam(slot: Int, effectId: Long, paramIdx: Int, value: Float) { txEchoCount++ }
+            override suspend fun selectScene(sceneIdx: Int): Int? { txEchoCount++; return sceneIdx }
+        }
+        val modules = List(12) { s ->
+            org.opengp150.suite.protocol.ModuleSnapshot(
+                slot = s,
+                enabled = (s == 2 || s == 4 || s == 6),
+                effectId = bc.effectIdForModel(s, 0),
+                params = FloatArray(bc.MAX_SLOT_PARAMS) { 25f },
+            )
+        }
+        val preset = org.opengp150.suite.protocol.PresetSnapshot(
+            slot = 1,
+            name = "Scene Override",
+            order = IntArray(12) { it },
+            routes = IntArray(12),
+            modules = modules,
+        )
+        val reducer = SceneSyncReducer(preset)
+
+        // Simulate S2 push updating bypassMask AND Output/Diodes/Fat params (slot 2/3)
+        val s2Ev = org.opengp150.suite.protocol.SceneSyncEvent(
+            activeScene = 1,
+            activeSlot = 1,
+            bypassMask = (1 shl 2) or (1 shl 3) or (1 shl 6) or (1 shl 9),
+            overrides = listOf(
+                org.opengp150.suite.protocol.SceneParamOverride(slot = 3, param = 1, valueTenths = 45),  // Output +4.5 dB
+                org.opengp150.suite.protocol.SceneParamOverride(slot = 2, param = 3, valueTenths = 10),  // Diodes = 1.0
+                org.opengp150.suite.protocol.SceneParamOverride(slot = 2, param = 4, valueTenths = 820), // Fat = 82.0
+            ),
+        )
+        val s2Preset = reducer.applyRemoteEvent(preset, s2Ev)
+        assertEquals(1, reducer.state.value.activeScene)
+        assertEquals((1 shl 2) or (1 shl 3) or (1 shl 6) or (1 shl 9), reducer.state.value.bypassMask)
+        assertFalse(s2Preset.modules[4].enabled)
+        assertTrue(s2Preset.modules[9].enabled)
+        assertEquals(4.5f, s2Preset.modules[3].params[1], 1e-4f)
+        assertEquals(1.0f, s2Preset.modules[2].params[3], 1e-4f)
+        assertEquals(82.0f, s2Preset.modules[2].params[4], 1e-4f)
+        assertTrue(reducer.state.value.modules[3].params[1] == 4.5f)
+        assertEquals(0, txEchoCount)
+        assertTrue(guard.isConnected)
+    }
+
+    @Test
     fun usbModeRequiresConfirmationAndRecoversAfterTimeout() = runBlocking {
         val session = GlobalSettingsSession()
         val initial = GlobalSettings(outputVol = 42)

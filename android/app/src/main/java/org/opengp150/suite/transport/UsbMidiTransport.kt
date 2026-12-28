@@ -91,6 +91,9 @@ class UsbMidiTransport private constructor(
                             inSyx = false
                             val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
                             if (ev is RxEvent.Packet && ev.cmd == ProtocolConst.CMD_CUSTOM_SCENE_SYNC) {
+                                if (expectReply && cmd == ProtocolConst.CMD_CUSTOM_SCENE_SYNC) {
+                                    return@withLock ev
+                                }
                                 org.opengp150.suite.protocol.SceneSyncEvent.decode(ev.body)?.let { syncEv ->
                                     onSceneSync?.invoke(syncEv)
                                 }
@@ -621,6 +624,10 @@ class UsbMidiTransport private constructor(
 
     override suspend fun getActiveScene() =
         exchange(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(0))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }
+
+    override suspend fun getSceneSync(): org.opengp150.suite.protocol.SceneSyncEvent? =
+        exchange(3, ProtocolConst.CMD_CUSTOM_SCENE_SYNC, byteArrayOf(0), timeoutMs = 800)
+            ?.let { org.opengp150.suite.protocol.SceneSyncEvent.decode(it.body) }
 
     override suspend fun selectScene(sceneIdx: Int) =
         exchange(3, ProtocolConst.CMD_CUSTOM_SCENES, byteArrayOf(1, sceneIdx.coerceIn(0, 3).toByte()))?.let { org.opengp150.suite.protocol.PresetScenesWire.decodeActiveScene(it.body) }

@@ -350,6 +350,7 @@ class MainViewModel : ViewModel() {
     private var presetSwitchJob: Job? = null
     private var saveBannerJob: Job? = null
     private var lastObservedBlocksMask: Int = -1
+    private var lastSceneSyncPushMs: Long = 0L
     private var localEditCooldownUntilMs: Long = 0L
     private var lastPresetSwitchMs: Long = 0L
     private var pendingPresetSlot: Int? = null
@@ -491,7 +492,7 @@ class MainViewModel : ViewModel() {
                                 }
                                 val maskChanged = lastObservedBlocksMask != -1 && t.activeBlocksMask != lastObservedBlocksMask
                                 val sceneChanged = t.sceneValid && t.activeScene != activeScene
-                                if (now > localEditCooldownUntilMs && (maskChanged || sceneChanged)) {
+                                if (sceneChanged || (maskChanged && now > localEditCooldownUntilMs)) {
                                     applyRemoteSceneSync(
                                         activeScene = if (t.sceneValid) t.activeScene else activeScene,
                                         bypassMask = t.activeBlocksMask,
@@ -499,7 +500,19 @@ class MainViewModel : ViewModel() {
                                         presetDirty = t.presetDirty,
                                         refreshFullPreset = maskChanged && !t.sceneValid,
                                     )
-                                    if (!t.sceneValid && maskChanged) {
+                                    if (sceneChanged && (now - lastSceneSyncPushMs > 400L)) {
+                                        transport.getSceneSync()?.let { syncEv ->
+                                            lastSceneSyncPushMs = System.currentTimeMillis()
+                                            applyRemoteSceneSync(
+                                                activeScene = syncEv.activeScene,
+                                                bypassMask = syncEv.bypassMask,
+                                                activeSlot = syncEv.activeSlot,
+                                                overrides = syncEv.overrides,
+                                                presetDirty = syncEv.presetDirty,
+                                                refreshFullPreset = syncEv.hasModelOverrides || syncEv.overridesTruncated,
+                                            )
+                                        }
+                                    } else if (!t.sceneValid && maskChanged) {
                                         transport.getActiveScene()?.let { activeScene = it }
                                     }
                                 } else {
@@ -1004,6 +1017,7 @@ class MainViewModel : ViewModel() {
 
     private fun onRemoteSceneSync(ev: SceneSyncEvent) {
         val generation = connectionGeneration
+        lastSceneSyncPushMs = System.currentTimeMillis()
         viewModelScope.launch {
             if (generation != connectionGeneration) return@launch
             if (ev.activeSlot in 1..99 && ev.activeSlot != preset.slot) {
@@ -1015,7 +1029,7 @@ class MainViewModel : ViewModel() {
                 activeSlot = ev.activeSlot,
                 overrides = ev.overrides,
                 presetDirty = ev.presetDirty,
-                refreshFullPreset = ev.hasModelOverrides,
+                refreshFullPreset = ev.hasModelOverrides || ev.overridesTruncated,
             )
         }
     }
@@ -1098,9 +1112,14 @@ class MainViewModel : ViewModel() {
     }
 
     fun namSlotDisplayName(slotParam: Int): String {
-        val idx = if (slotParam <= 0) 0 else slotParam - 1
+        // NAM Slot wire param is strictly 1-based (1..NAM_BANK); bank storage is 0-based (0..NAM_BANK-1).
+        val idx = (slotParam - 1).coerceIn(0, BlockCatalog.NAM_BANK - 1)
         val name = namSlots.firstOrNull { it.first == idx }?.second?.trim()
-        return if (!name.isNullOrEmpty() && !name.equals("(Empty)", ignoreCase = true)) {
+        return if (
+            !name.isNullOrEmpty() &&
+            !name.equals("(Empty)", ignoreCase = true) &&
+            !name.equals("NAM: Base", ignoreCase = true)
+        ) {
             name
         } else {
             "NAM Slot ${idx + 1} (Empty)"

@@ -1308,7 +1308,8 @@ impl SceneState {
         }
     }
 
-    /// Returns the scene-specific NAM bank slot override (`0..=NAM_BANK`) for `chain_nam_slot`, if set.
+    /// Returns the scene-specific NAM bank slot override (`1..=NAM_BANK`) for `chain_nam_slot`, if set.
+    /// Legacy `0` values are ignored (`None`) so no phantom `NAM: Base` slot can reappear.
     pub fn nam_slot_idx(&self, chain_nam_slot: usize) -> Option<u8> {
         let s = chain_nam_slot as u8;
         let p = NAM_SLOT_PARAM_IDX as u8;
@@ -1316,20 +1317,23 @@ impl SceneState {
         for i in 0..n {
             let ov = self.overrides[i];
             if ov.slot_idx == s && ov.param_idx == p {
-                let idx = ((ov.value_tenths.max(0) as i32 + 5) / 10).min(NAM_BANK as i32);
-                return Some(idx as u8);
+                let idx = (ov.value_tenths.max(0) as i32 + 5) / 10;
+                if idx < 1 {
+                    return None;
+                }
+                return Some(idx.min(NAM_BANK as i32) as u8);
             }
         }
         None
     }
 
-    /// Sets or clears a scene-specific NAM bank slot override (`OGS1`-compatible, zero wire expansion).
+    /// Sets or clears a scene-specific NAM bank slot override (`1..=NAM_BANK`, `OGS1`-compatible).
     pub fn set_nam_slot_idx(&mut self, chain_nam_slot: usize, nam_idx: Option<u8>) {
         let s = chain_nam_slot as u8;
         let p = NAM_SLOT_PARAM_IDX as u8;
         match nam_idx {
-            Some(idx) => self.set_param_override(s, p, idx.min(NAM_BANK as u8) as f32),
-            None => self.remove_param_override(s, p),
+            Some(idx) if idx >= 1 => self.set_param_override(s, p, idx.min(NAM_BANK as u8) as f32),
+            _ => self.remove_param_override(s, p),
         }
     }
 }
@@ -1456,6 +1460,7 @@ pub struct SceneSyncEvent {
     pub bypass_mask: u16,
     pub has_model_overrides: bool,
     pub preset_dirty: bool,
+    pub overrides_truncated: bool,
     pub override_count: u8,
     pub overrides: [SceneParamOverride; SCENE_MAX_OVERRIDES],
 }
@@ -1478,6 +1483,7 @@ impl SceneSyncEvent {
             bypass_mask: 0,
             has_model_overrides: false,
             preset_dirty: false,
+            overrides_truncated: false,
             override_count: 0,
             overrides: [SceneParamOverride::empty(); SCENE_MAX_OVERRIDES],
         }
@@ -1493,7 +1499,9 @@ impl SceneSyncEvent {
         out[1] = self.active_scene.min((SCENE_COUNT - 1) as u8);
         out[2..4].copy_from_slice(&normalize_preset_slot(self.active_slot).to_le_bytes());
         out[4..6].copy_from_slice(&(self.bypass_mask & 0x0FFF).to_le_bytes());
-        out[6] = u8::from(self.has_model_overrides) | (u8::from(self.preset_dirty) << 1);
+        out[6] = u8::from(self.has_model_overrides)
+            | (u8::from(self.preset_dirty) << 1)
+            | (u8::from(self.overrides_truncated) << 2);
         out[7] = cnt as u8;
         let mut off = 8usize;
         for ov in &self.overrides[..cnt] {
@@ -1531,6 +1539,7 @@ impl SceneSyncEvent {
             bypass_mask: u16::from_le_bytes([bytes[4], bytes[5]]) & 0x0FFF,
             has_model_overrides: (flags & 0x01) != 0,
             preset_dirty: (flags & 0x02) != 0,
+            overrides_truncated: (flags & 0x04) != 0,
             override_count: cnt as u8,
             overrides,
         })
@@ -1949,7 +1958,7 @@ pub struct GlobalSettings {
     pub trrs_mic_enabled: bool,  // Enable TRRS headset mic input (SAI1 RX DATA02)
     pub trrs_mic_vol: u8,        // 0..=100 TRRS headset mic volume (default 80)
     pub trrs_mic_route: u8,      // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
-    pub startup_view: u8,        // 0=Rig View (default), 1=Simplified (FSSD), 2=Custom
+    pub startup_view: u8,        // 0=Rig View, 1=Simplified (FSSD, default), 2=Custom
     pub fssd_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Simplified (FSSD) screen (`0..=235`)
     pub home_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Home Rig View screen (`0..=235`)
 }
@@ -2169,7 +2178,7 @@ impl GlobalSettings {
             trrs_mic_enabled: false,
             trrs_mic_vol: 80,
             trrs_mic_route: TRRS_MIC_ROUTE_PHONE_CAM,
-            startup_view: STARTUP_VIEW_RIG_VIEW,
+            startup_view: STARTUP_VIEW_SIMPLIFIED,
             fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
             home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
         }
@@ -5151,7 +5160,7 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
             let old_bass = read_f32(preset, s, 2).clamp(0.0, 100.0);
             let old_mid = read_f32(preset, s, 3).clamp(0.0, 100.0);
             let old_treb = read_f32(preset, s, 4).clamp(0.0, 100.0);
-            let old_slot = read_f32(preset, s, NAM_SLOT_PARAM_IDX).clamp(0.0, NAM_BANK as f32);
+            let old_slot = read_f32(preset, s, NAM_SLOT_PARAM_IDX).clamp(1.0, NAM_BANK as f32);
             write_f32(preset, s, 0, ((old_in - 50.0) * 0.4).clamp(-20.0, 20.0));
             write_f32(preset, s, 1, ((old_out - 50.0) * 0.8).clamp(-40.0, 40.0));
             write_f32(preset, s, 2, (old_bass * 0.1).clamp(0.0, 10.0));
@@ -5327,6 +5336,24 @@ pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
             let cur_res = read_f32(preset, s, CAB_IR_RES_PARAM_IDX);
             if !cur_res.is_finite() || cur_res > 2.0 {
                 write_f32(preset, s, CAB_IR_RES_PARAM_IDX, 0.0); // default 512 taps (IR_TAPS)
+            }
+        }
+        // Normalize legacy 0.0 NAM slot index to 1.0 (`1..=NAM_BANK`) so `NAM: Base` can never reappear.
+        let final_eid = u32::from_le_bytes([
+            preset[base + 4],
+            preset[base + 5],
+            preset[base + 6],
+            preset[base + 7],
+        ]);
+        if effect_category_from_id(final_eid, s) == 3 {
+            let cur_slot = read_f32(preset, s, NAM_SLOT_PARAM_IDX);
+            if !cur_slot.is_finite() || cur_slot < 1.0 || cur_slot > NAM_BANK as f32 {
+                let fixed = if !cur_slot.is_finite() || cur_slot < 1.0 {
+                    1.0
+                } else {
+                    NAM_BANK as f32
+                };
+                write_f32(preset, s, NAM_SLOT_PARAM_IDX, fixed);
             }
         }
     }

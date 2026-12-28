@@ -125,6 +125,7 @@ interface Gp150Transport {
     suspend fun armMidiLearnParam(mapIdx: Int, blockSlot: Int, paramIdx: Int): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun cancelMidiLearn(): Pair<MidiLearnState, List<MidiCcParamMap>>?
     suspend fun getActiveScene(): Int?
+    suspend fun getSceneSync(): org.opengp150.suite.protocol.SceneSyncEvent? = null
     suspend fun selectScene(sceneIdx: Int): Int?
     suspend fun copyScene(srcIdx: Int, dstIdx: Int): Int?
     suspend fun resetScene(sceneIdx: Int): Int?

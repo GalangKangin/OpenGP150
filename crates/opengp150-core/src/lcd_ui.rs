@@ -418,9 +418,56 @@ impl LcdNavState {
         }
     }
 
+    /// Boot-time main view resolution: Stomp Mode (`footswitch_mode == 1`) always boots to
+    /// Full-Screen Stomp Deck (`StompGig`) unless `STARTUP_VIEW_CUSTOM` is explicitly selected.
+    pub const fn new_for_boot(startup_view: u8, footswitch_mode: u8) -> Self {
+        if footswitch_mode == 1 && startup_view != crate::STARTUP_VIEW_CUSTOM {
+            Self {
+                main_view: UiPage::StompGig,
+                return_screen: UiPage::StompGig,
+                tuner_return: UiPage::StompGig,
+            }
+        } else {
+            Self::new(startup_view)
+        }
+    }
+
     #[inline]
     pub const fn is_main(page: UiPage) -> bool {
         matches!(page, UiPage::StompGig | UiPage::Home | UiPage::CustomMain)
+    }
+
+    /// Enter Home Rig View / config from `StompGig` (FSSD) or `CustomMain` via PARA/EDIT click.
+    /// Locks `main_view` to `from_page` so pressing BACK from Home always returns cleanly.
+    pub fn enter_home_from(&mut self, from_page: UiPage) -> UiPage {
+        if matches!(from_page, UiPage::StompGig | UiPage::CustomMain) {
+            self.main_view = from_page;
+            self.return_screen = from_page;
+        }
+        UiPage::Home
+    }
+
+    /// Resolve pressing BACK while on `UiPage::Home`.
+    /// Returns `Some(StompGig | CustomMain)` when returning to FSSD/Custom or while in Stomp Mode
+    /// (`footswitch_mode == 1`), or `None` to remain cleanly on `Home`.
+    pub fn back_from_home(&mut self, footswitch_mode: u8) -> Option<UiPage> {
+        if matches!(self.main_view, UiPage::StompGig | UiPage::CustomMain) {
+            self.return_screen = self.main_view;
+            self.tuner_return = self.main_view;
+            Some(self.main_view)
+        } else if footswitch_mode == 1 {
+            self.set_main_view(UiPage::StompGig);
+            Some(UiPage::StompGig)
+        } else {
+            None
+        }
+    }
+
+    /// Synchronize `main_view` / return stack whenever footswitch mode switches the active page.
+    pub fn sync_main_page(&mut self, page: UiPage) {
+        if Self::is_main(page) {
+            self.set_main_view(page);
+        }
     }
 
     /// Record entering an overlay/modal screen (`Looper`, `DrumMenu`, `GlobalMenu`, `HelpGuide`,
@@ -4538,6 +4585,32 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         lcd_draw_rect(sink, tx + tw - 12, ty + 8, 3, 3, WHITE);
                     }
 
+                    // Crisp 11x11 native 1px FX category/action icon in top center slot (tx+42..53, ty+4..15)
+                    let icon_idx: usize = if !en {
+                        usize::MAX
+                    } else {
+                        match t0.kind {
+                            1 => (state.block_categories[t0.slot.min(11) as usize] as usize).min(11),
+                            2 | 16 => 12, // A/B swap
+                            4 => 13,      // TAP tempo
+                            5 => 14,      // TUN tuner
+                            9 => 15,      // DRM drums
+                            10..=12 => 16,// SCN scene
+                            13 | 14 | 17 => 17, // Looper
+                            15 => 18,     // Multi-FX
+                            _ => usize::MAX,
+                        }
+                    };
+                    if icon_idx < STOMP_FX_ICONS.len() {
+                        draw_stomp_fx_icon(
+                            sink,
+                            tx + 42,
+                            ty + 4,
+                            icon_idx,
+                            if active_visual { base_col } else { MUTED },
+                        );
+                    }
+
                     // Large 2x high-contrast center pedal label
                     let mut short3 = *b"---";
                     let mut sub_lbl = [b' '; 10];
@@ -5553,6 +5626,71 @@ pub fn render_auto_trim_wizard_incremental<S: LcdSink>(
     let mut rec_buf = *b"+00dB";
     format_signed_db(recommended_trim_db, &mut rec_buf);
     lcd_draw_bytes(sink, 212, 166, &rec_buf, GREEN, CARD_BG, 2);
+}
+
+/// Native 11x11 1-bit monochrome FX category & stomp action icons stored strictly in `.rodata`
+/// (ZERO DTCM / `.ocram_dma` footprint; bit 10 = leftmost pixel, bit 0 = rightmost pixel).
+const STOMP_FX_ICONS: [[u16; 11]; 19] = [
+    // 0: CMP (compressed waveform envelope)
+    [0x000, 0x000, 0x401, 0x401, 0x7FF, 0x202, 0x7FF, 0x401, 0x401, 0x000, 0x000],
+    // 1: WAH (swept bandpass peak)
+    [0x000, 0x020, 0x050, 0x088, 0x104, 0x202, 0x401, 0x000, 0x7FF, 0x000, 0x000],
+    // 2: DST (hard-clipped drive wave)
+    [0x000, 0x0F8, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x603, 0x000, 0x000],
+    // 3: NAM (neural diamond network)
+    [0x020, 0x050, 0x088, 0x124, 0x252, 0x4F9, 0x252, 0x124, 0x088, 0x050, 0x020],
+    // 4: AMP (head/tube contour)
+    [0x000, 0x3FE, 0x401, 0x555, 0x401, 0x7FF, 0x489, 0x489, 0x7FF, 0x000, 0x000],
+    // 5: NR (noise gate threshold step)
+    [0x000, 0x01F, 0x010, 0x010, 0x010, 0x7FF, 0x020, 0x040, 0x780, 0x000, 0x000],
+    // 6: CAB (speaker cone cabinet)
+    [0x3FE, 0x401, 0x471, 0x489, 0x505, 0x525, 0x505, 0x489, 0x471, 0x401, 0x3FE],
+    // 7: EQ (3 vertical slider faders)
+    [0x208, 0x208, 0x708, 0x21C, 0x208, 0x228, 0x228, 0x270, 0x228, 0x228, 0x228],
+    // 8: MOD (smooth sine LFO)
+    [0x000, 0x000, 0x1C0, 0x220, 0x410, 0x411, 0x00A, 0x004, 0x000, 0x000, 0x000],
+    // 9: DLY (decaying echo taps)
+    [0x400, 0x400, 0x480, 0x480, 0x490, 0x490, 0x492, 0x492, 0x492, 0x7FF, 0x000],
+    // 10: RVB (ambient decay shimmer)
+    [0x400, 0x400, 0x500, 0x540, 0x550, 0x554, 0x555, 0x555, 0x7FF, 0x000, 0x000],
+    // 11: VOL (volume ramp wedge)
+    [0x000, 0x001, 0x003, 0x007, 0x00F, 0x01F, 0x03F, 0x07F, 0x0FF, 0x1FF, 0x000],
+    // 12: A/B swap arrows
+    [0x000, 0x040, 0x060, 0x7FF, 0x060, 0x040, 0x010, 0x030, 0x7FF, 0x030, 0x010],
+    // 13: TAP tempo pulse
+    [0x020, 0x020, 0x050, 0x050, 0x088, 0x707, 0x088, 0x050, 0x020, 0x020, 0x000],
+    // 14: TUN tuning fork
+    [0x104, 0x104, 0x104, 0x104, 0x088, 0x070, 0x020, 0x020, 0x020, 0x070, 0x000],
+    // 15: DRM drums / rhythm
+    [0x000, 0x3FE, 0x401, 0x7FF, 0x491, 0x491, 0x491, 0x491, 0x3FE, 0x000, 0x000],
+    // 16: SCN scene layers
+    [0x000, 0x020, 0x0D8, 0x306, 0x401, 0x202, 0x505, 0x202, 0x104, 0x088, 0x000],
+    // 17: Looper ring arrow
+    [0x000, 0x0E0, 0x110, 0x208, 0x208, 0x20F, 0x20C, 0x110, 0x0E0, 0x000, 0x000],
+    // 18: Multi-FX 2x2 grid
+    [0x000, 0x39E, 0x39E, 0x39E, 0x000, 0x000, 0x39E, 0x39E, 0x39E, 0x000, 0x000],
+];
+
+#[inline]
+#[allow(unused_unsafe)]
+fn draw_stomp_fx_icon<S: LcdSink>(sink: &mut S, x: u16, y: u16, icon_idx: usize, color: u16) {
+    let rows = &STOMP_FX_ICONS[icon_idx];
+    for (ry, &bits) in rows.iter().enumerate() {
+        let mut rx = 0u16;
+        while rx < 11 {
+            if (bits & (1u16 << (10 - rx))) != 0 {
+                let start = rx;
+                while rx < 11 && (bits & (1u16 << (10 - rx))) != 0 {
+                    rx += 1;
+                }
+                unsafe {
+                    lcd_draw_rect(sink, x + start, y + (ry as u16), rx - start, 1, color);
+                }
+            } else {
+                rx += 1;
+            }
+        }
+    }
 }
 
 /// Renders the dedicated `UiPage::QuickKnobMenu` sub-menu (`12` rows: Rig K1..K3, Simp K1..K3,

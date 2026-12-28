@@ -17571,19 +17571,34 @@ fn scene_switch_updates_telemetry_push_event_and_preset_read() {
                 assert_eq!(ev.active_scene, scene_idx);
                 assert_eq!(ev.active_slot, node.active_slot);
                 assert_eq!(ev.bypass_mask, expected_mask);
-                if scene_idx == 1 {
-                    assert_eq!(ev.override_count, 1);
-                    assert_eq!(ev.overrides[0].slot_idx, 2);
-                    assert_eq!(ev.overrides[0].param_idx, 0);
-                    assert_eq!(ev.overrides[0].value_tenths, 725);
-                } else if scene_idx == 2 {
-                    assert_eq!(ev.override_count, 1);
-                    assert_eq!(ev.overrides[0].slot_idx, 4);
-                    assert_eq!(ev.overrides[0].param_idx, 1);
-                    assert_eq!(ev.overrides[0].value_tenths, 350);
-                } else {
-                    assert_eq!(ev.override_count, 0);
-                }
+                // Union-of-keys across S1..S4: both (2, 0) and (4, 1) are emitted on every scene
+                // with their effective value (scene override when active, base preset value otherwise).
+                let base_tenths = |slot: usize, param: usize| -> i16 {
+                    let off = preset_param_offset(slot, param);
+                    let v = f32::from_le_bytes([
+                        node.active_preset[off],
+                        node.active_preset[off + 1],
+                        node.active_preset[off + 2],
+                        node.active_preset[off + 3],
+                    ]);
+                    let scaled = v * 10.0;
+                    (scaled + if scaled >= 0.0 { 0.5 } else { -0.5 }) as i16
+                };
+                let find_ov = |slot: u8, param: u8| -> Option<i16> {
+                    ev.overrides[..ev.override_count as usize]
+                        .iter()
+                        .find(|o| o.slot_idx == slot && o.param_idx == param)
+                        .map(|o| o.value_tenths)
+                };
+                assert_eq!(ev.override_count, 2);
+                assert_eq!(
+                    find_ov(2, 0),
+                    Some(if scene_idx == 1 { 725 } else { base_tenths(2, 0) })
+                );
+                assert_eq!(
+                    find_ov(4, 1),
+                    Some(if scene_idx == 2 { 350 } else { base_tenths(4, 1) })
+                );
 
                 // 3. CMD_PRESET_READ reflects live effective scene bypasses & overrides without corrupting base preset.
                 let mut read_frames: Vec<Vec<u8>> = Vec::new();
@@ -17647,7 +17662,7 @@ fn global_settings_startup_view_wire_roundtrip_and_legacy_compat() {
     assert_eq!(STARTUP_VIEW_SIMPLIFIED, 1);
 
     let def = GlobalSettings::defaults();
-    assert_eq!(def.startup_view, STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(def.startup_view, STARTUP_VIEW_SIMPLIFIED);
     assert_eq!(def.fssd_quick_knobs, DEFAULT_FSSD_QUICK_KNOBS);
     assert_eq!(def.home_quick_knobs, DEFAULT_HOME_QUICK_KNOBS);
     let zero = GlobalSettings::zeroed();
@@ -17815,6 +17830,63 @@ fn direct_quick_knobs_and_custom_lcd_layout_protocol_roundtrip() {
             assert_eq!(CustomLcdLayout::decode(&pkt_rst.body), Some(CustomLcdLayout::factory_template(2)));
             assert_eq!(node.custom_lcd, CustomLcdLayout::factory_template(2));
             assert!(node.pending_lcd_layout_save);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn desktop_nam_catalog_has_15_unique_slots_and_no_base_label() {
+    let db = opengp150::model::effects_db();
+    let nam_group = &db.groups[3];
+    assert!(!nam_group.is_empty());
+    let slot_param = nam_group[0]
+        .params
+        .iter()
+        .find(|p| p.index as usize == opengp150_core::NAM_SLOT_PARAM_IDX)
+        .expect("NAM block must expose NAM Slot parameter");
+    assert_eq!(slot_param.low as usize, 1);
+    assert_eq!(slot_param.high as usize, opengp150_core::NAM_BANK);
+    assert_eq!(slot_param.labels.len(), opengp150_core::NAM_BANK);
+    assert_eq!(slot_param.labels[0], "User NAM 1");
+    assert_eq!(slot_param.labels[1], "User NAM 2");
+    assert_eq!(slot_param.labels[2], "User NAM 3");
+    assert_eq!(slot_param.labels[14], "User NAM 15");
+    for lbl in &slot_param.labels {
+        assert!(!lbl.contains("Base"), "unexpected Base label: {lbl}");
+    }
+}
+
+#[test]
+fn custom_lcd_maker_templates_deduplicated_and_window_clamped_to_viewport() {
+    let labels = opengp150::ui::LCD_MAKER_TEMPLATE_LABELS;
+    assert_eq!(labels.len(), opengp150_core::CUSTOM_LCD_TEMPLATE_COUNT);
+    let mut seen = std::collections::BTreeSet::new();
+    for lbl in labels {
+        assert!(seen.insert(lbl), "duplicate template label: {lbl}");
+        assert_ne!(lbl, "Big View", "legacy duplicate label must not appear");
+        assert_ne!(lbl, "Simplified", "must not duplicate Default View label");
+    }
+
+    for (vw, vh) in [(1280.0_f32, 800.0_f32), (1024.0, 700.0), (800.0, 520.0)] {
+        let (def_sz, max_sz) =
+            opengp150::ui::compute_lcd_maker_window_size(eframe::egui::Vec2::new(vw, vh));
+        assert!(max_sz.x <= vw - 32.0 + 0.1 || vw < 592.0);
+        assert!(max_sz.y <= vh - 48.0 + 0.1 || vh < 468.0);
+        assert!(def_sz.x <= max_sz.x);
+        assert!(def_sz.y <= max_sz.y);
+        assert!(def_sz.x >= 560.0);
+        assert!(def_sz.y >= 420.0);
+    }
+}
+
+#[test]
+fn emulator_fssd_home_para_back_turn_and_tuner_parity() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            opengp150::emulator::verify_emulator_fssd_home_navigation();
         })
         .unwrap()
         .join()
