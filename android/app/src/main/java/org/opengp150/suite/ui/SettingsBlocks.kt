@@ -2030,6 +2030,12 @@ internal fun DeviceFirmwareBlock(
                 modifier = Modifier.heightIn(min = 44.dp),
             ) { Text("Full Factory Reset", fontWeight = FontWeight.Bold) }
         }
+        HorizontalDivider(color = pal.border.copy(alpha = 0.4f))
+        Text(
+            "Independent GPLv3 community project — not affiliated with Valeton.",
+            style = MaterialTheme.typography.labelSmall,
+            color = pal.muted,
+        )
     }
 
     pendingResetScope?.let { scope ->

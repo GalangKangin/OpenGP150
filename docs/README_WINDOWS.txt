@@ -51,3 +51,7 @@ Quick CLI Usage (PowerShell / CMD)
 Note: Low-level NXP ROM SDP sector-0 brick recovery (`--recover-fcb`) currently
 requires macOS IOKit. Normal `--flash-fw` firmware updates over Mode 2 USB-MIDI
 work directly on Windows 10/11.
+
+Disclaimer: OpenGP150 is an independent open-source project and is not affiliated
+with, endorsed by, or associated with Valeton or any third-party hardware,
+amplifier, or effects brand.

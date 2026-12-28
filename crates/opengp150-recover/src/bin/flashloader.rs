@@ -163,7 +163,7 @@ mod loader {
     }
 
     static STR_0_LANGID: [u8; 4] = [0x04, 0x03, 0x09, 0x04];
-    static STR_1_MFR: [u8; 20] = utf16_desc(b"OpenGP150");
+    static STR_1_MFR: [u8; 16] = utf16_desc(b"Valeton");
     static STR_2_PROD: [u8; 14] = utf16_desc(b"GP-150");
     static STR_3_SER: [u8; 18] = utf16_desc(b"20241224");
     static STR_4_CFG: [u8; 34] = utf16_desc(b"GP-150 HS Config");

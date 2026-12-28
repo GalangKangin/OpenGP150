@@ -4792,7 +4792,7 @@ pub const BUILTIN_AMP_METAS: [BuiltinAmpMeta; BUILTIN_AMP_COUNT] = [
     BuiltinAmpMeta {
         id: BuiltinAmpId::CaliDoubleClean,
         short_name: "DBLCAL",
-        full_name: "Californian Double Clean",
+        full_name: "Twin Cali Clean",
         topology: "V1A 290V -> Mid-Scoop TMB + 120pF Bright -> V1B -> 6L6GC (820R/100R NFB) -> 2x12 Reactive",
         oversampling: 2,
         est_total_cycles_64: 22_900,

@@ -3405,12 +3405,12 @@ pub const fn nam_slot_flash_addr(bank_idx: usize) -> Option<u32> {
 /// Distinct DSP models per category: `(short LCD name <= 6 chars, full name)`.
 pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz"), ("PDROP", "Poly Drop"), ("ACOUST", "Acoustic Sim")],
-    &[("CRYWEE", "Weeping Wah"), ("BRTWAH", "Brit 847 Wah"), ("AUTO", "Envelope Auto-Wah")],
-    &[("GRNSK9", "Green Skreamer 9"), ("RODENT", "Alley Rodent Dist"), ("YLWOD1", "Yellow Super OD-1"), ("PIFUZZ", "Giant Pie Fuzz"), ("MYTHOS", "Golden Mythos OD"), ("ROUNDZ", "Round Fuzz 69"), ("ORGDST", "Tangerine Dist-1"), ("MTLZNE", "Iron Zone Metal"), ("BPREAM", "Blue Box Preamp"), ("OBSESS", "Obsessive Drive"), ("SK808", "Green Skreamer 808"), ("BLUBRK", "Brit Blues Cracker"), ("DAWNOD", "Dawn Glory OD")],
+    &[("CRYWAH", "Cryer Wah"), ("BRTWAH", "Brit 847 Wah"), ("AUTO", "Envelope Auto-Wah")],
+    &[("GRNSK9", "Green Skreamer 9"), ("RODENT", "Black Rodent Dist"), ("YLWOD1", "Yellow Super OD-1"), ("PIFUZZ", "Big Pie Fuzz"), ("CENTOD", "Gold Centaurian OD"), ("ROUNDZ", "69 Round Face Fuzz"), ("ORGDST", "Tangerine DS-1"), ("MTLZNE", "Metal Zoner"), ("BPREAM", "Blue Driver OD"), ("OBSESS", "Obsessive Comp Drive"), ("SK808", "Green Skreamer 808"), ("BLUBRK", "Brit Blues Cracker"), ("DAWNOD", "Dawn Glory OD")],
     &[("NAM", "NAM A2 Lite Loader")],
     &[
-        ("DBLCAL", "Californian Double Clean"),
-        ("CHIM30", "Brit Chime 30 Top"),
+        ("DBLCAL", "Twin Cali Clean"),
+        ("CHIM30", "Brit Chime 30"),
         ("STK800", "Brit Stack 800"),
         ("CT120", "Citrus Roar 120"),
         ("SOL100", "Solo Lead 100"),
@@ -3421,7 +3421,7 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
     &[("CAB", "Whitebox Dual-Mic Cab / IR")],
     &[("PARA5", "5-Band Parametric EQ"), ("GTR7EQ", "Sculpt 7G (Guitar 7-Band EQ)"), ("BSS7EQ", "LowSculpt 7B (Bass 7-Band EQ)"), ("TILT", "Tilt EQ"), ("MIDBST", "Mid Boost EQ")],
-    &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Analog Phaser"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("PITCH", "Red Bend Pitch Shifter"), ("DOUBLE", "Micro Doubler")],
+    &[("CHORUS", "Vintage Tri-Chorus"), ("DETUNE", "Detune / Symphonic"), ("OPTTRM", "Optical Tremolo"), ("FLANGE", "Thru-Zero Flanger"), ("PHASER", "Script Phase 90"), ("HRMTRM", "Harmonic Tremolo"), ("ROTARY", "Rotary Speaker"), ("WHAMMR", "Red Whammer"), ("DOUBLE", "Micro Doubler")],
     &[("DIGI", "Studio Digital Delay"), ("BBD", "Analog BBD Delay"), ("DUAL", "Dual / Ping-Pong Delay"), ("TAPE", "Vintage Tape Echo"), ("STER", "Stereo Delay")],
     &[("ROOM", "Tight Room / Chamber"), ("HALL", "Dynamic Hall"), ("PLATE", "Studio Plate"), ("SPRING", "Spring Tank"), ("SHIMMR", "Ambient Shimmer")],
     &[("VOLUME", "Volume")],
@@ -4112,7 +4112,7 @@ const PARAMS_MOD_ROTARY: [BlockParamDesc; 8] = [
     pdesc(MOD_STEREO_PARAM_IDX as u8, "Out Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::CabMode, ParamTaper::Linear),
     pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
-const PARAMS_MOD_WHAMMY: [BlockParamDesc; 7] = [
+const PARAMS_MOD_WHAMMER: [BlockParamDesc; 7] = [
     pdesc(0, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Pedal", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Mode", 0.0, 15.0, 1.0, 0.0, ParamUnit::PitchBendMode, ParamTaper::Linear),
@@ -4382,7 +4382,7 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (8, 4) => &PARAMS_MOD_PHASER,
         (8, 5) => &PARAMS_MOD_HRMTRM,
         (8, 6) => &PARAMS_MOD_ROTARY,
-        (8, 7) => &PARAMS_MOD_WHAMMY,
+        (8, 7) => &PARAMS_MOD_WHAMMER,
         (8, 8) => &PARAMS_MOD_MICRO_DOUBLER,
         (8, _) => &PARAMS_MOD_CHORUS,
         (9, m) => match DlyModel::from_usize(m) {

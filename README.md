@@ -30,6 +30,8 @@ Try the real compiled `opengp150-core` firmware UI & DSP engine directly in your
 > **Hardware Safety:** Read [docs/HARDWARE_SAFETY.md](docs/HARDWARE_SAFETY.md) before flashing physical hardware.  
 > Always run `opengp150 --verify-fw <bin>` and confirm `SAFE FOR PHYSICAL GP-150 HARDWARE` prior to flashing.
 
+> **Disclaimer:** OpenGP150 is an independent open-source project and is not affiliated with, endorsed by, or associated with Valeton or any third-party hardware, amplifier, or effects brand.
+
 ---
 
 <details>

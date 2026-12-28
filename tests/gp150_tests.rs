@@ -11066,7 +11066,7 @@ fn dual_mic_cab_blending_isolation_mute_phase_and_trademarks() {
     assert_eq!(labels, ["Dyn 57", "Rib 121", "Cond 87", "Dyn 421"]);
     let banned = [
         "SM57", "R-121", "R121", "MD421", "Shure", "Royer", "Neumann", "Sennheiser",
-        "4x12 Brit V30", "Red Bend Pitch Whammy", "Whammy Pedal",
+        "4x12 Brit V30", "Red Bend Pitch Whammy", "Whammy Pedal", "Whammy",
         "Valeton", "DigiTech", "NeuralDSP", "Marshall", "JCM800", "OwnHammer",
         "Tom DeLonge", "Tom Morello", "TOYPAJ",
     ];
@@ -11079,14 +11079,8 @@ fn dual_mic_cab_blending_isolation_mute_phase_and_trademarks() {
         "crates/opengp150-core/src/fw_node.rs",
         "crates/opengp150-fw/Cargo.toml",
         "crates/opengp150-fw/src/main.rs",
-        "crates/opengp150-fw/src/usb1.rs",
         "src/model.rs",
-        "src/ui.rs",
         "android/app/src/main/java/org/opengp150/suite/protocol/BlockCatalog.kt",
-        "android/app/src/main/java/org/opengp150/suite/transport/BleMidiTransport.kt",
-        "README.md",
-        "CHANGELOG.md",
-        "docs/index.html",
     ] {
         let src = std::fs::read_to_string(rel).expect(rel);
         let lower = src.to_ascii_lowercase();
@@ -11094,6 +11088,59 @@ fn dual_mic_cab_blending_isolation_mute_phase_and_trademarks() {
             assert!(!lower.contains(&term.to_ascii_lowercase()), "Banned trademark `{term}` found in {rel}");
         }
     }
+    // Disclaimer-bearing docs & UI files: must explicitly state non-affiliation, and may only
+    // mention "Valeton" on explicit disclaimer lines (all other trademarks remain strictly banned).
+    for (rel, must_have_disclaimer) in [
+        ("README.md", true),
+        ("CHANGELOG.md", false),
+        ("docs/index.html", true),
+        ("src/ui.rs", true),
+        ("android/app/src/main/java/org/opengp150/suite/ui/SettingsBlocks.kt", true),
+    ] {
+        let src = std::fs::read_to_string(rel).expect(rel);
+        let lower = src.to_ascii_lowercase();
+        if must_have_disclaimer {
+            assert!(
+                lower.contains("not affiliated with") && lower.contains("valeton"),
+                "{rel} must contain explicit 'not affiliated with ... Valeton' disclaimer"
+            );
+        }
+        for (line_no, line) in src.lines().enumerate() {
+            let line_lower = line.to_ascii_lowercase();
+            for term in banned {
+                if term == "Valeton" && line_lower.contains("not affiliated with") {
+                    continue;
+                }
+                assert!(
+                    !line_lower.contains(&term.to_ascii_lowercase()),
+                    "Banned trademark `{term}` found in {rel}:{}",
+                    line_no + 1
+                );
+            }
+        }
+    }
+    // Protocol/handshake & port discovery MUST retain stock "Valeton" identifier for firmware compatibility.
+    assert!(
+        std::fs::read_to_string("crates/opengp150-fw/src/usb1.rs")
+            .unwrap()
+            .contains("utf16_desc(b\"Valeton\")")
+    );
+    assert!(
+        std::fs::read_to_string("crates/opengp150-recover/src/bin/flashloader.rs")
+            .unwrap()
+            .contains("utf16_desc(b\"Valeton\")")
+    );
+    assert!(opengp150::link::looks_like_gp150("Valeton GP-150 MIDI"));
+    let ble_src = std::fs::read_to_string(
+        "android/app/src/main/java/org/opengp150/suite/transport/BleMidiTransport.kt",
+    )
+    .unwrap();
+    let kw_line = ble_src
+        .lines()
+        .find(|l| l.contains("GP150_KEYWORDS"))
+        .expect("GP150_KEYWORDS in BleMidiTransport.kt");
+    assert!(kw_line.to_ascii_lowercase().contains("\"valeton\""));
+    assert_eq!(opengp150_core::MODELS[8][7], ("WHAMMR", "Red Whammer"));
 }
 
 #[test]

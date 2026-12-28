@@ -86,8 +86,8 @@ object BlockCatalog {
     val CATEGORY_NAMES = SLOT_NAMES + listOf("AMIX", "USB")
 
     val CAB_MODEL_NAMES = listOf(
-        "Matched Cab", "2x12 Double Clean", "2x12 Brit Blue", "4x12 Brit V-Cone",
-        "4x12 Citrus OB", "4x12 Vintage Green", "4x12 Tread OB", "Flat Full-Range"
+        "Matched Cab", "4x12 Brit V-Cone", "4x12 Green Cone", "4x12 Oversized",
+        "4x12 Citrus Heavy", "2x12 Cali Silver", "2x12 Cobalt Bell", "1x12 Tweed Pine"
     )
 
     val CAB_MIC_NAMES = listOf("Dyn 57", "Rib 121", "Cond 87", "Dyn 421")
@@ -121,14 +121,14 @@ object BlockCatalog {
         "Auto Cat", "Red", "Green", "Amber", "Blue", "Magenta", "Cyan"
     )
 
-    val WHAMMY_MODES = listOf(
+    val WHAMMER_MODES = listOf(
         "+2 Oct", "+1 Oct", "+5th", "+4th", "-2nd", "-4th", "-5th", "-1 Oct",
         "-2 Oct", "Dive Bomb", "Harm m3/M3", "Harm +4/+5", "Harm -5/-4", "Harm -1/+1",
         "Detune Shallow", "Detune Deep"
     )
 
     val EXP_TARGETS = listOf(
-        "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Pitch Bend"
+        "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Whammer"
     )
 
     fun isEmptyEffect(effectId: Long): Boolean =
@@ -196,16 +196,16 @@ object BlockCatalog {
 
     fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, CATEGORY_COUNT - 1)) {
         0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up", "Poly Drop", "Acoustic Sim")
-        1 -> listOf("Weeping Wah", "Brit 847 Wah", "Envelope Auto-Wah")
+        1 -> listOf("Cryer Wah", "Brit 847 Wah", "Envelope Auto-Wah")
         2 -> listOf(
-            "Green Skreamer 9", "Alley Rodent Dist", "Yellow Super OD-1", "Giant Pie Fuzz",
-            "Golden Mythos OD", "Round Fuzz 69", "Tangerine Dist-1", "Iron Zone Metal",
-            "Blue Box Preamp", "Obsessive Drive", "Green Skreamer 808", "Brit Blues Cracker",
+            "Green Skreamer 9", "Black Rodent Dist", "Yellow Super OD-1", "Big Pie Fuzz",
+            "Gold Centaurian OD", "69 Round Face Fuzz", "Tangerine DS-1", "Metal Zoner",
+            "Blue Driver OD", "Obsessive Comp Drive", "Green Skreamer 808", "Brit Blues Cracker",
             "Dawn Glory OD"
         )
         3 -> listOf("NAM A2-Lite Loader")
         4 -> listOf(
-            "Californian Double Clean", "Brit Chime 30 Top", "Brit Stack 800",
+            "Twin Cali Clean", "Brit Chime 30", "Brit Stack 800",
             "Citrus Roar 120", "Solo Lead 100", "Dual Tread Ch1", "Dual Tread Ch2",
             "Dual Tread Ch3"
         )
@@ -217,9 +217,9 @@ object BlockCatalog {
         )
         8 -> listOf(
             "Vintage Tri-Chorus", "Detune / Symphonic", "Optical Tremolo", "Thru-Zero Flanger",
-            "Analog Phaser", "Harmonic Tremolo", "Rotary Speaker", "Red Bend Pitch Shifter", "Micro Doubler"
+            "Script Phase 90", "Harmonic Tremolo", "Rotary Speaker", "Red Whammer", "Micro Doubler"
         )
-        9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", " RE Tape Echo", "Stereo Delay")
+        9 -> listOf("Studio Digital Delay", "Bucket Brigade Analog", "Ping-Pong Dual", "Vintage Tape Echo", "Stereo Delay")
         10 -> listOf("Tight Room", "Concert Hall", "Studio Plate", "Spring Tank", "Shimmer FDN")
         CAT_AMP_MIX -> listOf("Dual Amp Mix A/B")
         CAT_USB_FX_LOOP -> listOf("USB FX Loop")

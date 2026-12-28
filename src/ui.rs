@@ -11230,7 +11230,7 @@ impl OpenGp150App {
     fn render_global_card_control(&mut self, ui: &mut Ui, pal: Palette, collapsed: &mut bool) -> bool {
         let mut changed = false;
         const EXP_TARGETS: [&str; 8] = [
-            "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Pitch Bend",
+            "Preset", "Wah Pos", "Vol Block", "Out Vol", "Amp Gain", "Delay Mix", "Off", "Whammer",
         ];
         const FS_MODES: [(u8, &str); 5] = [
             (0, "Preset"),
@@ -12333,6 +12333,12 @@ impl OpenGp150App {
                     }
                 });
             }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Independent GPLv3 community project — not affiliated with Valeton.")
+                    .small()
+                    .color(pal.muted),
+            );
         });
         changed
     }
@@ -13008,7 +13014,7 @@ impl OpenGp150App {
             "Amp Gain",
             "Delay Mix",
             "Off",
-            "Pitch Bend",
+            "Whammer",
         ];
 
         egui::ScrollArea::vertical().show(ui, |ui| {

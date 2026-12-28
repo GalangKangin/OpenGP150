@@ -67,7 +67,7 @@ data class DiscoveredBleDevice(
 )
 
 object BleMidiScanner {
-    private val GP150_KEYWORDS = listOf("gp-1", "gp1", "opengp", "open gp")
+    private val GP150_KEYWORDS = listOf("gp-1", "gp1", "opengp", "open gp", "valeton")
     private val MIDI_KEYWORDS = listOf("midi", "ble", "gp-")
 
     fun looksLikeGp150Name(name: String): Boolean {

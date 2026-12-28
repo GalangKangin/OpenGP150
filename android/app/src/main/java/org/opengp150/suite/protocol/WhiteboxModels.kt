@@ -123,11 +123,11 @@ object WhiteboxCatalog {
 
     val BUILTIN_AMPS: List<BuiltinAmpMeta> = listOf(
         BuiltinAmpMeta(
-            0, "DBLCAL", "dblcal", "Californian Double Clean", "2x OS", 22900,
+            0, "DBLCAL", "dblcal", "Twin Cali Clean", "2x OS", 22900,
             listOf("V1A 290V", "Mid-Scoop TMB + 120pF Bright", "V1B", "6L6GC (820R/100R NFB)", "2x12 Reactive"),
         ),
         BuiltinAmpMeta(
-            1, "CHIM30", "chim30", "Brit Chime 30 Top", "2x OS", 23100,
+            1, "CHIM30", "chim30", "Brit Chime 30", "2x OS", 23100,
             listOf("V1 220k + 500pF", "V2A + 100k CF", "Chime Stack", "Tone Cut (250k/4.7nF)", "EL84 (GZ34)", "2x12 Alnico"),
         ),
         BuiltinAmpMeta(
@@ -351,7 +351,7 @@ data class WhiteboxSpec(
 
         fun fromBuiltin(id: Int, enabled: Boolean = false): WhiteboxSpec = when (id.coerceIn(0, 7)) {
             0 -> WhiteboxSpec(
-                enabled = enabled, topology = 0, activeSchematicId = 0, name = "Cali Double",
+                enabled = enabled, topology = 0, activeSchematicId = 0, name = "Twin Cali Clean",
                 preHpfHz = 35f, brightDb = 3.5f, driveDb = 10f, biasAsym = 0.12f, hardness = 0.9f,
                 millerLpfHz = 11500f, psuSag = 0.12f, txSat = 0.14f, bass = 52f, mid = 44f, treble = 58f, presence = 54f,
             )

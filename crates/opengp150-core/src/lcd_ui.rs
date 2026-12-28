@@ -4446,7 +4446,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             3 => *b"Out Vol ",
                             4 => *b"AmpGain ",
                             5 => *b"Dly Mix ",
-                            7 => *b"PitchBnd",
+                            7 => *b"Whammer ",
                             _ => *b"Off     ",
                         }
                     };

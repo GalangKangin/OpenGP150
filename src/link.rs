@@ -76,11 +76,11 @@ pub struct PortPair {
     pub is_gp150: bool,
 }
 
-/// True for any port name the stock GP-150 or OpenGP150 firmware can enumerate under
-/// (case-insensitive: "GP-150", "GP150", "OpenGP150", "GP-150 MIDI" ...).
+/// True for any port name the stock Valeton GP-150 or OpenGP150 firmware can enumerate under
+/// (case-insensitive: "GP-150", "GP150", "OpenGP150", "Valeton GP-150 MIDI" ...).
 pub fn looks_like_gp150(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["gp-1", "gp1", "opengp", "open gp"].iter().any(|k| n.contains(k))
+    ["gp-1", "gp1", "opengp", "open gp", "valeton"].iter().any(|k| n.contains(k))
 }
 
 /// Normalizes CoreMIDI/ALSA/WinMM port names so that "GP-150 MIDI In" and "GP-150 MIDI Out" match.

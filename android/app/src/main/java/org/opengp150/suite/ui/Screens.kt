@@ -920,12 +920,12 @@ fun RigScreen(
                             StudioParamGrid(vm = vm, mod = mod, cat = cat, specs = specs)
                         } else if (cat == 8 && modelIdx == 7) {
                             val curMode = mod.params.getOrElse(2) { 0f }.roundToInt().coerceIn(0, 15)
-                            Text("Mode: ${BlockCatalog.WHAMMY_MODES[curMode]}", style = MaterialTheme.typography.labelMedium)
+                            Text("Mode: ${BlockCatalog.WHAMMER_MODES[curMode]}", style = MaterialTheme.typography.labelMedium)
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                BlockCatalog.WHAMMY_MODES.forEachIndexed { idx, lbl ->
+                                BlockCatalog.WHAMMER_MODES.forEachIndexed { idx, lbl ->
                                     FilterChip(
                                         selected = curMode == idx,
                                         onClick = {
