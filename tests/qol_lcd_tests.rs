@@ -160,3 +160,30 @@ fn lcd_nav_return_stack_single_pop_preserves_intermediate_home() {
     let ret2 = nav.back_from_home(1);
     assert_eq!(ret2, Some(UiPage::StompGig), "Second BACK from Home must return to StompGig");
 }
+
+#[test]
+fn wave1_v062_fs_ab_hold_custom_btn_map_and_aa_fonts() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            opengp150::emulator::verify_emulator_wave1_v062();
+
+            // Verify smooth 4-bit AA proportional Inter text renders blended RGB565 shades on Simplified Home.
+            let fb = render_emulator_screen_for_test("simplified");
+            let mut shades = std::collections::BTreeSet::new();
+            // Header text region `P001 OpenGP150`
+            for y in 6usize..22 {
+                for x in 36usize..112 {
+                    shades.insert(fb[y * (LCD_WIDTH as usize) + x]);
+                }
+            }
+            assert!(
+                shades.len() >= 6,
+                "4-bit AA proportional LCD font must emit >=6 blended RGB565 shades (got {})",
+                shades.len()
+            );
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread panicked");
+}

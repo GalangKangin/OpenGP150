@@ -172,14 +172,15 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
     assert_eq!(&custom_empty[1].value[..2], b"--");
     assert_eq!(&custom_empty[2].value[..2], b"--");
 
-    // Verify Global Menu counts cover all 34 items including Def View (32) + Quick Knobs > (33)
-    assert_eq!(GLOBAL_MENU_ITEMS, 34);
+    // Verify Global Menu counts cover all 35 items including Def View (32), Quick Knobs > (33), and A+B Hold (34)
+    assert_eq!(GLOBAL_MENU_ITEMS, 35);
     let total_cat_items: usize = (0..6u8).map(|c| global_category_items(c).len()).sum();
     assert_eq!(total_cat_items, GLOBAL_MENU_ITEMS);
     let sys_items = global_category_items(5);
     assert!(sys_items.contains(&32));
     assert!(sys_items.contains(&33));
-    assert!(!sys_items.contains(&34));
+    assert!(sys_items.contains(&34));
+    assert!(!sys_items.contains(&35));
     assert_eq!(
         resolve_quick_knob_target(QK_INPUT_DB, &eids, 4),
         QuickKnobTarget::InputDb
@@ -1212,8 +1213,8 @@ fn exp_toe_detector_toggles_repeatedly_from_100_pct_without_rocking_to_zero() {
 fn exp1_b_target_wire_roundtrip_legacy_compat_and_routing() {
     use opengp150_core::GlobalSettings;
 
-    // 1. Round-trip every exp_target (0..=7) and exp1_b_target (0..=7) within unchanged 87-byte wire.
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    // 1. Round-trip every exp_target (0..=7) and exp1_b_target (0..=7) within the 88-byte wire.
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
     for a in 0..=7u8 {
         for b in 0..=7u8 {
             let mut g = GlobalSettings::defaults();

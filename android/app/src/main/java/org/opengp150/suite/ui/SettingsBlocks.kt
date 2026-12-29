@@ -1135,6 +1135,14 @@ internal fun ControlSettingsBlock(
             accentColor = pal.accent,
         )
 
+        Text("FS A+B Hold", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        SettingsSegmented(
+            options = listOf("Direct Looper", "Cycle Modes"),
+            selectedIndex = g.fsAbHoldMode.coerceIn(0, GlobalSettings.FS_AB_HOLD_CYCLE_MODES),
+            onSelect = { mode -> vm.updateGlobal(g.copy(fsAbHoldMode = mode)) },
+            accentColor = pal.accent,
+        )
+
         SettingsSwitchRow(
             label = "Include Setlist in Hold FS B",
             checked = g.setlistInCycle,
@@ -1768,10 +1776,11 @@ internal fun DeviceFirmwareBlock(
         }
 
         Text("Default View", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        val viewOrder = GlobalSettings.VIEW_MODE_CYCLE_ORDER
         SettingsSegmented(
-            options = listOf("Rig View", "Simplified", "Custom"),
-            selectedIndex = g.startupView.coerceIn(0, GlobalSettings.STARTUP_VIEW_CUSTOM),
-            onSelect = { idx -> vm.updateGlobal(g.copy(startupView = idx)) },
+            options = viewOrder.map { GlobalSettings.startupViewLabel(it) },
+            selectedIndex = viewOrder.indexOf(g.startupView).let { if (it < 0) 1 else it },
+            onSelect = { segIdx -> vm.updateGlobal(g.copy(startupView = viewOrder[segIdx])) },
             accentColor = pal.accentOrange,
         )
         HardwareKnobsEditorContent(

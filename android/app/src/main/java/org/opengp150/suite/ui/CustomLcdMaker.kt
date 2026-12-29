@@ -458,36 +458,16 @@ internal fun CustomLcdMakerDialog(
                     }
                 }
 
-                // Default Startup View selector
+                // Default Startup View selector (Simplified | Original | Custom)
                 val g = vm.global
-                Row(
+                val viewOrder = GlobalSettings.VIEW_MODE_CYCLE_ORDER
+                StudioSegmentedControl(
+                    options = viewOrder.map { GlobalSettings.startupViewLabel(it) },
+                    selectedIndex = viewOrder.indexOf(g.startupView).let { if (it < 0) 1 else it },
+                    onSelect = { segIdx -> vm.updateGlobal(g.copy(startupView = viewOrder[segIdx])) },
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf("Rig View", "Simplified", "Custom").forEachIndexed { idx, lbl ->
-                        val sel = g.startupView == idx
-                        Surface(
-                            color = if (sel) pal.accentOrange else pal.cardDark,
-                            border = BorderStroke(1.dp, if (sel) pal.accentOrange else pal.border),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 44.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { vm.updateGlobal(g.copy(startupView = idx)) },
-                        ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(4.dp)) {
-                                Text(
-                                    lbl,
-                                    color = if (sel) pal.canvas else pal.text,
-                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
+                    accentColor = pal.accentOrange,
+                )
 
                 // Multi-Screen Selector (Home | FX Edit | Stomp Deck)
                 Row(

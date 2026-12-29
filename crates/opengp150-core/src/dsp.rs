@@ -8500,7 +8500,7 @@ impl DspEngine {
         }
     }
 
-    /// Updates `output_peak` and `output_clip` from the final post-volume / post-drum output block.
+    /// Updates `output_peak` and `output_clip` from the pre-drum guitar/FX output block.
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     pub fn record_final_output_peak(&mut self, left: &[f32], right: &[f32]) {
         let mut pk = 0.0f32;

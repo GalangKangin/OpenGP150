@@ -1393,6 +1393,8 @@ impl FwNode {
             }
         }
         self.dsp.apply_global_io(samples, &self.global);
+        // Record output meter & clip strictly from guitar/FX bus BEFORE summing Drum Machine.
+        self.dsp.record_final_output_peak(samples, &[]);
         if self.drum.enabled && self.drum.volume > 0 {
             let mut drum_buf = [0.0f32; 64];
             let n = samples.len().min(64);
@@ -1402,7 +1404,6 @@ impl FwNode {
                 samples[i] = (samples[i] + drum_buf[i] * out_trim).clamp(-1.0, 1.0);
             }
         }
-        self.dsp.record_final_output_peak(samples, &[]);
     }
 
     /// Processes a stereo audio block (`left`/`right` up to 64 samples each) and drains SPI frames.
@@ -1483,6 +1484,8 @@ impl FwNode {
             }
         }
         self.dsp.apply_global_io_stereo(left, right, &self.global);
+        // Record output meter & clip strictly from guitar/FX bus BEFORE summing Drum Machine.
+        self.dsp.record_final_output_peak(left, right);
         #[cfg(not(target_os = "none"))]
         if self.drum.enabled && self.drum.volume > 0 {
             let mut drum_l = [0.0f32; 64];
@@ -1492,14 +1495,10 @@ impl FwNode {
             for i in 0..n {
                 let dl = left[i] + drum_l[i] * out_trim;
                 let dr = right[i] + drum_r[i] * out_trim;
-                if dl.abs() >= 0.995 || dr.abs() >= 0.995 {
-                    self.dsp.output_clip = true;
-                }
                 left[i] = dl.clamp(-1.0, 1.0);
                 right[i] = dr.clamp(-1.0, 1.0);
             }
         }
-        self.dsp.record_final_output_peak(left, right);
     }
 
     pub const fn bank_slot_count() -> usize {

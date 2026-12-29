@@ -863,6 +863,19 @@ mod bare_metal {
             }
         } else {
             for i in 0..AUDIO_BLOCK_SAMPLES {
+                // Evaluate output clip strictly on guitar/FX bus BEFORE summing Drum Machine / aux!
+                let mut gtr_l = wet_l[i];
+                let mut gtr_r = wet_r[i];
+                if main_out_mode == 1 {
+                    let m = 0.5 * (gtr_l + gtr_r);
+                    gtr_l = m;
+                    gtr_r = m;
+                } else if main_out_mode == 2 {
+                    gtr_r = gtr_l;
+                }
+                if gtr_l.abs() >= 0.96 || gtr_r.abs() >= 0.96 {
+                    pre_clip = true;
+                }
                 let ml_extra = if mic_to_dac { mic_l[i] } else { 0.0 };
                 let mr_extra = if mic_to_dac { mic_r[i] } else { 0.0 };
                 let mut mix_l = wet_l[i]
@@ -884,9 +897,6 @@ mod bare_metal {
                 }
                 mix_l_blk[i] = mix_l;
                 mix_r_blk[i] = mix_r;
-                if mix_l.abs() >= 0.96 || mix_r.abs() >= 0.96 {
-                    pre_clip = true;
-                }
                 tx[tx_half + i * 2] = (soft_limit_dac(mix_l * out_trim) * DAC_FULL_SCALE) as i32;
                 tx[tx_half + i * 2 + 1] = (soft_limit_dac(mix_r * out_trim) * DAC_FULL_SCALE) as i32;
             }
@@ -2460,6 +2470,7 @@ mod bare_metal {
         auto_trim_live_peak: f32,
         factory_reset_arm: bool,
         tuner_page: u8,
+        looper_return_page: lpspi::UiPage,
     }
 
     fn apply_auto_trim_wizard(
@@ -3327,7 +3338,17 @@ mod bare_metal {
             }
             31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
             32 => {
-                g.startup_view = (g.startup_view as i32 + d).rem_euclid(3) as u8;
+                // Visual order: Simplified (1) -> Original (0) -> Custom (2); numeric IDs unchanged.
+                const ORDER: [u8; 3] = [
+                    opengp150_core::STARTUP_VIEW_SIMPLIFIED,
+                    opengp150_core::STARTUP_VIEW_RIG_VIEW,
+                    opengp150_core::STARTUP_VIEW_CUSTOM,
+                ];
+                let pos = ORDER.iter().position(|&v| v == g.startup_view).unwrap_or(0);
+                g.startup_view = ORDER[(pos as i32 + d).rem_euclid(3) as usize];
+            }
+            34 => {
+                g.fs_ab_hold_mode = u8::from(g.fs_ab_hold_mode == 0);
             }
             _ => return false,
         }
@@ -3878,6 +3899,7 @@ mod bare_metal {
                 auto_trim_live_peak: 0.0,
                 factory_reset_arm: false,
                 tuner_page: 0,
+                looper_return_page: boot_nav.main_view,
             };
             let mut lcd_flush_pending = render_ui(
                 node,
@@ -5436,6 +5458,74 @@ mod bare_metal {
                                 ui_dirty = true;
                             }
                             if (rising & controls_uart::SW_GLOBAL) != 0 {
+                                if panel.page == lpspi::UiPage::CustomMain
+                                    && node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM
+                                {
+                                    let raw_act = with_irq_off(|| node.custom_lcd_screen(0).btn_map[3]);
+                                    match opengp150_core::CustomBtnAction::from_u8(raw_act) {
+                                        opengp150_core::CustomBtnAction::Auto
+                                        | opengp150_core::CustomBtnAction::GlobalSettings => {
+                                            panel.nav.record_enter_overlay(panel.page);
+                                            panel.page = lpspi::UiPage::GlobalMenu;
+                                            panel.global_subpage = None;
+                                            panel.global_cursor = 0;
+                                            panel.stomp_help_open = false;
+                                            panel.param_editing = false;
+                                            panel.exp_cal_step = 0;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::FxGrid2x6
+                                        | opengp150_core::CustomBtnAction::OriginalView => {
+                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::QuickKnobEdit => {
+                                            panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
+                                            panel.page = lpspi::UiPage::BlockParams;
+                                            panel.param_cursor = 0;
+                                            panel.param_scroll = 0;
+                                            panel.param_editing = false;
+                                            let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                            let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                            sync_panel_param_menu_eid(&mut panel, eid, false);
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::StompDeckFssd => {
+                                            with_irq_off(|| node.global.footswitch_mode = 1);
+                                            panel.page = lpspi::UiPage::StompGig;
+                                            panel.nav.sync_main_page(panel.page);
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::Tuner => {
+                                            with_irq_off(|| node.tuner.enabled = true);
+                                            panel.tuner_page = 0;
+                                            panel.nav.record_enter_tuner(panel.page);
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::Looper => {
+                                            panel.looper_return_page = panel.page;
+                                            panel.nav.record_enter_overlay(panel.page);
+                                            panel.page = lpspi::UiPage::Looper;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::CustomPageNext => {
+                                            panel.param_cursor = (panel.param_cursor.wrapping_add(3)) % 24;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                        opengp150_core::CustomBtnAction::CustomPagePrev => {
+                                            panel.param_cursor = (panel.param_cursor + 21) % 24;
+                                            full_clear_next = true;
+                                            ui_dirty = true;
+                                        }
+                                    }
+                                } else {
                                 if panel.page == lpspi::UiPage::SavePrompt {
                                     with_irq_off(|| {
                                         node.active_slot = panel.save_orig_slot;
@@ -5477,6 +5567,7 @@ mod bare_metal {
                                 panel.exp_cal_step = 0;
                                 full_clear_next = true;
                                 ui_dirty = true;
+                                }
                             }
 
                             let cal_capture_pressed = panel.page == lpspi::UiPage::ExpMenu
@@ -5769,8 +5860,59 @@ mod bare_metal {
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::CustomMain => {
-                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
-                                            full_clear_next = true;
+                                            let raw_act = with_irq_off(|| node.custom_lcd_screen(0).btn_map[0]);
+                                            match opengp150_core::CustomBtnAction::from_u8(raw_act) {
+                                                opengp150_core::CustomBtnAction::Auto
+                                                | opengp150_core::CustomBtnAction::FxGrid2x6
+                                                | opengp150_core::CustomBtnAction::OriginalView => {
+                                                    panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::QuickKnobEdit => {
+                                                    panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
+                                                    panel.page = lpspi::UiPage::BlockParams;
+                                                    panel.param_cursor = 0;
+                                                    panel.param_scroll = 0;
+                                                    panel.param_editing = false;
+                                                    let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                                    let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                                    sync_panel_param_menu_eid(&mut panel, eid, false);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::StompDeckFssd => {
+                                                    with_irq_off(|| node.global.footswitch_mode = 1);
+                                                    panel.page = lpspi::UiPage::StompGig;
+                                                    panel.nav.sync_main_page(panel.page);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::Tuner => {
+                                                    with_irq_off(|| node.tuner.enabled = true);
+                                                    panel.tuner_page = 0;
+                                                    panel.nav.record_enter_tuner(panel.page);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::Looper => {
+                                                    panel.looper_return_page = panel.page;
+                                                    panel.nav.record_enter_overlay(panel.page);
+                                                    panel.page = lpspi::UiPage::Looper;
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::GlobalSettings => {
+                                                    panel.nav.record_enter_overlay(panel.page);
+                                                    panel.page = lpspi::UiPage::GlobalMenu;
+                                                    panel.global_subpage = None;
+                                                    panel.global_cursor = 0;
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::CustomPageNext => {
+                                                    panel.param_cursor = (panel.param_cursor.wrapping_add(3)) % 24;
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::CustomPagePrev => {
+                                                    panel.param_cursor = (panel.param_cursor + 21) % 24;
+                                                    full_clear_next = true;
+                                                }
+                                            }
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::StompGig => {
@@ -5797,11 +5939,62 @@ mod bare_metal {
                                     } else if panel.page == lpspi::UiPage::StompGig && panel.stomp_help_open {
                                         panel.stomp_help_open = false;
                                         full_clear_next = true;
-                                    } else if matches!(
-                                        panel.page,
-                                        lpspi::UiPage::StompGig | lpspi::UiPage::CustomMain
-                                    ) {
-                                        // Stay on FSSD / Custom Main — BACK must never jump into Home Rig View.
+                                    } else if panel.page == lpspi::UiPage::CustomMain {
+                                        let raw_act = with_irq_off(|| node.custom_lcd_screen(0).btn_map[2]);
+                                        match opengp150_core::CustomBtnAction::from_u8(raw_act) {
+                                            opengp150_core::CustomBtnAction::Auto => {}
+                                            opengp150_core::CustomBtnAction::FxGrid2x6
+                                            | opengp150_core::CustomBtnAction::OriginalView => {
+                                                panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::QuickKnobEdit => {
+                                                panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
+                                                panel.page = lpspi::UiPage::BlockParams;
+                                                panel.param_cursor = 0;
+                                                panel.param_scroll = 0;
+                                                panel.param_editing = false;
+                                                let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                                let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                                sync_panel_param_menu_eid(&mut panel, eid, false);
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::StompDeckFssd => {
+                                                with_irq_off(|| node.global.footswitch_mode = 1);
+                                                panel.page = lpspi::UiPage::StompGig;
+                                                panel.nav.sync_main_page(panel.page);
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::Tuner => {
+                                                with_irq_off(|| node.tuner.enabled = true);
+                                                panel.tuner_page = 0;
+                                                panel.nav.record_enter_tuner(panel.page);
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::Looper => {
+                                                panel.looper_return_page = panel.page;
+                                                panel.nav.record_enter_overlay(panel.page);
+                                                panel.page = lpspi::UiPage::Looper;
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::GlobalSettings => {
+                                                panel.nav.record_enter_overlay(panel.page);
+                                                panel.page = lpspi::UiPage::GlobalMenu;
+                                                panel.global_subpage = None;
+                                                panel.global_cursor = 0;
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::CustomPageNext => {
+                                                panel.param_cursor = (panel.param_cursor.wrapping_add(3)) % 24;
+                                                full_clear_next = true;
+                                            }
+                                            opengp150_core::CustomBtnAction::CustomPagePrev => {
+                                                panel.param_cursor = (panel.param_cursor + 21) % 24;
+                                                full_clear_next = true;
+                                            }
+                                        }
+                                    } else if panel.page == lpspi::UiPage::StompGig {
+                                        // Stay on FSSD — BACK must never jump into Home / Original.
                                     } else if panel.page == lpspi::UiPage::ExpMenu
                                         && panel.exp_cal_step != 0
                                     {
@@ -5843,13 +6036,13 @@ mod bare_metal {
                                         panel.param_editing = false;
                                         full_clear_next = true;
                                     } else if panel.page == lpspi::UiPage::Home {
-                                        if let Some(target) = panel.nav.back_from_home(node.global.footswitch_mode) {
-                                            panel.page = target;
+                                        if node.global.footswitch_mode == 4 {
+                                            panel.page = lpspi::UiPage::SetlistDeck;
                                             panel.stomp_help_open = false;
                                             panel.param_editing = false;
                                             full_clear_next = true;
-                                        } else if node.global.footswitch_mode == 4 {
-                                            panel.page = lpspi::UiPage::SetlistDeck;
+                                        } else if let Some(target) = panel.nav.back_from_home(node.global.footswitch_mode) {
+                                            panel.page = target;
                                             panel.stomp_help_open = false;
                                             panel.param_editing = false;
                                             full_clear_next = true;
@@ -5893,9 +6086,59 @@ mod bare_metal {
                                     match panel.page {
                                         lpspi::UiPage::CustomMain => {
                                             panel.stomp_help_open = false;
-                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
                                             panel.param_editing = false;
-                                            full_clear_next = true;
+                                            let raw_act = with_irq_off(|| node.custom_lcd_screen(0).btn_map[1]);
+                                            match opengp150_core::CustomBtnAction::from_u8(raw_act) {
+                                                opengp150_core::CustomBtnAction::Auto
+                                                | opengp150_core::CustomBtnAction::QuickKnobEdit => {
+                                                    panel.nav.record_enter_overlay(lpspi::UiPage::CustomMain);
+                                                    panel.page = lpspi::UiPage::BlockParams;
+                                                    panel.param_cursor = 0;
+                                                    panel.param_scroll = 0;
+                                                    let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                                    let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                                    sync_panel_param_menu_eid(&mut panel, eid, false);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::FxGrid2x6
+                                                | opengp150_core::CustomBtnAction::OriginalView => {
+                                                    panel.page = panel.nav.enter_home_from(lpspi::UiPage::CustomMain);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::StompDeckFssd => {
+                                                    with_irq_off(|| node.global.footswitch_mode = 1);
+                                                    panel.page = lpspi::UiPage::StompGig;
+                                                    panel.nav.sync_main_page(panel.page);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::Tuner => {
+                                                    with_irq_off(|| node.tuner.enabled = true);
+                                                    panel.tuner_page = 0;
+                                                    panel.nav.record_enter_tuner(panel.page);
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::Looper => {
+                                                    panel.looper_return_page = panel.page;
+                                                    panel.nav.record_enter_overlay(panel.page);
+                                                    panel.page = lpspi::UiPage::Looper;
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::GlobalSettings => {
+                                                    panel.nav.record_enter_overlay(panel.page);
+                                                    panel.page = lpspi::UiPage::GlobalMenu;
+                                                    panel.global_subpage = None;
+                                                    panel.global_cursor = 0;
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::CustomPageNext => {
+                                                    panel.param_cursor = (panel.param_cursor.wrapping_add(3)) % 24;
+                                                    full_clear_next = true;
+                                                }
+                                                opengp150_core::CustomBtnAction::CustomPagePrev => {
+                                                    panel.param_cursor = (panel.param_cursor + 21) % 24;
+                                                    full_clear_next = true;
+                                                }
+                                            }
                                         }
                                         lpspi::UiPage::StompGig if panel.stomp_help_open => {
                                             panel.stomp_help_open = false;
@@ -5999,7 +6242,7 @@ mod bare_metal {
                                                         panel.param_editing = false;
                                                         full_clear_next = true;
                                                     }
-                                                } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32) {
+                                                } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32 | 34) {
                                                     let (_, should_persist) = apply_global_panel_step(
                                                         node, &mut panel, bt, cur, 1,
                                                     );
@@ -6164,13 +6407,14 @@ mod bare_metal {
                             * opengp150_core::fs_ctrl::FS_BIT_B;
                         m0 | m1
                     });
-                    let fs_act = fs_ctrl.update(
+                    let fs_act = fs_ctrl.update_with_hold_mode(
                         fs_mask,
                         now_ms,
                         fs_ctx,
                         node.tuner.enabled,
                         node.global.footswitch_mode,
                         mom_mask,
+                        node.global.fs_ab_hold_mode,
                     );
                     match fs_act {
                         opengp150_core::fs_ctrl::FsAction::None => {}
@@ -6245,26 +6489,36 @@ mod bare_metal {
                             ui_dirty = true;
                         }
                         opengp150_core::fs_ctrl::FsAction::CycleAllMode => {
-                            let next_mode = with_irq_off(|| {
-                                let wrap = if node.global.setlist_in_cycle { 5 } else { 4 };
-                                node.global.footswitch_mode = (node.global.footswitch_mode + 1) % wrap;
-                                node.global.footswitch_mode
-                            });
-                            panel.page = match next_mode {
-                                1 => lpspi::UiPage::StompGig,
-                                4 => lpspi::UiPage::SetlistDeck,
-                                _ if node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM => {
-                                    lpspi::UiPage::CustomMain
-                                }
-                                _ => lpspi::UiPage::Home,
-                            };
-                            panel.nav.sync_main_page(panel.page);
-                            panel.mode_toast_code = next_mode;
+                            let in_looper = panel.page == lpspi::UiPage::Looper;
+                            let (next_mode, enter_looper) = opengp150_core::fs_ctrl::FootswitchCtrl::next_cycle_all_mode(
+                                node.global.footswitch_mode,
+                                in_looper,
+                            );
+                            if enter_looper {
+                                panel.looper_return_page = panel.page;
+                                panel.nav.record_enter_overlay(panel.page);
+                                panel.page = lpspi::UiPage::Looper;
+                                panel.mode_toast_code = 5;
+                            } else {
+                                with_irq_off(|| {
+                                    node.global.footswitch_mode = next_mode;
+                                });
+                                panel.page = match next_mode {
+                                    1 => lpspi::UiPage::StompGig,
+                                    4 => lpspi::UiPage::SetlistDeck,
+                                    _ if node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM => {
+                                        lpspi::UiPage::CustomMain
+                                    }
+                                    _ => lpspi::UiPage::Home,
+                                };
+                                panel.nav.sync_main_page(panel.page);
+                                panel.mode_toast_code = next_mode;
+                                global_save_due_ms = Some(now_ms.wrapping_add(500));
+                            }
                             panel.mode_toast_until_ms = now_ms.wrapping_add(opengp150_core::fs_ctrl::MODE_TOAST_MS);
                             panel.stomp_help_open = false;
                             panel.param_editing = false;
                             full_clear_next = true;
-                            global_save_due_ms = Some(now_ms.wrapping_add(500));
                             ui_dirty = true;
                         }
                         opengp150_core::fs_ctrl::FsAction::TapTempoHit => {
@@ -6278,10 +6532,18 @@ mod bare_metal {
                         }
                         opengp150_core::fs_ctrl::FsAction::ToggleLooperPage => {
                             if panel.page == lpspi::UiPage::Looper {
-                                panel.page = panel.nav.pop_return_screen();
+                                let ret = panel.looper_return_page;
+                                panel.page = if ret == lpspi::UiPage::Looper {
+                                    panel.nav.pop_return_screen()
+                                } else {
+                                    ret
+                                };
                             } else {
+                                panel.looper_return_page = panel.page;
                                 panel.nav.record_enter_overlay(panel.page);
                                 panel.page = lpspi::UiPage::Looper;
+                                panel.mode_toast_code = 5;
+                                panel.mode_toast_until_ms = now_ms.wrapping_add(opengp150_core::fs_ctrl::MODE_TOAST_MS);
                             }
                             panel.param_editing = false;
                             full_clear_next = true;

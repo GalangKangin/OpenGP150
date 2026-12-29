@@ -7,8 +7,9 @@ use opengp150::model::{
 };
 use opengp150::ogp_bundle::{OgpBundle, OgpSharePayload};
 use opengp150::ui::{
-    DesktopPrefs, ThemeKind, UI_TRANSITION_SECS, clamp_ui_scale, ease_out_cubic_bezier,
-    import_custom_lcd_json, parse_knob_input, should_defer_remote_poll, step_preset_slot,
+    DesktopPrefs, STARTUP_VIEW_OPTIONS, ThemeKind, UI_TRANSITION_SECS, block_color, clamp_ui_scale,
+    ease_out_cubic_bezier, import_custom_lcd_json, mix_color32, parse_knob_input,
+    should_defer_remote_poll, step_preset_slot, wcag_contrast_fg, wcag_contrast_ratio,
 };
 
 #[test]
@@ -201,5 +202,133 @@ fn eased_cubic_bezier_and_matte_knob_segmented_design_tokens() {
     assert!(
         !ui_src.contains("painter.line_segment([center, tip]"),
         "rotary_knob must replace legacy diagonal stick needle with minimal radial dot"
+    );
+}
+
+#[test]
+fn wcag_contrast_fg_meets_aa_across_all_themes_and_stomp_tints() {
+    for tk in ThemeKind::ALL {
+        // Test representative tile/accent colors across all 14 effect categories
+        for cat in 0..=13usize {
+            let eid = opengp150_core::default_effect_id_for_category(cat);
+            let bc = block_color(eid, cat.min(11));
+            let fg = wcag_contrast_fg(bc);
+            let ratio = wcag_contrast_ratio(bc, fg);
+            assert!(
+                ratio >= 4.5,
+                "theme {:?} cat {cat} solid block color contrast {ratio:.2} < 4.5",
+                tk
+            );
+            let base = if tk.is_light() {
+                eframe::egui::Color32::from_rgb(255, 255, 255)
+            } else {
+                eframe::egui::Color32::from_rgb(28, 33, 41)
+            };
+            let tint = mix_color32(base, bc, 0.28);
+            let tfg = wcag_contrast_fg(tint);
+            let tr = wcag_contrast_ratio(tint, tfg);
+            assert!(
+                tr >= 4.5,
+                "theme {:?} cat {cat} tinted tile contrast {tr:.2} < 4.5",
+                tk
+            );
+        }
+    }
+}
+
+#[test]
+fn startup_view_options_renamed_original_and_ordered_simplified_first() {
+    assert_eq!(
+        STARTUP_VIEW_OPTIONS,
+        [
+            (opengp150_core::STARTUP_VIEW_SIMPLIFIED, "Simplified"),
+            (opengp150_core::STARTUP_VIEW_RIG_VIEW, "Original"),
+            (opengp150_core::STARTUP_VIEW_CUSTOM, "Custom"),
+        ]
+    );
+    let ui_src = include_str!("../src/ui.rs");
+    assert!(
+        !ui_src.contains("\"Rig View\""),
+        "Desktop Suite must rename 'Rig View' to 'Original' everywhere"
+    );
+}
+
+#[test]
+fn device_popover_zero_nested_combobox_and_midi_mapper_easy_default() {
+    let ui_src = include_str!("../src/ui.rs");
+    let pop_start = ui_src
+        .find("fn render_device_popover(")
+        .expect("render_device_popover must exist");
+    let pop_end = ui_src[pop_start..]
+        .find("fn render_left_sidebar(")
+        .map(|o| pop_start + o)
+        .unwrap_or(ui_src.len());
+    let pop_body = &ui_src[pop_start..pop_end];
+    assert!(
+        pop_body.contains("egui::Area::new"),
+        "Device popover must use explicit anchored egui::Area"
+    );
+    assert!(
+        !pop_body.contains("egui::ComboBox::from_id_salt("),
+        "Device popover must NOT nest ComboBoxes inside popover"
+    );
+    assert!(
+        ui_src.contains("midi_map_advanced: false"),
+        "MIDI Mapper must default to Easy Setup"
+    );
+    assert!(
+        ui_src.contains("\"Easy Setup\"") && ui_src.contains("\"Advanced\""),
+        "MIDI Mapper must expose Easy Setup | Advanced segmented switch"
+    );
+}
+
+#[test]
+fn dual_amp_spacing_and_global_eq_rotary_knobs_regression() {
+    let ui_src = include_str!("../src/ui.rs");
+    assert!(
+        ui_src.contains("let canvas_h = if is_dual { 228.0 } else { 118.0 };"),
+        "Dual-amp signal path canvas must allocate generous vertical height"
+    );
+    let eq_start = ui_src
+        .find("fn render_global_eq_tab(")
+        .expect("render_global_eq_tab must exist");
+    let eq_end = ui_src[eq_start..]
+        .find("fn render_tuner_drum_tab(")
+        .map(|o| eq_start + o)
+        .unwrap_or(ui_src.len());
+    let eq_body = &ui_src[eq_start..eq_end];
+    assert!(
+        eq_body.matches("rotary_knob(").count() >= 3,
+        "Global EQ Band 1-4 cards must use aligned matte rotary_knob controls"
+    );
+}
+
+#[test]
+fn part2_inter_fonts_fs_ab_hold_custom_btn_map_and_zero_tofu_glyphs() {
+    let ui_src = include_str!("../src/ui.rs");
+    for forbidden in ['\u{25CF}', '\u{25BE}', '\u{25B4}', '\u{2192}'] {
+        assert!(
+            !ui_src.contains(forbidden),
+            "src/ui.rs must not contain tofu/missing glyph U+{:04X}",
+            forbidden as u32
+        );
+    }
+    assert!(
+        ui_src.contains("Inter-Regular.ttf")
+            && ui_src.contains("Inter-Medium.ttf")
+            && ui_src.contains("Inter-SemiBold.ttf"),
+        "Desktop Suite must bundle OFL Inter Regular/Medium/SemiBold"
+    );
+    assert!(
+        ui_src.contains("fs_ab_hold_mode")
+            && ui_src.contains("\"Direct Looper\"")
+            && ui_src.contains("\"Cycle Modes\""),
+        "Global Settings must expose FS A+B Hold: Direct Looper | Cycle Modes"
+    );
+    assert!(
+        ui_src.contains("lcdm_btn_map")
+            && ui_src.contains("\"PARA Press\"")
+            && ui_src.contains("CustomBtnAction::from_u8"),
+        "Custom LCD GUI Maker must expose EDIT / PARA Press / BACK / GLOBAL button mapping"
     );
 }

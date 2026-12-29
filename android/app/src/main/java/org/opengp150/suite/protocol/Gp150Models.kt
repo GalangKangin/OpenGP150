@@ -82,9 +82,10 @@ data class GlobalSettings(
     val trrsMicEnabled: Boolean = false,
     val trrsMicVol: Int = 80,           // 0..100
     val trrsMicRoute: Int = TRRS_MIC_ROUTE_PHONE_CAM, // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
-    val startupView: Int = STARTUP_VIEW_SIMPLIFIED, // 0=Rig View, 1=Simplified (default for new users), 2=Custom
+    val startupView: Int = STARTUP_VIEW_SIMPLIFIED, // 0=Original, 1=Simplified (default for new users), 2=Custom
     val fssdQuickKnobs: List<Int> = DEFAULT_FSSD_QUICK_KNOBS,
     val homeQuickKnobs: List<Int> = DEFAULT_HOME_QUICK_KNOBS,
+    val fsAbHoldMode: Int = FS_AB_HOLD_DIRECT_LOOPER, // 0=Direct Looper, 1=Cycle Modes
 ) {
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
@@ -185,11 +186,14 @@ data class GlobalSettings(
             out[81 + i] = (f + 1).toByte()
             out[84 + i] = (h + 1).toByte()
         }
+        out[87] = fsAbHoldMode.coerceIn(0, FS_AB_HOLD_CYCLE_MODES).toByte()
         return out
     }
 
     companion object {
-        const val WIRE_LEN = 87
+        const val WIRE_LEN = 88
+        const val FS_AB_HOLD_DIRECT_LOOPER = 0
+        const val FS_AB_HOLD_CYCLE_MODES = 1
         const val FS_LED_WHITE = 7
         const val FS_LED_MAX = 7
         const val USB_MODE_FX_LOOP = 3
@@ -199,6 +203,23 @@ data class GlobalSettings(
         const val STARTUP_VIEW_RIG_VIEW = 0
         const val STARTUP_VIEW_SIMPLIFIED = 1
         const val STARTUP_VIEW_CUSTOM = 2
+        val VIEW_MODE_CYCLE_ORDER: List<Int> = listOf(
+            STARTUP_VIEW_SIMPLIFIED,
+            STARTUP_VIEW_RIG_VIEW,
+            STARTUP_VIEW_CUSTOM,
+        )
+
+        fun startupViewLabel(view: Int): String = when (view) {
+            STARTUP_VIEW_SIMPLIFIED -> "Simplified"
+            STARTUP_VIEW_CUSTOM -> "Custom"
+            else -> "Original"
+        }
+
+        fun nextStartupView(cur: Int): Int = when (cur) {
+            STARTUP_VIEW_SIMPLIFIED -> STARTUP_VIEW_RIG_VIEW
+            STARTUP_VIEW_RIG_VIEW -> STARTUP_VIEW_CUSTOM
+            else -> STARTUP_VIEW_SIMPLIFIED
+        }
         const val QUICK_KNOB_TARGET_COUNT = 20
         const val QK_DIRECT_BASE = 20
         const val QK_DIRECT_MAX = 235
@@ -392,6 +413,11 @@ data class GlobalSettings(
                     val idx = 84 + i
                     val raw = if (bytes.size > idx) (bytes[idx].toInt() and 0xFF) else 0
                     if (raw == 0) DEFAULT_HOME_QUICK_KNOBS[i] else (raw - 1).coerceIn(0, QK_DIRECT_MAX)
+                },
+                fsAbHoldMode = if (bytes.size > 87) {
+                    (bytes[87].toInt() and 0xFF).coerceIn(0, FS_AB_HOLD_CYCLE_MODES)
+                } else {
+                    FS_AB_HOLD_DIRECT_LOOPER
                 },
             )
         }
@@ -1022,6 +1048,25 @@ data class LcdWidget(
     }
 }
 
+enum class CustomBtnAction(val code: Int, val label: String) {
+    Auto(0, "Auto"),
+    FxGrid2x6(1, "FX Grid (2x6)"),
+    QuickKnobEdit(2, "Quick-Knob Edit"),
+    OriginalView(3, "Original View"),
+    StompDeckFssd(4, "Stomp Deck / FSSD"),
+    Tuner(5, "Tuner"),
+    Looper(6, "Looper"),
+    GlobalSettings(7, "Global Settings"),
+    CustomPageNext(8, "Custom Page Next"),
+    CustomPagePrev(9, "Custom Page Prev");
+
+    companion object {
+        const val MAX_CODE = 9
+        fun fromCode(code: Int): CustomBtnAction =
+            entries.firstOrNull { it.code == code } ?: Auto
+    }
+}
+
 data class CustomLcdLayout(
     val screenId: Int = 0, // 0=Home, 1=FX Edit, 2=Stomp Deck
     val flags: Int = FLAG_SCREEN_ENABLED,
@@ -1030,13 +1075,14 @@ data class CustomLcdLayout(
     val knobTargets: List<Int> = GlobalSettings.DEFAULT_FSSD_QUICK_KNOBS,
     val customBanner: String = "",
     val widgets: List<LcdWidget> = emptyList(),
+    val btnMap: List<Int> = DEFAULT_BTN_MAP, // [EDIT, PARA_PRESS, BACK, GLOBAL]
 ) {
     val screenEnabled: Boolean get() = (flags and FLAG_SCREEN_ENABLED) != 0
     val activateCustomView: Boolean get() = (flags and FLAG_ACTIVATE_CUSTOM_VIEW) != 0
 
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
-        out[0] = 'O'.code.toByte(); out[1] = 'G'.code.toByte(); out[2] = 'L'.code.toByte(); out[3] = '2'.code.toByte()
+        out[0] = 'O'.code.toByte(); out[1] = 'G'.code.toByte(); out[2] = 'L'.code.toByte(); out[3] = '3'.code.toByte()
         out[4] = VERSION.toByte()
         out[5] = screenId.coerceIn(0, SCREEN_COUNT - 1).toByte()
         out[6] = (flags and 0xFF).toByte()
@@ -1058,6 +1104,10 @@ data class CustomLcdLayout(
         for (i in 0 until wc) {
             widgets[i].encodeToV2(out, 31 + i * LcdWidget.WIRE_LEN)
         }
+        for (i in 0 until 4) {
+            val b = btnMap.getOrElse(i) { DEFAULT_BTN_MAP[i] }.coerceIn(0, CustomBtnAction.MAX_CODE)
+            out[250 + i] = b.toByte()
+        }
         val crc = Crc.crc16Modbus(out, 0, WIRE_LEN - 2)
         out[WIRE_LEN - 2] = (crc and 0xFF).toByte()
         out[WIRE_LEN - 1] = ((crc ushr 8) and 0xFF).toByte()
@@ -1065,13 +1115,20 @@ data class CustomLcdLayout(
     }
 
     companion object {
-        const val VERSION = 2
+        const val VERSION = 3
         const val V1_WIRE_LEN = 223
-        const val WIRE_LEN = 252
+        const val V2_WIRE_LEN = 252
+        const val WIRE_LEN = 256
         const val SCREEN_COUNT = 3
         const val MAX_WIDGETS = 16
         const val FLAG_SCREEN_ENABLED = 0x01
         const val FLAG_ACTIVATE_CUSTOM_VIEW = 0x02
+        val DEFAULT_BTN_MAP = listOf(
+            CustomBtnAction.FxGrid2x6.code,
+            CustomBtnAction.QuickKnobEdit.code,
+            CustomBtnAction.Auto.code,
+            CustomBtnAction.GlobalSettings.code,
+        )
         val SCREEN_NAMES = listOf("Home", "FX Edit", "Stomp Deck")
         val TEMPLATE_NAMES = listOf(
             "Compact 3-Knob",
@@ -1083,29 +1140,46 @@ data class CustomLcdLayout(
             "Blank Canvas",
         )
 
+        private fun decodeV2Body(bytes: ByteArray, btnMap: List<Int>): CustomLcdLayout? {
+            val wc = bytes[30].toInt() and 0xFF
+            if (wc > MAX_WIDGETS) return null
+            val rawBanner = bytes.copyOfRange(14, 30)
+            val nul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
+            return CustomLcdLayout(
+                screenId = (bytes[5].toInt() and 0xFF).coerceIn(0, SCREEN_COUNT - 1),
+                flags = bytes[6].toInt() and 0xFF,
+                bgRgb565 = leU16(bytes, 7),
+                accentRgb565 = leU16(bytes, 9),
+                knobTargets = List(3) { i -> (bytes[11 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) },
+                customBanner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim(),
+                widgets = List(wc) { i -> LcdWidget.decodeV2(bytes, 31 + i * LcdWidget.WIRE_LEN) },
+                btnMap = btnMap,
+            )
+        }
+
         fun decode(bytes: ByteArray): CustomLcdLayout? {
+            // OGL3 (256 B) with btn_map[0..4] at 250..254
             if (bytes.size >= WIRE_LEN &&
                 bytes[0] == 'O'.code.toByte() && bytes[1] == 'G'.code.toByte() &&
-                bytes[2] == 'L'.code.toByte() && bytes[3] == '2'.code.toByte()
+                bytes[2] == 'L'.code.toByte() && bytes[3] == '3'.code.toByte()
             ) {
                 if ((bytes[4].toInt() and 0xFF) != VERSION) return null
                 val expectedCrc = leU16(bytes, WIRE_LEN - 2)
                 if (Crc.crc16Modbus(bytes, 0, WIRE_LEN - 2) != expectedCrc) return null
-                val wc = bytes[30].toInt() and 0xFF
-                if (wc > MAX_WIDGETS) return null
-                val rawBanner = bytes.copyOfRange(14, 30)
-                val nul = rawBanner.indexOf(0).let { if (it < 0) rawBanner.size else it }
-                return CustomLcdLayout(
-                    screenId = (bytes[5].toInt() and 0xFF).coerceIn(0, SCREEN_COUNT - 1),
-                    flags = bytes[6].toInt() and 0xFF,
-                    bgRgb565 = leU16(bytes, 7),
-                    accentRgb565 = leU16(bytes, 9),
-                    knobTargets = List(3) { i -> (bytes[11 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) },
-                    customBanner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim(),
-                    widgets = List(wc) { i -> LcdWidget.decodeV2(bytes, 31 + i * LcdWidget.WIRE_LEN) },
-                )
+                val bm = List(4) { i -> (bytes[250 + i].toInt() and 0xFF).coerceIn(0, CustomBtnAction.MAX_CODE) }
+                return decodeV2Body(bytes, bm)
             }
-            // Backward-compatible decode of legacy OGL1 (223 B) -> Screen 0 OGL2
+            // Backward-compatible decode of legacy OGL2 (252 B) -> default btnMap
+            if (bytes.size >= V2_WIRE_LEN &&
+                bytes[0] == 'O'.code.toByte() && bytes[1] == 'G'.code.toByte() &&
+                bytes[2] == 'L'.code.toByte() && bytes[3] == '2'.code.toByte()
+            ) {
+                if ((bytes[4].toInt() and 0xFF) != 2) return null
+                val expectedCrc = leU16(bytes, V2_WIRE_LEN - 2)
+                if (Crc.crc16Modbus(bytes, 0, V2_WIRE_LEN - 2) != expectedCrc) return null
+                return decodeV2Body(bytes, DEFAULT_BTN_MAP)
+            }
+            // Backward-compatible decode of legacy OGL1 (223 B) -> Screen 0 OGL3 + default btnMap
             if (bytes.size >= V1_WIRE_LEN &&
                 bytes[0] == 'O'.code.toByte() && bytes[1] == 'G'.code.toByte() &&
                 bytes[2] == 'L'.code.toByte() && bytes[3] == '1'.code.toByte()
@@ -1125,6 +1199,7 @@ data class CustomLcdLayout(
                     knobTargets = List(3) { i -> (bytes[9 + i].toInt() and 0xFF).coerceIn(0, GlobalSettings.QK_DIRECT_MAX) },
                     customBanner = String(rawBanner, 0, nul, Charsets.US_ASCII).trim(),
                     widgets = List(wc) { i -> LcdWidget.decodeV1(bytes, 29 + i * LcdWidget.V1_WIRE_LEN, i) },
+                    btnMap = DEFAULT_BTN_MAP,
                 )
             }
             return null

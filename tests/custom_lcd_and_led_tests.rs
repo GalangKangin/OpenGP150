@@ -104,7 +104,7 @@ fn feed_sysex_stream(rx: &mut FwSysExReceiver, node: &mut FwNode, stream: &[u8])
 
 #[test]
 fn ogl2_multi_screen_roundtrip_widget_props_and_v1_compat() {
-    assert_eq!(CUSTOM_LCD_WIRE_LEN, 252);
+    assert_eq!(CUSTOM_LCD_WIRE_LEN, 256);
     assert_eq!(CUSTOM_LCD_V2_WIRE_LEN, 252);
     assert_eq!(CUSTOM_LCD_V1_WIRE_LEN, 223);
     assert_eq!(CUSTOM_LCD_SCREEN_COUNT, 3);

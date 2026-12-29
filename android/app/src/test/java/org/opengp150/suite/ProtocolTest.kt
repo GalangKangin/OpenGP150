@@ -30,7 +30,7 @@ class ProtocolTest {
             trrsMicRoute = GlobalSettings.TRRS_MIC_ROUTE_USB_34,
         )
         val w0 = g0.encode()
-        assertEquals(87, w0.size)
+        assertEquals(88, w0.size)
         assertEquals(1, w0[77].toInt() and 0xFF)
         assertEquals(1, w0[78].toInt() and 0xFF)
         assertEquals(2, w0[79].toInt() and 0xFF)
@@ -81,7 +81,7 @@ class ProtocolTest {
             homeQuickKnobs = listOf(17, 18, 19),
         )
         val wire87 = simp.encode()
-        assertEquals(87, wire87.size)
+        assertEquals(88, wire87.size)
         assertEquals(1, wire87[80].toInt() and 0xFF)
         assertEquals(listOf(5, 10, 12), listOf(wire87[81].toInt(), wire87[82].toInt(), wire87[83].toInt()))
         assertEquals(listOf(18, 19, 20), listOf(wire87[84].toInt(), wire87[85].toInt(), wire87[86].toInt()))
@@ -170,14 +170,15 @@ class ProtocolTest {
             homeQuickKnobs = listOf(GlobalSettings.encodeSlotParam(11, 17), 0, 14),
         )
         val wire = g.encode()
-        assertEquals(87, wire.size)
+        assertEquals(88, wire.size)
         val dec = GlobalSettings.decode(wire)!!
         assertEquals(GlobalSettings.STARTUP_VIEW_CUSTOM, dec.startupView)
         assertEquals(g.fssdQuickKnobs, dec.fssdQuickKnobs)
         assertEquals(g.homeQuickKnobs, dec.homeQuickKnobs)
 
-        // CustomLcdLayout OGL2 (252 B) encode/decode/CRC validation + 18 kinds + 7 neutral templates
-        assertEquals(252, CustomLcdLayout.WIRE_LEN)
+        // CustomLcdLayout OGL3 (256 B) encode/decode/CRC validation + 18 kinds + 7 neutral templates
+        assertEquals(256, CustomLcdLayout.WIRE_LEN)
+        assertEquals(252, CustomLcdLayout.V2_WIRE_LEN)
         assertEquals(223, CustomLcdLayout.V1_WIRE_LEN)
         assertEquals(18, LcdWidgetKind.entries.size)
         assertEquals(7, CustomLcdLayout.TEMPLATE_NAMES.size)
@@ -189,16 +190,17 @@ class ProtocolTest {
             for (tIdx in 0 until CustomLcdLayout.TEMPLATE_NAMES.size) {
                 val tmpl = CustomLcdLayout.factoryTemplate(tIdx, sid)
                 val bytes = tmpl.encode()
-                assertEquals(252, bytes.size)
+                assertEquals(256, bytes.size)
                 assertEquals('O'.code.toByte(), bytes[0])
                 assertEquals('G'.code.toByte(), bytes[1])
                 assertEquals('L'.code.toByte(), bytes[2])
-                assertEquals('2'.code.toByte(), bytes[3])
-                assertEquals(2, bytes[4].toInt() and 0xFF)
+                assertEquals('3'.code.toByte(), bytes[3])
+                assertEquals(3, bytes[4].toInt() and 0xFF)
                 assertEquals(sid, bytes[5].toInt() and 0xFF)
                 val decoded = CustomLcdLayout.decode(bytes)
                 assertNotNull(decoded)
                 assertEquals(tmpl, decoded)
+                assertEquals(CustomLcdLayout.DEFAULT_BTN_MAP, decoded!!.btnMap)
 
                 // Corrupted CRC must be rejected
                 val bad = bytes.copyOf()
@@ -206,6 +208,50 @@ class ProtocolTest {
                 assertEquals(null, CustomLcdLayout.decode(bad))
             }
         }
+
+        // OGL3 btn_map round-trip + legacy OGL2 (252 B) backward-compatible decode
+        val mappedLayout = CustomLcdLayout(
+            screenId = 1,
+            btnMap = listOf(
+                CustomBtnAction.OriginalView.code,
+                CustomBtnAction.Tuner.code,
+                CustomBtnAction.CustomPagePrev.code,
+                CustomBtnAction.Looper.code,
+            ),
+        )
+        val mappedDec = CustomLcdLayout.decode(mappedLayout.encode())
+        assertNotNull(mappedDec)
+        assertEquals(mappedLayout.btnMap, mappedDec!!.btnMap)
+
+        val v2 = ByteArray(CustomLcdLayout.V2_WIRE_LEN)
+        v2[0] = 'O'.code.toByte(); v2[1] = 'G'.code.toByte(); v2[2] = 'L'.code.toByte(); v2[3] = '2'.code.toByte()
+        v2[4] = 2; v2[5] = 2; v2[6] = CustomLcdLayout.FLAG_SCREEN_ENABLED.toByte()
+        v2[7] = 0x42; v2[8] = 0x08; v2[9] = 0x3D; v2[10] = 0x05
+        v2[11] = 2; v2[12] = 0; v2[13] = 1
+        "LEG_V2".toByteArray(Charsets.US_ASCII).copyInto(v2, 14)
+        v2[30] = 0
+        val v2Crc = Crc.crc16Modbus(v2, 0, CustomLcdLayout.V2_WIRE_LEN - 2)
+        v2[CustomLcdLayout.V2_WIRE_LEN - 2] = (v2Crc and 0xFF).toByte()
+        v2[CustomLcdLayout.V2_WIRE_LEN - 1] = ((v2Crc ushr 8) and 0xFF).toByte()
+        val v2Dec = CustomLcdLayout.decode(v2)
+        assertNotNull(v2Dec)
+        assertEquals(2, v2Dec!!.screenId)
+        assertEquals("LEG_V2", v2Dec.customBanner)
+        assertEquals(CustomLcdLayout.DEFAULT_BTN_MAP, v2Dec.btnMap)
+
+        // FS A+B hold mode round-trip + legacy 87 B fallback + Simplified|Original|Custom view order
+        assertEquals(GlobalSettings.FS_AB_HOLD_DIRECT_LOOPER, GlobalSettings().fsAbHoldMode)
+        val cycleGs = GlobalSettings(fsAbHoldMode = GlobalSettings.FS_AB_HOLD_CYCLE_MODES)
+        val cycleWire = cycleGs.encode()
+        assertEquals(88, cycleWire.size)
+        assertEquals(1, cycleWire[87].toInt() and 0xFF)
+        assertEquals(GlobalSettings.FS_AB_HOLD_CYCLE_MODES, GlobalSettings.decode(cycleWire)!!.fsAbHoldMode)
+        assertEquals(GlobalSettings.FS_AB_HOLD_DIRECT_LOOPER, GlobalSettings.decode(cycleWire.copyOfRange(0, 87))!!.fsAbHoldMode)
+        assertEquals(listOf(1, 0, 2), GlobalSettings.VIEW_MODE_CYCLE_ORDER)
+        assertEquals(
+            listOf("Simplified", "Original", "Custom"),
+            GlobalSettings.VIEW_MODE_CYCLE_ORDER.map { GlobalSettings.startupViewLabel(it) },
+        )
 
         // OGL2 widget style/layout flags, page, zOrder, screenId, and activation flag round-trip
         val styledWidget = LcdWidget(
@@ -344,7 +390,7 @@ class ProtocolTest {
             globalCcStompMode = 85,
         )
         val wire = g.encode()
-        assertEquals(87, wire.size)
+        assertEquals(88, wire.size)
         assertEquals(1, wire[61].toInt() and 0xFF)
         assertEquals(1, wire[62].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
@@ -1142,7 +1188,7 @@ class ProtocolTest {
             sceneLedColors = listOf(1, 4, 5, GlobalSettings.FS_LED_WHITE),
         )
         val wire = g.encode()
-        assertEquals(87, wire.size)
+        assertEquals(88, wire.size)
         val dec = GlobalSettings.decode(wire)
         assertNotNull(dec)
         assertEquals(75, dec!!.exp1ToeThresh)

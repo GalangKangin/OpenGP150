@@ -195,7 +195,17 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
         }
         31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
         32 => {
-            g.startup_view = (g.startup_view as i32 + d).rem_euclid(3) as u8;
+            // Visual order: Simplified (1) -> Original (0) -> Custom (2); numeric IDs unchanged.
+            const ORDER: [u8; 3] = [
+                opengp150_core::STARTUP_VIEW_SIMPLIFIED,
+                opengp150_core::STARTUP_VIEW_RIG_VIEW,
+                opengp150_core::STARTUP_VIEW_CUSTOM,
+            ];
+            let pos = ORDER.iter().position(|&v| v == g.startup_view).unwrap_or(0);
+            g.startup_view = ORDER[(pos as i32 + d).rem_euclid(3) as usize];
+        }
+        34 => {
+            g.fs_ab_hold_mode = u8::from(g.fs_ab_hold_mode == 0);
         }
         _ => return false,
     }
@@ -1083,6 +1093,7 @@ struct EmulatorApp {
     last_auto_trim_bucket: u16,
     last_song_idx: u8,
     tuner_page: u8,
+    looper_return_page: UiPage,
 }
 
 impl EmulatorApp {
@@ -1149,6 +1160,7 @@ impl EmulatorApp {
             last_auto_trim_bucket: 0,
             last_song_idx: 0,
             tuner_page: 0,
+            looper_return_page: boot_nav.main_view,
         }
     }
 
@@ -1571,7 +1583,7 @@ impl EmulatorApp {
                             self.status_msg = "Factory Reset complete (simulated)".to_string();
                         }
                     }
-                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32) => {
+                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32 | 34) => {
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
                         } else if adjust_global_item(&mut self.node, cur, 1) && cur == 32 {
@@ -1631,8 +1643,7 @@ impl EmulatorApp {
                 self.dirty_full = true;
             }
             UiPage::CustomMain => {
-                self.page = self.nav.enter_home_from(UiPage::CustomMain);
-                self.dirty_full = true;
+                self.apply_custom_btn_action(1); // btn_map[1] = PARA_PRESS
             }
             UiPage::StompGig => {
                 if self.stomp_help_open {
@@ -1692,15 +1703,17 @@ impl EmulatorApp {
             self.param_editing = false;
             self.dirty_full = true;
         } else if self.page == UiPage::Home {
-            if let Some(target) = self.nav.back_from_home(self.node.global.footswitch_mode) {
-                self.page = target;
-                self.dirty_full = true;
-            } else if self.node.global.footswitch_mode == 4 {
+            if self.node.global.footswitch_mode == 4 {
                 self.page = UiPage::SetlistDeck;
                 self.dirty_full = true;
+            } else if let Some(target) = self.nav.back_from_home(self.node.global.footswitch_mode) {
+                self.page = target;
+                self.dirty_full = true;
             }
-        } else if self.page == UiPage::StompGig || self.page == UiPage::CustomMain {
-            // Stay on Stomp Deck / Custom Main (never jump into Home Rig View on BACK)
+        } else if self.page == UiPage::CustomMain {
+            self.apply_custom_btn_action(2); // btn_map[2] = BACK (Auto stays safely on CustomMain)
+        } else if self.page == UiPage::StompGig {
+            // Stay on Stomp Deck (never jump into Home / Original on BACK)
         } else {
             self.page = self.nav.pop_return_screen();
             self.param_editing = false;
@@ -1911,6 +1924,81 @@ impl EmulatorApp {
         }
     }
 
+    fn apply_custom_btn_action(&mut self, btn_idx: usize) {
+        let raw_act = self.node.custom_lcd_screen(0).btn_map[btn_idx.min(3)];
+        let act = opengp150_core::CustomBtnAction::from_u8(raw_act);
+        match act {
+            opengp150_core::CustomBtnAction::Auto => match btn_idx {
+                0 => {
+                    self.page = self.nav.enter_home_from(UiPage::CustomMain);
+                    self.dirty_full = true;
+                }
+                1 => {
+                    self.nav.record_enter_overlay(UiPage::CustomMain);
+                    self.page = UiPage::BlockParams;
+                    self.param_cursor = 0;
+                    self.param_scroll = 0;
+                    self.clamp_param_menu(false);
+                    self.dirty_full = true;
+                }
+                3 => {
+                    self.nav.record_enter_overlay(UiPage::CustomMain);
+                    self.page = UiPage::GlobalMenu;
+                    self.global_subpage = None;
+                    self.global_cursor = 0;
+                    self.dirty_full = true;
+                }
+                _ => {} // BACK stays safely on CustomMain
+            },
+            opengp150_core::CustomBtnAction::FxGrid2x6
+            | opengp150_core::CustomBtnAction::OriginalView => {
+                self.page = self.nav.enter_home_from(UiPage::CustomMain);
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::QuickKnobEdit => {
+                self.nav.record_enter_overlay(UiPage::CustomMain);
+                self.page = UiPage::BlockParams;
+                self.param_cursor = 0;
+                self.param_scroll = 0;
+                self.clamp_param_menu(false);
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::StompDeckFssd => {
+                self.node.global.footswitch_mode = 1;
+                self.page = UiPage::StompGig;
+                self.nav.sync_main_page(self.page);
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::Tuner => {
+                self.node.tuner.enabled = true;
+                self.tuner_page = 0;
+                self.nav.record_enter_tuner(self.page);
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::Looper => {
+                self.looper_return_page = self.page;
+                self.nav.record_enter_overlay(self.page);
+                self.page = UiPage::Looper;
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::GlobalSettings => {
+                self.nav.record_enter_overlay(self.page);
+                self.page = UiPage::GlobalMenu;
+                self.global_subpage = None;
+                self.global_cursor = 0;
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::CustomPageNext => {
+                self.param_cursor = (self.param_cursor.wrapping_add(3)) % 24;
+                self.dirty_full = true;
+            }
+            opengp150_core::CustomBtnAction::CustomPagePrev => {
+                self.param_cursor = (self.param_cursor + 21) % 24;
+                self.dirty_full = true;
+            }
+        }
+    }
+
     fn apply_fs_action(&mut self, action: FsAction, now_ms: u32) {
         match action {
             FsAction::None => {}
@@ -1973,20 +2061,30 @@ impl EmulatorApp {
                 );
             }
             FsAction::CycleAllMode => {
-                let wrap = if self.node.global.setlist_in_cycle { 5 } else { 4 };
-                let m = (self.node.global.footswitch_mode + 1) % wrap;
-                self.node.global.footswitch_mode = m;
-                self.page = if m == 1 {
-                    UiPage::StompGig
-                } else if m == 4 {
-                    UiPage::SetlistDeck
-                } else if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM {
-                    UiPage::CustomMain
+                let in_looper = self.page == UiPage::Looper;
+                let (m, enter_looper) = FootswitchCtrl::next_cycle_all_mode(
+                    self.node.global.footswitch_mode,
+                    in_looper,
+                );
+                if enter_looper {
+                    self.looper_return_page = self.page;
+                    self.nav.record_enter_overlay(self.page);
+                    self.page = UiPage::Looper;
+                    self.mode_toast_code = 5;
                 } else {
-                    page_for_fs_mode(m)
-                };
-                self.nav.sync_main_page(self.page);
-                self.mode_toast_code = m;
+                    self.node.global.footswitch_mode = m;
+                    self.page = if m == 1 {
+                        UiPage::StompGig
+                    } else if m == 4 {
+                        UiPage::SetlistDeck
+                    } else if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM {
+                        UiPage::CustomMain
+                    } else {
+                        page_for_fs_mode(m)
+                    };
+                    self.nav.sync_main_page(self.page);
+                    self.mode_toast_code = m;
+                }
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
                 self.stomp_help_open = false;
                 self.param_editing = false;
@@ -2001,10 +2099,18 @@ impl EmulatorApp {
             }
             FsAction::ToggleLooperPage => {
                 if self.page == UiPage::Looper {
-                    self.page = self.nav.pop_return_screen();
+                    let ret = self.looper_return_page;
+                    self.page = if ret == UiPage::Looper {
+                        self.nav.pop_return_screen()
+                    } else {
+                        ret
+                    };
                 } else {
+                    self.looper_return_page = self.page;
                     self.nav.record_enter_overlay(self.page);
                     self.page = UiPage::Looper;
+                    self.mode_toast_code = 5;
+                    self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
                 }
                 self.dirty_full = true;
             }
@@ -2091,13 +2197,14 @@ impl eframe::App for EmulatorApp {
             UiPage::DrumMenu => FsContext::Drum,
             _ => FsContext::Normal,
         };
-        let act = self.fs_ctrl.update(
+        let act = self.fs_ctrl.update_with_hold_mode(
             mask,
             now_ms,
             fctx,
             self.node.tuner.enabled,
             self.node.global.footswitch_mode,
             0,
+            self.node.global.fs_ab_hold_mode,
         );
         self.apply_fs_action(act, now_ms);
         if self.mode_toast_until_ms != 0 && !self.fs_ctrl.mode_toast_active(now_ms) {
@@ -2262,7 +2369,9 @@ impl eframe::App for EmulatorApp {
                     if ui.button("EDIT").clicked() {
                         if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
                             self.apply_para_push(now_ms);
-                        } else if matches!(self.page, UiPage::StompGig | UiPage::CustomMain) {
+                        } else if self.page == UiPage::CustomMain {
+                            self.apply_custom_btn_action(0); // btn_map[0] = EDIT
+                        } else if self.page == UiPage::StompGig {
                             self.page = self.nav.enter_home_from(self.page);
                             self.dirty_full = true;
                         } else {
@@ -2273,7 +2382,9 @@ impl eframe::App for EmulatorApp {
                         }
                     }
                     if ui.button("GLOBAL").clicked() {
-                        if matches!(
+                        if self.page == UiPage::CustomMain {
+                            self.apply_custom_btn_action(3); // btn_map[3] = GLOBAL
+                        } else if matches!(
                             self.page,
                             UiPage::GlobalMenu
                                 | UiPage::GlobalEqMenu
@@ -2557,23 +2668,23 @@ pub fn verify_emulator_qol_navigation() {
     app.apply_knob(0, 1);
     assert_ne!(app.node.global.output_vol, vol_before, "AUDIO K1 must adjust output_vol");
 
-    // SYSTEM Def View (item 32): cycling startup_view keeps nav.main_view synced with LcdNavState::new_for_boot.
+    // SYSTEM Def View (item 32): cycles Simplified (1) -> Original (0) -> Custom (2) -> Simplified (1).
     app.node.global.footswitch_mode = 0;
-    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
     app.global_subpage = Some(5);
     app.global_cursor = 1; // item 32 = Def View
     app.apply_para_push(100);
+    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(app.nav.main_view, UiPage::Home);
+    app.apply_para_push(110);
+    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_CUSTOM);
+    assert_eq!(app.nav.main_view, UiPage::CustomMain);
+    app.apply_para_push(120);
     assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_SIMPLIFIED);
     assert_eq!(
         app.nav.main_view,
         LcdNavState::new_for_boot(app.node.global.startup_view, app.node.global.footswitch_mode).main_view
     );
-    app.apply_para_push(110);
-    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_CUSTOM);
-    assert_eq!(app.nav.main_view, UiPage::CustomMain);
-    app.apply_para_push(120);
-    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_RIG_VIEW);
-    assert_eq!(app.nav.main_view, UiPage::Home);
 
     // 3. Looper K1/K2/K3 adjust Route, Level, Feedback matching LCD hint.
     app.page = UiPage::Looper;
@@ -2634,6 +2745,70 @@ pub fn verify_emulator_qol_navigation() {
     assert_eq!(app.tuner_page, 0);
     app.apply_back();
     assert!(!app.node.tuner.enabled);
+}
+
+/// Regression helper verifying Wave 1 (`v0.6.2-hotfix.1`) FS A+B hold modes, Custom button mapping,
+/// and `A+B Hold` Global Settings item 34 in `EmulatorApp`.
+pub fn verify_emulator_wave1_v062() {
+    let mut app = EmulatorApp::new();
+
+    // 1. Direct Looper (fs_ab_hold_mode = 0) enters & returns to exact originating mode incl. SetlistDeck.
+    app.node.global.fs_ab_hold_mode = opengp150_core::FS_AB_HOLD_DIRECT_LOOPER;
+    for origin in [UiPage::StompGig, UiPage::SetlistDeck, UiPage::CustomMain, UiPage::Home] {
+        app.page = origin;
+        app.apply_fs_action(FsAction::ToggleLooperPage, 100);
+        assert_eq!(app.page, UiPage::Looper, "Direct Looper must enter Looper from {origin:?}");
+        app.apply_fs_action(FsAction::ToggleLooperPage, 200);
+        assert_eq!(app.page, origin, "Direct Looper must exit back to exact origin {origin:?}");
+    }
+
+    // 2. Cycle Modes wraps Stomp(1) -> Scene(2) -> Preset(0) -> Looper -> Stomp(1) (never trapped!).
+    app.node.global.fs_ab_hold_mode = opengp150_core::FS_AB_HOLD_CYCLE_MODES;
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+    app.node.global.footswitch_mode = 1;
+    app.page = UiPage::StompGig;
+    app.apply_fs_action(FsAction::CycleAllMode, 300);
+    assert_eq!(app.node.global.footswitch_mode, 2, "Stomp -> Scene");
+    app.apply_fs_action(FsAction::CycleAllMode, 400);
+    assert_eq!(app.node.global.footswitch_mode, 0, "Scene -> Preset");
+    app.apply_fs_action(FsAction::CycleAllMode, 500);
+    assert_eq!(app.page, UiPage::Looper, "Preset -> Looper");
+    app.apply_fs_action(FsAction::CycleAllMode, 600);
+    assert_eq!(app.node.global.footswitch_mode, 1, "Looper -> Stomp");
+    assert_eq!(app.page, UiPage::StompGig, "Cycle must exit Looper back to StompGig");
+
+    // 3. Custom mode btn_map dispatches [EDIT, PARA_PRESS, BACK, GLOBAL] with safe BACK escape.
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+    let mut layout = opengp150_core::CustomLcdLayout::default_for_screen(0);
+    layout.btn_map = [
+        opengp150_core::CustomBtnAction::Looper as u8,
+        opengp150_core::CustomBtnAction::Tuner as u8,
+        opengp150_core::CustomBtnAction::Auto as u8,
+        opengp150_core::CustomBtnAction::GlobalSettings as u8,
+    ];
+    app.node.set_custom_lcd_screen(0, layout);
+    app.page = UiPage::CustomMain;
+    app.apply_custom_btn_action(0); // EDIT -> Looper
+    assert_eq!(app.page, UiPage::Looper);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::CustomMain, "BACK inside overlay must escape to CustomMain");
+    app.apply_custom_btn_action(1); // PARA -> Tuner
+    assert!(app.node.tuner.enabled);
+    app.apply_back();
+    assert!(!app.node.tuner.enabled);
+    assert_eq!(app.page, UiPage::CustomMain);
+    app.apply_custom_btn_action(2); // BACK = Auto stays safely on CustomMain
+    assert_eq!(app.page, UiPage::CustomMain);
+    app.apply_custom_btn_action(3); // GLOBAL -> GlobalMenu
+    assert_eq!(app.page, UiPage::GlobalMenu);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::CustomMain);
+
+    // 4. Global Settings item 34 toggles fs_ab_hold_mode cleanly.
+    assert!(adjust_global_item(&mut app.node, 34, 1));
+    assert_eq!(app.node.global.fs_ab_hold_mode, opengp150_core::FS_AB_HOLD_DIRECT_LOOPER);
+    assert!(adjust_global_item(&mut app.node, 34, 1));
+    assert_eq!(app.node.global.fs_ab_hold_mode, opengp150_core::FS_AB_HOLD_CYCLE_MODES);
 }
 
 /// Opens the interactive 1:1 GP-150 Hardware Emulator window.

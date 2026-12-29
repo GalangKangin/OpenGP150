@@ -107,22 +107,39 @@ impl FootswitchCtrl {
         self.mode_toast_until_ms != 0 && self.mode_toast_until_ms.wrapping_sub(now_ms) < 0x8000_0000
     }
 
-    /// Label shown in the 1-second mode banner toast after `Hold FS B`.
+    /// Label shown in the 1-second mode banner toast after `Hold FS B` or `Hold FS A+B`.
     pub const fn mode_toast_label(mode: u8) -> &'static [u8] {
         match mode {
             1 => b"MODE: STOMP",
             2 => b"MODE: SCENE",
             3 => b"MODE: HYBRID",
             4 => b"MODE: SETLIST",
+            5 => b"MODE: LOOPER",
             10 => b"GAIN APPLIED",
             11 => b"STRUM GUITAR",
             _ => b"MODE: PRESET",
         }
     }
 
-    /// Advances state machine for current debounced footswitch bitmask (`FS_BIT_A | FS_BIT_B`).
-    /// `momentary_mask` flags switches whose stomp binding uses momentary (`behavior == 1`) semantics
-    /// so press/release fires immediately without hold delay.
+    /// Deterministic `Stomp -> Scene -> Preset -> Looper -> Stomp` step for `FS A+B Hold = Cycle Modes`.
+    /// Returns `(next_fs_mode, enter_looper)`.
+    #[inline]
+    pub const fn next_cycle_all_mode(current_fs_mode: u8, in_looper: bool) -> (u8, bool) {
+        if in_looper {
+            (1, false) // Looper -> Stomp
+        } else {
+            match current_fs_mode {
+                1 => (2, false), // Stomp -> Scene
+                2 => (0, false), // Scene -> Preset
+                0 => (0, true),  // Preset -> Looper
+                _ => (1, false), // Hybrid / Setlist / other -> Stomp
+            }
+        }
+    }
+
+    /// Advances state machine using the default `FS A+B` hold mode (`Direct Looper`).
+    /// Kept for full backward compatibility; callers with `GlobalSettings` should use
+    /// [`Self::update_with_hold_mode`].
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -132,6 +149,33 @@ impl FootswitchCtrl {
         tuner_enabled: bool,
         fs_mode: u8,
         momentary_mask: u8,
+    ) -> FsAction {
+        self.update_with_hold_mode(
+            sw_mask,
+            now_ms,
+            ctx,
+            tuner_enabled,
+            fs_mode,
+            momentary_mask,
+            crate::FS_AB_HOLD_DIRECT_LOOPER,
+        )
+    }
+
+    /// Advances state machine for current debounced footswitch bitmask (`FS_BIT_A | FS_BIT_B`).
+    /// `momentary_mask` flags switches whose stomp binding uses momentary (`behavior == 1`) semantics
+    /// so press/release fires immediately without hold delay.
+    /// `fs_ab_hold_mode`: `0 = Direct Looper` (toggle Looper from any context),
+    /// `1 = Cycle Modes` (`Stomp -> Scene -> Preset -> Looper -> Stomp`, never trapped in Looper).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_hold_mode(
+        &mut self,
+        sw_mask: u8,
+        now_ms: u32,
+        ctx: FsContext,
+        tuner_enabled: bool,
+        fs_mode: u8,
+        momentary_mask: u8,
+        fs_ab_hold_mode: u8,
     ) -> FsAction {
         let mask = sw_mask & (FS_BIT_A | FS_BIT_B);
         let rising = mask & !self.prev_mask;
@@ -184,10 +228,10 @@ impl FootswitchCtrl {
                 && self.combo_ms.is_some_and(|t0| now_ms.wrapping_sub(t0) >= FS_COMBO_HOLD_MS)
             {
                 self.combo_hold_fired = true;
-                action = match ctx {
-                    FsContext::StompDeck => FsAction::CycleAllMode,
-                    FsContext::Normal | FsContext::Looper => FsAction::ToggleLooperPage,
-                    FsContext::Drum => FsAction::None,
+                action = if fs_ab_hold_mode == crate::FS_AB_HOLD_CYCLE_MODES {
+                    FsAction::CycleAllMode
+                } else {
+                    FsAction::ToggleLooperPage
                 };
                 return action;
             }

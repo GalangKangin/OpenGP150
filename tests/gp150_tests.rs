@@ -1184,7 +1184,7 @@ fn mode2_firmware_update_packets_encode_and_reassemble() {
 
 #[test]
 fn global_hp_mode_trs_trrs_wire_roundtrip() {
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
     let mut g = GlobalSettings::default();
     assert_eq!(g.hp_mode, 0);
     assert_eq!(g.usb_charge, 0);
@@ -7074,7 +7074,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
         ..GlobalSettings::defaults()
     };
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
     g.encode(&mut wire);
 
     let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
@@ -7937,7 +7937,7 @@ fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
 #[test]
 fn global_settings_legacy_34b_migration_and_40b_roundtrip() {
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
     assert_eq!(g.midi_in_source, 3);
     assert_eq!(g.ext_jack_mode, 0);
     assert_eq!(g.footswitch_mode, 0);
@@ -9642,7 +9642,7 @@ fn pass1_global_parametric_eq_response() {
     use opengp150_core::GlobalSettings;
 
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
     g.eq_enabled = true;
     g.eq_post = false; // Pre-EQ path tested via apply_global_pre_eq_stereo
     g.eq_low_cut_hz = 120;
@@ -17290,7 +17290,7 @@ fn trrs_mic_global_settings_wire_roundtrip_and_legacy_compat() {
         TRRS_MIC_ROUTE_USB_34,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
 
     // 1. Defaults match specification.
     let def = GlobalSettings::defaults();
@@ -17705,7 +17705,7 @@ fn global_settings_startup_view_wire_roundtrip_and_legacy_compat() {
         STARTUP_VIEW_SIMPLIFIED,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 87);
+    assert_eq!(GlobalSettings::WIRE_LEN, 88);
     assert_eq!(QUICK_KNOB_TARGET_COUNT, 20);
     assert_eq!(QUICK_KNOB_SHORT_LABELS.len(), 20);
     assert_eq!(QUICK_KNOB_NAMES.len(), 20);
@@ -17824,8 +17824,8 @@ fn direct_quick_knobs_and_custom_lcd_layout_protocol_roundtrip() {
     assert_eq!(gdec.fssd_quick_knobs, g.fssd_quick_knobs);
     assert_eq!(gdec.home_quick_knobs, g.home_quick_knobs);
 
-    // 3. CustomLcdLayout v2 (`OGL2`, 252 B) encode/decode/CRC validation + all 7 factory templates.
-    assert_eq!(CUSTOM_LCD_WIRE_LEN, 252);
+    // 3. CustomLcdLayout v3 (`OGL3`, 256 B) encode/decode/CRC validation + all 7 factory templates.
+    assert_eq!(CUSTOM_LCD_WIRE_LEN, 256);
     let mut lwire = [0u8; CUSTOM_LCD_WIRE_LEN];
     for t in 0..CUSTOM_LCD_TEMPLATE_COUNT as u8 {
         let tpl = CustomLcdLayout::factory_template(t);
@@ -18358,4 +18358,193 @@ fn desktop_view_modes_white_fs_led_tuner_parity_and_multiscreen_custom_lcd() {
         .join()
         .unwrap();
     let _ = (CUSTOM_LCD_SCREEN_HOME, CUSTOM_LCD_SCREEN_FX_EDIT, CUSTOM_LCD_SCREEN_STOMP);
+}
+
+#[test]
+fn wave1_v062_aa_fonts_fs_ab_hold_custom_btn_map_and_predrum_meter() {
+    use opengp150_core::fs_ctrl::{FS_BIT_A, FS_BIT_B, FS_COMBO_HOLD_MS, FootswitchCtrl, FsAction, FsContext};
+    use opengp150_core::fw_node::FwNode;
+    use opengp150_core::lcd_ui::{LcdSink, aa_font_for_scale, lcd_draw_aa_text, measure_aa_text_width};
+    use opengp150_core::{
+        CUSTOM_LCD_V1_WIRE_LEN, CUSTOM_LCD_V2_WIRE_LEN, CUSTOM_LCD_WIRE_LEN, CustomBtnAction,
+        CustomLcdLayout, DEFAULT_CUSTOM_BTN_MAP, FS_AB_HOLD_CYCLE_MODES, FS_AB_HOLD_DIRECT_LOOPER,
+        GlobalSettings, STARTUP_VIEW_CUSTOM, STARTUP_VIEW_RIG_VIEW, STARTUP_VIEW_SIMPLIFIED,
+        VIEW_MODE_CYCLE_ORDER, next_startup_view, startup_view_label,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. OFL Inter 4-bit AA proportional fonts: >= 4 blended shades, tabular digits, proportional letters.
+    struct FbSink {
+        px: Vec<u16>,
+    }
+    impl LcdSink for FbSink {
+        fn fill_solid(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
+            for y in y0..=y1.min(239) {
+                for x in x0..=x1.min(319) {
+                    self.px[(y as usize) * 320 + (x as usize)] = color;
+                }
+            }
+        }
+    }
+    let mut fb = FbSink { px: vec![0x0842u16; 320 * 240] };
+    for sc in [1u8, 2, 3] {
+        let f = aa_font_for_scale(sc);
+        let d0 = f.glyph(b'0').advance;
+        for d in b'1'..=b'9' {
+            assert_eq!(f.glyph(d).advance, d0, "scale {sc} digit '{d}' must be tabular");
+        }
+        assert!(
+            f.glyph(b'i').advance < f.glyph(b'W').advance,
+            "scale {sc} font must be proportional"
+        );
+        let w = measure_aa_text_width(b"OpenGP150 512", sc);
+        assert!(w > 20 && w < 300);
+        lcd_draw_aa_text(&mut fb, 8, (sc as u16) * 30, b"OpenGP150 512", 0xFFFF, 0x0842, sc);
+    }
+    let shades: BTreeSet<u16> = fb.px.iter().copied().collect();
+    assert!(
+        shades.len() >= 6,
+        "Expected smooth AA font blending (>=6 RGB565 shades), got {}",
+        shades.len()
+    );
+
+    // 2. View rename & canonical order: Simplified -> Original -> Custom (numeric IDs unchanged).
+    assert_eq!(STARTUP_VIEW_RIG_VIEW, 0);
+    assert_eq!(STARTUP_VIEW_SIMPLIFIED, 1);
+    assert_eq!(STARTUP_VIEW_CUSTOM, 2);
+    assert_eq!(
+        VIEW_MODE_CYCLE_ORDER,
+        [STARTUP_VIEW_SIMPLIFIED, STARTUP_VIEW_RIG_VIEW, STARTUP_VIEW_CUSTOM]
+    );
+    assert_eq!(startup_view_label(STARTUP_VIEW_RIG_VIEW), "Original");
+    assert_eq!(startup_view_label(STARTUP_VIEW_SIMPLIFIED), "Simplified");
+    assert_eq!(startup_view_label(STARTUP_VIEW_CUSTOM), "Custom");
+    assert_eq!(next_startup_view(STARTUP_VIEW_SIMPLIFIED), STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(next_startup_view(STARTUP_VIEW_RIG_VIEW), STARTUP_VIEW_CUSTOM);
+    assert_eq!(next_startup_view(STARTUP_VIEW_CUSTOM), STARTUP_VIEW_SIMPLIFIED);
+
+    // 3. GlobalSettings fs_ab_hold_mode round-trip + legacy 87 B decode fallback + FootswitchCtrl.
+    let mut g = GlobalSettings::defaults();
+    assert_eq!(g.fs_ab_hold_mode, FS_AB_HOLD_DIRECT_LOOPER);
+    g.fs_ab_hold_mode = FS_AB_HOLD_CYCLE_MODES;
+    let mut wire_g = [0u8; GlobalSettings::WIRE_LEN];
+    g.encode(&mut wire_g);
+    let g_dec = GlobalSettings::decode(&wire_g).expect("decode 88 B GlobalSettings");
+    assert_eq!(g_dec.fs_ab_hold_mode, FS_AB_HOLD_CYCLE_MODES);
+    let g_legacy = GlobalSettings::decode(&wire_g[..87]).expect("decode legacy 87 B GlobalSettings");
+    assert_eq!(g_legacy.fs_ab_hold_mode, FS_AB_HOLD_DIRECT_LOOPER);
+
+    for ctx in [FsContext::Normal, FsContext::StompDeck, FsContext::Looper, FsContext::Drum] {
+        let mut fc_dir = FootswitchCtrl::new();
+        assert_eq!(
+            fc_dir.update_with_hold_mode(FS_BIT_A | FS_BIT_B, 0, ctx, false, 0, 0, FS_AB_HOLD_DIRECT_LOOPER),
+            FsAction::None
+        );
+        assert_eq!(
+            fc_dir.update_with_hold_mode(FS_BIT_A | FS_BIT_B, FS_COMBO_HOLD_MS, ctx, false, 0, 0, FS_AB_HOLD_DIRECT_LOOPER),
+            FsAction::ToggleLooperPage,
+            "Direct Looper must toggle Looper from {ctx:?}"
+        );
+        let mut fc_cyc = FootswitchCtrl::new();
+        assert_eq!(
+            fc_cyc.update_with_hold_mode(FS_BIT_A | FS_BIT_B, 0, ctx, false, 1, 0, FS_AB_HOLD_CYCLE_MODES),
+            FsAction::None
+        );
+        assert_eq!(
+            fc_cyc.update_with_hold_mode(FS_BIT_A | FS_BIT_B, FS_COMBO_HOLD_MS, ctx, false, 1, 0, FS_AB_HOLD_CYCLE_MODES),
+            FsAction::CycleAllMode,
+            "Cycle Modes must cycle cleanly from {ctx:?}"
+        );
+    }
+    // Stomp (1) -> Scene (2) -> Preset (0) -> Looper -> Stomp (1)
+    assert_eq!(FootswitchCtrl::next_cycle_all_mode(1, false), (2, false));
+    assert_eq!(FootswitchCtrl::next_cycle_all_mode(2, false), (0, false));
+    assert_eq!(FootswitchCtrl::next_cycle_all_mode(0, false), (0, true));
+    assert_eq!(FootswitchCtrl::next_cycle_all_mode(0, true), (1, false));
+
+    // 4. Custom mode hardware button map (OGL3 256 B) + backward-compatible OGL2 (252 B) & OGL1 (223 B).
+    let mut lay = CustomLcdLayout::factory_template(0);
+    assert_eq!(lay.btn_map, DEFAULT_CUSTOM_BTN_MAP);
+    lay.btn_map = [
+        CustomBtnAction::StompDeckFssd as u8,
+        CustomBtnAction::Tuner as u8,
+        CustomBtnAction::Looper as u8,
+        CustomBtnAction::CustomPageNext as u8,
+    ];
+    let mut w3 = [0u8; CUSTOM_LCD_WIRE_LEN];
+    lay.encode(&mut w3);
+    assert_eq!(CUSTOM_LCD_WIRE_LEN, 256);
+    assert_eq!(&w3[0..4], b"OGL3");
+    let d3 = CustomLcdLayout::decode(&w3).expect("decode OGL3");
+    assert_eq!(d3.btn_map, lay.btn_map);
+    // Out-of-bounds btn_map byte sanitizes to Auto.
+    let mut bad = lay;
+    bad.btn_map = [99, 100, 255, CustomBtnAction::OriginalView as u8];
+    bad.encode(&mut w3);
+    let dbad = CustomLcdLayout::decode(&w3).expect("decode sanitized OGL3");
+    assert_eq!(dbad.btn_map, [0, 0, 0, CustomBtnAction::OriginalView as u8]);
+    // Legacy OGL2 & OGL1 decode cleanly to DEFAULT_CUSTOM_BTN_MAP.
+    let mut w2 = [0u8; CUSTOM_LCD_V2_WIRE_LEN];
+    lay.encode_v2(&mut w2);
+    assert_eq!(CustomLcdLayout::decode(&w2).expect("decode OGL2").btn_map, DEFAULT_CUSTOM_BTN_MAP);
+    let mut w1 = [0u8; CUSTOM_LCD_V1_WIRE_LEN];
+    lay.encode_v1(&mut w1);
+    assert_eq!(CustomLcdLayout::decode(&w1).expect("decode OGL1").btn_map, DEFAULT_CUSTOM_BTN_MAP);
+
+    // 5. Drum machine MUST NOT move output_peak or output_clip (pre-drum meter).
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let mut node_drum = Box::new(FwNode::new());
+            node_drum.init_defaults();
+            node_drum.dsp.set_sample_rate(48_000);
+            node_drum.drum.enabled = true;
+            node_drum.drum.volume = 100;
+            node_drum.drum.bpm = 120;
+
+            let mut node_no_drum = Box::new(FwNode::new());
+            node_no_drum.init_defaults();
+            node_no_drum.dsp.set_sample_rate(48_000);
+            node_no_drum.drum.enabled = false;
+
+            let mut max_drum_audio = 0.0f32;
+            for blk in 0..200 {
+                let mut l1 = [0.0f32; 64];
+                let mut r1 = [0.0f32; 64];
+                node_drum.service_stereo_audio_block(&mut l1, &mut r1);
+
+                let mut l2 = [0.0f32; 64];
+                let mut r2 = [0.0f32; 64];
+                node_no_drum.service_stereo_audio_block(&mut l2, &mut r2);
+
+                for &s in l1.iter().chain(r1.iter()) {
+                    max_drum_audio = max_drum_audio.max(s.abs());
+                }
+                assert_eq!(
+                    node_drum.dsp.output_peak.to_bits(),
+                    node_no_drum.dsp.output_peak.to_bits(),
+                    "block {blk}: drum playback must not change output_peak"
+                );
+                assert_eq!(
+                    node_drum.dsp.output_clip, node_no_drum.dsp.output_clip,
+                    "block {blk}: drum playback must not change output_clip"
+                );
+            }
+            assert!(
+                max_drum_audio > 0.05,
+                "expected active drum audio while verifying pre-drum meter, got {max_drum_audio}"
+            );
+            // Active guitar signal MUST still drive output_peak.
+            let mut l = [0.4f32; 64];
+            let mut r = [0.4f32; 64];
+            node_drum.service_stereo_audio_block(&mut l, &mut r);
+            assert!(
+                node_drum.dsp.output_peak > 0.05,
+                "guitar audio must drive output_peak, got {}",
+                node_drum.dsp.output_peak
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

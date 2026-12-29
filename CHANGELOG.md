@@ -2,6 +2,18 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.2-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2...v0.6.2-hotfix.1) (2026-12-29)
+
+### Fixes & Improvements
+
+* **fonts,lcd,ui,core:** bundle SIL OFL 1.1 **Inter** (`Regular`, `Medium`, `SemiBold`) across both Desktop Suite and on-device LCD — add `scripts/gen_lcd_fonts.py` emitting 3 smooth 4-bit anti-aliased proportional font tiers (`FONT_AA_SMALL` `9.5px`, `FONT_AA_MEDIUM` `13px`, `FONT_AA_LARGE` `19px`, tabular digits, **`12.1 KiB` total flash `.rodata`**, **`0 B` DTCM/OCRAM/ITCM**), replacing blocky `5×7` bitmap scaling with coalesced AA span blending across all LCD screens and fixing proportional text centering
+* **fs,looper,fw,core,ui,android:** fix **`FS A+B` Hold** trapping users in Looper — add `GlobalSettings.fs_ab_hold_mode` (`WIRE_LEN: 87 → 88`, byte `87`, backward-compatible decode; item `34` `A+B Hold` in `SYSTEM` across LCD, Desktop, and Android): **`Direct Looper`** [default] enters Looper from any mode and exits back to the exact originating screen (`Stomp`/`Scene`/`Preset`/`Setlist`/`Custom`), while **`Cycle Modes`** wraps cleanly `Stomp → Scene → Preset → Looper → Stomp` with `MODE: LOOPER` toast
+* **custom,views,core,fw,ui,android,emu:** rename **`Rig View` → `Original`** and reorder view selector to **`Simplified` | `Original` | `Custom`** everywhere (keeping numeric IDs `0/1/2` unchanged); fix `Simplified → EDIT` opening `FX Grid` / quick-knob edit instead of legacy `Original`; upgrade `CustomLcdLayout` to **`OGL3` (`256 B`, backward-compatible decode of `OGL2` `252 B` & `OGL1` `223 B`)** adding per-layout **Hardware Button Mapping** (`btn_map: [EDIT, PARA_PRESS, BACK, GLOBAL]` at bytes `250..254`, `CustomBtnAction` `0..=9`) with safe `BACK` escape guarantees, wired across Firmware, Emulator, Desktop **`Custom LCD GUI Maker`**, and Android Suite
+* **audio,meter,core,fw:** fix Drum Machine output driving the guitar output meter & clip LED — move `record_final_output_peak` and `pre_clip` evaluation strictly before summing the Drum/aux bus across both `fw_node.rs` and `fw/src/main.rs` (`dma_isr_mix_and_output`)
+* **ui,desktop,usb:** fix top-right `GP-150` dropdown freeze & theme trap by replacing `ui.menu_button` + nested `ComboBox`es with an opaque anchored `egui::Area` popover (click-outside / `Esc` close, inline 5-theme swatches immediately committing & persisting), move `Scan USB` / `Disconnect` / `Scan BLE` / `IR Precision` switches off-thread, and add a `1.8s` background USB presence poller with live badge updates and optional auto-reconnect
+* **ui,desktop,polish:** fix **dual-amp parallel split** label overlap (`228 px` canvas), replace **Global EQ** `Band 1–4` zero-width slider thumbs with 3 aligned matte rotary knobs (`Freq`, `Gain`, `Q`), add **WCAG AA (`>= 4.5:1`)** contrast computation on colored **Stomp Deck** tiles across all 5 themes, merge the Rig utility rows into one clean command bar (connected `S1–S4`, collapsible Looper drawer, global `MIDI Learn` toggle), replace remaining missing-glyph icons (`●`/`▾`/`▴`/`→`) with vector shapes, and ship **`MIDI Mapper: Easy Setup | Advanced`** (`Easy Setup` default with 7 quick templates, 3-step live capture flow, and readable active mapping cards; aligned 12-row `Advanced` matrix with per-row `Test`)
+* **android,tests:** sync `fs_ab_hold_mode`, `OGL3` `CustomLcdLayout.btn_map`, and `Simplified | Original | Custom` selector order with unit tests (`ProtocolTest.kt`, `OgpBundleTest.kt`); fix `Setlist` `BACK` return in Firmware/Emulator (`qol_lcd_tests.rs`, `qol_ui_tests.rs`)
+
 ## [0.6.2](https://github.com/GalangKangin/OpenGP150/compare/v0.6.1...v0.6.2) (2026-12-29)
 
 ### Fixes & Improvements

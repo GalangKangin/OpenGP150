@@ -17,6 +17,7 @@ pub mod ext_host;
 pub mod fcb;
 pub mod fs_ctrl;
 pub mod fw_node;
+pub mod lcd_fonts;
 pub mod lcd_ui;
 pub mod looper;
 pub mod micro_doubler;
@@ -80,12 +81,44 @@ pub const FS_LED_CYAN: u8 = 6;
 pub const FS_LED_WHITE: u8 = 7;
 pub const FS_LED_MAX: u8 = FS_LED_WHITE;
 
-/// Startup LCD screen: Home Rig View (2x6 chain view).
+/// Startup LCD screen: Original 2x6 chain view (legacy ID `0` kept for compatibility).
 pub const STARTUP_VIEW_RIG_VIEW: u8 = 0;
-/// Startup LCD screen: Simplified / Full-Screen Stomp Deck view.
+/// Startup LCD screen: Simplified / Full-Screen Stomp Deck view (default for fresh setups).
 pub const STARTUP_VIEW_SIMPLIFIED: u8 = 1;
 /// Startup LCD screen: User-customized layout (`CustomLcdLayout`).
 pub const STARTUP_VIEW_CUSTOM: u8 = 2;
+
+/// Canonical UI display order for startup view selectors: `Simplified -> Original -> Custom`.
+pub const VIEW_MODE_CYCLE_ORDER: [u8; 3] = [
+    STARTUP_VIEW_SIMPLIFIED,
+    STARTUP_VIEW_RIG_VIEW,
+    STARTUP_VIEW_CUSTOM,
+];
+
+/// Advances `startup_view` along `Simplified -> Original -> Custom -> Simplified`.
+#[inline]
+pub const fn next_startup_view(cur: u8) -> u8 {
+    match cur {
+        STARTUP_VIEW_SIMPLIFIED => STARTUP_VIEW_RIG_VIEW,
+        STARTUP_VIEW_RIG_VIEW => STARTUP_VIEW_CUSTOM,
+        _ => STARTUP_VIEW_SIMPLIFIED,
+    }
+}
+
+/// Human-readable name for `startup_view` (`0=Original`, `1=Simplified`, `2=Custom`).
+#[inline]
+pub const fn startup_view_label(v: u8) -> &'static str {
+    match v {
+        STARTUP_VIEW_SIMPLIFIED => "Simplified",
+        STARTUP_VIEW_CUSTOM => "Custom",
+        _ => "Original",
+    }
+}
+
+/// `GlobalSettings.fs_ab_hold_mode`: `FS A+B` hold toggles Looper directly from any mode.
+pub const FS_AB_HOLD_DIRECT_LOOPER: u8 = 0;
+/// `GlobalSettings.fs_ab_hold_mode`: `FS A+B` hold cycles `Stomp -> Scene -> Preset -> Looper -> Stomp`.
+pub const FS_AB_HOLD_CYCLE_MODES: u8 = 1;
 
 /// Number of built-in Quick Knob targets (`0..=19`).
 pub const QUICK_KNOB_TARGET_COUNT: usize = 20;
@@ -1558,16 +1591,80 @@ impl SceneSyncEvent {
 }
 
 pub const CUSTOM_LCD_MAGIC_V1: [u8; 4] = *b"OGL1";
-pub const CUSTOM_LCD_MAGIC: [u8; 4] = *b"OGL2";
+pub const CUSTOM_LCD_MAGIC_V2: [u8; 4] = *b"OGL2";
+pub const CUSTOM_LCD_MAGIC: [u8; 4] = *b"OGL3";
 pub const CUSTOM_LCD_VERSION_V1: u8 = 1;
-pub const CUSTOM_LCD_VERSION: u8 = 2;
+pub const CUSTOM_LCD_VERSION_V2: u8 = 2;
+pub const CUSTOM_LCD_VERSION: u8 = 3;
 pub const CUSTOM_LCD_MAX_WIDGETS: usize = 16;
 /// Hard cap on simultaneously visible SDF `RotaryKnob` widgets per frame so corrupt or
 /// overly dense layouts can never starve USB/switch polling on Cortex-M7F.
 pub const CUSTOM_LCD_MAX_ROTARY_KNOBS: usize = 6;
 pub const CUSTOM_LCD_V1_WIRE_LEN: usize = 223;
 pub const CUSTOM_LCD_V2_WIRE_LEN: usize = 252;
-pub const CUSTOM_LCD_WIRE_LEN: usize = CUSTOM_LCD_V2_WIRE_LEN;
+pub const CUSTOM_LCD_V3_WIRE_LEN: usize = 256;
+pub const CUSTOM_LCD_WIRE_LEN: usize = CUSTOM_LCD_V3_WIRE_LEN;
+
+/// Remappable hardware button action in `Custom` mode (`CustomLcdLayout.btn_map`).
+/// Button slot order: `[0 = EDIT, 1 = PARA press, 2 = BACK, 3 = GLOBAL]`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomBtnAction {
+    Auto = 0,
+    FxGrid2x6 = 1,
+    QuickKnobEdit = 2,
+    OriginalView = 3,
+    StompDeckFssd = 4,
+    Tuner = 5,
+    Looper = 6,
+    GlobalSettings = 7,
+    CustomPageNext = 8,
+    CustomPagePrev = 9,
+}
+
+impl CustomBtnAction {
+    pub const COUNT: usize = 10;
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FxGrid2x6,
+            2 => Self::QuickKnobEdit,
+            3 => Self::OriginalView,
+            4 => Self::StompDeckFssd,
+            5 => Self::Tuner,
+            6 => Self::Looper,
+            7 => Self::GlobalSettings,
+            8 => Self::CustomPageNext,
+            9 => Self::CustomPagePrev,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Default)",
+            Self::FxGrid2x6 => "FX Grid (2x6)",
+            Self::QuickKnobEdit => "Quick-Knob Edit",
+            Self::OriginalView => "Original View",
+            Self::StompDeckFssd => "Stomp Deck (FSSD)",
+            Self::Tuner => "Tuner",
+            Self::Looper => "Looper",
+            Self::GlobalSettings => "Global Settings",
+            Self::CustomPageNext => "Custom Page Next",
+            Self::CustomPagePrev => "Custom Page Prev",
+        }
+    }
+}
+
+/// Default `Custom` mode hardware button map: `[EDIT, PARA press, BACK, GLOBAL]`.
+pub const DEFAULT_CUSTOM_BTN_MAP: [u8; 4] = [
+    CustomBtnAction::FxGrid2x6 as u8,
+    CustomBtnAction::QuickKnobEdit as u8,
+    CustomBtnAction::Auto as u8,
+    CustomBtnAction::GlobalSettings as u8,
+];
 pub const CUSTOM_LCD_SCREEN_COUNT: usize = 3;
 pub const CUSTOM_LCD_SCREEN_HOME: u8 = 0;
 pub const CUSTOM_LCD_SCREEN_FX_EDIT: u8 = 1;
@@ -1773,8 +1870,9 @@ impl LcdWidget {
     }
 }
 
-/// User-customizable `320×240` GP-150 screen layout (`CMD_CUSTOM_LCD_LAYOUT = 0x330E0`, `OGL2` `252 B` wire).
+/// User-customizable `320×240` GP-150 screen layout (`CMD_CUSTOM_LCD_LAYOUT = 0x330E0`, `OGL3` `256 B` wire).
 /// Targets one of 3 screens (`0 = Home`, `1 = FX Edit`, `2 = Stomp Deck / FSSD`).
+/// `btn_map` remaps `[EDIT, PARA press, BACK, GLOBAL]` in `Custom` mode (`CustomBtnAction`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomLcdLayout {
     pub screen_id: u8,
@@ -1785,6 +1883,7 @@ pub struct CustomLcdLayout {
     pub custom_banner: [u8; 16],
     pub widget_count: u8,
     pub widgets: [LcdWidget; CUSTOM_LCD_MAX_WIDGETS],
+    pub btn_map: [u8; 4],
 }
 
 impl Default for CustomLcdLayout {
@@ -1795,6 +1894,7 @@ impl Default for CustomLcdLayout {
 
 impl CustomLcdLayout {
     pub const WIRE_LEN: usize = CUSTOM_LCD_WIRE_LEN;
+    pub const V2_WIRE_LEN: usize = CUSTOM_LCD_V2_WIRE_LEN;
     pub const V1_WIRE_LEN: usize = CUSTOM_LCD_V1_WIRE_LEN;
 
     /// All-zero `const` constructor so bare-metal `FW_NODE` / `.sdram_bss` stays cleanly zero-init.
@@ -1808,6 +1908,7 @@ impl CustomLcdLayout {
             custom_banner: [0; 16],
             widget_count: 0,
             widgets: [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS],
+            btn_map: DEFAULT_CUSTOM_BTN_MAP,
         }
     }
 
@@ -1830,6 +1931,9 @@ impl CustomLcdLayout {
         self.widget_count = cnt as u8;
         for t in &mut self.knob_targets {
             *t = (*t).min(QK_DIRECT_MAX);
+        }
+        for act in &mut self.btn_map {
+            *act = CustomBtnAction::from_u8(*act) as u8;
         }
         let mut visible_knobs_per_page = [0usize; 7];
         for w in &mut self.widgets[..cnt] {
@@ -1918,6 +2022,7 @@ impl CustomLcdLayout {
             custom_banner: banner,
             widget_count: 0,
             widgets: [LcdWidget::empty(); CUSTOM_LCD_MAX_WIDGETS],
+            btn_map: DEFAULT_CUSTOM_BTN_MAP,
         };
         let push = |l: &mut Self, mut w: LcdWidget| {
             let i = l.widget_count as usize;
@@ -2015,11 +2120,30 @@ impl CustomLcdLayout {
         layout
     }
 
-    /// Encodes this layout in `OGL2` (`252 B`) multi-screen format.
+    /// Encodes this layout in `OGL3` (`256 B`) multi-screen format including `btn_map[0..4]`.
     pub fn encode(&self, out: &mut [u8; CUSTOM_LCD_WIRE_LEN]) {
         out.fill(0);
         out[0..4].copy_from_slice(&CUSTOM_LCD_MAGIC);
         out[4] = CUSTOM_LCD_VERSION;
+        self.write_v2_body(out);
+        for i in 0..4 {
+            out[250 + i] = CustomBtnAction::from_u8(self.btn_map[i]) as u8;
+        }
+        let crc = crc16_modbus(&out[0..254]);
+        out[254..256].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes this layout in legacy `OGL2` (`252 B`) format (for backward-compatibility tests).
+    pub fn encode_v2(&self, out: &mut [u8; CUSTOM_LCD_V2_WIRE_LEN]) {
+        out.fill(0);
+        out[0..4].copy_from_slice(&CUSTOM_LCD_MAGIC_V2);
+        out[4] = CUSTOM_LCD_VERSION_V2;
+        self.write_v2_body(out);
+        let crc = crc16_modbus(&out[0..250]);
+        out[250..252].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn write_v2_body(&self, out: &mut [u8]) {
         out[5] = self.screen_id.min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
         out[6] = self.flags;
         out[7..9].copy_from_slice(&self.bg_rgb565.to_le_bytes());
@@ -2043,8 +2167,6 @@ impl CustomLcdLayout {
             out[base + 11] = w.arg2;
             out[base + 12] = w.z_order;
         }
-        let crc = crc16_modbus(&out[0..250]);
-        out[250..252].copy_from_slice(&crc.to_le_bytes());
     }
 
     /// Encodes this layout in legacy `OGL1` (`223 B`) format (for backward-compatibility tests).
@@ -2076,14 +2198,30 @@ impl CustomLcdLayout {
         out[221..223].copy_from_slice(&crc.to_le_bytes());
     }
 
-    /// Decodes either `OGL2` (`252 B` multi-screen) OR legacy `OGL1` (`223 B`, auto-migrated to Screen 0).
+    /// Decodes `OGL3` (`256 B`), legacy `OGL2` (`252 B`, default `btn_map`), OR legacy `OGL1` (`223 B`, Screen 0 enabled + default `btn_map`).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() >= CUSTOM_LCD_V2_WIRE_LEN
+        let is_v3 = bytes.len() >= CUSTOM_LCD_V3_WIRE_LEN
             && bytes[0..4] == CUSTOM_LCD_MAGIC
-            && bytes[4] == CUSTOM_LCD_VERSION
-        {
-            let expected_crc = u16::from_le_bytes([bytes[250], bytes[251]]);
-            if crc16_modbus(&bytes[0..250]) != expected_crc {
+            && bytes[4] == CUSTOM_LCD_VERSION;
+        let is_v2 = bytes.len() >= CUSTOM_LCD_V2_WIRE_LEN
+            && bytes[0..4] == CUSTOM_LCD_MAGIC_V2
+            && bytes[4] == CUSTOM_LCD_VERSION_V2;
+        if is_v3 || is_v2 {
+            let (crc_off, btn_map) = if is_v3 {
+                (
+                    254usize,
+                    [
+                        CustomBtnAction::from_u8(bytes[250]) as u8,
+                        CustomBtnAction::from_u8(bytes[251]) as u8,
+                        CustomBtnAction::from_u8(bytes[252]) as u8,
+                        CustomBtnAction::from_u8(bytes[253]) as u8,
+                    ],
+                )
+            } else {
+                (250usize, DEFAULT_CUSTOM_BTN_MAP)
+            };
+            let expected_crc = u16::from_le_bytes([bytes[crc_off], bytes[crc_off + 1]]);
+            if crc16_modbus(&bytes[0..crc_off]) != expected_crc {
                 return None;
             }
             let cnt = bytes[30] as usize;
@@ -2122,6 +2260,7 @@ impl CustomLcdLayout {
                 custom_banner,
                 widget_count: cnt as u8,
                 widgets,
+                btn_map,
             };
             layout.sanitize();
             return Some(layout);
@@ -2174,12 +2313,13 @@ impl CustomLcdLayout {
             custom_banner,
             widget_count: cnt as u8,
             widgets,
+            btn_map: DEFAULT_CUSTOM_BTN_MAP,
         };
         layout.sanitize();
         Some(layout)
     }
 
-    /// Lightweight 32-bit digest for LCD dirty tracking without copying 252 B onto the stack.
+    /// Lightweight 32-bit digest for LCD dirty tracking without copying 256 B onto the stack.
     pub fn content_hash(&self) -> u32 {
         let mut h: u32 = 0x811C_9DC5;
         let mix = |h: &mut u32, b: u8| {
@@ -2188,6 +2328,7 @@ impl CustomLcdLayout {
         };
         mix(&mut h, self.screen_id);
         mix(&mut h, self.flags);
+        for b in self.btn_map { mix(&mut h, b); }
         for b in self.bg_rgb565.to_le_bytes() { mix(&mut h, b); }
         for b in self.accent_rgb565.to_le_bytes() { mix(&mut h, b); }
         for b in self.knob_targets { mix(&mut h, b); }
@@ -2296,9 +2437,10 @@ pub struct GlobalSettings {
     pub trrs_mic_enabled: bool,  // Enable TRRS headset mic input (SAI1 RX DATA02)
     pub trrs_mic_vol: u8,        // 0..=100 TRRS headset mic volume (default 80)
     pub trrs_mic_route: u8,      // 0=Phone/Cam, 1=Monitor Live, 2=USB Ch 3-4 Only
-    pub startup_view: u8,        // 0=Rig View, 1=Simplified (FSSD, default), 2=Custom
+    pub startup_view: u8,        // 0=Original (2x6 chain), 1=Simplified (rotary, default), 2=Custom
     pub fssd_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Simplified (FSSD) screen (`0..=235`)
-    pub home_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Home Rig View screen (`0..=235`)
+    pub home_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Original (2x6 chain) screen (`0..=235`)
+    pub fs_ab_hold_mode: u8,     // 0=Direct Looper (default), 1=Cycle Modes (Stomp->Scene->Preset->Looper)
 }
 
 impl Default for GlobalSettings {
@@ -2382,7 +2524,7 @@ pub fn recommend_input_trim_db(peak_linear: f32, current_trim_db: i8) -> i8 {
 }
 
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 87;
+    pub const WIRE_LEN: usize = 88;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -2451,6 +2593,7 @@ impl GlobalSettings {
             startup_view: STARTUP_VIEW_RIG_VIEW,
             fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
             home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
+            fs_ab_hold_mode: FS_AB_HOLD_DIRECT_LOOPER,
         }
     }
 
@@ -2521,6 +2664,7 @@ impl GlobalSettings {
             startup_view: STARTUP_VIEW_SIMPLIFIED,
             fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
             home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
+            fs_ab_hold_mode: FS_AB_HOLD_DIRECT_LOOPER,
         }
     }
 
@@ -2613,6 +2757,7 @@ impl GlobalSettings {
             out[81 + i] = self.fssd_quick_knobs[i].min(QK_DIRECT_MAX) + 1;
             out[84 + i] = self.home_quick_knobs[i].min(QK_DIRECT_MAX) + 1;
         }
+        out[87] = self.fs_ab_hold_mode.min(FS_AB_HOLD_CYCLE_MODES);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -2795,6 +2940,11 @@ impl GlobalSettings {
                 decode_quick_knob(bytes.get(85).copied(), DEFAULT_HOME_QUICK_KNOBS[1]),
                 decode_quick_knob(bytes.get(86).copied(), DEFAULT_HOME_QUICK_KNOBS[2]),
             ],
+            fs_ab_hold_mode: bytes
+                .get(87)
+                .copied()
+                .unwrap_or(FS_AB_HOLD_DIRECT_LOOPER)
+                .min(FS_AB_HOLD_CYCLE_MODES),
         })
     }
 }
