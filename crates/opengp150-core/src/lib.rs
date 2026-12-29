@@ -1562,6 +1562,9 @@ pub const CUSTOM_LCD_MAGIC: [u8; 4] = *b"OGL2";
 pub const CUSTOM_LCD_VERSION_V1: u8 = 1;
 pub const CUSTOM_LCD_VERSION: u8 = 2;
 pub const CUSTOM_LCD_MAX_WIDGETS: usize = 16;
+/// Hard cap on simultaneously visible SDF `RotaryKnob` widgets per frame so corrupt or
+/// overly dense layouts can never starve USB/switch polling on Cortex-M7F.
+pub const CUSTOM_LCD_MAX_ROTARY_KNOBS: usize = 6;
 pub const CUSTOM_LCD_V1_WIRE_LEN: usize = 223;
 pub const CUSTOM_LCD_V2_WIRE_LEN: usize = 252;
 pub const CUSTOM_LCD_WIRE_LEN: usize = CUSTOM_LCD_V2_WIRE_LEN;
@@ -1818,6 +1821,61 @@ impl CustomLcdLayout {
         (self.flags & CUSTOM_LCD_FLAG_ACTIVATE_VIEW) != 0
     }
 
+    /// Clamps header fields, widget coordinates/dimensions to `320×240`, hides invalid kinds or
+    /// zero-sized entries, and caps simultaneously visible `RotaryKnob` widgets to
+    /// [`CUSTOM_LCD_MAX_ROTARY_KNOBS`].
+    pub fn sanitize(&mut self) {
+        self.screen_id = self.screen_id.min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
+        let cnt = (self.widget_count as usize).min(CUSTOM_LCD_MAX_WIDGETS);
+        self.widget_count = cnt as u8;
+        for t in &mut self.knob_targets {
+            *t = (*t).min(QK_DIRECT_MAX);
+        }
+        let mut visible_knobs_per_page = [0usize; 7];
+        for w in &mut self.widgets[..cnt] {
+            if LcdWidgetKind::from_u8(w.kind).is_none() {
+                w.kind = LcdWidgetKind::ShapePrim as u8;
+                w.arg2 |= 0x10; // hidden
+                w.w = 0;
+                w.h = 0;
+                continue;
+            }
+            if w.x >= 320 || w.y >= 240 || w.w == 0 || w.h == 0 {
+                w.x = w.x.min(319);
+                w.y = w.y.min(239);
+                w.w = 0;
+                w.h = 0;
+                w.arg2 |= 0x10; // hidden
+                continue;
+            }
+            w.w = w.w.min(320 - w.x);
+            w.h = w.h.min(240 - w.y);
+            if w.kind == LcdWidgetKind::RotaryKnob as u8 && w.is_visible() {
+                let p = w.page();
+                if p == 0 {
+                    // Visible on all pages: hide only if any page would exceed the cap.
+                    if visible_knobs_per_page.iter().any(|&c| c >= CUSTOM_LCD_MAX_ROTARY_KNOBS) {
+                        w.arg2 |= 0x10; // hidden
+                    } else {
+                        for c in &mut visible_knobs_per_page {
+                            *c += 1;
+                        }
+                    }
+                } else {
+                    let pi = (p as usize - 1).min(6);
+                    if visible_knobs_per_page[pi] >= CUSTOM_LCD_MAX_ROTARY_KNOBS {
+                        w.arg2 |= 0x10; // hidden
+                    } else {
+                        visible_knobs_per_page[pi] += 1;
+                    }
+                }
+            }
+        }
+        for w in &mut self.widgets[cnt..] {
+            *w = LcdWidget::empty();
+        }
+    }
+
     /// Returns default per-screen layout (`0=Home` enabled, `1=FX Edit` & `2=Stomp Deck` disabled until opted-in).
     pub fn default_for_screen(screen_id: u8) -> Self {
         let sid = screen_id.min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
@@ -1953,6 +2011,7 @@ impl CustomLcdLayout {
                 layout.knob_targets = DEFAULT_FSSD_QUICK_KNOBS;
             }
         }
+        layout.sanitize();
         layout
     }
 
@@ -2050,7 +2109,7 @@ impl CustomLcdLayout {
                     z_order: bytes[base + 12],
                 };
             }
-            return Some(Self {
+            let mut layout = Self {
                 screen_id: bytes[5].min((CUSTOM_LCD_SCREEN_COUNT - 1) as u8),
                 flags: bytes[6],
                 bg_rgb565: u16::from_le_bytes([bytes[7], bytes[8]]),
@@ -2063,7 +2122,9 @@ impl CustomLcdLayout {
                 custom_banner,
                 widget_count: cnt as u8,
                 widgets,
-            });
+            };
+            layout.sanitize();
+            return Some(layout);
         }
 
         // Legacy v1 `OGL1` (`223 B`) backward-compatible decode -> Screen 0 enabled.
@@ -2100,7 +2161,7 @@ impl CustomLcdLayout {
                 z_order: i as u8,
             };
         }
-        Some(Self {
+        let mut layout = Self {
             screen_id: CUSTOM_LCD_SCREEN_HOME,
             flags: CUSTOM_LCD_FLAG_ENABLED,
             bg_rgb565: u16::from_le_bytes([bytes[5], bytes[6]]),
@@ -2113,7 +2174,9 @@ impl CustomLcdLayout {
             custom_banner,
             widget_count: cnt as u8,
             widgets,
-        })
+        };
+        layout.sanitize();
+        Some(layout)
     }
 
     /// Lightweight 32-bit digest for LCD dirty tracking without copying 252 B onto the stack.

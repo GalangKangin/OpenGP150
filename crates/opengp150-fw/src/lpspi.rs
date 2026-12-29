@@ -1216,55 +1216,131 @@ impl LcdSink for FbSink<'_> {
 #[unsafe(link_section = ".sdram_bss")]
 static UI_RENDER_CACHE: SpiSyncCell<UiRenderCache> = SpiSyncCell::new(UiRenderCache::new());
 
-/// Initializes `.sdram_bss` `UI_RENDER_CACHE` (`Option<CachedUiState>`) cleanly to `None` at boot.
+struct PendingLcdBands {
+    band_dirty: [bool; FB_BANDS],
+    bx0: [u16; FB_BANDS],
+    by0: [u16; FB_BANDS],
+    bx1: [u16; FB_BANDS],
+    by1: [u16; FB_BANDS],
+    need_te: bool,
+}
+
+impl PendingLcdBands {
+    const fn new() -> Self {
+        Self {
+            band_dirty: [false; FB_BANDS],
+            bx0: [LCD_WIDTH; FB_BANDS],
+            by0: [LCD_HEIGHT; FB_BANDS],
+            bx1: [0; FB_BANDS],
+            by1: [0; FB_BANDS],
+            need_te: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.band_dirty = [false; FB_BANDS];
+        self.bx0 = [LCD_WIDTH; FB_BANDS];
+        self.by0 = [LCD_HEIGHT; FB_BANDS];
+        self.bx1 = [0; FB_BANDS];
+        self.by1 = [0; FB_BANDS];
+        self.need_te = false;
+    }
+
+    fn merge_from(&mut self, sink: &FbSink<'_>) -> u32 {
+        let mut added_px = 0u32;
+        for b in 0..FB_BANDS {
+            if !sink.band_dirty[b] {
+                continue;
+            }
+            let w = (sink.bx1[b].saturating_sub(sink.bx0[b]) as u32) + 1;
+            let h = (sink.by1[b].saturating_sub(sink.by0[b]) as u32) + 1;
+            added_px = added_px.saturating_add(w * h);
+            if !self.band_dirty[b] {
+                self.band_dirty[b] = true;
+                self.bx0[b] = sink.bx0[b];
+                self.by0[b] = sink.by0[b];
+                self.bx1[b] = sink.bx1[b];
+                self.by1[b] = sink.by1[b];
+            } else {
+                self.bx0[b] = self.bx0[b].min(sink.bx0[b]);
+                self.by0[b] = self.by0[b].min(sink.by0[b]);
+                self.bx1[b] = self.bx1[b].max(sink.bx1[b]);
+                self.by1[b] = self.by1[b].max(sink.by1[b]);
+            }
+        }
+        added_px
+    }
+}
+
+#[unsafe(link_section = ".sdram_bss")]
+static LCD_PENDING_BANDS: SpiSyncCell<PendingLcdBands> = SpiSyncCell::new(PendingLcdBands::new());
+
+/// Initializes `.sdram_bss` `UI_RENDER_CACHE` (`Option<CachedUiState>`) and pending bands at boot.
 pub unsafe fn reset_ui_cache() {
-    unsafe { UI_RENDER_CACHE.get_mut().invalidate() };
+    unsafe {
+        UI_RENDER_CACHE.get_mut().invalidate();
+        LCD_PENDING_BANDS.get_mut().clear();
+    }
+}
+
+/// Flushes at most 2 consecutive dirty bands (`<= 60` rows, `<= 19,200 px`) from `LCD_FB` over
+/// LPSPI4 so USB-MIDI RX and footswitch scans always interleave cleanly during large redraws.
+/// Returns `true` if more dirty bands remain queued.
+pub unsafe fn lcd_flush_pending_slice() -> bool {
+    let pending = unsafe { LCD_PENDING_BANDS.get_mut() };
+    let Some(first) = pending.band_dirty.iter().position(|&d| d) else {
+        pending.need_te = false;
+        return false;
+    };
+    if pending.need_te {
+        pending.need_te = false;
+        unsafe { wait_te_vsync_bounded(8) };
+    }
+    let x0 = pending.bx0[first];
+    let x1 = pending.bx1[first];
+    let y0 = pending.by0[first];
+    let mut y1 = pending.by1[first];
+    pending.band_dirty[first] = false;
+    pending.bx0[first] = LCD_WIDTH;
+    pending.by0[first] = LCD_HEIGHT;
+    pending.bx1[first] = 0;
+    pending.by1[first] = 0;
+
+    let next = first + 1;
+    if next < FB_BANDS
+        && pending.band_dirty[next]
+        && pending.bx0[next] == x0
+        && pending.bx1[next] == x1
+        && pending.by0[next] <= y1.saturating_add(1)
+    {
+        y1 = pending.by1[next];
+        pending.band_dirty[next] = false;
+        pending.bx0[next] = LCD_WIDTH;
+        pending.by0[next] = LCD_HEIGHT;
+        pending.bx1[next] = 0;
+        pending.by1[next] = 0;
+    }
+
+    unsafe { lcd_stream_fb_rect(x0, y0, x1, y1) };
+    pending.band_dirty.iter().any(|&d| d)
 }
 
 /// Renders the shared `opengp150_core::lcd_ui` frame into the SDRAM shadow framebuffer,
-/// waits for ST7789V TE VSync on large updates, and bursts only dirty bands over LPSPI4.
-pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) {
+/// merges dirty bands into `LCD_PENDING_BANDS`, and flushes one bounded LPSPI4 slice.
+/// Returns `true` if additional dirty bands remain to be flushed on subsequent main-loop ticks.
+pub unsafe fn lcd_render_status(state: &LcdUiState<'_>, full_clear: bool) -> bool {
     let fb = unsafe { LCD_FB.get_mut() };
     let mut sink = FbSink::new(fb);
     let cache = unsafe { UI_RENDER_CACHE.get_mut() };
     render_ui_frame(&mut sink, cache, state, full_clear);
 
-    let mut total_dirty_px = 0u32;
-    for b in 0..FB_BANDS {
-        if sink.band_dirty[b] {
-            let w = (sink.bx1[b].saturating_sub(sink.bx0[b]) as u32) + 1;
-            let h = (sink.by1[b].saturating_sub(sink.by0[b]) as u32) + 1;
-            total_dirty_px = total_dirty_px.saturating_add(w * h);
-        }
+    let pending = unsafe { LCD_PENDING_BANDS.get_mut() };
+    let added_px = pending.merge_from(&sink);
+    if added_px == 0 && !pending.band_dirty.iter().any(|&d| d) {
+        return false;
     }
-    if total_dirty_px == 0 {
-        return;
+    if added_px >= 2048 {
+        pending.need_te = true;
     }
-    if total_dirty_px >= 2048 {
-        unsafe { wait_te_vsync_bounded(18) };
-    }
-    // Coalesce consecutive dirty bands sharing the exact same horizontal span.
-    let mut b = 0usize;
-    while b < FB_BANDS {
-        if !sink.band_dirty[b] {
-            b += 1;
-            continue;
-        }
-        let x0 = sink.bx0[b];
-        let x1 = sink.bx1[b];
-        let y0 = sink.by0[b];
-        let mut y1 = sink.by1[b];
-        let mut next = b + 1;
-        while next < FB_BANDS
-            && sink.band_dirty[next]
-            && sink.bx0[next] == x0
-            && sink.bx1[next] == x1
-            && sink.by0[next] <= y1.saturating_add(1)
-        {
-            y1 = sink.by1[next];
-            next += 1;
-        }
-        unsafe { lcd_stream_fb_rect(x0, y0, x1, y1) };
-        b = next;
-    }
+    unsafe { lcd_flush_pending_slice() }
 }

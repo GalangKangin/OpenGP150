@@ -713,6 +713,7 @@ pub struct OpenGp150App {
     selected_ble: Option<String>,
     ble_scan_rx: Option<mpsc::Receiver<Result<Vec<BleDeviceInfo>, String>>>,
     ble_connect_rx: Option<mpsc::Receiver<Result<Link, String>>>,
+    usb_connect_rx: Option<mpsc::Receiver<Result<(TargetLink, UsbHydrateSnapshot), String>>>,
     link: Option<TargetLink>,
     demo_mode: bool,
     midi_test_ch: u8,
@@ -854,6 +855,7 @@ pub struct OpenGp150App {
     custom_lcd_screens: [CustomLcdLayout; opengp150_core::CUSTOM_LCD_SCREEN_COUNT],
     custom_lcd_active_screen: usize,
     custom_lcd_preview_page: u8,
+    custom_lcd_preview_cache: Option<(u64, egui::TextureHandle)>,
     global_filter_idx: u8,
     global_collapsed: [bool; 6],
     last_dir: Option<PathBuf>,
@@ -861,6 +863,82 @@ pub struct OpenGp150App {
     last_toast_src: String,
     toast: Option<(String, ToastKind, std::time::Instant)>,
     qa_shots: Option<DesktopQaShotRunner>,
+}
+
+struct UsbHydrateSnapshot {
+    preset: Option<Result<Preset, String>>,
+    custom_info: Option<CustomFwInfo>,
+    custom_telemetry: Option<CustomTelemetry>,
+    custom_nam_diag: Option<CustomNamDiag>,
+    custom_dsp_report: Option<CustomDspTestReport>,
+    audio_cfg: Option<AudioEngineConfig>,
+    whitebox: Option<WhiteboxSpec>,
+    global: Option<GlobalSettings>,
+    tuner: Option<TunerState>,
+    drum: Option<DrumState>,
+    ctrl_map: Option<PresetControlMap>,
+    stomp_cfg: Option<(u8, [opengp150_core::midi::StompAssign; opengp150_core::midi::STOMP_SLOT_COUNT])>,
+    cc_maps: Option<(MidiLearnState, [opengp150_core::midi::MidiCcParamMap; opengp150_core::midi::MIDI_CC_MAP_COUNT])>,
+    midi_diag: Option<MidiDiagSnapshot>,
+    bt_diag: Option<[u8; 32]>,
+    slot_long_names: Option<(Vec<(bool, String)>, Vec<(bool, String)>)>,
+    scenes: Option<PresetScenes>,
+    looper: Option<LooperStatus>,
+    custom_lcd_screens: [Option<CustomLcdLayout>; opengp150_core::CUSTOM_LCD_SCREEN_COUNT],
+    lib_slots: Option<Vec<SlotEntry>>,
+}
+
+fn hydrate_usb_link(target: &mut TargetLink, lib_kind: LibraryKind) -> UsbHydrateSnapshot {
+    let mut snap = UsbHydrateSnapshot {
+        preset: None,
+        custom_info: None,
+        custom_telemetry: None,
+        custom_nam_diag: None,
+        custom_dsp_report: None,
+        audio_cfg: None,
+        whitebox: None,
+        global: None,
+        tuner: None,
+        drum: None,
+        ctrl_map: None,
+        stomp_cfg: None,
+        cc_maps: None,
+        midi_diag: None,
+        bt_diag: None,
+        slot_long_names: None,
+        scenes: None,
+        looper: None,
+        custom_lcd_screens: [None; opengp150_core::CUSTOM_LCD_SCREEN_COUNT],
+        lib_slots: None,
+    };
+    if target.session_mode() == Some(0) {
+        return snap;
+    }
+    snap.preset = Some(target.read_preset(None));
+    snap.custom_info = target.custom_info().ok();
+    if snap.custom_info.is_some() {
+        snap.custom_telemetry = target.custom_telemetry().ok();
+        snap.custom_nam_diag = target.read_nam_diag().ok();
+        snap.custom_dsp_report = target.custom_dsp_test(None, 8).ok();
+        snap.audio_cfg = target.get_audio_cfg().ok();
+        snap.whitebox = target.get_whitebox().ok();
+        snap.global = target.get_global().ok();
+        snap.tuner = target.get_tuner().ok();
+        snap.drum = target.get_drum().ok();
+        snap.ctrl_map = target.get_ctrl_map().ok();
+        snap.stomp_cfg = target.get_stomp_config().ok();
+        snap.cc_maps = target.get_cc_maps().ok();
+        snap.midi_diag = target.get_midi_diag().ok();
+        snap.bt_diag = target.bt_diag().ok();
+        snap.slot_long_names = target.read_slot_long_names().ok();
+        snap.scenes = target.get_scenes().ok();
+        snap.looper = target.get_looper_status().ok();
+        for sid in 0..opengp150_core::CUSTOM_LCD_SCREEN_COUNT {
+            snap.custom_lcd_screens[sid] = target.get_custom_lcd_layout_screen(sid as u8).ok();
+        }
+    }
+    snap.lib_slots = target.read_library_slots(lib_kind).ok();
+    snap
 }
 
 struct DesktopQaShotRunner {
@@ -1091,6 +1169,7 @@ impl Default for OpenGp150App {
             ],
             custom_lcd_active_screen: 0,
             custom_lcd_preview_page: 0,
+            custom_lcd_preview_cache: None,
             global_filter_idx: prefs.global_filter_idx,
             global_collapsed: prefs.global_collapsed,
             last_dir: prefs.last_dir.map(PathBuf::from),
@@ -1102,6 +1181,7 @@ impl Default for OpenGp150App {
             selected_ble: None,
             ble_scan_rx: None,
             ble_connect_rx: None,
+            usb_connect_rx: None,
             midi_test_ch: 1,
             midi_test_cc: 21,
             midi_test_val: 127,
@@ -1585,12 +1665,137 @@ impl OpenGp150App {
         self.ble_connected = bt[2] >= 2 || bt[3] >= 8;
     }
 
-    fn connect_hardware(&mut self) {
-        let filter = self.selected_port.as_deref();
-        match Link::connect(filter) {
-            Ok(link) => self.activate_link(TargetLink::Hardware(link)),
-            Err(e) => self.status_msg = format!("Connect error: {e}"),
+    fn apply_usb_hydrate_snapshot(&mut self, target: TargetLink, snap: UsbHydrateSnapshot) {
+        self.consecutive_link_errors = 0;
+        let label = target.label().to_string();
+        if !target.is_virtual() && target.session_mode() == Some(0) {
+            self.custom_info = None;
+            self.custom_telemetry = None;
+            self.custom_nam_diag = None;
+            self.custom_dsp_report = None;
+            self.demo_mode = false;
+            self.workspace_view = WorkspaceView::System;
+            self.system_tab = SystemTab::Firmware;
+            self.status_msg = format!(
+                "Connected to {label} (Stock USB Bootloader — ready to flash .bin)."
+            );
+            self.link = Some(target);
+            return;
         }
+        if let Some(res) = snap.preset {
+            match res {
+                Ok(p) => {
+                    self.target_slot = normalize_preset_slot(p.slot);
+                    self.name_draft = p.name.clone();
+                    self.preset = p;
+                    self.cache_current_preset_name();
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                    self.preset_dirty = false;
+                    self.status_msg = format!("Connected to {label}; loaded active preset.");
+                }
+                Err(e) => {
+                    self.status_msg = format!("Connected to {label} (preset read skipped: {e})");
+                }
+            }
+        }
+        self.custom_info = snap.custom_info;
+        if self.custom_info.is_some() {
+            self.custom_telemetry = snap.custom_telemetry;
+            self.custom_nam_diag = snap.custom_nam_diag;
+            self.custom_dsp_report = snap.custom_dsp_report;
+            if let Some(cfg) = snap.audio_cfg {
+                self.audio_cfg = cfg;
+            }
+            if let Some(wb) = snap.whitebox {
+                self.whitebox_name = wb.name_str().to_string();
+                self.whitebox = wb;
+                self.whitebox_text = export_whitebox_netlist_text(&self.whitebox);
+                self.whitebox_text_err = None;
+                self.whitebox_inspect_choice = if self.whitebox.enabled {
+                    BUILTIN_AMP_COUNT
+                } else {
+                    (self.whitebox.active_schematic_id as usize).min(BUILTIN_AMP_COUNT - 1)
+                };
+            }
+            if let Some(g) = snap.global {
+                self.global = g;
+            }
+            if let Some(t) = snap.tuner {
+                self.tuner = t;
+            }
+            if let Some(d) = snap.drum {
+                self.drum = d;
+            }
+            if let Some(m) = snap.ctrl_map {
+                self.ctrl_map = m;
+            }
+            if let Some((fs_mode, stomps)) = snap.stomp_cfg {
+                self.global.footswitch_mode = fs_mode;
+                self.midi_cfg.stomps = stomps;
+            }
+            if let Some((learn, maps)) = snap.cc_maps {
+                self.midi_learn = learn;
+                self.midi_cfg.cc_maps = maps;
+            }
+            if let Some(md) = snap.midi_diag {
+                self.last_midi_rx_total =
+                    md.usb_midi_rx as u64 + md.ble_midi_rx as u64 + md.trs_midi_rx as u64;
+                self.midi_diag = md;
+            }
+            if let Some(bt) = snap.bt_diag {
+                self.apply_bt_diag(&bt);
+            }
+            if let Some((nams, cabs)) = snap.slot_long_names {
+                self.nam_slot_names = nams;
+                self.cab_slot_names = cabs;
+            }
+            if let Some(sc) = snap.scenes {
+                self.scenes = sc;
+            }
+            if let Some(lp) = snap.looper {
+                self.looper = lp;
+            }
+            for (sid, opt) in snap.custom_lcd_screens.into_iter().enumerate() {
+                if let Some(layout) = opt {
+                    self.custom_lcd_screens[sid] = layout;
+                }
+            }
+            self.custom_lcd_preview_cache = None;
+        } else {
+            self.custom_telemetry = None;
+            self.custom_dsp_report = None;
+        }
+        if let Some(entries) = snap.lib_slots {
+            self.lib_slots = entries;
+        }
+        self.demo_mode = false;
+        self.preset_name_scan_next = if self.custom_info.is_some() {
+            Some(PRESET_SLOT_MIN)
+        } else {
+            None
+        };
+        self.link = Some(target);
+        self.reset_ota_state();
+    }
+
+    fn connect_hardware(&mut self) {
+        if self.usb_connect_rx.is_some() {
+            return;
+        }
+        let filter = self.selected_port.clone();
+        let lib_kind = self.lib_kind;
+        let (tx, rx) = mpsc::channel();
+        self.usb_connect_rx = Some(rx);
+        self.status_msg = "Connecting via USB-MIDI...".to_string();
+        std::thread::spawn(move || {
+            let res = Link::connect(filter.as_deref()).map(|link| {
+                let mut target = TargetLink::Hardware(link);
+                let snap = hydrate_usb_link(&mut target, lib_kind);
+                (target, snap)
+            });
+            let _ = tx.send(res);
+        });
     }
 
     fn start_ble_scan(&mut self) {
@@ -1622,6 +1827,18 @@ impl OpenGp150App {
     }
 
     fn poll_ble_tasks(&mut self, ctx: &egui::Context) {
+        if self.usb_connect_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        if let Some(rx) = self.usb_connect_rx.as_ref()
+            && let Ok(res) = rx.try_recv()
+        {
+            self.usb_connect_rx = None;
+            match res {
+                Ok((link, snap)) => self.apply_usb_hydrate_snapshot(link, snap),
+                Err(e) => self.status_msg = format!("USB connect failed: {e}"),
+            }
+        }
         if self.ble_scan_rx.is_some() || self.ble_connect_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -1778,6 +1995,7 @@ impl OpenGp150App {
         self.persist_prefs();
         self.ble_scan_rx = None;
         self.ble_connect_rx = None;
+        self.usb_connect_rx = None;
         self.fw_flash_rx = None;
         self.lib_upload = None;
         self.preset_name_scan_next = None;
@@ -1908,7 +2126,7 @@ impl OpenGp150App {
             }
             let telem = match link.custom_telemetry_with_gr_timeout(
                 edit_gr_slot,
-                std::time::Duration::from_millis(if is_ble { 1200 } else { 350 }),
+                std::time::Duration::from_millis(if is_ble { 1200 } else { 450 }),
             ) {
                 Ok(t) => {
                     self.consecutive_link_errors = 0;
@@ -1916,7 +2134,7 @@ impl OpenGp150App {
                 }
                 Err(e) => {
                     self.consecutive_link_errors = self.consecutive_link_errors.saturating_add(1);
-                    let limit = if is_ble { 3 } else { 2 };
+                    let limit = if is_ble { 3 } else { 3 };
                     if is_disconnect_err(&e) || self.consecutive_link_errors >= limit {
                         let msg = format!("Hardware disconnected ({e}) — switched to Demo mode.");
                         self.disconnect_hardware();
@@ -3710,6 +3928,7 @@ impl OpenGp150App {
 
                     let busy_ble = self.ble_connect_rx.is_some()
                         || self.ble_scan_rx.is_some()
+                        || self.usb_connect_rx.is_some()
                         || self.fw_flash_rx.is_some();
                     match &self.link {
                         None => {
@@ -3728,7 +3947,12 @@ impl OpenGp150App {
                             {
                                 self.connect_ble_hardware();
                             }
-                            let usb_btn = egui::Button::new(RichText::new("USB").small().strong())
+                            let usb_lbl = if self.usb_connect_rx.is_some() {
+                                "USB..."
+                            } else {
+                                "USB"
+                            };
+                            let usb_btn = egui::Button::new(RichText::new(usb_lbl).small().strong())
                                 .fill(pal.card_alt);
                             if ui
                                 .add_enabled(!busy_ble, usb_btn)
@@ -3816,7 +4040,9 @@ impl OpenGp150App {
                                 }
                             });
                         ui.horizontal(|ui| {
-                            let busy = self.fw_flash_rx.is_some() || self.ble_connect_rx.is_some();
+                            let busy = self.fw_flash_rx.is_some()
+                                || self.ble_connect_rx.is_some()
+                                || self.usb_connect_rx.is_some();
                             if ui.add_enabled(!busy, egui::Button::new("Scan USB")).clicked() {
                                 self.refresh_ports();
                             }
@@ -16809,12 +17035,53 @@ impl OpenGp150App {
         });
     }
 
-    fn render_custom_lcd_preview_texture(&self, ctx: &egui::Context) -> egui::TextureHandle {
-        let mut sink = UiLcdPreviewSink::new();
-        let mut cache = opengp150_core::lcd_ui::UiRenderCache::new();
+    fn render_custom_lcd_preview_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
         let sid = self
             .custom_lcd_active_screen
             .min(opengp150_core::CUSTOM_LCD_SCREEN_COUNT - 1);
+        let active_layout = &self.custom_lcd_screens[sid];
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u64 = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix_u64(&mut h, sid as u64);
+        mix_u64(&mut h, active_layout.content_hash() as u64);
+        mix_u64(&mut h, self.custom_lcd_preview_page as u64);
+        mix_u64(&mut h, self.preset.slot as u64);
+        mix_u64(&mut h, u64::from(self.preset_dirty));
+        for &b in self.preset.name.as_bytes() {
+            mix_u64(&mut h, b as u64);
+        }
+        let sel = self.selected_slot_idx.min(11);
+        mix_u64(&mut h, sel as u64);
+        mix_u64(&mut h, self.preset.modules[sel].effect_id as u64);
+        mix_u64(&mut h, self.scenes.active_scene as u64);
+        mix_u64(&mut h, u64::from(self.link.is_some()));
+        mix_u64(&mut h, u64::from(self.bt_enabled));
+        mix_u64(&mut h, self.drum.bpm as u64);
+        mix_u64(&mut h, self.global.output_vol as u64);
+        mix_u64(&mut h, self.global.input_level_db as u8 as u64);
+        mix_u64(&mut h, self.midi_diag.stomp_active_mask as u64);
+        mix_u64(
+            &mut h,
+            u64::from(self.custom_telemetry.is_some_and(|t| t.exp1_b_active)),
+        );
+        for m in &self.preset.modules {
+            mix_u64(&mut h, m.effect_id as u64);
+            mix_u64(&mut h, u64::from(m.enabled));
+            for &p in &m.params[..6] {
+                mix_u64(&mut h, p.to_bits() as u64);
+            }
+        }
+        if let Some((prev_h, ref tex)) = self.custom_lcd_preview_cache
+            && prev_h == h
+        {
+            return tex.clone();
+        }
+
+        let mut sink = UiLcdPreviewSink::new();
+        let mut cache = opengp150_core::lcd_ui::UiRenderCache::new();
         let active_layout = &self.custom_lcd_screens[sid];
         let mut active_mask = 0u16;
         let mut empty_mask = 0u16;
@@ -16969,7 +17236,9 @@ impl OpenGp150App {
         };
         opengp150_core::lcd_ui::render_ui_frame(&mut sink, &mut cache, &state, true);
         let img = sink.to_color_image();
-        ctx.load_texture("opengp150_custom_lcd_preview", img, egui::TextureOptions::NEAREST)
+        let tex = ctx.load_texture("opengp150_custom_lcd_preview", img, egui::TextureOptions::NEAREST);
+        self.custom_lcd_preview_cache = Some((h, tex.clone()));
+        tex
     }
 
     fn render_custom_lcd_maker_window(&mut self, ctx: &egui::Context, pal: Palette) {

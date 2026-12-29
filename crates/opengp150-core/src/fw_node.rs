@@ -6007,6 +6007,7 @@ impl FwNode {
     pub fn set_custom_lcd_screen(&mut self, screen_id: u8, mut layout: CustomLcdLayout) {
         let sid = screen_id.min((crate::CUSTOM_LCD_SCREEN_COUNT - 1) as u8);
         layout.screen_id = sid;
+        layout.sanitize();
         *self.custom_lcd_screen_mut(sid) = layout;
     }
 

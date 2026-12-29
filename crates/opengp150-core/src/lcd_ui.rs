@@ -1578,6 +1578,8 @@ fn stomp_cfg_digest(cfg: &crate::midi::PresetMidiConfig) -> u16 {
 /// Persistent frame diff cache (placed in `.sdram_bss` on firmware, heap/stack on emulator).
 pub struct UiRenderCache {
     prev: Option<CachedUiState>,
+    custom_widget_hashes: [u32; crate::CUSTOM_LCD_MAX_WIDGETS],
+    custom_widget_valid: u16,
 }
 
 impl Default for UiRenderCache {
@@ -1588,10 +1590,15 @@ impl Default for UiRenderCache {
 
 impl UiRenderCache {
     pub const fn new() -> Self {
-        Self { prev: None }
+        Self {
+            prev: None,
+            custom_widget_hashes: [0; crate::CUSTOM_LCD_MAX_WIDGETS],
+            custom_widget_valid: 0,
+        }
     }
     pub fn invalidate(&mut self) {
         self.prev = None;
+        self.custom_widget_valid = 0;
     }
 }
 
@@ -2591,7 +2598,26 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         }
 
         if custom_active {
-            render_custom_lcd_page(sink, state, &preset_name, redraw_all);
+            let custom_page_changed = prev_opt
+                .map(|p| {
+                    state.page == UiPage::BlockParams
+                        && (p.param_cursor / 3) != (state.param_cursor / 3)
+                })
+                .unwrap_or(false);
+            let toast_changed = prev_opt
+                .map(|p| p.mode_toast_hash != cur_snap.mode_toast_hash)
+                .unwrap_or(false);
+            let custom_full = redraw_all || custom_page_changed;
+            if custom_full || toast_changed {
+                cache.custom_widget_valid = 0;
+            }
+            render_custom_lcd_page_cached(
+                sink,
+                Some((&mut cache.custom_widget_hashes, &mut cache.custom_widget_valid)),
+                state,
+                &preset_name,
+                custom_full,
+            );
             if let Some(toast) = state.mode_toast {
                 lcd_draw_rect(sink, 72, 102, 176, 36, rgb565(18, 22, 28));
                 draw_box_outline(sink, 72, 102, 176, 36, 2, AMBER);
@@ -6059,19 +6085,33 @@ fn draw_rotary_dial_sdf<S: LcdSink>(
     let arc_col = if active { accent } else { UI_MATTE_ACCENT_DIM };
     let dot_col = if active { UI_MATTE_TEXT_PRI } else { UI_MATTE_TEXT_DIM };
 
+    const MAX_R2: i32 = (BOX_R + 1) * (BOX_R + 1);
     for dy in -BOX_R..=BOX_R {
         let py = cy + dy;
         if !(0..LCD_HEIGHT as i32).contains(&py) {
             continue;
         }
         let dy_q4 = dy << 4;
+        let dy2 = dy * dy;
+        let mut run_active = false;
+        let mut run_x0 = 0i32;
+        let mut run_x1 = 0i32;
+        let mut run_col = bg;
         for dx in -BOX_R..=BOX_R {
             let px = cx + dx;
             if !(0..LCD_WIDTH as i32).contains(&px) {
                 continue;
             }
+            let r2 = dx * dx + dy2;
+            if r2 > MAX_R2 {
+                if run_active {
+                    sink.fill_solid(run_x0 as u16, py as u16, run_x1 as u16, py as u16, run_col);
+                    run_active = false;
+                }
+                continue;
+            }
             let dx_q4 = dx << 4;
-            let d_q4 = isqrt_u32(((dx * dx + dy * dy) << 8) as u32) as i32;
+            let d_q4 = isqrt_u32((r2 << 8) as u32) as i32;
             let mut out = bg;
 
             // Layer 1: Clean matte circular center disc + 1 px machined rim (zero square outline)
@@ -6137,8 +6177,24 @@ fn draw_rotary_dial_sdf<S: LcdSink>(
             }
 
             if out != bg {
-                sink.fill_solid(px as u16, py as u16, px as u16, py as u16, out);
+                if run_active && out == run_col && px == run_x1 + 1 {
+                    run_x1 = px;
+                } else {
+                    if run_active {
+                        sink.fill_solid(run_x0 as u16, py as u16, run_x1 as u16, py as u16, run_col);
+                    }
+                    run_active = true;
+                    run_x0 = px;
+                    run_x1 = px;
+                    run_col = out;
+                }
+            } else if run_active {
+                sink.fill_solid(run_x0 as u16, py as u16, run_x1 as u16, py as u16, run_col);
+                run_active = false;
             }
+        }
+        if run_active {
+            sink.fill_solid(run_x0 as u16, py as u16, run_x1 as u16, py as u16, run_col);
         }
     }
 }
@@ -6984,6 +7040,67 @@ pub fn render_custom_lcd_page<S: LcdSink>(
     preset_name: &[u8; 13],
     redraw_all: bool,
 ) {
+    render_custom_lcd_page_cached(sink, None, state, preset_name, redraw_all);
+}
+
+#[inline]
+fn fnv_u8(h: &mut u32, b: u8) {
+    *h ^= b as u32;
+    *h = h.wrapping_mul(0x0100_0193);
+}
+
+#[inline]
+fn fnv_bytes(h: &mut u32, bytes: &[u8]) {
+    for &b in bytes {
+        fnv_u8(h, b);
+    }
+}
+
+#[inline]
+fn hash_quick_knob_view(h: &mut u32, q: &QuickKnobView) {
+    fnv_u8(h, q.label_len);
+    let ll = (q.label_len as usize).min(q.label.len());
+    fnv_bytes(h, &q.label[..ll]);
+    fnv_u8(h, q.value_len);
+    let vl = (q.value_len as usize).min(q.value.len());
+    fnv_bytes(h, &q.value[..vl]);
+    fnv_u8(h, q.pct);
+    fnv_u8(h, u8::from(q.accent_amber));
+}
+
+#[inline]
+fn widget_rects_overlap(ax0: u16, ay0: u16, ax1: u16, ay1: u16, bx0: u16, by0: u16, bx1: u16, by1: u16) -> bool {
+    ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+#[inline]
+fn widget_effective_rect(w: &crate::LcdWidget, kind: crate::LcdWidgetKind) -> (u16, u16, u16, u16) {
+    let x = w.x.min(LCD_WIDTH - 1);
+    let y = w.y.min(LCD_HEIGHT - 1);
+    let rw = w.w.min(LCD_WIDTH - x);
+    let rh = w.h.min(LCD_HEIGHT - y);
+    if kind == crate::LcdWidgetKind::RotaryKnob {
+        let cx = (x + rw / 2).clamp(38, LCD_WIDTH - 38);
+        let cy = (y + rh / 2).clamp(40, LCD_HEIGHT - 44);
+        let rx0 = cx.saturating_sub(38).min(x);
+        let ry0 = cy.saturating_sub(41).min(y);
+        let rx1 = cx.saturating_add(38).max(x.saturating_add(rw)).min(LCD_WIDTH);
+        let ry1 = cy.saturating_add(45).max(y.saturating_add(rh)).min(LCD_HEIGHT);
+        (rx0, ry0, rx1, ry1)
+    } else {
+        (x, y, x.saturating_add(rw), y.saturating_add(rh))
+    }
+}
+
+#[inline(never)]
+#[allow(unused_unsafe)]
+fn render_custom_lcd_page_cached<S: LcdSink>(
+    sink: &mut S,
+    mut widget_cache: Option<(&mut [u32; crate::CUSTOM_LCD_MAX_WIDGETS], &mut u16)>,
+    state: &LcdUiState<'_>,
+    preset_name: &[u8; 13],
+    redraw_all: bool,
+) {
     let layout = state.custom_lcd;
     let bg = layout.bg_rgb565;
     let accent = if layout.accent_rgb565 != 0 {
@@ -7041,25 +7158,200 @@ pub fn render_custom_lcd_page<S: LcdSink>(
         order_idx[j] = key;
     }
 
+    let resolve_single = |target_id: u8| -> QuickKnobView {
+        if let (Some(eids), Some(params)) = (state.custom_eids, state.custom_params) {
+            build_custom_quick_knobs(
+                [target_id, 0, 0],
+                state.global.output_vol,
+                state.clock_bpm.max(40),
+                state.global.input_level_db,
+                eids,
+                params,
+                (state.selected_block as usize).min(11),
+                0xFF,
+            )[0]
+        } else {
+            match target_id {
+                0 => {
+                    let vol = state.global.output_vol.min(100);
+                    let mut vb = [b' '; 10];
+                    let vn = fmt_u16_trimmed(vol as u16, b"%", &mut vb);
+                    QuickKnobView::new(b"P-VOL", &vb[..vn], vol, false)
+                }
+                1 => {
+                    let b = state.clock_bpm.clamp(40, 240);
+                    let mut bb = [b' '; 10];
+                    let bn = fmt_u16_trimmed(b, b"", &mut bb);
+                    QuickKnobView::new(b"BPM", &bb[..bn], (((b - 40) as u32) * 100 / 200) as u8, false)
+                }
+                3 => {
+                    let mut db = [b' '; 10];
+                    let dn = fmt_i8_db_trimmed(state.global.input_level_db.clamp(-20, 20), &mut db);
+                    QuickKnobView::new(b"In dB", &db[..dn], 50, false)
+                }
+                _ => QuickKnobView::new(b"PARAM", b"--", 0, false),
+            }
+        }
+    };
+
+    // Compute per-widget dynamic state hashes and dirty mask (with Z-order overlap propagation).
+    let mut new_hashes = [0u32; crate::CUSTOM_LCD_MAX_WIDGETS];
+    let mut dirty_mask: u16 = 0;
+    let mut vis_mask: u16 = 0;
+    let mut stomp_hash_opt: Option<u16> = None;
+    let mut drawn_rotary_cap = 0usize;
+    let mut rects = [(0u16, 0u16, 0u16, 0u16); crate::CUSTOM_LCD_MAX_WIDGETS];
+    for &raw_idx in &order_idx[..count] {
+        let idx = raw_idx as usize;
+        let w = &layout.widgets[idx];
+        if !w.is_visible() || !w.visible_on_page(active_page) || w.x >= LCD_WIDTH || w.y >= LCD_HEIGHT {
+            continue;
+        }
+        let rw = w.w.min(LCD_WIDTH - w.x);
+        let rh = w.h.min(LCD_HEIGHT - w.y);
+        if rw == 0 || rh == 0 {
+            continue;
+        }
+        let Some(kind) = crate::LcdWidgetKind::from_u8(w.kind) else {
+            continue;
+        };
+        if kind == crate::LcdWidgetKind::RotaryKnob {
+            if drawn_rotary_cap >= crate::CUSTOM_LCD_MAX_ROTARY_KNOBS {
+                continue;
+            }
+            drawn_rotary_cap += 1;
+        }
+        vis_mask |= 1 << idx;
+        rects[idx] = widget_effective_rect(w, kind);
+
+        let mut h: u32 = 0x811C_9DC5;
+        fnv_u8(&mut h, w.kind);
+        match kind {
+            crate::LcdWidgetKind::TopMeter => {
+                fnv_u8(&mut h, state.input_meter_level.min(100));
+                fnv_u8(&mut h, u8::from(state.input_meter_clip));
+                fnv_u8(&mut h, state.meter_level.min(100));
+                fnv_u8(&mut h, u8::from(state.meter_clip));
+            }
+            crate::LcdWidgetKind::BodyMeter => {
+                fnv_u8(&mut h, state.meter_level.min(100));
+                fnv_u8(&mut h, u8::from(state.meter_clip));
+            }
+            crate::LcdWidgetKind::PresetTitle => {
+                fnv_bytes(&mut h, &state.slot.to_le_bytes());
+                fnv_u8(&mut h, u8::from(state.preset_dirty));
+                fnv_bytes(&mut h, preset_name);
+            }
+            crate::LcdWidgetKind::StatusIcons => {
+                fnv_u8(&mut h, u8::from(state.bt_active));
+                fnv_u8(&mut h, u8::from(state.usb_configured));
+                fnv_u8(&mut h, state.cpu_pct.min(100));
+                fnv_u8(&mut h, state.dsp_warn);
+                fnv_u8(&mut h, state.battery_pct.min(100));
+            }
+            crate::LcdWidgetKind::ScenePills => {
+                fnv_u8(&mut h, state.active_scene.min(3));
+            }
+            crate::LcdWidgetKind::SignalChain => {
+                fnv_u8(&mut h, state.selected_block);
+                fnv_bytes(&mut h, &state.active_mask.to_le_bytes());
+                fnv_bytes(&mut h, &state.empty_mask.to_le_bytes());
+                fnv_bytes(&mut h, state.order);
+                fnv_bytes(&mut h, state.block_categories);
+            }
+            crate::LcdWidgetKind::StompTiles => {
+                let sh = *stomp_hash_opt.get_or_insert_with(|| stomp_cfg_digest(state.midi_cfg));
+                fnv_bytes(&mut h, &state.stomp_active_mask.to_le_bytes());
+                fnv_bytes(&mut h, &sh.to_le_bytes());
+            }
+            crate::LcdWidgetKind::QuickKnobDock => {
+                for q in &state.fssd_knobs {
+                    hash_quick_knob_view(&mut h, q);
+                }
+            }
+            crate::LcdWidgetKind::SingleParam | crate::LcdWidgetKind::RotaryKnob => {
+                let kv = resolve_single(w.arg0);
+                hash_quick_knob_view(&mut h, &kv);
+            }
+            crate::LcdWidgetKind::BpmBadge => {
+                fnv_bytes(&mut h, &state.clock_bpm.to_le_bytes());
+                fnv_u8(&mut h, u8::from(state.tap_tempo_active));
+                fnv_u8(&mut h, u8::from(state.tap_blink_on));
+            }
+            crate::LcdWidgetKind::ExpVolBadge => {
+                fnv_u8(&mut h, state.exp_pct.min(100));
+            }
+            crate::LcdWidgetKind::ActiveModel => {
+                let sel = (state.selected_block as usize).min(11);
+                fnv_u8(&mut h, state.selected_block);
+                fnv_u8(&mut h, state.block_categories[sel]);
+                fnv_bytes(&mut h, state.selected_model_label);
+            }
+            crate::LcdWidgetKind::TunerStrip => {
+                fnv_u8(&mut h, state.tuner_midi_note);
+                fnv_u8(&mut h, state.tuner_octave as u8);
+                fnv_u8(&mut h, state.tuner_cents as u8);
+            }
+            crate::LcdWidgetKind::LooperMini => {
+                fnv_u8(&mut h, state.looper.state as u8);
+                fnv_bytes(&mut h, &(state.looper.pos_ms / 100).to_le_bytes());
+                fnv_bytes(&mut h, &(state.looper.len_ms / 100).to_le_bytes());
+            }
+            crate::LcdWidgetKind::FooterHints
+            | crate::LcdWidgetKind::CustomText
+            | crate::LcdWidgetKind::ShapePrim => {
+                fnv_u8(&mut h, 1);
+            }
+        }
+        new_hashes[idx] = h;
+        let is_dirty = match widget_cache.as_ref() {
+            Some((hashes, valid)) => redraw_all || ((**valid >> idx) & 1) == 0 || hashes[idx] != h,
+            None => true,
+        };
+        if is_dirty {
+            dirty_mask |= 1 << idx;
+        }
+    }
+
+    // Z-order overlap propagation: if a lower widget is dirty, also repaint any overlapping widget.
+    if !redraw_all && dirty_mask != 0 {
+        for pos_a in 0..count {
+            let ia = order_idx[pos_a] as usize;
+            if ((dirty_mask >> ia) & 1) == 0 {
+                continue;
+            }
+            let (ax0, ay0, ax1, ay1) = rects[ia];
+            for pos_b in (pos_a + 1)..count {
+                let ib = order_idx[pos_b] as usize;
+                if ((vis_mask >> ib) & 1) == 0 || ((dirty_mask >> ib) & 1) != 0 {
+                    continue;
+                }
+                let (bx0, by0, bx1, by1) = rects[ib];
+                if widget_rects_overlap(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1) {
+                    dirty_mask |= 1 << ib;
+                }
+            }
+        }
+    }
+
+    if !redraw_all && dirty_mask == 0 {
+        return;
+    }
+
     unsafe {
         if redraw_all {
             lcd_draw_rect(sink, 0, 0, LCD_WIDTH, LCD_HEIGHT, bg);
         }
         for &raw_idx in &order_idx[..count] {
-            let w = &layout.widgets[raw_idx as usize];
-            if !w.is_visible() || !w.visible_on_page(active_page) {
+            let idx = raw_idx as usize;
+            if ((vis_mask >> idx) & 1) == 0 || ((dirty_mask >> idx) & 1) == 0 {
                 continue;
             }
-            if w.x >= LCD_WIDTH || w.y >= LCD_HEIGHT {
-                continue;
-            }
+            let w = &layout.widgets[idx];
             let x = w.x;
             let y = w.y;
             let rw = w.w.min(LCD_WIDTH - x);
             let rh = w.h.min(LCD_HEIGHT - y);
-            if rw == 0 || rh == 0 {
-                continue;
-            }
             let Some(kind) = crate::LcdWidgetKind::from_u8(w.kind) else {
                 continue;
             };
@@ -7069,42 +7361,6 @@ pub fn render_custom_lcd_page<S: LcdSink>(
             let align = w.align();
             let font_ov = w.font_scale();
             let radius = w.radius();
-
-            let resolve_single = |target_id: u8| -> QuickKnobView {
-                if let (Some(eids), Some(params)) = (state.custom_eids, state.custom_params) {
-                    build_custom_quick_knobs(
-                        [target_id, 0, 0],
-                        state.global.output_vol,
-                        state.clock_bpm.max(40),
-                        state.global.input_level_db,
-                        eids,
-                        params,
-                        (state.selected_block as usize).min(11),
-                        0xFF,
-                    )[0]
-                } else {
-                    match target_id {
-                        0 => {
-                            let vol = state.global.output_vol.min(100);
-                            let mut vb = [b' '; 10];
-                            let vn = fmt_u16_trimmed(vol as u16, b"%", &mut vb);
-                            QuickKnobView::new(b"P-VOL", &vb[..vn], vol, false)
-                        }
-                        1 => {
-                            let b = state.clock_bpm.clamp(40, 240);
-                            let mut bb = [b' '; 10];
-                            let bn = fmt_u16_trimmed(b, b"", &mut bb);
-                            QuickKnobView::new(b"BPM", &bb[..bn], (((b - 40) as u32) * 100 / 200) as u8, false)
-                        }
-                        3 => {
-                            let mut db = [b' '; 10];
-                            let dn = fmt_i8_db_trimmed(state.global.input_level_db.clamp(-20, 20), &mut db);
-                            QuickKnobView::new(b"In dB", &db[..dn], 50, false)
-                        }
-                        _ => QuickKnobView::new(b"PARAM", b"--", 0, false),
-                    }
-                }
-            };
 
             match kind {
                 crate::LcdWidgetKind::TopMeter => {
@@ -7609,6 +7865,10 @@ pub fn render_custom_lcd_page<S: LcdSink>(
                     lcd_draw_rect(sink, x, y + rh - 1, 1, 1, bg);
                     lcd_draw_rect(sink, x + rw - 1, y + rh - 1, 1, 1, bg);
                 }
+            }
+            if let Some((hashes, valid)) = widget_cache.as_mut() {
+                hashes[idx] = new_hashes[idx];
+                **valid |= 1 << idx;
             }
         }
     }

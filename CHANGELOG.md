@@ -2,6 +2,16 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.2](https://github.com/GalangKangin/OpenGP150/compare/v0.6.1...v0.6.2) (2026-12-29)
+
+### Fixes & Improvements
+
+* **lcd,custom,fw,core:** eliminate **`Custom` View** full-screen redraw lag via per-widget FNV-1a state hashing and Z-order overlap dirty propagation in `render_custom_lcd_page_cached` (`UiRenderCache` stored in `.sdram_bss`, `0 B` DTCM/OCRAM overhead), add horizontal scanline run-length coalescing + circular radius early-skip in `draw_rotary_dial_sdf` (bit-for-bit identical output with 4–6× fewer fill calls), and add `CustomLcdLayout::sanitize()` clamping bounds to `320×240`, hiding invalid/zero-size widgets, and capping visible `RotaryKnob` count at `6`
+* **lpspi,usb,fw:** fix switch lag & USB `Offline` starvation in `Custom` View by slicing `LPSPI4` flushes to at most `2` consecutive dirty bands (`<= 60` rows) per main-loop tick via `.sdram_bss` `LCD_PENDING_BANDS`, capping TE VSync waits from `18 ms` to `8 ms`, interleaving USB-MIDI RX and footswitch scans between slices, and rate-capping passive `CustomMain` refreshes to `>= 90 ms`
+* **ui,usb,desktop:** make Desktop Suite USB connect & full hydration non-blocking on a background thread (`usb_connect_rx`, zero UI-thread freezes on startup or `USB` click), increase USB telemetry tolerance (`450 ms` timeout, `3` consecutive errors before fallback), and hash-cache `render_custom_lcd_preview_texture()` so the `Custom LCD GUI Maker` preview only re-renders on actual changes
+* **tests:** add `tests/custom_view_perf_tests.rs` verifying zero redraws when unchanged, minimal meter-only dirty area, `Custom` vs `Simplified` render-time budget, corrupt/excess-knob layout sanitization, Z-order overlap & toast dismissal recovery, and prompt USB/switch responsiveness under dense multi-knob `Custom` layouts
+* **docs,wasm:** sync README, website, Linux Qt manifests, and Web WASM simulator to `v0.6.2` (`Build #2026122903`)
+
 ## [0.6.1](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.4...v0.6.1) (2026-12-29)
 
 ### Fixes & Improvements

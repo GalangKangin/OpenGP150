@@ -2,7 +2,7 @@
 
 [package]
 name = "opengp150-wasm"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "WebAssembly 1:1 firmware UI and DSP simulator for OpenGP150"

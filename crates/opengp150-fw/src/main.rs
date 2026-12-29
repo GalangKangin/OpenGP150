@@ -2766,7 +2766,7 @@ mod bare_metal {
         meter_level: u8,
         meter_clip: bool,
         panel: &PanelUiState,
-    ) {
+    ) -> bool {
         let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
             let (
             slot,
@@ -3193,7 +3193,7 @@ mod bare_metal {
             ),
             factory_reset_arm: panel.factory_reset_arm,
         };
-        unsafe { lpspi::lcd_render_status(&ui, full_clear) };
+        unsafe { lpspi::lcd_render_status(&ui, full_clear) }
     }
 
     fn step_selected_in_order(order: &[u8; BLOCK_COUNT], selected: u8, delta: i8) -> u8 {
@@ -3879,7 +3879,7 @@ mod bare_metal {
                 factory_reset_arm: false,
                 tuner_page: 0,
             };
-            render_ui(
+            let mut lcd_flush_pending = render_ui(
                 node,
                 usb1::is_configured(),
                 false,
@@ -4019,7 +4019,7 @@ mod bare_metal {
                     DMA_TX_BUF.borrow_mut().fill(0);
                     sai_codec::stop_audio_and_mute_dac((clocks::current_cpu_mhz() as u32) * 1_000_000);
                     controls_uart::set_panel_led(false);
-                    render_ui(
+                    let _ = render_ui(
                         node,
                         usb1::is_configured(),
                         false,
@@ -4030,6 +4030,7 @@ mod bare_metal {
                         false,
                         &panel,
                     );
+                    while lpspi::lcd_flush_pending_slice() {}
                     let drain_start = TICK_MS.load(Ordering::Relaxed);
                     while TICK_MS.load(Ordering::Relaxed).wrapping_sub(drain_start) < 180 {
                         flush_tx_links(bt);
@@ -4060,7 +4061,7 @@ mod bare_metal {
                     sai_codec::stop_audio_and_mute_dac((clocks::current_cpu_mhz() as u32) * 1_000_000);
                     // 3) Show clear DFU + AUDIO MUTED confirmation on panel LEDs and LCD.
                     controls_uart::set_panel_led(false);
-                    render_ui(
+                    let _ = render_ui(
                         node,
                         usb1::is_configured(),
                         true,
@@ -4071,6 +4072,7 @@ mod bare_metal {
                         false,
                         &panel,
                     );
+                    while lpspi::lcd_flush_pending_slice() {}
                     usb1::flush_midi_tx(400_000);
                     lpspi::delay_ms(300);
                     usb1::detach_bus();
@@ -6798,15 +6800,20 @@ mod bare_metal {
                         passive_ui_dirty = true;
                     }
                     let elapsed_ui = now_ms.wrapping_sub(last_ui_ms);
+                    let passive_min_ms = if panel.page == lpspi::UiPage::CustomMain {
+                        90
+                    } else {
+                        75
+                    };
                     if (ui_dirty && (full_clear_next || elapsed_ui >= 30))
-                        || (passive_ui_dirty && elapsed_ui >= 75)
+                        || (passive_ui_dirty && !lcd_flush_pending && elapsed_ui >= passive_min_ms)
                     {
                         last_ui_ms = now_ms;
                         let clear = full_clear_next;
                         full_clear_next = false;
                         ui_dirty = false;
                         passive_ui_dirty = false;
-                        render_ui(
+                        lcd_flush_pending = render_ui(
                             node,
                             usb_ok,
                             false,
@@ -6817,6 +6824,9 @@ mod bare_metal {
                             meter_clip_latched,
                             &panel,
                         );
+                    } else if lcd_flush_pending {
+                        lcd_flush_pending = lpspi::lcd_flush_pending_slice();
+                        did_work = true;
                     }
                 }
 
