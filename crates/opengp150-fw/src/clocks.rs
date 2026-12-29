@@ -803,6 +803,23 @@ pub unsafe fn sanitize_dirty_bootloader_jump() {
         IOMUXC_SNVS_GPR1.write(0);
         dsb();
 
+        // Disable WDOG1 / WDOG2 / RTWDOG immediately in ITCM before any USB-detach spin loop
+        // so a warm Mode 2 bootloader jump can never trigger a mid-boot watchdog reset.
+        WDOG1_WMCR.modify(|v| v & !1);
+        WDOG1_WCR.modify(|v| v & !(1 << 2));
+        crate::hal::mmio_modify16(0x400D_0008, |v| v & !1); // WDOG2_WMCR
+        crate::hal::mmio_modify16(0x400D_0000, |v| v & !(1 << 2)); // WDOG2_WCR
+        let rtw_cs = mmio_read32(0x400B_C000); // RTWDOG_CS
+        if (rtw_cs & (1 << 13)) != 0 {
+            mmio_write32(0x400B_C004, 0xD928_C520); // RTWDOG_CNT 32-bit unlock
+        } else {
+            mmio_write32(0x400B_C004, 0xC520);
+            mmio_write32(0x400B_C004, 0xD928);
+        }
+        mmio_write32(0x400B_C008, 0xFFFF); // RTWDOG_TOVAL
+        mmio_write32(0x400B_C000, (rtw_cs & !(1 << 7)) | (1 << 5)); // EN=0, UPDATE=1
+        dsb();
+
         // If USB1 is running/addressed (warm Mode 2 jump), detach & reset USB1 + power down/gate USBPHY1
         // cleanly BEFORE `configure_clocks()` reprograms `PLL_USB1`.
         let usb_clk_on = (mmio_read32(CCM_CCGR6) & 0x3) != 0;

@@ -606,7 +606,8 @@ pub fn compute_top_bar_layout(avail_w: f32, ui_scale: f32) -> TopBarLayout {
 pub fn compute_param_grid_layout(avail_w: f32) -> (usize, f32) {
     let min_card_w = 136.0_f32;
     let gap = 8.0_f32;
-    let usable = avail_w.max(min_card_w);
+    // Reserve 14px so vertical scrollbar never slices the rightmost column (e.g. Presence).
+    let usable = (avail_w - 14.0).max(min_card_w);
     let cols = if usable < min_card_w * 2.0 + gap {
         1
     } else {
@@ -676,11 +677,12 @@ fn is_disconnect_err(err: &str) -> bool {
 }
 
 /// Computes `(step_w, content_w)` for the Signal Path canvas so all blocks scale cleanly down
-/// to `76 px` minimum tile width, or scroll smoothly without cutting blocks mid-wire.
+/// to `76 px` minimum tile width, or scroll smoothly horizontally without clipping `IN`/`OUT`.
 pub fn compute_signal_chain_step_w(avail_w: f32, extra_cols: f32) -> (f32, f32) {
     let cols = extra_cols.max(1.0);
-    let step_w = ((avail_w - 44.0) / cols).clamp(76.0, 96.0);
-    let content_w = (cols * step_w + 44.0).max(avail_w);
+    let edge_pad = 96.0_f32;
+    let step_w = ((avail_w - edge_pad) / cols).clamp(76.0, 96.0);
+    let content_w = (cols * step_w + edge_pad).max(avail_w);
     (step_w, content_w)
 }
 
@@ -1018,6 +1020,7 @@ enum QaSuiteMode {
     Default,
     PolishBefore,
     PolishAfter,
+    Overhaul,
 }
 
 struct DesktopQaShotRunner {
@@ -1035,6 +1038,7 @@ impl DesktopQaShotRunner {
             QaSuiteMode::Default => 16,
             QaSuiteMode::PolishBefore => 5,
             QaSuiteMode::PolishAfter => 7,
+            QaSuiteMode::Overhaul => 13,
         }
     }
     fn new(out_dir: PathBuf) -> Self {
@@ -1042,6 +1046,7 @@ impl DesktopQaShotRunner {
         let mode = match std::env::var("OPENGP150_QA_SUITE").as_deref() {
             Ok("polish_before") => QaSuiteMode::PolishBefore,
             Ok("polish_after") => QaSuiteMode::PolishAfter,
+            Ok("overhaul") => QaSuiteMode::Overhaul,
             _ => QaSuiteMode::Default,
         };
         Self {
@@ -1054,6 +1059,23 @@ impl DesktopQaShotRunner {
         }
     }
     fn filename(&self, step: usize) -> &'static str {
+        if self.mode == QaSuiteMode::Overhaul {
+            return match step {
+                0 => "amp_1024x680_dark.png",
+                1 => "amp_1366x820_dark.png",
+                2 => "amp_1680x960_dark.png",
+                3 => "cab_1024x680_dark.png",
+                4 => "cab_1366x820_dark.png",
+                5 => "cab_1680x960_dark.png",
+                6 => "cab_1366x820_daylight.png",
+                7 => "nam_1366x820_dark.png",
+                8 => "stomp_1366x820_dark.png",
+                9 => "midi_1366x820_dark.png",
+                10 => "inspector_1366x820_dark.png",
+                11 => "global_eq_1366x820_dark.png",
+                _ => "amp_1366x820_daylight.png",
+            };
+        }
         if self.mode == QaSuiteMode::PolishBefore {
             return match step {
                 0 => "rig_dual_amp.png",
@@ -3216,6 +3238,11 @@ impl eframe::App for OpenGp150App {
         visuals.selection.bg_fill = pal.accent.linear_multiply(0.32);
         visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent);
         ctx.set_visuals(visuals);
+        ctx.style_mut(|st| {
+            st.spacing.scroll = egui::style::ScrollStyle::solid();
+            st.spacing.scroll.floating = false;
+            st.spacing.scroll.bar_width = 7.0;
+        });
 
         // Zone 1: Top Transport & Hardware Header Bar
         egui::TopBottomPanel::top("gp150_top_bar")
@@ -3656,7 +3683,100 @@ impl OpenGp150App {
             self.ui_scale = 1.0;
             let mut size = Vec2::new(1280.0, 820.0);
             let mut scroll_wb_bot = false;
-            if qa_mode == QaSuiteMode::PolishBefore {
+            if qa_mode == QaSuiteMode::Overhaul {
+                // Ensure CAB uses built-in Dual-Mic mode (IR slot 0) so Mic A/B layout is exercised.
+                self.preset.modules[6].effect_id =
+                    opengp150_core::effect_id_for_model(6, 0);
+                self.preset.modules[6].enabled = true;
+                self.preset.modules[6].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX] = 0.0;
+                self.preset.modules[4].enabled = true;
+                self.preset.modules[3].effect_id =
+                    opengp150_core::effect_id_for_model(3, 0);
+                self.preset.modules[3].enabled = true;
+                self.device_popover_open = false;
+                self.rig_looper_open = false;
+                self.show_sidebar = false;
+                match step {
+                    0 => {
+                        size = Vec2::new(1024.0, 680.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 4;
+                    }
+                    1 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 4;
+                    }
+                    2 => {
+                        size = Vec2::new(1680.0, 960.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 4;
+                    }
+                    3 => {
+                        size = Vec2::new(1024.0, 680.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 6;
+                    }
+                    4 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 6;
+                    }
+                    5 => {
+                        size = Vec2::new(1680.0, 960.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 6;
+                    }
+                    6 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DaylightLab;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 6;
+                    }
+                    7 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 3;
+                    }
+                    8 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Stomps;
+                        self.midi_view_visual = true;
+                        self.selected_stomp_idx = 4;
+                    }
+                    9 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::MidiMap;
+                        self.midi_map_advanced = false;
+                    }
+                    10 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::Inspector;
+                    }
+                    11 => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DarkStudio;
+                        self.workspace_view = WorkspaceView::System;
+                        self.system_tab = SystemTab::GlobalEq;
+                    }
+                    _ => {
+                        size = Vec2::new(1366.0, 820.0);
+                        self.theme = ThemeKind::DaylightLab;
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.selected_slot_idx = 4;
+                    }
+                }
+            } else if qa_mode == QaSuiteMode::PolishBefore {
                 // Ensure dual-amp Amp Mix is active on slot 7 so the parallel split is visible.
                 let mix_slot = 7usize;
                 self.preset.modules[mix_slot].effect_id =
@@ -3941,53 +4061,39 @@ impl OpenGp150App {
                         self.show_sidebar = !self.show_sidebar;
                     }
 
-                    Frame::new()
-                        .fill(pal.card_alt)
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.55)))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (p_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(18.0, 14.0), Sense::hover());
-                                let logo_col = pal.warn;
-                                let pts: [(f32, f32); 7] = [
-                                    (230.0, 512.0),
-                                    (352.0, 512.0),
-                                    (424.0, 316.0),
-                                    (516.0, 708.0),
-                                    (606.0, 432.0),
-                                    (664.0, 512.0),
-                                    (794.0, 512.0),
-                                ];
-                                let mapped: Vec<Pos2> = pts
-                                    .iter()
-                                    .map(|&(nx, ny)| {
-                                        Pos2::new(
-                                            p_rect.left() + p_rect.width() * ((nx - 210.0) / 604.0),
-                                            p_rect.top() + p_rect.height() * ((ny - 260.0) / 504.0),
-                                        )
-                                    })
-                                    .collect();
-                                ui.painter().add(egui::Shape::line(
-                                    mapped,
-                                    Stroke::new(1.9_f32, logo_col),
-                                ));
-                                ui.label(
-                                    RichText::new("OPENGP150")
-                                        .strong()
-                                        .size(11.5)
-                                        .color(pal.accent),
-                                );
-                                ui.label(
-                                    RichText::new("SUITE")
-                                        .strong()
-                                        .size(10.5)
-                                        .color(pal.warn),
-                                );
-                            });
-                        });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (p_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 14.0), Sense::hover());
+                        let pts: [(f32, f32); 7] = [
+                            (230.0, 512.0),
+                            (352.0, 512.0),
+                            (424.0, 316.0),
+                            (516.0, 708.0),
+                            (606.0, 432.0),
+                            (664.0, 512.0),
+                            (794.0, 512.0),
+                        ];
+                        let mapped: Vec<Pos2> = pts
+                            .iter()
+                            .map(|&(nx, ny)| {
+                                Pos2::new(
+                                    p_rect.left() + p_rect.width() * ((nx - 210.0) / 604.0),
+                                    p_rect.top() + p_rect.height() * ((ny - 260.0) / 504.0),
+                                )
+                            })
+                            .collect();
+                        ui.painter().add(egui::Shape::line(
+                            mapped,
+                            Stroke::new(1.9_f32, pal.accent),
+                        ));
+                        ui.label(
+                            RichText::new("OpenGP150")
+                                .font(egui::FontId::new(15.0, egui::FontFamily::Name("Inter-SemiBold".into())))
+                                .color(pal.text),
+                        );
+                    });
+                    ui.separator();
 
                     let top_update_ver = match &self.ota_state {
                         crate::ota::OtaCheckState::UpdateAvailable { release, .. } => {
@@ -4015,28 +4121,16 @@ impl OpenGp150App {
                     }
 
                     let cur_slot = normalize_preset_slot(self.preset.slot);
-                    Frame::new()
-                        .fill(pal.card)
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.preset_dirty { pal.warn } else { pal.border },
-                        ))
-                        .show(ui, |ui| {
-                            let badge = if self.preset_dirty {
-                                format!("P{cur_slot:03}*")
-                            } else {
-                                format!("P{cur_slot:03}")
-                            };
-                            ui.label(
-                                RichText::new(badge)
-                                    .monospace()
-                                    .strong()
-                                    .size(13.0)
-                                    .color(pal.warn),
-                            );
-                        });
+                    let badge = if self.preset_dirty {
+                        format!("P{cur_slot:03}*")
+                    } else {
+                        format!("P{cur_slot:03}")
+                    };
+                    ui.label(
+                        RichText::new(badge)
+                            .font(egui::FontId::new(13.0, egui::FontFamily::Name("Inter-SemiBold".into())))
+                            .color(if self.preset_dirty { pal.warn } else { pal.muted }),
+                    );
 
                     let name_edit = ui.add(
                         egui::TextEdit::singleline(&mut self.name_draft)
@@ -4427,12 +4521,14 @@ impl OpenGp150App {
         ui.separator();
         ui.add_space(3.0);
 
-        // Row 2: Dedicated Navigation Tab Strip (never overlaps Row 1 at any width or DPI scale)
+        // Row 2: Clean Underline Navigation Tabs (zero bordered button wall)
         egui::ScrollArea::horizontal()
             .id_salt("top_bar_tabs_scroll")
             .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
                     for (view, lbl) in [
                         (WorkspaceView::Rig, "Rig"),
                         (WorkspaceView::Vault, "NAM / IR Vault"),
@@ -4442,14 +4538,45 @@ impl OpenGp150App {
                         (WorkspaceView::System, "System"),
                     ] {
                         let active = self.workspace_view == view;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .strong()
-                                .color(if active { wcag_contrast_fg(pal.accent) } else { pal.text }),
-                        )
-                        .fill(if active { pal.accent } else { pal.card_alt })
-                        .corner_radius(CornerRadius::same(5));
-                        if ui.add(btn).clicked() {
+                        let font = egui::FontId::new(
+                            13.0,
+                            egui::FontFamily::Name(if active { "Inter-SemiBold" } else { "Inter-Medium" }.into()),
+                        );
+                        let galley = ui.painter().layout_no_wrap(lbl.to_string(), font.clone(), pal.text);
+                        let tab_w = galley.size().x + 6.0;
+                        let (trect, tresp) = ui.allocate_exact_size(Vec2::new(tab_w, 28.0), Sense::click());
+                        let txt_col = if active || tresp.hovered() {
+                            pal.text
+                        } else {
+                            pal.muted
+                        };
+                        ui.painter().text(
+                            Pos2::new(trect.center().x, trect.center().y - 1.0),
+                            Align2::CENTER_CENTER,
+                            lbl,
+                            font,
+                            txt_col,
+                        );
+                        if active {
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(trect.left(), trect.bottom() - 2.0),
+                                    Pos2::new(trect.right(), trect.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                pal.accent,
+                            );
+                        } else if tresp.hovered() {
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(trect.left(), trect.bottom() - 1.5),
+                                    Pos2::new(trect.right(), trect.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                pal.border,
+                            );
+                        }
+                        if tresp.clicked() {
                             self.workspace_view = view;
                         }
                     }
@@ -5097,10 +5224,9 @@ impl OpenGp150App {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("SIGNAL PATH")
-                            .strong()
-                            .small()
-                            .color(pal.muted),
+                        RichText::new("Signal path")
+                            .font(egui::FontId::new(13.0, egui::FontFamily::Name("Inter-SemiBold".into())))
+                            .color(pal.text),
                     );
                     if is_dual {
                         let is_series = layout
@@ -5108,49 +5234,17 @@ impl OpenGp150App {
                             .and_then(|s| self.preset.modules.get(s))
                             .map(|m| m.params.get(15).copied().unwrap_or(0.0) >= 0.5)
                             .unwrap_or(false);
-                        let mix_lbl = if is_series {
-                            "SERIES A->B"
-                        } else {
-                            "DUAL A+B"
-                        };
-                        let mix_fill = mix_color32(pal.card, pal.amp_mix, 0.24);
-                        Frame::new()
-                            .fill(mix_fill)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .stroke(Stroke::new(1.0_f32, pal.amp_mix))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(mix_lbl)
-                                        .strong()
-                                        .small()
-                                        .color(wcag_contrast_fg(mix_fill)),
-                                );
-                            });
+                        let mix_lbl = if is_series { "Series A->B" } else { "Dual A+B" };
+                        ui.label(RichText::new(mix_lbl).size(12.0).color(pal.muted));
                     }
                     ui.separator();
-                    ui.label(RichText::new("SCENES").strong().small().color(pal.muted));
-                    let sc_accent = match self.global.scene_led_colors.get(cur_scene as usize).copied().unwrap_or(0) {
-                        1 => pal.danger,
-                        2 => pal.ok,
-                        3 => pal.warn,
-                        4 => pal.accent,
-                        5 => pal.amp_mix,
-                        6 => pal.accent,
-                        7 => pal.text,
-                        _ => match cur_scene {
-                            0 => pal.accent,
-                            1 => pal.warn,
-                            2 => pal.danger,
-                            _ => pal.ok,
-                        },
-                    };
+                    ui.label(RichText::new("Scenes").size(12.0).color(pal.muted));
                     if segmented_control(
                         ui,
                         "rig_scene_seg",
                         &mut next_scene,
                         &[(0u8, "S1"), (1, "S2"), (2, "S3"), (3, "S4")],
-                        sc_accent,
+                        pal.accent,
                         pal,
                         true,
                     ) {
@@ -5158,16 +5252,14 @@ impl OpenGp150App {
                     }
                     ui.separator();
                     let lp_chip_lbl = format!(
-                        "Looper · {lp_st_txt} {:02}:{:02} {}",
+                        "Looper · {lp_st_txt} {:02}:{:02}",
                         pos_s / 60,
                         pos_s % 60,
-                        if self.rig_looper_open { "^" } else { "v" }
                     );
                     let lp_btn = egui::Button::new(
                         RichText::new(lp_chip_lbl)
-                            .small()
-                            .strong()
-                            .color(if self.rig_looper_open { wcag_contrast_fg(pal.accent) } else { lp_st_col }),
+                            .size(12.0)
+                            .color(if self.rig_looper_open { wcag_contrast_fg(pal.accent) } else { pal.text }),
                     )
                     .fill(if self.rig_looper_open { pal.accent } else { pal.card_alt })
                     .stroke(Stroke::new(1.0_f32, if self.rig_looper_open { pal.accent } else { pal.border }))
@@ -5178,7 +5270,7 @@ impl OpenGp150App {
                     if let Some(tel) = self.custom_telemetry {
                         ui.colored_label(
                             pal.muted,
-                            RichText::new(format!("CPU {:.0}% · IR {}t", tel.dsp_load_pct, tel.ir_taps)).small(),
+                            RichText::new(format!("CPU {:.0}% · IR {}t", tel.dsp_load_pct, tel.ir_taps)).size(12.0),
                         );
                     }
 
@@ -5464,6 +5556,7 @@ impl OpenGp150App {
                 egui::ScrollArea::horizontal()
                     .id_salt("hx_signal_chain_scroll")
                     .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         let (canvas_rect, _) = ui.allocate_exact_size(
                             Vec2::new(content_w, canvas_h),
@@ -5711,18 +5804,18 @@ impl OpenGp150App {
                                 base_col,
                             ));
                             p.text(
-                                Pos2::new(cx, box_rect.bottom() + 9.0),
+                                Pos2::new(cx, box_rect.bottom() + 10.0),
                                 Align2::CENTER_CENTER,
                                 cat_tag,
-                                egui::FontId::proportional(10.0),
-                                disp_col,
+                                egui::FontId::new(12.0, egui::FontFamily::Name("Inter-Medium".into())),
+                                if active || is_selected { pal.text } else { pal.muted },
                             );
                             p.text(
-                                Pos2::new(cx, box_rect.bottom() + 21.0),
+                                Pos2::new(cx, box_rect.bottom() + 24.0),
                                 Align2::CENTER_CENTER,
-                                truncate_label(&fx_name, 12),
-                                egui::FontId::proportional(10.5),
-                                if active || is_selected { pal.text } else { pal.muted },
+                                truncate_label(&fx_name, 10),
+                                egui::FontId::proportional(12.0),
+                                if active || is_selected { pal.muted.lerp_to_gamma(pal.text, 0.7) } else { pal.muted },
                             );
 
                             if led_resp.is_some_and(|r| r.clicked()) || (!is_empty && node_resp.double_clicked()) {
@@ -5980,25 +6073,25 @@ impl OpenGp150App {
                 ui.set_min_size(ui.available_size());
                 let mut clear_requested = false;
 
-                // Zone 4 Header Strip
+                // Zone 4 Header Strip — clean anodized hierarchy (no neon bordered pills)
                 ui.horizontal_wrapped(|ui| {
+                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(bar_r, CornerRadius::same(1), slot_col);
                     let badge_txt = if is_empty {
-                        format!("SLOT {} · EMPTY", slot_idx + 1)
+                        format!("Slot {} · Empty", slot_idx + 1)
                     } else {
                         format!(
-                            "SLOT {} · {}",
+                            "Slot {} · {}",
                             slot_idx + 1,
                             CATEGORY_SHORT_NAMES.get(cat).copied().unwrap_or("BLK")
                         )
                     };
-                    Frame::new()
-                        .fill(slot_col.gamma_multiply(0.18))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .stroke(Stroke::new(1.0_f32, slot_col))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(badge_txt).strong().size(13.0).color(slot_col));
-                        });
+                    ui.label(
+                        RichText::new(badge_txt)
+                            .font(egui::FontId::new(15.0, egui::FontFamily::Name("Inter-SemiBold".into())))
+                            .color(pal.text),
+                    );
+                    ui.separator();
 
                     // Category selector
                     let mut picked_cat: Option<usize> = None;
@@ -6077,13 +6170,13 @@ impl OpenGp150App {
                             let slot_badge = format!("[NAM #{ns}]");
                             Frame::new()
                                 .fill(pal.card)
-                                .corner_radius(CornerRadius::same(4))
+                                .corner_radius(CornerRadius::same(5))
                                 .inner_margin(Margin::symmetric(8, 4))
-                                .stroke(Stroke::new(1.0_f32, slot_col.gamma_multiply(0.65)))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(slot_badge).small().strong().color(slot_col));
-                                        ui.label(RichText::new(&nam_nm).strong().color(pal.text));
+                                        ui.label(RichText::new(slot_badge).size(12.0).color(pal.muted));
+                                        ui.label(RichText::new(&nam_nm).size(13.0).color(pal.text));
                                     });
                                 });
                         } else {
@@ -6126,15 +6219,14 @@ impl OpenGp150App {
                             }
                         }
 
-                        // Connected segmented ON / BYP control
+                        // Connected segmented ON / BYP control (unified interactive accent)
                         let mut on_val = mod_state.enabled;
-                        let pwr_accent = if on_val { slot_col } else { pal.muted };
                         if segmented_control(
                             ui,
                             ("mod_pwr", slot_idx),
                             &mut on_val,
-                            &[(true, "ON"), (false, "BYP")],
-                            pwr_accent,
+                            &[(true, "On"), (false, "Bypass")],
+                            pal.accent,
                             pal,
                             true,
                         ) {
@@ -6144,18 +6236,13 @@ impl OpenGp150App {
                         // Connected segmented Route control (L+R | L | R)
                         let loop_block = cat == opengp150_core::CAT_USB_FX_LOOP;
                         let mut cur_route = if loop_block { 0 } else { self.preset.routes[slot_idx].min(2) };
-                        let r_accent = match cur_route {
-                            1 => pal.accent,
-                            2 => pal.warn,
-                            _ => pal.ok,
-                        };
                         ui.add_enabled_ui(!loop_block, |ui| {
                             if segmented_control(
                                 ui,
                                 ("mod_route", slot_idx),
                                 &mut cur_route,
                                 &[(0u8, "L+R"), (1u8, "L"), (2u8, "R")],
-                                r_accent,
+                                pal.accent,
                                 pal,
                                 true,
                             ) {
@@ -6262,9 +6349,7 @@ impl OpenGp150App {
                     let mut live_drag_updates: Vec<(u8, f32)> = Vec::new();
                     let mut any_param_changed = false;
                     let mut learn_req: Option<u8> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt(("fx_params_scroll", slot_idx, mod_state.effect_id))
-                        .show(ui, |ui| {
+                    ui.scope(|ui| {
                             if let MidiLearnState::ArmedParam { block_slot, param_idx, .. } = self.midi_learn {
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -6910,18 +6995,73 @@ impl OpenGp150App {
                                                 &mut cmic_tab,
                                                 &mut cab_drag_mic,
                                                 pal,
-                                                slot_col,
+                                                pal.accent,
                                                 &mut any_param_changed,
                                                 &mut live_drag_updates,
                                                 &mut pending_updates,
                                             );
-                                            ui.add_space(8.0);
-                                            let mic_idxs: [u8; 4] = if cmic_tab == 0 { [7, 4, 8, 9] } else { [10, 5, 11, 12] };
-                                            let mic_cards: Vec<&ParamDef> = mic_idxs
+                                            ui.add_space(10.0);
+                                            let mic_a_cards: Vec<&ParamDef> = [7u8, 4, 8, 9]
                                                 .iter()
                                                 .filter_map(|&pi| fx.params.iter().find(|p| p.index == pi))
                                                 .collect();
-                                            emit_cards!(ui, &mic_cards);
+                                            let mic_b_cards: Vec<&ParamDef> = [10u8, 5, 11, 12]
+                                                .iter()
+                                                .filter_map(|&pi| fx.params.iter().find(|p| p.index == pi))
+                                                .collect();
+                                            let mic_area_w = ui.available_width();
+                                            let mut render_mic_col = |ui: &mut Ui, title: &str, cards: &[&ParamDef]| {
+                                                Frame::new()
+                                                    .fill(pal.card)
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .inner_margin(Margin::same(10))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(title)
+                                                                .font(egui::FontId::new(13.0, egui::FontFamily::Name("Inter-SemiBold".into())))
+                                                                .color(pal.text),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        let cw = ui.available_width().max(150.0);
+                                                        let (mc, mw) = compute_param_grid_layout(cw);
+                                                        emit_slot_param_rows(
+                                                            ui,
+                                                            cards,
+                                                            mc.min(2),
+                                                            if mc >= 2 { ((cw - 22.0) * 0.5).floor().max(140.0) } else { mw },
+                                                            cw,
+                                                            card_row_h,
+                                                            slot_idx,
+                                                            cat,
+                                                            model_idx,
+                                                            pal.accent,
+                                                            pal,
+                                                            fine_step,
+                                                            show_all_learn,
+                                                            midi_learn_ref,
+                                                            cc_maps_ref,
+                                                            &cab_names,
+                                                            &nam_names,
+                                                            &ampmix_models,
+                                                            mod_params,
+                                                            &mut any_param_changed,
+                                                            &mut live_drag_updates,
+                                                            &mut pending_updates,
+                                                            &mut learn_req,
+                                                        );
+                                                    });
+                                            };
+                                            if mic_area_w >= 760.0 {
+                                                ui.columns(2, |cols| {
+                                                    render_mic_col(&mut cols[0], "Mic A", &mic_a_cards);
+                                                    render_mic_col(&mut cols[1], "Mic B + Room", &mic_b_cards);
+                                                });
+                                            } else {
+                                                render_mic_col(ui, "Mic A", &mic_a_cards);
+                                                ui.add_space(8.0);
+                                                render_mic_col(ui, "Mic B + Room", &mic_b_cards);
+                                            }
                                         });
                                     });
                             } else if cat == 3 {
@@ -6978,8 +7118,28 @@ impl OpenGp150App {
                                         );
                                     });
                             } else {
-                                let all_params: Vec<&ParamDef> = fx.params.iter().collect();
-                                emit_cards!(ui, &all_params);
+                                let is_switch_param = |p: &&ParamDef| -> bool {
+                                    !p.labels.is_empty()
+                                        || p.unit == crate::model::ParamUnit::Toggle
+                                        || (p.low == 0.0 && p.high == 1.0 && p.step >= 1.0)
+                                };
+                                let knobs: Vec<&ParamDef> = fx.params.iter().filter(|p| !is_switch_param(p)).collect();
+                                let switches: Vec<&ParamDef> = fx.params.iter().filter(is_switch_param).collect();
+                                if !knobs.is_empty() {
+                                    emit_cards!(ui, &knobs);
+                                }
+                                if !switches.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Switches & options")
+                                            .size(12.0)
+                                            .color(pal.muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    emit_cards!(ui, &switches);
+                                }
                             }
                             self.amp_mix_tab = amix_tab;
                             self.cab_mic_tab = cmic_tab;
@@ -10102,9 +10262,9 @@ impl OpenGp150App {
         // ── Card 1: Header & Amp Selector ───────────────────────────────────────
         section_card(
             ui,
-            "WHITEBOX ANALOG CIRCUIT MODELER",
+            "Whitebox analog circuit modeler",
             pal.accent,
-            Some("Physical multi-stage circuit modeling on AMP Slot 4"),
+            Some("Physical multi-stage circuit modeling on AMP Slot 5"),
             &mut |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if self.whitebox.enabled {
@@ -10113,40 +10273,32 @@ impl OpenGp150App {
                         } else {
                             self.whitebox_name.trim()
                         };
-                        status_pill(
-                            ui,
-                            &format!("Active on Slot 4: {nm} (Custom Whitebox)"),
-                            pal.canvas,
-                            pal.accent,
-                            pal.accent,
+                        ui.label(
+                            RichText::new(format!("Active on Slot 5: {nm} (Custom Whitebox)"))
+                                .size(13.0)
+                                .color(pal.accent),
                         );
-                        status_pill(ui, "Live Custom DSP", pal.ok, pal.card_alt, pal.ok);
+                        ui.label(RichText::new("· Live custom DSP").size(12.0).color(pal.ok));
                     } else {
-                        status_pill(
-                            ui,
-                            &format!(
-                                "Active on Slot 4: {} — {} (Built-in Schematic)",
+                        ui.label(
+                            RichText::new(format!(
+                                "Active on Slot 5: {} — {} (Built-in schematic)",
                                 active_meta.short_name, active_meta.full_name
-                            ),
-                            pal.ok,
-                            pal.card_alt,
-                            pal.ok,
+                            ))
+                            .size(13.0)
+                            .color(pal.text),
                         );
-                        status_pill(
-                            ui,
-                            "Custom Whitebox Bypassed",
-                            pal.warn,
-                            pal.card_alt,
-                            pal.warn,
+                        ui.label(
+                            RichText::new("· Custom Whitebox bypassed")
+                                .size(12.0)
+                                .color(pal.muted),
                         );
                     }
                     if let Some(nd) = &self.custom_nam_diag {
-                        status_pill(
-                            ui,
-                            &format!("Live FW: {} cyc/blk", nd.wb_cycles),
-                            pal.text,
-                            pal.card_alt,
-                            pal.border,
+                        ui.label(
+                            RichText::new(format!("· Live FW: {} cyc/blk", nd.wb_cycles))
+                                .size(12.0)
+                                .color(pal.muted),
                         );
                     }
                 });
@@ -10154,7 +10306,7 @@ impl OpenGp150App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .checkbox(&mut self.whitebox.enabled, "Enable on AMP (Slot 4)")
+                        .checkbox(&mut self.whitebox.enabled, "Enable on AMP (Slot 5)")
                         .changed()
                     {
                         if self.whitebox.enabled {
@@ -13403,6 +13555,42 @@ impl OpenGp150App {
                     .on_hover_text("Heavy toe-press sensitivity to toggle EXP 1-A <-> EXP 1-B (higher % = lighter press, 0 = Off)"),
                 );
             });
+            Self::global_setting_row(ui, "Hard-Press Cal", pal, |ui| {
+                let hw_exp1 = self
+                    .custom_ext_diag
+                    .and_then(|d| (d.exp1_raw <= 4095).then_some(d.exp1_raw));
+                changed |= widget_committed(
+                    &ui.add(
+                        egui::DragValue::new(&mut self.global.exp1_toe_cal_raw)
+                            .range(0..=4095)
+                            .custom_formatter(|v, _| {
+                                if v < 0.5 {
+                                    "Auto".to_string()
+                                } else {
+                                    format!("{v:.0}")
+                                }
+                            }),
+                    )
+                    .on_hover_text("Calibrated raw ADC value for EXP1 hard toe press (0 = Auto margin above EXP1 Max)"),
+                );
+                if ui
+                    .add_enabled(hw_exp1.is_some(), egui::Button::new("Capture Live").small())
+                    .on_hover_text("Press pedal firmly past 100% toe and click to record live ADC value")
+                    .clicked()
+                    && let Some(raw) = hw_exp1
+                {
+                    self.global.exp1_toe_cal_raw = raw;
+                    changed = true;
+                }
+                if ui
+                    .small_button("Auto")
+                    .on_hover_text("Reset hard-press calibration to automatic margin")
+                    .clicked()
+                {
+                    self.global.exp1_toe_cal_raw = 0;
+                    changed = true;
+                }
+            });
             Self::global_setting_row(ui, "Auto-Engage Thr", pal, |ui| {
                 ui.label(RichText::new("EXP1").small().color(pal.muted));
                 changed |= widget_committed(
@@ -14568,20 +14756,20 @@ impl OpenGp150App {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("GLOBAL PARAMETRIC EQ (20 Hz – 20 kHz)")
-                                .strong()
-                                .color(pal.accent),
+                            RichText::new("Global parametric EQ (20 Hz – 20 kHz)")
+                                .font(egui::FontId::new(15.0, egui::FontFamily::Name("Inter-SemiBold".into())))
+                                .color(pal.text),
                         );
                         ui.add_space(8.0);
                         let en_btn = egui::Button::new(
                             RichText::new(if self.global.eq_enabled {
-                                "EQ: ACTIVE"
+                                "EQ active"
                             } else {
-                                "EQ: BYPASSED"
+                                "EQ bypassed"
                             })
-                            .color(if self.global.eq_enabled { pal.canvas } else { pal.text }),
+                            .color(if self.global.eq_enabled { wcag_contrast_fg(pal.accent) } else { pal.text }),
                         )
-                        .fill(if self.global.eq_enabled { pal.ok } else { pal.card_alt });
+                        .fill(if self.global.eq_enabled { pal.accent } else { pal.card_alt });
                         if ui.add(en_btn).clicked() {
                             self.global.eq_enabled = !self.global.eq_enabled;
                             changed = true;
@@ -14760,7 +14948,7 @@ impl OpenGp150App {
                                     });
                                     ui.add_space(8.0);
                                     let b = &mut self.global.eq_bands[bi];
-                                    let col_accent = if self.global.eq_enabled { band_colors[bi] } else { pal.muted };
+                                    let col_accent = if self.global.eq_enabled { pal.accent } else { pal.muted };
                                     ui.columns(3, |kcols| {
                                         // Freq knob
                                         kcols[0].vertical_centered(|ui| {
@@ -15574,6 +15762,30 @@ impl OpenGp150App {
                         .custom_formatter(|v, _| if v < 0.5 { "Off".to_string() } else { format!("{:.0}%", v) }),
                 ),
             );
+            ui.label("Hard-Press Cal:")
+                .on_hover_text("Calibrated raw ADC value for EXP1 hard toe press (0 = Auto margin above EXP1 Max)");
+            global_changed |= widget_committed(
+                &ui.add(
+                    egui::DragValue::new(&mut self.global.exp1_toe_cal_raw)
+                        .range(0..=4095)
+                        .custom_formatter(|v, _| if v < 0.5 { "Auto".to_string() } else { format!("{v:.0}") }),
+                ),
+            );
+            let hw_exp1_toe = self
+                .custom_ext_diag
+                .and_then(|d| (d.exp1_raw <= 4095).then_some(d.exp1_raw));
+            if ui
+                .add_enabled(hw_exp1_toe.is_some(), egui::Button::new("Capture Live").small())
+                .clicked()
+                && let Some(raw) = hw_exp1_toe
+            {
+                self.global.exp1_toe_cal_raw = raw;
+                global_changed = true;
+            }
+            if ui.small_button("Auto").clicked() {
+                self.global.exp1_toe_cal_raw = 0;
+                global_changed = true;
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("EXP1 Pos Auto-Engage:");
@@ -15667,7 +15879,12 @@ impl OpenGp150App {
                             }
                         }
                         1 => {
-                            ui.colored_label(pal.warn, "Step 1/2: Rock pedal HEEL DOWN");
+                            let step_lbl = if self.exp_cal_target == 0 {
+                                "Step 1/3: Rock pedal HEEL DOWN"
+                            } else {
+                                "Step 1/2: Rock pedal HEEL DOWN"
+                            };
+                            ui.colored_label(pal.warn, step_lbl);
                             if ui.button("Capture Heel").clicked() {
                                 if self.exp_cal_target == 0 {
                                     self.global.exp_cal_min = cur_adc;
@@ -15681,8 +15898,18 @@ impl OpenGp150App {
                             }
                         }
                         2 => {
-                            ui.colored_label(pal.accent, "Step 2/2: Rock pedal TOE FORWARD");
-                            if ui.button("Capture Toe & Save").clicked() {
+                            let step_lbl = if self.exp_cal_target == 0 {
+                                "Step 2/3: Rock pedal to NORMAL 100% TOE"
+                            } else {
+                                "Step 2/2: Rock pedal TOE FORWARD"
+                            };
+                            ui.colored_label(pal.accent, step_lbl);
+                            let btn_lbl = if self.exp_cal_target == 0 {
+                                "Capture Normal Toe"
+                            } else {
+                                "Capture Toe & Save"
+                            };
+                            if ui.button(btn_lbl).clicked() {
                                 if self.exp_cal_target == 0 {
                                     let min_v = self.global.exp_cal_min;
                                     self.global.exp_cal_max = if cur_adc.abs_diff(min_v) < 16 {
@@ -15690,6 +15917,7 @@ impl OpenGp150App {
                                     } else {
                                         cur_adc
                                     };
+                                    self.exp_cal_step = 3;
                                 } else {
                                     let min_v = self.global.exp2_cal_min;
                                     self.global.exp2_cal_max = if cur_adc.abs_diff(min_v) < 16 {
@@ -15697,9 +15925,23 @@ impl OpenGp150App {
                                     } else {
                                         cur_adc
                                     };
+                                    self.exp_cal_step = 4;
                                 }
-                                self.exp_cal_step = 3;
                                 global_changed = true;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.exp_cal_step = 0;
+                            }
+                        }
+                        3 => {
+                            ui.colored_label(pal.warn, "Step 3/3: PRESS TOE FIRMLY (1-A <-> 1-B)");
+                            if ui.button("Capture Hard Press").clicked() {
+                                self.global.exp1_toe_cal_raw = cur_adc.min(4095);
+                                self.exp_cal_step = 4;
+                                global_changed = true;
+                            }
+                            if ui.small_button("Skip (Auto)").clicked() {
+                                self.exp_cal_step = 4;
                             }
                             if ui.small_button("Cancel").clicked() {
                                 self.exp_cal_step = 0;
@@ -16177,7 +16419,7 @@ fn render_param_control(
     ui: &mut Ui,
     param: &ParamDef,
     value: &mut f32,
-    accent: Color32,
+    _accent: Color32,
     pal: Palette,
     card_w: f32,
     fine_step_mode: bool,
@@ -16199,78 +16441,95 @@ fn render_param_control(
             ui.set_width(inner_w);
             ui.set_min_height(96.0);
             ui.vertical_centered(|ui| {
-                // Tier 2 type hierarchy: medium sentence-case parameter label
+                // Tier 2 type hierarchy: 12px sentence-case parameter label
                 ui.label(
-                    RichText::new(truncate_label(&param.name, 14))
-                        .size(11.0)
+                    RichText::new(truncate_label(&param.name, 16))
+                        .size(12.0)
                         .color(pal.muted),
                 );
                 ui.add_space(4.0);
 
-                if !param.labels.is_empty() && (2..=4).contains(&param.labels.len()) {
+                let seg_font = egui::FontId::proportional(12.0);
+                let labels_fit_seg = !param.labels.is_empty()
+                    && (2..=4).contains(&param.labels.len())
+                    && {
+                        let est_w: f32 = param
+                            .labels
+                            .iter()
+                            .map(|lbl| {
+                                ui.painter()
+                                    .layout_no_wrap(lbl.clone(), seg_font.clone(), pal.text)
+                                    .size()
+                                    .x
+                                    + 18.0
+                            })
+                            .sum();
+                        est_w <= inner_w
+                    };
+                if labels_fit_seg {
+                    let (lo, _) = safe_param_bounds(param.low, param.high);
+                    let step = if param.step.is_finite() { param.step.max(0.001) } else { 1.0 };
                     let mut cur_idx =
-                        ((*value - param.low) / param.step.max(0.001)).round().max(0.0) as usize;
+                        ((*value - lo) / step).round().max(0.0) as usize;
                     cur_idx = cur_idx.min(param.labels.len() - 1);
-                    let max_chars = if param.labels.len() <= 2 { 8 } else { 5 };
-                    let short_labels: Vec<String> = param
+                    let items: Vec<(usize, &str)> = param
                         .labels
-                        .iter()
-                        .map(|lbl| truncate_label(lbl, max_chars))
-                        .collect();
-                    let items: Vec<(usize, &str)> = short_labels
                         .iter()
                         .enumerate()
                         .map(|(i, s)| (i, s.as_str()))
                         .collect();
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                     if segmented_control(
                         ui,
                         ("param_seg", param.index, &param.name),
                         &mut cur_idx,
                         &items,
-                        accent,
+                        pal.accent,
                         pal,
                         true,
                     ) {
-                        *value = param.low + (cur_idx as f32) * param.step;
+                        *value = lo + (cur_idx as f32) * step;
                         changed = true;
                     }
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                 } else if !param.labels.is_empty() {
-                    let idx = ((*value - param.low) / param.step.max(0.001)).round() as usize;
+                    let (lo, _) = safe_param_bounds(param.low, param.high);
+                    let step = if param.step.is_finite() { param.step.max(0.001) } else { 1.0 };
+                    let idx = (((*value - lo) / step).round().max(0.0) as usize)
+                        .min(param.labels.len() - 1);
                     let cur_lbl = param.labels.get(idx).map(|s| s.as_str()).unwrap_or("?");
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                     egui::ComboBox::from_id_salt(("param_lbl", param.index, &param.name))
-                        .selected_text(truncate_label(cur_lbl, 12))
-                        .width((inner_w - 4.0).max(76.0))
+                        .selected_text(cur_lbl)
+                        .width((inner_w - 4.0).max(112.0))
                         .show_ui(ui, |ui| {
                             for (i, lbl) in param.labels.iter().enumerate() {
-                                let v = param.low + (i as f32) * param.step;
+                                let v = lo + (i as f32) * step;
                                 if ui.selectable_label(i == idx, lbl).clicked() {
                                     *value = v;
                                     changed = true;
                                 }
                             }
                         });
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                 } else if is_bool_switch {
                     let mut on = *value >= 0.5;
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                     if segmented_control(
                         ui,
                         ("param_bool", param.index, &param.name),
                         &mut on,
-                        &[(false, "OFF"), (true, "ON")],
-                        accent,
+                        &[(false, "Off"), (true, "On")],
+                        pal.accent,
                         pal,
                         true,
                     ) {
                         *value = if on { 1.0 } else { 0.0 };
                         changed = true;
                     }
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                 } else {
-                    changed |= rotary_knob(ui, param, value, accent, pal, fine_step_mode);
+                    changed |= rotary_knob(ui, param, value, pal.accent, pal, fine_step_mode);
                 }
             });
         });
@@ -16282,14 +16541,24 @@ fn widget_committed(resp: &egui::Response) -> bool {
     resp.drag_stopped() || (resp.changed() && !resp.dragged())
 }
 
+fn safe_param_bounds(low: f32, high: f32) -> (f32, f32) {
+    let lo = if low.is_finite() { low } else { 0.0 };
+    let hi = if high.is_finite() { high } else { 1.0 };
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
 fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
+    let (lo, hi) = safe_param_bounds(param.low, param.high);
+    if (hi - lo).abs() < 1e-6 || !next.is_finite() {
+        return lo;
+    }
     let desc = opengp150_core::BlockParamDesc {
         param_idx: param.index,
         name: "",
-        min: param.low,
-        max: param.high,
-        step: param.step,
-        default: param.default,
+        min: lo,
+        max: hi,
+        step: if param.step.is_finite() { param.step.max(0.0) } else { 0.0 },
+        default: if param.default.is_finite() { param.default.clamp(lo, hi) } else { lo },
         unit: param.unit,
         taper: param.taper,
     };
@@ -16301,7 +16570,7 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
             | crate::model::ParamUnit::Q
             | crate::model::ParamUnit::Ratio
     ) {
-        param.step.max(0.1)
+        desc.step.max(0.1)
     } else if matches!(
         param.unit,
         crate::model::ParamUnit::Plain
@@ -16311,10 +16580,10 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
     ) {
         1.0
     } else {
-        param.step.max(1.0)
+        desc.step.max(1.0)
     };
-    if param.taper == crate::model::ParamTaper::Linear && step > 0.0 {
-        param.low + ((next - param.low) / step).round() * step
+    let snapped = if param.taper == crate::model::ParamTaper::Linear && step > 0.0 {
+        lo + ((next - lo) / step).round() * step
     } else if param.unit == crate::model::ParamUnit::Ms && next >= 100.0 {
         (next / 5.0).round() * 5.0
     } else if param.unit == crate::model::ParamUnit::Hz && next >= 1000.0 {
@@ -16322,26 +16591,35 @@ fn snap_knob_param(param: &ParamDef, next: f32, fine_step_mode: bool) -> f32 {
     } else if param.unit == crate::model::ParamUnit::Hz && next >= 100.0 {
         (next / 5.0).round() * 5.0
     } else if param.unit == crate::model::ParamUnit::Q
-        || (param.unit == crate::model::ParamUnit::Hz && param.high <= 25.0)
+        || (param.unit == crate::model::ParamUnit::Hz && hi <= 25.0)
     {
         (next * 20.0).round() / 20.0
     } else if step > 0.0 {
         (next / step).round() * step
     } else {
         next
+    };
+    if snapped.is_finite() {
+        snapped.clamp(lo, hi)
+    } else {
+        lo
     }
-    .clamp(param.low, param.high)
 }
 
 /// Accumulates continuous normalized knob drag delta across high-Hz mouse frames (supports vertical + horizontal drag).
 pub fn accumulate_knob_drag_norm(cur_norm: f32, drag_delta: Vec2, fine: bool) -> f32 {
+    let base = if cur_norm.is_finite() { cur_norm.clamp(0.0, 1.0) } else { 0.0 };
+    let dx = if drag_delta.x.is_finite() { drag_delta.x } else { 0.0 };
+    let dy = if drag_delta.y.is_finite() { drag_delta.y } else { 0.0 };
     let sens = if fine { 520.0 } else { 150.0 };
-    let delta = (-drag_delta.y + drag_delta.x * 0.65) / sens;
-    (cur_norm + delta).clamp(0.0, 1.0)
+    let delta = (-dy + dx * 0.45) / sens;
+    let next = base + delta;
+    if next.is_finite() { next.clamp(0.0, 1.0) } else { base }
 }
 
 /// Parses typed knob input (including optional unit suffixes like `dB`, `k`/`kHz`, `s`, `ms`, `%`, `:1`) and clamps to `[low, high]`.
 pub fn parse_knob_input(text: &str, low: f32, high: f32, unit: ParamUnit) -> Option<f32> {
+    let (lo, hi) = safe_param_bounds(low, high);
     let mut s = text.trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
@@ -16372,10 +16650,11 @@ pub fn parse_knob_input(text: &str, low: f32, high: f32, unit: ParamUnit) -> Opt
         }
     }
     let parsed: f32 = s.parse().ok()?;
-    if !parsed.is_finite() {
+    let scaled = parsed * mult;
+    if !scaled.is_finite() {
         return None;
     }
-    Some((parsed * mult).clamp(low, high))
+    Some(scaled.clamp(lo, hi))
 }
 
 fn format_knob_edit_seed(value: f32) -> String {
@@ -16406,13 +16685,21 @@ fn rotary_knob(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let mut committed = false;
 
+    let (lo, hi) = safe_param_bounds(param.low, param.high);
+    let safe_default = if param.default.is_finite() { param.default.clamp(lo, hi) } else { lo };
+    if !value.is_finite() {
+        *value = safe_default;
+    } else {
+        *value = (*value).clamp(lo, hi);
+    }
+    let has_span = (hi - lo).abs() >= 1e-6;
     let desc = opengp150_core::BlockParamDesc {
         param_idx: param.index,
         name: "",
-        min: param.low,
-        max: param.high,
-        step: param.step,
-        default: param.default,
+        min: lo,
+        max: hi,
+        step: if param.step.is_finite() { param.step.max(0.0) } else { 0.0 },
+        default: safe_default,
         unit: param.unit,
         taper: param.taper,
     };
@@ -16423,11 +16710,11 @@ fn rotary_knob(
     let edit_init_id = resp.id.with("edit_init");
     let text_edit_id = resp.id.with("text_input");
 
-    if resp.drag_started() {
+    if has_span && resp.drag_started() {
         let seed_n = opengp150_core::param_to_norm(&desc, *value);
         ui.data_mut(|d| d.insert_temp(drag_id, seed_n));
     }
-    if resp.dragged() {
+    if has_span && resp.dragged() {
         let fine = ui.input(|i| i.modifiers.shift);
         let cur_n = ui
             .data(|d| d.get_temp::<f32>(drag_id))
@@ -16442,7 +16729,9 @@ fn rotary_knob(
     }
     if resp.drag_stopped() {
         ui.data_mut(|d| d.remove::<f32>(drag_id));
-        committed = true;
+        if has_span {
+            committed = true;
+        }
     }
 
     let is_editing_text = ui.data(|d| d.get_temp::<String>(edit_id).is_some());
@@ -16486,7 +16775,7 @@ fn rotary_knob(
         || resp.secondary_clicked()
         || (resp.clicked() && ui.input(|i| i.modifiers.alt || i.modifiers.command));
     if reset_clicked {
-        *value = param.default.clamp(param.low, param.high);
+        *value = safe_default;
         ui.data_mut(|d| d.remove::<String>(edit_id));
         committed = true;
     }
@@ -16497,11 +16786,18 @@ fn rotary_knob(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    let norm = opengp150_core::param_to_norm(&desc, *value).clamp(0.0, 1.0);
+    let norm = if has_span {
+        let n = opengp150_core::param_to_norm(&desc, *value);
+        if n.is_finite() { n.clamp(0.0, 1.0) } else { 0.0 }
+    } else {
+        0.0
+    };
     let anim_id = resp.id.with("knob_anim");
     let display_norm = if resp.dragged() {
+        // CRITICAL: read `ui.input(...)` OUTSIDE `data_mut(...)` to avoid non-reentrant RwLock self-deadlock!
+        let now_time = ui.input(|i| i.time);
         ui.ctx().data_mut(|d| {
-            d.insert_temp(anim_id, (norm, norm, ui.input(|i| i.time)));
+            d.insert_temp(anim_id, (norm, norm, now_time));
         });
         norm
     } else {
@@ -16618,7 +16914,7 @@ fn rotary_knob(
             val_rect.center(),
             Align2::CENTER_CENTER,
             val_txt,
-            egui::FontId::monospace(13.0),
+            egui::FontId::new(13.0, egui::FontFamily::Name("Inter-Medium".into())),
             val_col,
         );
         if val_resp.hovered() {
@@ -16746,13 +17042,9 @@ fn segmented_control<T: Copy + PartialEq>(
     if items.is_empty() {
         return false;
     }
-    let font = if compact {
-        egui::FontId::proportional(11.0)
-    } else {
-        egui::FontId::proportional(12.0)
-    };
-    let pad_x = if compact { 8.0_f32 } else { 11.0_f32 };
-    let height = if compact { 22.0_f32 } else { 26.0_f32 };
+    let font = egui::FontId::proportional(12.0);
+    let pad_x = if compact { 9.0_f32 } else { 12.0_f32 };
+    let height = if compact { 24.0_f32 } else { 28.0_f32 };
     let mut widths: Vec<f32> = Vec::with_capacity(items.len());
     let mut total_w = 0.0_f32;
     for &(_, lbl) in items {
@@ -17446,12 +17738,11 @@ fn emit_slot_param_rows(
                                 if !param_disabled && committed {
                                     pending_updates.push((p.index, new_val));
                                 }
-                                let card_hovered = ui.rect_contains_pointer(*cell_rect);
-                                if show_all_learn || is_learning || bound_cc.is_some() || card_hovered {
+                                if show_all_learn || is_learning || bound_cc.is_some() {
                                     let lrn_lbl = if is_learning {
                                         "Learning...".to_string()
                                     } else if let Some(cc) = bound_cc {
-                                        format!("CC#{cc}")
+                                        format!("CC #{cc}")
                                     } else {
                                         "MIDI Learn".to_string()
                                     };
@@ -17469,28 +17760,16 @@ fn emit_slot_param_rows(
                                     } else {
                                         pal.muted
                                     };
-                                    let lrn_btn = egui::Button::new(RichText::new(lrn_lbl).size(10.0).color(lrn_fg))
+                                    let lrn_btn = egui::Button::new(RichText::new(lrn_lbl).size(12.0).color(lrn_fg))
                                         .fill(lrn_bg)
                                         .frame(is_learning || bound_cc.is_some())
                                         .corner_radius(CornerRadius::same(4));
-                                    if ui.add_sized([card_w, 16.0], lrn_btn).clicked() {
+                                    if ui.add_sized([card_w, 20.0], lrn_btn).clicked() {
                                         *learn_req = Some(p.index);
                                     }
                                 }
                             },
                         );
-                    });
-                    // Right-click anywhere on the parameter card to MIDI Learn without cluttering resting knobs
-                    let ctx_resp = ui.interact(
-                        *cell_rect,
-                        egui::Id::new(("param_ctx_learn", slot_idx, p.index)),
-                        Sense::click(),
-                    );
-                    ctx_resp.context_menu(|ui| {
-                        if ui.button("MIDI Learn this Parameter").clicked() {
-                            *learn_req = Some(p.index);
-                            ui.close_menu();
-                        }
                     });
                 },
             );
@@ -17546,7 +17825,7 @@ fn render_cab_dual_mic_panel(
     let lo_hz = mod_params[1].clamp(20.0, 2000.0);
     let hi_hz = mod_params[2].clamp(2000.0, 20000.0);
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         // 1) Interactive Dual-Mic Speaker Cone (168x168)
         let (cone_rect, cone_resp) = ui.allocate_exact_size(Vec2::splat(168.0), Sense::click_and_drag());
         let p = ui.painter_at(cone_rect);
@@ -17630,7 +17909,7 @@ fn render_cab_dual_mic_panel(
         draw_reticle(pb, pal.warn, vol_b <= 0.1, &format!("B·{}", mic_b.num_tag()));
 
         // 2) Live Dual-Mic + Composite Frequency Response Curve (`20 Hz - 20 kHz`)
-        let curve_w = (ui.available_width() - 8.0).max(220.0);
+        let curve_w = (ui.available_width() - 4.0).max(220.0);
         let (curve_rect, _) = ui.allocate_exact_size(Vec2::new(curve_w, 168.0), Sense::hover());
         let cp = ui.painter_at(curve_rect);
         cp.rect_filled(curve_rect, 8.0, pal.canvas);
@@ -17668,12 +17947,12 @@ fn render_cab_dual_mic_panel(
             pts_b.push(Pos2::new(x, db_to_y(db_b)));
         }
         if vol_a > 0.1 {
-            cp.add(egui::Shape::line(pts_a, Stroke::new(1.2_f32, pal.accent.gamma_multiply(0.55))));
+            cp.add(egui::Shape::line(pts_a, Stroke::new(1.2_f32, pal.accent.gamma_multiply(0.60))));
         }
         if vol_b > 0.1 {
-            cp.add(egui::Shape::line(pts_b, Stroke::new(1.2_f32, pal.warn.gamma_multiply(0.55))));
+            cp.add(egui::Shape::line(pts_b, Stroke::new(1.2_f32, pal.warn.gamma_multiply(0.60))));
         }
-        cp.add(egui::Shape::line(pts_sum, Stroke::new(2.2_f32, Color32::WHITE)));
+        cp.add(egui::Shape::line(pts_sum, Stroke::new(2.2_f32, pal.text)));
     });
 
     ui.add_space(8.0);
@@ -17766,40 +18045,57 @@ fn render_cab_dual_mic_panel(
     });
 
     ui.add_space(6.0);
-    // 4) Mic A | Mic B Axis & Phase B Toggles
+    // 4) Unified Mic A / Mic B Axis & Phase B segmented controls (zero neon clash)
     ui.horizontal_wrapped(|ui| {
-        let is_a = *cab_mic_tab == 0;
-        let bit_axis: u8 = if is_a { 1 } else { 2 };
-        let off_axis = (flags & bit_axis) != 0;
-        ui.label(RichText::new(if is_a { "Mic A Axis:" } else { "Mic B Axis:" }).small().strong().color(pal.muted));
-        for (oa, lbl) in [(false, "0° On-Axis"), (true, "45° Off-Axis")] {
-            let act = off_axis == oa;
-            if ui.add(
-                egui::Button::new(RichText::new(lbl).small().color(if act { pal.canvas } else { pal.text }))
-                    .fill(if act { if is_a { pal.accent } else { pal.warn } } else { pal.card }),
-            ).clicked() && !act {
-                let nf = if oa { flags | bit_axis } else { flags & !bit_axis };
-                mod_params[13] = nf as f32;
-                *any_param_changed = true;
-                pending_updates.push((13, nf as f32));
-            }
+        let mut a_axis = (flags & 1) != 0;
+        ui.label(RichText::new("Mic A axis").size(12.0).color(pal.muted));
+        if segmented_control(
+            ui,
+            "cab_mic_a_axis",
+            &mut a_axis,
+            &[(false, "0° On-Axis"), (true, "45° Off-Axis")],
+            pal.accent,
+            pal,
+            true,
+        ) {
+            let nf = if a_axis { flags | 1 } else { flags & !1 };
+            mod_params[13] = nf as f32;
+            *any_param_changed = true;
+            pending_updates.push((13, nf as f32));
         }
-        if !is_a {
-            ui.add_space(12.0);
-            let ph_b = (flags & 4) != 0;
-            ui.label(RichText::new("Mic B Phase:").small().strong().color(pal.muted));
-            for (inv, lbl) in [(false, "0° Normal"), (true, "180° Invert")] {
-                let act = ph_b == inv;
-                if ui.add(
-                    egui::Button::new(RichText::new(lbl).small().color(if act { pal.canvas } else { pal.text }))
-                        .fill(if act { pal.danger } else { pal.card }),
-                ).clicked() && !act {
-                    let nf = if inv { flags | 4 } else { flags & !4 };
-                    mod_params[13] = nf as f32;
-                    *any_param_changed = true;
-                    pending_updates.push((13, nf as f32));
-                }
-            }
+        ui.add_space(12.0);
+        let mut b_axis = (flags & 2) != 0;
+        ui.label(RichText::new("Mic B axis").size(12.0).color(pal.muted));
+        if segmented_control(
+            ui,
+            "cab_mic_b_axis",
+            &mut b_axis,
+            &[(false, "0° On-Axis"), (true, "45° Off-Axis")],
+            pal.accent,
+            pal,
+            true,
+        ) {
+            let nf = if b_axis { flags | 2 } else { flags & !2 };
+            mod_params[13] = nf as f32;
+            *any_param_changed = true;
+            pending_updates.push((13, nf as f32));
+        }
+        ui.add_space(12.0);
+        let mut ph_b = (flags & 4) != 0;
+        ui.label(RichText::new("Mic B phase").size(12.0).color(pal.muted));
+        if segmented_control(
+            ui,
+            "cab_mic_b_phase",
+            &mut ph_b,
+            &[(false, "0° Normal"), (true, "180° Invert")],
+            pal.accent,
+            pal,
+            true,
+        ) {
+            let nf = if ph_b { flags | 4 } else { flags & !4 };
+            mod_params[13] = nf as f32;
+            *any_param_changed = true;
+            pending_updates.push((13, nf as f32));
         }
     });
 }

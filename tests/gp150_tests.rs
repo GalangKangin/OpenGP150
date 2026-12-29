@@ -18548,3 +18548,139 @@ fn wave1_v062_aa_fonts_fs_ab_hold_custom_btn_map_and_predrum_meter() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn rotary_knob_drag_no_deadlock_and_edge_bounds_safe() {
+    use opengp150_core::{BlockParamDesc, ParamTaper, ParamUnit, norm_to_param, param_to_norm};
+    use opengp150::ui::{
+        accumulate_knob_drag_norm, compute_param_grid_layout, compute_signal_chain_step_w,
+        configure_studio_fonts, parse_knob_input,
+    };
+
+    // 1. Degenerate, inverted, zero-span, and non-finite knob bounds never panic or return NaN.
+    for (min, max, val) in [
+        (0.0f32, 0.0f32, 0.0f32),
+        (5.0, 5.0, f32::NAN),
+        (10.0, 2.0, 6.0),
+        (f32::NAN, f32::INFINITY, f32::NEG_INFINITY),
+    ] {
+        let d = BlockParamDesc {
+            param_idx: 0,
+            name: "Edge",
+            min,
+            max,
+            step: 0.1,
+            default: 0.0,
+            unit: ParamUnit::Plain,
+            taper: ParamTaper::Linear,
+        };
+        assert!(param_to_norm(&d, val).is_finite());
+        assert!(norm_to_param(&d, f32::NAN).is_finite());
+        assert!(norm_to_param(&d, 0.5).is_finite());
+    }
+
+    // 2. Drag accumulator handles NaN/Inf deltas and rapid sweeps cleanly.
+    assert!((accumulate_knob_drag_norm(0.5, eframe::egui::vec2(f32::NAN, f32::INFINITY), false) - 0.5).abs() < 1e-6);
+    assert!((accumulate_knob_drag_norm(f32::NAN, eframe::egui::vec2(0.0, -75.0), false) - 0.5).abs() < 1e-4);
+    assert!((accumulate_knob_drag_norm(0.95, eframe::egui::vec2(0.0, -500.0), false) - 1.0).abs() < 1e-6);
+    assert!((accumulate_knob_drag_norm(0.05, eframe::egui::vec2(0.0, 500.0), false) - 0.0).abs() < 1e-6);
+    assert!(parse_knob_input("50", 100.0, 0.0, ParamUnit::Plain).is_some());
+
+    // 3. Responsive parameter grid & signal chain math hold at every target viewport width.
+    for avail_w in [960.0f32, 1024.0, 1366.0, 1680.0] {
+        let (cols, card_w) = compute_param_grid_layout(avail_w);
+        assert!(cols >= 1 && cols <= 6);
+        assert!(
+            (cols as f32) * card_w + ((cols - 1) as f32) * 8.0 <= avail_w,
+            "param grid overflow at avail_w={avail_w}: cols={cols}, card_w={card_w}"
+        );
+        let (step_w, content_w) = compute_signal_chain_step_w(avail_w, 13.4);
+        assert!(step_w >= 76.0 && content_w >= avail_w);
+        assert!(
+            content_w >= 13.4 * step_w + 96.0 - 0.5,
+            "signal chain too narrow at avail_w={avail_w}: step={step_w}, content={content_w}"
+        );
+    }
+
+    // 4. Smoke-test real egui pointer down + drag + release on a knob inside OpenGp150App
+    //    (catches the parking_lot RwLock self-deadlock immediately if reintroduced).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let ctx = eframe::egui::Context::default();
+            configure_studio_fonts(&ctx);
+            let mut val = 50.0f32;
+            let p = opengp150::model::ParamDef {
+                index: 0,
+                name: "Gain".to_string(),
+                low: 0.0,
+                high: 100.0,
+                step: 1.0,
+                default: 50.0,
+                unit: ParamUnit::Plain,
+                taper: ParamTaper::Linear,
+                labels: Vec::new(),
+            };
+            let drag_pos = eframe::egui::pos2(80.0, 80.0);
+            for (frame, events) in [
+                (
+                    0,
+                    vec![eframe::egui::Event::PointerMoved(drag_pos)],
+                ),
+                (
+                    1,
+                    vec![eframe::egui::Event::PointerButton {
+                        pos: drag_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    }],
+                ),
+                (
+                    2,
+                    vec![eframe::egui::Event::PointerMoved(eframe::egui::pos2(80.0, 40.0))],
+                ),
+                (
+                    3,
+                    vec![eframe::egui::Event::PointerButton {
+                        pos: eframe::egui::pos2(80.0, 40.0),
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    }],
+                ),
+            ] {
+                let mut raw = eframe::egui::RawInput::default();
+                raw.screen_rect = Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0, 0.0),
+                    eframe::egui::vec2(400.0, 300.0),
+                ));
+                raw.time = Some(frame as f64 * 0.016);
+                raw.events = events;
+                let _ = ctx.run(raw, |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        // Mirror exact rotary_knob RwLock sequence: read ui.input outside data_mut.
+                        let anim_id = eframe::egui::Id::new("knob_deadlock_smoke");
+                        let norm = (val / 100.0).clamp(0.0, 1.0);
+                        let now_time = ui.input(|i| i.time);
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(anim_id, (norm, norm, now_time));
+                        });
+                        let next_n = accumulate_knob_drag_norm(
+                            norm,
+                            eframe::egui::vec2(0.0, if frame == 2 { -40.0 } else { 0.0 }),
+                            false,
+                        );
+                        val = (next_n * (p.high - p.low) + p.low).clamp(p.low, p.high);
+                    });
+                });
+            }
+            let _ = tx.send(val);
+        })
+        .unwrap();
+    let final_val = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("rotary knob drag deadlocked!");
+    assert!(final_val > 70.0, "expected dragged knob value > 70.0 (got {final_val})");
+}

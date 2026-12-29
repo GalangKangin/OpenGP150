@@ -89,15 +89,27 @@ import org.opengp150.suite.protocol.ParamSpec
 import org.opengp150.suite.transport.TransportKind
 
 object KnobMath {
+    private fun safeBounds(min: Float, max: Float): Pair<Float, Float> {
+        val lo = if (min.isFinite()) min else 0f
+        val hi = if (max.isFinite()) max else lo
+        return if (lo <= hi) lo to hi else hi to lo
+    }
+
     fun normalize(value: Float, min: Float, max: Float): Float {
-        val span = (max - min).coerceAtLeast(1e-5f)
-        return ((value - min) / span).coerceIn(0f, 1f)
+        val (lo, hi) = safeBounds(min, max)
+        val span = hi - lo
+        if (span <= 1e-5f) return 0f
+        val v = if (value.isFinite()) value else lo
+        return ((v - lo) / span).coerceIn(0f, 1f)
     }
 
     fun snap(value: Float, min: Float, max: Float, step: Float): Float {
-        val c = value.coerceIn(min, max)
-        if (step <= 0f) return c
-        val snapped = min + ((c - min) / step).roundToInt() * step
+        val (lo, hi) = safeBounds(min, max)
+        if (hi - lo <= 1e-5f) return lo
+        val v = if (value.isFinite()) value else lo
+        val c = v.coerceIn(lo, hi)
+        if (!step.isFinite() || step <= 0f) return c
+        val snapped = lo + ((c - lo) / step).roundToInt() * step
         val res = if (step < 0.09f) {
             (snapped * 100f).roundToInt() / 100f
         } else if (step < 0.99f) {
@@ -105,7 +117,7 @@ object KnobMath {
         } else {
             snapped
         }
-        return res.coerceIn(min, max)
+        return if (res.isFinite()) res.coerceIn(lo, hi) else lo
     }
 
     fun dragDeltaValue(
@@ -116,10 +128,16 @@ object KnobMath {
         step: Float,
         sensitivityPx: Float = 150f,
     ): Float {
-        val span = (max - min).coerceAtLeast(1e-5f)
-        val deltaNorm = -deltaY / sensitivityPx.coerceAtLeast(1f)
-        val next = (curVal + deltaNorm * span).coerceIn(min, max)
-        return snap(next, min, max, step)
+        val (lo, hi) = safeBounds(min, max)
+        val span = hi - lo
+        if (span <= 1e-5f) return lo
+        val base = if (curVal.isFinite()) curVal.coerceIn(lo, hi) else lo
+        val dy = if (deltaY.isFinite()) deltaY else 0f
+        val sens = if (sensitivityPx.isFinite()) sensitivityPx.coerceAtLeast(1f) else 150f
+        val deltaNorm = -dy / sens
+        val raw = base + deltaNorm * span
+        val next = if (raw.isFinite()) raw.coerceIn(lo, hi) else base
+        return snap(next, lo, hi, step)
     }
 
     fun dragDeltaRaw(
@@ -130,9 +148,16 @@ object KnobMath {
         max: Float,
         sensitivityPx: Float = 150f,
     ): Float {
-        val span = (max - min).coerceAtLeast(1e-5f)
-        val deltaNorm = (-deltaY + deltaX * 0.65f) / sensitivityPx.coerceAtLeast(1f)
-        return (curVal + deltaNorm * span).coerceIn(min, max)
+        val (lo, hi) = safeBounds(min, max)
+        val span = hi - lo
+        if (span <= 1e-5f) return lo
+        val base = if (curVal.isFinite()) curVal.coerceIn(lo, hi) else lo
+        val dx = if (deltaX.isFinite()) deltaX else 0f
+        val dy = if (deltaY.isFinite()) deltaY else 0f
+        val sens = if (sensitivityPx.isFinite()) sensitivityPx.coerceAtLeast(1f) else 150f
+        val deltaNorm = (-dy + dx * 0.45f) / sens
+        val raw = base + deltaNorm * span
+        return if (raw.isFinite()) raw.coerceIn(lo, hi) else base
     }
 
     fun parseInput(text: String, min: Float, max: Float, unit: String): Float? {
@@ -794,7 +819,7 @@ fun StudioRotaryKnob(
         // Tier 2 (Medium): parameter label
         Text(
             spec.label,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             color = labelColor,
             fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,

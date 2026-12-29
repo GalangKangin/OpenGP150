@@ -1003,6 +1003,31 @@ internal fun ControlSettingsBlock(
             valueRange = 0f..100f,
         )
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "EXP1 Hard-Press Cal: ${if (g.exp1ToeCalRaw <= 0) "Auto" else "RAW ${g.exp1ToeCalRaw}"}",
+                style = MaterialTheme.typography.labelMedium,
+                color = pal.text,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
+                onClick = { vm.updateGlobal(g.copy(exp1ToeCalRaw = 0)) },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("Auto", style = MaterialTheme.typography.labelMedium, color = pal.text)
+            }
+        }
+        Slider(
+            value = g.exp1ToeCalRaw.toFloat(),
+            onValueChange = { vm.updateGlobal(g.copy(exp1ToeCalRaw = it.roundToInt().coerceIn(0, 4095))) },
+            valueRange = 0f..4095f,
+        )
+
         Text(
             "EXP2 Auto-Engage: ${if (g.exp2AutoEngage <= 0) "Off" else "${g.exp2AutoEngage}%"}",
             style = MaterialTheme.typography.labelMedium,

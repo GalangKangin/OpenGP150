@@ -4660,6 +4660,44 @@ pub fn clamp_menu_after_effect_change(
     (new_cur as u8, new_scroll as u8)
 }
 
+/// Returns `true` when `UiPage::BlockParams` renders the 3-dial rotary quick-knob edit view
+/// (`Simplified` startup view, non-empty slot, not USB FX Loop, and not 7-band GEQ).
+pub fn is_rotary_block_edit(startup_view: u8, effect_id: u32, slot_idx: usize) -> bool {
+    if startup_view != STARTUP_VIEW_SIMPLIFIED || is_effect_empty(effect_id) {
+        return false;
+    }
+    let cat = effect_category_from_id(effect_id, slot_idx);
+    if cat == CAT_USB_FX_LOOP {
+        return false;
+    }
+    let is_geq7 = cat == CAT_EQ
+        && matches!(
+            EqModel::from_usize(effect_model_from_id(effect_id, slot_idx)),
+            EqModel::Gtr7Band | EqModel::Bass7Band
+        );
+    !is_geq7
+}
+
+/// Returns the parameter descriptor index controlled when turning `PARA` inside `Simplified`
+/// rotary `BLOCK EDIT` (selects Model / NAM Slot / IR Slot / AMP MIX Src A without leaving the
+/// current parameter page). Returns `None` for single-model utility blocks like `VOL`/`USER_FX`.
+pub fn block_para_model_desc_index(effect_id: u32, slot_idx: usize) -> Option<usize> {
+    if is_effect_empty(effect_id) {
+        return None;
+    }
+    let descs = effect_param_descs(effect_id, slot_idx);
+    let cat = effect_category_from_id(effect_id, slot_idx);
+    if let Some(idx) = descs.iter().position(|d| d.unit == ParamUnit::ModelIndex) {
+        return Some(idx);
+    }
+    match cat {
+        3 => descs.iter().position(|d| d.param_idx as usize == NAM_SLOT_PARAM_IDX),
+        6 => descs.iter().position(|d| d.param_idx as usize == CAB_IR_SLOT_PARAM_IDX),
+        CAT_AMP_MIX => (!descs.is_empty()).then_some(0),
+        _ => None,
+    }
+}
+
 /// Moves a slot from `from_pos` to `to_pos` in the 12-slot `order` permutation array (shifting
 /// intervening slots instead of swapping), keeping all 12 slot IDs intact. Returns `true` if changed.
 pub fn move_block_in_order(order: &mut [u8; BLOCK_COUNT], from_pos: usize, to_pos: usize) -> bool {
@@ -4772,31 +4810,44 @@ fn fast_exp2_any(x: f32) -> f32 {
 
 /// Converts a raw physical parameter value to normalized `0.0..=1.0` slider/arc fraction.
 pub fn param_to_norm(desc: &BlockParamDesc, val: f32) -> f32 {
-    let clamped = if val.is_finite() {
-        val.clamp(desc.min, desc.max)
-    } else {
-        desc.default
-    };
-    if desc.taper == ParamTaper::Log && desc.min > 0.0 && desc.max > desc.min {
-        let lmin = fast_log2_pos(desc.min);
-        let lmax = fast_log2_pos(desc.max);
-        ((fast_log2_pos(clamped) - lmin) / (lmax - lmin).max(1e-6)).clamp(0.0, 1.0)
-    } else {
-        let span = (desc.max - desc.min).max(1e-6);
-        ((clamped - desc.min) / span).clamp(0.0, 1.0)
+    let lo = if desc.min.is_finite() { desc.min } else { 0.0 };
+    let hi = if desc.max.is_finite() { desc.max } else { lo };
+    if hi <= lo + 1e-6 {
+        return 0.0;
     }
+    let clamped = if val.is_finite() {
+        val.clamp(lo, hi)
+    } else if desc.default.is_finite() {
+        desc.default.clamp(lo, hi)
+    } else {
+        lo
+    };
+    let n = if desc.taper == ParamTaper::Log && lo > 0.0 {
+        let lmin = fast_log2_pos(lo);
+        let lmax = fast_log2_pos(hi);
+        (fast_log2_pos(clamped) - lmin) / (lmax - lmin).max(1e-6)
+    } else {
+        (clamped - lo) / (hi - lo).max(1e-6)
+    };
+    if n.is_finite() { n.clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// Converts a normalized `0.0..=1.0` knob position back to physical units.
 pub fn norm_to_param(desc: &BlockParamDesc, norm: f32) -> f32 {
-    let t = norm.clamp(0.0, 1.0);
-    if desc.taper == ParamTaper::Log && desc.min > 0.0 && desc.max > desc.min {
-        let lmin = fast_log2_pos(desc.min);
-        let lmax = fast_log2_pos(desc.max);
-        fast_exp2_any(lmin + t * (lmax - lmin)).clamp(desc.min, desc.max)
-    } else {
-        (desc.min + t * (desc.max - desc.min)).clamp(desc.min, desc.max)
+    let lo = if desc.min.is_finite() { desc.min } else { 0.0 };
+    let hi = if desc.max.is_finite() { desc.max } else { lo };
+    if hi <= lo + 1e-6 {
+        return lo;
     }
+    let t = if norm.is_finite() { norm.clamp(0.0, 1.0) } else { 0.0 };
+    let v = if desc.taper == ParamTaper::Log && lo > 0.0 {
+        let lmin = fast_log2_pos(lo);
+        let lmax = fast_log2_pos(hi);
+        fast_exp2_any(lmin + t * (lmax - lmin))
+    } else {
+        lo + t * (hi - lo)
+    };
+    if v.is_finite() { v.clamp(lo, hi) } else { lo }
 }
 
 #[inline]

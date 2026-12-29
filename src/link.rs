@@ -2124,7 +2124,7 @@ impl TargetLink {
         }
 
         let mut reboot_retried = false;
-        run_mode2_flash_sequence_checked(
+        let res = run_mode2_flash_sequence_checked(
             bin_bytes,
             pkg,
             |sub, cmd, payload, expect_reply, timeout| {
@@ -2144,7 +2144,13 @@ impl TargetLink {
             false,
             Some(18),
             on_progress,
-        )
+        );
+        if let Ok(st) = res {
+            // Allow CoreMIDI to drain the final 0x00060 packet before the CLI exits and drops handles.
+            std::thread::sleep(Duration::from_millis(200));
+            return Ok(st);
+        }
+        res
     }
 }
 

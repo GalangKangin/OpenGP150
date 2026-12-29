@@ -2,6 +2,15 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.2-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2-hotfix.1...v0.6.2-hotfix.2) (2026-12-29)
+
+### Fixes & Improvements
+
+* **ui,desktop,crash-fix:** fix instant click-and-drag rotary knob freeze/deadlock (`ui.input(|i| i.time)` was called inside `ui.ctx().data_mut(...)` acquiring a nested non-reentrant `parking_lot::RwLock`), remove duplicate inner `fx_params_scroll` & overlapping card context-menu steal rects, and harden `param_to_norm` / `norm_to_param` / `KnobMath` / `snap_knob_param` / `accumulate_knob_drag_norm` against zero-span, inverted, and non-finite bounds across Rust core, Desktop Suite, and Android Suite
+* **ui,desktop,android,overhaul:** cohesive flagship hardware-studio UI overhaul across macOS, Windows, Linux (`egui`), and Android (Jetpack Compose) — calm 4-step neutral surface hierarchy with **one unified interactive accent** (`pal.accent` / `LocalStudioColors.current.accent`) across underline tabs, `S1–S4`, `ON/Bypass`, `L+R/L/R`, `Mic A/B`, `Axis`, `Phase`, and rotary knobs; strict 3-size `Inter` typography (`15/13/12px`, zero `< 12px` micro-text, sentence-case headings); plain typographic metadata (no bordered pill clutter); full horizontal Signal Chain scroll (`ScrollBarVisibility::VisibleWhenNeeded`) with corrected `IN..OUT` bounds math; `compute_param_grid_layout` scrollbar margin reserve; untruncated `ComboBox` auto-fallback eliminating `Dyn ...` clipping; balanced 2-zone **CAB** editor (`Mic A` + `Mic B + Room` side-by-side on wide screens, `pal.text` composite curve legible on `Daylight Studio`); and split rotary knobs vs `Switches & options` rail
+* **lcd,block-edit,fw,emu,wasm:** keep `PARA` fast and predictable in **`Simplified` rotary `BLOCK EDIT`** (per community feedback) — turning **`PARA`** switches the block's **Model** (`NAM Slot` on `NAM`, `IR Slot` on `CAB`, `Src A` on `AMP MIX`) directly from any page without jumping between `K1–K3`, and pressing **`PARA`** advances cleanly to the next parameter page (`P1 → P2 → … → P1`) while `K1–K3` edit the 3 visible knobs directly
+* **exp,cal,core,fw,ui,android:** add dedicated **EXP1 Hard-Press Calibration** to prevent accidental `EXP 1-A <-> EXP 1-B` switching at 100% toe — upgrade `EXP1 Cal` to a **3-step wizard** (`1/3 Heel`, `2/3 Normal Toe`, `3/3 Hard Press` with live overshoot readout & `BACK: Skip`), add **`Toe Cal`** (`EXP_MENU_ITEMS = 17`) for one-step recalibration on the pedal, tighten calibrated `ExpToeDetector` scaling (`35–90%` → `45–95%`), fix `ExpMenuDraft::commit_into` preserving `exp1_toe_cal_raw`, fix stale WASM `EXP` menu calibration indices (`5/9 → 6/10`), and add `Hard-Press Cal` / `Capture Live` / `Auto` controls in Desktop & Android Suites (zero wire-format break — `exp1_toe_cal_raw` stays at bytes `65..67`)
+
 ## [0.6.2-hotfix.1](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2...v0.6.2-hotfix.1) (2026-12-29)
 
 ### Fixes & Improvements

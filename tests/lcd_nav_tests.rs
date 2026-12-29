@@ -1533,3 +1533,204 @@ fn dsp_skip_output_vol_keeps_usb_wet_full_scale_when_master_is_low() {
         "default coupled mode must still scale by output_vol (full={rms_full}, vol6={rms_low_coupled})"
     );
 }
+
+#[test]
+fn simplified_block_edit_para_turns_model_and_push_cycles_pages() {
+    use opengp150_core::{
+        CAT_AMP_MIX, CAT_EQ, CAT_USB_FX_LOOP, EFFECT_ID_EMPTY, EqModel, STARTUP_VIEW_RIG_VIEW,
+        STARTUP_VIEW_SIMPLIFIED, block_para_model_desc_index, effect_id_for_model,
+        is_rotary_block_edit,
+    };
+
+    // Helper predicate checks.
+    assert!(is_rotary_block_edit(STARTUP_VIEW_SIMPLIFIED, effect_id_for_model(2, 0), 2));
+    assert!(is_rotary_block_edit(STARTUP_VIEW_SIMPLIFIED, effect_id_for_model(3, 0), 3));
+    assert!(is_rotary_block_edit(STARTUP_VIEW_SIMPLIFIED, effect_id_for_model(6, 0), 6));
+    assert!(is_rotary_block_edit(STARTUP_VIEW_SIMPLIFIED, effect_id_for_model(9, 0), 9));
+    assert!(is_rotary_block_edit(
+        STARTUP_VIEW_SIMPLIFIED,
+        effect_id_for_model(CAT_EQ, EqModel::Para5Band as usize),
+        7
+    ));
+    assert!(!is_rotary_block_edit(STARTUP_VIEW_RIG_VIEW, effect_id_for_model(2, 0), 2));
+    assert!(!is_rotary_block_edit(STARTUP_VIEW_SIMPLIFIED, EFFECT_ID_EMPTY, 2));
+    assert!(!is_rotary_block_edit(
+        STARTUP_VIEW_SIMPLIFIED,
+        effect_id_for_model(CAT_USB_FX_LOOP, 0),
+        3
+    ));
+    assert!(!is_rotary_block_edit(
+        STARTUP_VIEW_SIMPLIFIED,
+        effect_id_for_model(CAT_EQ, EqModel::Gtr7Band as usize),
+        7
+    ));
+    assert!(!is_rotary_block_edit(
+        STARTUP_VIEW_SIMPLIFIED,
+        effect_id_for_model(CAT_EQ, EqModel::Bass7Band as usize),
+        7
+    ));
+
+    // Model/slot index resolution checks.
+    assert!(block_para_model_desc_index(effect_id_for_model(2, 0), 2).is_some()); // DST
+    assert!(block_para_model_desc_index(effect_id_for_model(9, 0), 9).is_some()); // DLY
+    assert!(block_para_model_desc_index(effect_id_for_model(4, 0), 4).is_some()); // AMP
+    assert!(block_para_model_desc_index(effect_id_for_model(3, 0), 3).is_some()); // NAM Slot
+    assert!(block_para_model_desc_index(effect_id_for_model(6, 0), 6).is_some()); // CAB IR Slot
+    assert_eq!(block_para_model_desc_index(effect_id_for_model(CAT_AMP_MIX, 0), 4), Some(0));
+    assert_eq!(block_para_model_desc_index(effect_id_for_model(11, 0), 11), None); // VOL
+
+    // End-to-end emulator behavior verification (large stack for EmulatorApp construction).
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            opengp150::emulator::verify_emulator_v062_hotfix2();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn exp1_hard_press_3step_calibration_and_false_trigger_rejection() {
+    use opengp150_core::{
+        GlobalSettings,
+        fw_node::{ExpToeDetector, FwNode},
+        lcd_ui::{EXP_MENU_ITEMS, LcdUiState, UiPage, UiRenderCache, render_ui_frame},
+    };
+
+    assert_eq!(EXP_MENU_ITEMS, 17);
+
+    // Normal polarity: mild bump to 3950 must NOT fire; calibrated hard press >= 4035 MUST fire.
+    let mut det = ExpToeDetector::new();
+    for t in [100u32, 160, 260, 400] {
+        assert!(!det.poll(3950, 32, 3900, 4060, 60, t), "mild bump at 3950 must not trigger");
+    }
+    assert!(!det.poll(4035, 32, 3900, 4060, 60, 500));
+    assert!(det.poll(4035, 32, 3900, 4060, 60, 560), "calibrated hard press must trigger");
+
+    // Inverted polarity: cal_min > cal_max > toe_cal_raw.
+    let mut inv_det = ExpToeDetector::new();
+    for t in [100u32, 160, 260] {
+        assert!(!inv_det.poll(150, 4000, 200, 40, 60, t), "mild inverted bump must not trigger");
+    }
+    assert!(!inv_det.poll(65, 4000, 200, 40, 60, 400));
+    assert!(inv_det.poll(65, 4000, 200, 40, 60, 460), "inverted hard press must trigger");
+
+    // Render Step 3/3 Hard Press LCD screen safely with zero out-of-bounds panic.
+    let mut fb = TestFb::new();
+    let mut cache = UiRenderCache::new();
+    let mut node = Box::new(FwNode::new());
+    node.init_defaults();
+    let mut g = GlobalSettings::defaults();
+    g.exp_cal_min = 32;
+    g.exp_cal_max = 3900;
+    g.exp1_toe_cal_raw = 4060;
+    let model_lbl = [0u8; 24];
+    let cats = [0u8; 12];
+    let routes = [0u8; 12];
+    let st = LcdUiState {
+        slot: 1,
+        preset_name: b"OpenGP150       ",
+        active_mask: 0x0FFF,
+        empty_mask: 0,
+        amp_mix_mask: 0,
+        amp_mix_active: false,
+        order: &node.dsp.order,
+        block_categories: &cats,
+        block_routes: &routes,
+        sample_rate: 48_000,
+        usb_configured: true,
+        cpu_pct: 24,
+        dsp_warn: 0,
+        tuner_enabled: false,
+        tuner_mode: 0,
+        tuner_midi_note: 0,
+        tuner_octave: 2,
+        tuner_cents: 0,
+        tuner_a4_hz: 440,
+        tuner_input_src: 0,
+        tuner_offset_cents: 0,
+        tuner_flat_semitones: 0,
+        tuner_page: 0,
+        drum_enabled: false,
+        drum_bpm: 120,
+        drum_style: 0,
+        drum_subdivision: 0,
+        drum_volume: 50,
+        drum_sync: false,
+        drum_cursor: 0,
+        bootloader_mode: false,
+        page: UiPage::ExpMenu,
+        selected_block: 0,
+        selected_effect_id: node.dsp.slots[0].effect_id,
+        selected_model_label: &model_lbl,
+        block_params: &node.dsp.slots[0].params,
+        param_cursor: 0,
+        param_scroll: 0,
+        param_editing: false,
+        global: &g,
+        usb_loop_status: 0,
+        usb_loop_diag: (0, 0),
+        ext_host: opengp150_core::ext_host::HostView::EMPTY,
+        ext_host_cursor: 0,
+        global_subpage: None,
+        global_cursor: 0,
+        global_eq_cursor: 0,
+        exp_cursor: 16,
+        exp_pct: 99,
+        exp_raw: 4054,
+        exp2_pct: 0,
+        exp2_raw: 0,
+        exp_cal_step: 3,
+        exp_cal_target: 0,
+        exp_draft_dirty: false,
+        save_banner: false,
+        bt_active: false,
+        save_name: b"                ",
+        save_cursor: 0,
+        meter_level: 0,
+        meter_clip: false,
+        input_meter_level: 0,
+        input_meter_peak: 0,
+        input_meter_clip: false,
+        output_meter_peak: 0,
+        fssd_knobs: [opengp150_core::lcd_ui::QuickKnobView::EMPTY; 3],
+        active_knob_flash: 0xFF,
+        custom_lcd: &node.custom_lcd,
+        custom_eids: None,
+        custom_params: None,
+        preset_dirty: false,
+        gr_db_x10: 0,
+        battery_pct: 80,
+        battery_charging: false,
+        stomp_active_mask: 0,
+        midi_learn_active: false,
+        clock_bpm: 120,
+        midi_cfg: &node.midi_cfg,
+        ota_pct: None,
+        active_scene: 0,
+        looper: node.looper.status(48_000, opengp150_core::looper::LOOPER_MAX_SAMPLES),
+        cpu_guard_banner: false,
+        stomp_help_open: false,
+        help_page: 0,
+        mode_toast: None,
+        tap_tempo_active: false,
+        tap_blink_on: false,
+        exp1_b_active: false,
+        setlist_name: b"",
+        setlist_song_idx: 0,
+        setlist_song_count: 0,
+        setlist_now_name: b"",
+        setlist_next_name: b"",
+        setlist_preset_idx: 1,
+        setlist_scene_idx: 0,
+        auto_trim_rem_ms: 0,
+        auto_trim_peak: 0.0,
+        auto_trim_live_peak: 0.0,
+        auto_trim_rec_db: 0,
+        factory_reset_arm: false,
+    };
+    render_ui_frame(&mut fb, &mut cache, &st, true);
+    let non_bg = fb.pixels.iter().filter(|&&px| px != 0).count();
+    assert!(non_bg > 500, "ExpMenu Step 3 screen must render pixels (got {non_bg})");
+}

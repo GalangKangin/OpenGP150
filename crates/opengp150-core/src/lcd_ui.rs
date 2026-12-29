@@ -287,7 +287,7 @@ pub const GLOBAL_MENU_ITEMS: usize = 35;
 pub const GLOBAL_CATEGORY_COUNT: usize = 6;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const QUICK_KNOB_MENU_ITEMS: usize = 12;
-pub const EXP_MENU_ITEMS: usize = 16;
+pub const EXP_MENU_ITEMS: usize = 17;
 pub const DRUM_MENU_ITEMS: usize = 6;
 pub const HELP_GUIDE_PAGES: u8 = 5;
 
@@ -1903,6 +1903,7 @@ fn exp_item_eq(idx: usize, a: &crate::GlobalSettings, b: &crate::GlobalSettings)
         13 => a.exp_auto_engage == b.exp_auto_engage,
         14 => a.exp2_auto_engage == b.exp2_auto_engage,
         15 => a.exp1_toe_thresh == b.exp1_toe_thresh,
+        16 => a.exp1_toe_cal_raw == b.exp1_toe_cal_raw,
         _ => true,
     }
 }
@@ -3470,10 +3471,11 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             2,
                         );
                     }
-                } else if !sel_empty
-                    && count > 0
-                    && state.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED
-                {
+                } else if crate::is_rotary_block_edit(
+                    state.global.startup_view,
+                    state.selected_effect_id,
+                    sel,
+                ) {
                     render_block_params_rotary(
                         sink,
                         state,
@@ -4507,20 +4509,23 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         lcd_draw_rect(sink, 8, 66, 304, 162, CARD_BG);
                         draw_box_outline(sink, 8, 66, 304, 162, 1, AMBER);
                         lcd_draw_bytes(sink, 212, 138, b"RANGE: 0..4095", MUTED, CARD_BG, 1);
-                        lcd_draw_bytes(sink, 18, 206, b"PARA/EDIT/SAVE: Capture  BACK:Exit", GREEN, CARD_BG, 1);
                     }
-                    if redraw_all
+                    let step_changed = redraw_all
                         || state.exp_cal_step != prev.exp_cal_step
-                        || state.exp_cal_target != prev.exp_cal_target
-                    {
+                        || state.exp_cal_target != prev.exp_cal_target;
+                    if step_changed {
                         let (title, instr): (&[u8; 20], &[u8; 36]) = match (cal_tgt, state.exp_cal_step) {
                             (0, 1) => (
-                                b"STEP 1/2: EXP1 HEEL ",
+                                b"STEP 1/3: EXP1 HEEL ",
                                 b"Move BUILT-IN EXP ALL THE WAY DOWN  ",
                             ),
+                            (0, 2) => (
+                                b"STEP 2/3: EXP1 TOE  ",
+                                b"Move EXP1 TO NORMAL 100% TOE        ",
+                            ),
                             (0, _) => (
-                                b"STEP 2/2: EXP1 TOE  ",
-                                b"Move BUILT-IN EXP ALL THE WAY FWD   ",
+                                b"STEP 3/3: HARD PRESS",
+                                b"PRESS TOE FIRMLY FOR 1-A/1-B SWITCH ",
                             ),
                             (_, 1) => (
                                 b"STEP 1/2: EXP2 HEEL ",
@@ -4533,6 +4538,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         };
                         lcd_draw_bytes(sink, 18, 78, title, AMBER, CARD_BG, 2);
                         lcd_draw_bytes(sink, 18, 108, instr, WHITE, CARD_BG, 1);
+                        let footer: &[u8; 36] = if cal_tgt == 0 && state.exp_cal_step == 3 {
+                            b"PARA/EDIT/SAVE: Capture  BACK:Skip  "
+                        } else {
+                            b"PARA/EDIT/SAVE: Capture  BACK:Exit  "
+                        };
+                        lcd_draw_rect(sink, 16, 204, 288, 14, CARD_BG);
+                        lcd_draw_bytes(sink, 18, 206, footer, GREEN, CARD_BG, 1);
                     }
                     let prev_cal_raw = if prev.exp_cal_target == 0 { prev.exp_raw } else { prev.exp2_raw };
                     if redraw_all || cal_raw != prev_cal_raw || state.exp_cal_target != prev.exp_cal_target {
@@ -4555,16 +4567,40 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     } else {
                         prev.global.exp2_cal_max
                     };
-                    if redraw_all
+                    if step_changed
                         || cal_min != prev_min
                         || cal_max != prev_max
-                        || state.exp_cal_step != prev.exp_cal_step
-                        || state.exp_cal_target != prev.exp_cal_target
+                        || (cal_tgt == 0 && state.exp_cal_step == 3 && cal_raw != prev_cal_raw)
                     {
-                        let mut cal_line = *b"CAL MIN: 0000    MAX: 0000  ";
-                        format_u16_pad(cal_min.min(4095), &mut cal_line[9..13], 4);
-                        format_u16_pad(cal_max.min(4095), &mut cal_line[22..26], 4);
-                        lcd_draw_bytes(sink, 18, 184, &cal_line, WHITE, CARD_BG, 1);
+                        lcd_draw_rect(sink, 16, 182, 288, 14, CARD_BG);
+                        if cal_tgt == 0 && state.exp_cal_step == 3 {
+                            let over = if cal_max >= cal_min {
+                                cal_raw.min(4095) as i32 - cal_max as i32
+                            } else {
+                                cal_max as i32 - cal_raw.min(4095) as i32
+                            };
+                            let mut cal_line = *b"MAX:0000 OVER:+0000           ";
+                            format_u16_pad(cal_max.min(4095), &mut cal_line[4..8], 4);
+                            if over >= 0 {
+                                cal_line[14] = b'+';
+                                format_u16_pad((over as u32).min(4095) as u16, &mut cal_line[15..19], 4);
+                            } else {
+                                cal_line[14] = b'-';
+                                format_u16_pad((over.unsigned_abs()).min(4095) as u16, &mut cal_line[15..19], 4);
+                            }
+                            if over <= 4 {
+                                cal_line[20..30].copy_from_slice(b"PUSH HARD!");
+                            } else {
+                                cal_line[20..30].copy_from_slice(b"OK PRESS  ");
+                            }
+                            let col = if over > 4 { GREEN } else { AMBER };
+                            lcd_draw_bytes(sink, 18, 184, &cal_line, col, CARD_BG, 1);
+                        } else {
+                            let mut cal_line = *b"CAL MIN: 0000    MAX: 0000  ";
+                            format_u16_pad(cal_min.min(4095), &mut cal_line[9..13], 4);
+                            format_u16_pad(cal_max.min(4095), &mut cal_line[22..26], 4);
+                            lcd_draw_bytes(sink, 18, 184, &cal_line, WHITE, CARD_BG, 1);
+                        }
                     }
                 } else {
                     let cursor = (state.exp_cursor as usize).min(EXP_MENU_ITEMS - 1);
@@ -4643,7 +4679,17 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             12 => (b"EXP Inv   ", fmt_bool_8(g.exp_invert)),
                             13 => (b"E1 AutoEng", fmt_auto_eng_8(g.exp_auto_engage)),
                             14 => (b"E2 AutoEng", fmt_auto_eng_8(g.exp2_auto_engage)),
-                            _ => (b"Toe Sens  ", fmt_auto_eng_8(g.exp1_toe_thresh)),
+                            15 => (b"Toe Sens  ", fmt_auto_eng_8(g.exp1_toe_thresh)),
+                            _ => {
+                                let txt = if g.exp1_toe_cal_raw == 0 {
+                                    *b"AUTO >  "
+                                } else {
+                                    let mut b = *b"0000 >  ";
+                                    format_u16_pad(g.exp1_toe_cal_raw.min(4095), &mut b[0..4], 4);
+                                    b
+                                };
+                                (b"Toe Cal   ", txt)
+                            }
                         };
 
                         if row_bg_changed {
@@ -4669,7 +4715,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             || (is_cur && state.exp_draft_dirty != prev.exp_draft_dirty)
                             || !exp_item_eq(idx, g, &prev.global)
                         {
-                            let val_col = if idx == 6 || idx == 10 || (is_cur && (state.param_editing || state.exp_draft_dirty)) {
+                            let val_col = if idx == 6 || idx == 10 || idx == 16 || (is_cur && (state.param_editing || state.exp_draft_dirty)) {
                                 AMBER
                             } else if is_cur {
                                 CYAN
@@ -6972,7 +7018,7 @@ fn render_block_params_rotary<S: LcdSink>(
 
         lcd_draw_rect(sink, 0, 213, LCD_WIDTH, 1, BORDER);
         lcd_draw_rect(sink, 0, 214, LCD_WIDTH, 26, TOP_BG);
-        lcd_draw_bytes(sink, 10, 223, b"K1-3:Turn  PARA:Select/Edit  BACK:Home", DIM, TOP_BG, 1);
+        lcd_draw_bytes(sink, 10, 223, b"K1-3:Edit  PARA:Model  Push:Page  BACK", DIM, TOP_BG, 1);
     }
 }
 

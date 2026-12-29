@@ -842,7 +842,34 @@ impl SimState {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
                 let eid = self.node.dsp.slots[sel].effect_id;
                 let descs = effect_param_descs(eid, sel);
-                if self.param_editing {
+                let is_rotary_edit = opengp150_core::is_rotary_block_edit(
+                    self.node.global.startup_view,
+                    eid,
+                    sel,
+                );
+                if is_rotary_edit {
+                    let count = descs.len();
+                    let cur_page = (self.param_cursor as usize) / 3;
+                    if let Some(model_row_idx) =
+                        opengp150_core::block_para_model_desc_index(eid, sel)
+                    {
+                        adjust_block_param(&mut self.node, sel, model_row_idx, delta);
+                        let new_eid = self.node.dsp.slots[sel].effect_id;
+                        let new_count = effect_param_descs(new_eid, sel).len();
+                        let max_page = new_count.saturating_sub(1) / 3;
+                        self.param_cursor = (cur_page.min(max_page) * 3)
+                            .min(new_count.saturating_sub(1)) as u8;
+                        self.param_scroll = 0;
+                        self.param_editing = false;
+                        self.preset_dirty = true;
+                    } else if count > 0 {
+                        let total_pages = count.div_ceil(3).max(1);
+                        let next_page = (cur_page as i32 + delta as i32)
+                            .rem_euclid(total_pages as i32) as usize;
+                        self.param_cursor = (next_page * 3).min(count.saturating_sub(1)) as u8;
+                        self.param_editing = false;
+                    }
+                } else if self.param_editing {
                     let was_model = descs
                         .get(self.param_cursor as usize)
                         .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
@@ -1034,7 +1061,24 @@ impl SimState {
                 self.clamp_param_menu(false);
                 self.dirty_full = true;
             }
-            UiPage::BlockParams | UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
+            UiPage::BlockParams => {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let eid = self.node.dsp.slots[sel].effect_id;
+                if opengp150_core::is_rotary_block_edit(
+                    self.node.global.startup_view,
+                    eid,
+                    sel,
+                ) {
+                    let count = effect_param_descs(eid, sel).len();
+                    let total_pages = count.div_ceil(3).max(1);
+                    let next_page = ((self.param_cursor as usize / 3) + 1) % total_pages;
+                    self.param_cursor = (next_page * 3).min(count.saturating_sub(1)) as u8;
+                    self.param_editing = false;
+                } else {
+                    self.param_editing = !self.param_editing;
+                }
+            }
+            UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
                 self.param_editing = !self.param_editing;
             }
             UiPage::QuickKnobMenu => match self.global_eq_cursor as usize {
@@ -1138,9 +1182,50 @@ impl SimState {
             },
             UiPage::ExpMenu => {
                 let cur = self.exp_cursor as usize;
-                if cur == 5 || cur == 9 {
-                    self.exp_cal_target = u8::from(cur == 9);
+                if self.exp_cal_step != 0 {
+                    let cal_tgt = self.exp_cal_target.min(1);
+                    let cal_pct = if cal_tgt == 0 { self.exp_pct } else { self.exp2_pct };
+                    let cal_raw = ((cal_pct as u32 * 4095) / 100) as u16;
+                    if self.exp_cal_step == 1 {
+                        if cal_tgt == 0 {
+                            self.node.global.exp_cal_min = cal_raw;
+                        } else {
+                            self.node.global.exp2_cal_min = cal_raw;
+                        }
+                        self.exp_cal_step = 2;
+                    } else if self.exp_cal_step == 2 {
+                        let min_v = if cal_tgt == 0 {
+                            self.node.global.exp_cal_min
+                        } else {
+                            self.node.global.exp2_cal_min
+                        };
+                        let max_v = if cal_raw.abs_diff(min_v) < 16 {
+                            if min_v <= 4079 { min_v + 16 } else { min_v - 16 }
+                        } else {
+                            cal_raw
+                        };
+                        if cal_tgt == 0 {
+                            self.node.global.exp_cal_max = max_v;
+                            self.exp_cal_step = 3;
+                        } else {
+                            self.node.global.exp2_cal_max = max_v;
+                            self.exp_cal_step = 0;
+                            self.exp_draft.begin(&self.node.global);
+                        }
+                    } else {
+                        self.node.global.exp1_toe_cal_raw = cal_raw.min(4095);
+                        self.exp_cal_step = 0;
+                        self.exp_draft.begin(&self.node.global);
+                    }
+                    self.dirty_full = true;
+                } else if cur == 6 || cur == 10 {
+                    self.exp_cal_target = u8::from(cur == 10);
                     self.exp_cal_step = 1;
+                    self.param_editing = false;
+                    self.exp_draft.cancel(&self.node.global);
+                } else if cur == 16 {
+                    self.exp_cal_target = 0;
+                    self.exp_cal_step = 3;
                     self.param_editing = false;
                     self.exp_draft.cancel(&self.node.global);
                 } else if self.param_editing || self.exp_draft.dirty {
@@ -1223,6 +1308,10 @@ impl SimState {
             self.param_editing = false;
             self.factory_reset_arm = false;
             self.dirty_full = true;
+        } else if self.page == UiPage::ExpMenu && self.exp_cal_step != 0 {
+            self.exp_cal_step = 0;
+            self.exp_draft.begin(&self.node.global);
+            self.dirty_full = true;
         } else if self.page == UiPage::ExpMenu && self.exp_draft.dirty {
             self.exp_draft.cancel(&self.node.global);
             self.param_editing = false;
@@ -1295,11 +1384,23 @@ impl SimState {
         match self.page {
             UiPage::Home | UiPage::BlockParams => {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let eid = self.node.dsp.slots[sel].effect_id;
+                let is_rotary_edit = self.page == UiPage::BlockParams
+                    && opengp150_core::is_rotary_block_edit(
+                        self.node.global.startup_view,
+                        eid,
+                        sel,
+                    );
                 let row = if self.page == UiPage::Home {
                     knob_idx
+                } else if is_rotary_edit {
+                    ((self.param_cursor as usize) / 3) * 3 + knob_idx
                 } else {
                     (self.param_scroll as usize) + knob_idx
                 };
+                if is_rotary_edit && row < effect_param_descs(eid, sel).len() {
+                    self.param_cursor = row as u8;
+                }
                 adjust_block_param(&mut self.node, sel, row, delta);
                 self.preset_dirty = true;
             }

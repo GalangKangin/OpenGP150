@@ -1323,7 +1323,34 @@ impl EmulatorApp {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
                 let eid = self.node.dsp.slots[sel].effect_id;
                 let descs = effect_param_descs(eid, sel);
-                if self.param_editing {
+                let is_rotary_edit = opengp150_core::is_rotary_block_edit(
+                    self.node.global.startup_view,
+                    eid,
+                    sel,
+                );
+                if is_rotary_edit {
+                    let count = descs.len();
+                    let cur_page = (self.param_cursor as usize) / 3;
+                    if let Some(model_row_idx) =
+                        opengp150_core::block_para_model_desc_index(eid, sel)
+                    {
+                        adjust_block_param(&mut self.node, sel, model_row_idx, delta);
+                        let new_eid = self.node.dsp.slots[sel].effect_id;
+                        let new_count = effect_param_descs(new_eid, sel).len();
+                        let max_page = new_count.saturating_sub(1) / 3;
+                        self.param_cursor = (cur_page.min(max_page) * 3)
+                            .min(new_count.saturating_sub(1)) as u8;
+                        self.param_scroll = 0;
+                        self.param_editing = false;
+                        self.preset_dirty = true;
+                    } else if count > 0 {
+                        let total_pages = count.div_ceil(3).max(1);
+                        let next_page = (cur_page as i32 + delta as i32)
+                            .rem_euclid(total_pages as i32) as usize;
+                        self.param_cursor = (next_page * 3).min(count.saturating_sub(1)) as u8;
+                        self.param_editing = false;
+                    }
+                } else if self.param_editing {
                     let was_model = descs
                         .get(self.param_cursor as usize)
                         .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
@@ -1497,7 +1524,24 @@ impl EmulatorApp {
                 self.clamp_param_menu(false);
                 self.dirty_full = true;
             }
-            UiPage::BlockParams | UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
+            UiPage::BlockParams => {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let eid = self.node.dsp.slots[sel].effect_id;
+                if opengp150_core::is_rotary_block_edit(
+                    self.node.global.startup_view,
+                    eid,
+                    sel,
+                ) {
+                    let count = effect_param_descs(eid, sel).len();
+                    let total_pages = count.div_ceil(3).max(1);
+                    let next_page = ((self.param_cursor as usize / 3) + 1) % total_pages;
+                    self.param_cursor = (next_page * 3).min(count.saturating_sub(1)) as u8;
+                    self.param_editing = false;
+                } else {
+                    self.param_editing = !self.param_editing;
+                }
+            }
+            UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
                 self.param_editing = !self.param_editing;
             }
             UiPage::QuickKnobMenu => match self.global_eq_cursor as usize {
@@ -1602,9 +1646,51 @@ impl EmulatorApp {
             },
             UiPage::ExpMenu => {
                 let cur = self.exp_cursor as usize;
-                if cur == 6 || cur == 10 {
+                if self.exp_cal_step != 0 {
+                    let cal_tgt = self.exp_cal_target.min(1);
+                    let cal_pct = if cal_tgt == 0 { self.exp_pct } else { self.exp2_pct };
+                    let cal_raw = ((cal_pct as u32 * 4095) / 100) as u16;
+                    if self.exp_cal_step == 1 {
+                        if cal_tgt == 0 {
+                            self.node.global.exp_cal_min = cal_raw;
+                        } else {
+                            self.node.global.exp2_cal_min = cal_raw;
+                        }
+                        self.exp_cal_step = 2;
+                    } else if self.exp_cal_step == 2 {
+                        let min_v = if cal_tgt == 0 {
+                            self.node.global.exp_cal_min
+                        } else {
+                            self.node.global.exp2_cal_min
+                        };
+                        let max_v = if cal_raw.abs_diff(min_v) < 16 {
+                            if min_v <= 4079 { min_v + 16 } else { min_v - 16 }
+                        } else {
+                            cal_raw
+                        };
+                        if cal_tgt == 0 {
+                            self.node.global.exp_cal_max = max_v;
+                            self.exp_cal_step = 3;
+                        } else {
+                            self.node.global.exp2_cal_max = max_v;
+                            self.exp_cal_step = 0;
+                            self.exp_draft.begin(&self.node.global);
+                        }
+                    } else {
+                        self.node.global.exp1_toe_cal_raw = cal_raw.min(4095);
+                        self.exp_cal_step = 0;
+                        self.exp_draft.begin(&self.node.global);
+                        self.status_msg = format!("Captured EXP1 Hard Press: {cal_raw}");
+                    }
+                    self.dirty_full = true;
+                } else if cur == 6 || cur == 10 {
                     self.exp_cal_target = u8::from(cur == 10);
                     self.exp_cal_step = 1;
+                    self.param_editing = false;
+                    self.exp_draft.cancel(&self.node.global);
+                } else if cur == 16 {
+                    self.exp_cal_target = 0;
+                    self.exp_cal_step = 3;
                     self.param_editing = false;
                     self.exp_draft.cancel(&self.node.global);
                 } else if self.param_editing || self.exp_draft.dirty {
@@ -1797,16 +1883,26 @@ impl EmulatorApp {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
                 let eid = self.node.dsp.slots[sel].effect_id;
                 let descs = effect_param_descs(eid, sel);
-                let base = if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED {
+                let is_rotary_edit = opengp150_core::is_rotary_block_edit(
+                    self.node.global.startup_view,
+                    eid,
+                    sel,
+                );
+                let base = if is_rotary_edit {
                     ((self.param_cursor as usize) / 3) * 3
                 } else {
                     self.param_scroll as usize
                 };
                 let row = base + idx.min(2);
                 if row < descs.len() {
+                    if is_rotary_edit {
+                        self.param_cursor = row as u8;
+                    }
                     let was_model = descs[row].unit == opengp150_core::ParamUnit::ModelIndex;
                     adjust_block_param(&mut self.node, sel, row, delta);
-                    self.clamp_param_menu(was_model);
+                    if !is_rotary_edit {
+                        self.clamp_param_menu(was_model);
+                    }
                     self.preset_dirty = true;
                 }
             }
@@ -2367,7 +2463,9 @@ impl eframe::App for EmulatorApp {
                         self.dirty_full = true;
                     }
                     if ui.button("EDIT").clicked() {
-                        if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
+                        if self.page == UiPage::ExpMenu && self.exp_cal_step != 0 {
+                            self.apply_para_push(now_ms);
+                        } else if self.page == UiPage::GlobalMenu && self.global_subpage.is_none() {
                             self.apply_para_push(now_ms);
                         } else if self.page == UiPage::CustomMain {
                             self.apply_custom_btn_action(0); // btn_map[0] = EDIT
@@ -2424,7 +2522,9 @@ impl eframe::App for EmulatorApp {
                         self.dirty_full = true;
                     }
                     if ui.button("SAVE").clicked() {
-                        if self.page == UiPage::SavePrompt {
+                        if self.page == UiPage::ExpMenu && self.exp_cal_step != 0 {
+                            self.apply_para_push(now_ms);
+                        } else if self.page == UiPage::SavePrompt {
                             commit_edited_preset_name(&self.save_name, &mut self.node.active_preset[0x2c..0x3c]);
                             self.node.save_active_to_bank();
                             self.preset_dirty = false;
@@ -2809,6 +2909,89 @@ pub fn verify_emulator_wave1_v062() {
     assert_eq!(app.node.global.fs_ab_hold_mode, opengp150_core::FS_AB_HOLD_DIRECT_LOOPER);
     assert!(adjust_global_item(&mut app.node, 34, 1));
     assert_eq!(app.node.global.fs_ab_hold_mode, opengp150_core::FS_AB_HOLD_CYCLE_MODES);
+}
+
+/// Regression helper verifying `v0.6.2-hotfix.2`: Simplified rotary `BLOCK EDIT` keeps
+/// `PARA` turn = Model/Slot in-place and `PARA` push = next page, and `EXP1` supports 3-step
+/// Heel / Normal Toe / Hard-Press calibration + direct `Toe Cal` row `16`.
+pub fn verify_emulator_v062_hotfix2() {
+    let mut app = Box::new(EmulatorApp::new());
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+
+    // 1. Simplified DST BlockParams: turning PARA changes model without jumping off Page 1;
+    // pressing PARA cycles pages (0 -> 3 -> 0).
+    let dst_slot = 2usize;
+    app.node.set_slot_effect_id(dst_slot, opengp150_core::effect_id_for_model(2, 0)); // Green Screamer
+    app.selected_block = dst_slot as u8;
+    app.page = UiPage::BlockParams;
+    app.param_cursor = 0;
+    app.param_editing = false;
+    let eid0 = app.node.dsp.slots[dst_slot].effect_id;
+    app.apply_para_turn(1, 100);
+    let eid1 = app.node.dsp.slots[dst_slot].effect_id;
+    assert_ne!(eid0, eid1, "PARA turn in Simplified BlockParams must switch model");
+    assert_eq!(app.param_cursor, 0, "PARA turn must keep user on Page 1 (cursor 0)");
+    assert!(!app.param_editing, "PARA turn must not enter param_editing");
+    app.apply_para_turn(1, 120);
+    let eid2 = app.node.dsp.slots[dst_slot].effect_id;
+    assert_ne!(eid1, eid2, "Second PARA turn must switch model again");
+    assert_eq!(app.param_cursor, 0, "Cursor must stay on Page 1 across varying param counts");
+    app.apply_para_push(140);
+    assert_eq!(app.param_cursor, 3, "PARA push must advance to Page 2 (cursor 3)");
+    assert!(!app.param_editing, "PARA push in Simplified rotary edit must not toggle param_editing");
+
+    // 2. Simplified NAM BlockParams: PARA turn steps NAM Slot while staying on Page 1.
+    let nam_slot = 3usize;
+    app.node.set_slot_effect_id(nam_slot, opengp150_core::effect_id_for_model(3, 0));
+    app.node.dsp.slots[nam_slot].params[opengp150_core::NAM_SLOT_PARAM_IDX] = 1.0;
+    app.selected_block = nam_slot as u8;
+    app.param_cursor = 0;
+    let s0 = app.node.dsp.slots[nam_slot].params[opengp150_core::NAM_SLOT_PARAM_IDX] as i32;
+    app.apply_para_turn(1, 160);
+    let s1 = app.node.dsp.slots[nam_slot].params[opengp150_core::NAM_SLOT_PARAM_IDX] as i32;
+    assert_ne!(s0, s1, "PARA turn on NAM must change NAM Slot from Page 1");
+    assert_eq!(app.param_cursor, 0, "NAM PARA turn must stay on Page 1");
+
+    // 3. Original view preserves classic cursor-scroll + PARA push edit toggle.
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+    app.selected_block = dst_slot as u8;
+    app.param_cursor = 0;
+    app.param_editing = false;
+    let eid_orig = app.node.dsp.slots[dst_slot].effect_id;
+    app.apply_para_turn(1, 180);
+    assert_eq!(app.node.dsp.slots[dst_slot].effect_id, eid_orig, "Original PARA turn must not change model");
+    assert_eq!(app.param_cursor, 1, "Original PARA turn must move row cursor");
+    app.apply_para_push(200);
+    assert!(app.param_editing, "Original PARA push must toggle param_editing");
+
+    // 4. EXP1 3-step calibration (Heel -> Normal Toe -> Hard Press) + direct Toe Cal row 16.
+    app.page = UiPage::ExpMenu;
+    app.exp_cursor = 6; // EXP1 Cal
+    app.exp_cal_step = 0;
+    app.apply_para_push(220);
+    assert_eq!(app.exp_cal_target, 0);
+    assert_eq!(app.exp_cal_step, 1);
+    app.exp_pct = 2; // Heel (~81 raw)
+    app.apply_para_push(240);
+    assert_eq!(app.exp_cal_step, 2);
+    let heel = app.node.global.exp_cal_min;
+    app.exp_pct = 95; // Normal toe (~3890 raw)
+    app.apply_para_push(260);
+    assert_eq!(app.exp_cal_step, 3, "EXP1 cal must advance to Step 3 Hard Press");
+    assert!(app.node.global.exp_cal_max > heel + 100);
+    app.exp_pct = 99; // Hard press (~4054 raw)
+    app.apply_para_push(280);
+    assert_eq!(app.exp_cal_step, 0, "EXP1 Step 3 must finish calibration");
+    assert!(app.node.global.exp1_toe_cal_raw > app.node.global.exp_cal_max);
+
+    // Direct Toe Cal shortcut (row 16) enters Step 3 immediately.
+    app.exp_cursor = 16;
+    app.apply_para_push(300);
+    assert_eq!(app.exp_cal_target, 0);
+    assert_eq!(app.exp_cal_step, 3);
+    app.apply_back();
+    assert_eq!(app.exp_cal_step, 0);
+    assert_eq!(app.page, UiPage::ExpMenu);
 }
 
 /// Opens the interactive 1:1 GP-150 Hardware Emulator window.

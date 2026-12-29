@@ -6552,7 +6552,8 @@ impl ExpMenuDraft {
             || self.draft.exp_cal_min != live.exp_cal_min
             || self.draft.exp_cal_max != live.exp_cal_max
             || self.draft.exp_auto_engage != live.exp_auto_engage
-            || self.draft.exp1_toe_thresh != live.exp1_toe_thresh;
+            || self.draft.exp1_toe_thresh != live.exp1_toe_thresh
+            || self.draft.exp1_toe_cal_raw != live.exp1_toe_cal_raw;
         let exp2_changed = shared_changed
             || pins_changed
             || self.draft.exp2_target != live.exp2_target
@@ -6579,6 +6580,7 @@ impl ExpMenuDraft {
         node.global.exp_auto_engage = self.draft.exp_auto_engage;
         node.global.exp2_auto_engage = self.draft.exp2_auto_engage;
         node.global.exp1_toe_thresh = self.draft.exp1_toe_thresh;
+        node.global.exp1_toe_cal_raw = self.draft.exp1_toe_cal_raw;
 
         let mut applied_pedal = false;
         if exp1_changed && node.global.exp_source != 1 {
@@ -6662,8 +6664,8 @@ impl ExpToeDetector {
                 max_i - toe_cal_raw as i32
             };
             if cal_over > 4 {
-                // Higher sensitivity (100) -> 35% of calibrated overshoot; lower (1) -> 90%.
-                let scale_pct = 90 - ((sens - 1) * 55) / 99;
+                // Higher sensitivity (100) -> 45% of calibrated overshoot; lower (1) -> 95%.
+                let scale_pct = 95 - ((sens - 1) * 50) / 99;
                 ((cal_over * scale_pct) / 100).max(6)
             } else {
                 let margin_pct = 24 - (sens * 20) / 100;

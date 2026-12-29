@@ -81,7 +81,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import org.opengp150.suite.GlobalSync
@@ -296,10 +298,11 @@ fun RigScreen(
             }
         }
         Spacer(Modifier.height(6.dp))
-        // Gapless Scenes (S1..S4) + 3-Minute Hardware Looper strip
+        // Gapless Scenes (S1..S4) + 3-Minute Hardware Looper strip (unified LocalStudioColors accent)
+        val scPal = LocalStudioColors.current
         Surface(
-            color = StudioColors.CardDark,
-            border = BorderStroke(1.dp, StudioColors.Border),
+            color = scPal.cardDark,
+            border = BorderStroke(1.dp, scPal.border),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -309,32 +312,24 @@ fun RigScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text("SCENES", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = StudioColors.Muted)
-                    val defaultSceneColors = listOf(StudioColors.Accent, StudioColors.Amber, StudioColors.Red, StudioColors.Green)
+                    Text("Scenes", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = scPal.muted)
                     val ledNames = listOf("Auto", "Red", "Green", "Amber", "Blue", "Mag", "Cyan", "White")
-                    val ledPalette = listOf(
-                        StudioColors.Accent, StudioColors.Red, StudioColors.Green, StudioColors.Amber,
-                        StudioColors.Accent, StudioColors.Magenta, StudioColors.Teal, StudioColors.Text,
-                    )
                     val scColors = vm.global.sceneLedColors
                     for (sIdx in 0..3) {
                         val active = vm.activeScene == sIdx
-                        val cCode = scColors.getOrElse(sIdx) { 0 }.coerceIn(0, 7)
-                        val col = if (cCode == 0) defaultSceneColors[sIdx] else ledPalette[cCode]
                         Button(
                             onClick = { vm.selectScene(sIdx) },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (active) col else StudioColors.CardElevated,
-                                contentColor = if (active) StudioColors.Canvas else col,
+                                containerColor = if (active) scPal.accent else scPal.cardElevated,
+                                contentColor = if (active) scPal.canvas else scPal.text,
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             modifier = Modifier.heightIn(min = 44.dp),
                         ) {
-                            Text("S${sIdx + 1}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Text("S${sIdx + 1}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     val curSceneCode = scColors.getOrElse(vm.activeScene) { 0 }.coerceIn(0, 7)
-                    val curLedCol = if (curSceneCode == 0) defaultSceneColors[vm.activeScene.coerceIn(0, 3)] else ledPalette[curSceneCode]
                     OutlinedButton(
                         onClick = {
                             val nextColors = MutableList(4) { i -> scColors.getOrElse(i) { 0 }.coerceIn(0, 7) }
@@ -342,15 +337,15 @@ fun RigScreen(
                             nextColors[si] = (nextColors[si] + 1) % 8
                             vm.updateGlobal(vm.global.copy(sceneLedColors = nextColors))
                         },
-                        border = BorderStroke(1.dp, curLedCol),
+                        border = BorderStroke(1.dp, scPal.border),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.heightIn(min = 44.dp),
-                    ) { Text("LED:${ledNames[curSceneCode]}", color = curLedCol, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                    ) { Text("LED: ${ledNames[curSceneCode]}", color = scPal.text, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.copySceneToNext() },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.heightIn(min = 44.dp),
-                    ) { Text("Copy->", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                    ) { Text("Copy→", color = scPal.text, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.resetActiveScene() },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -1082,10 +1077,11 @@ fun RigScreen(
                                 },
                             )
                             if (!irActive) {
+                                val cabPal = LocalStudioColors.current
                                 Spacer(Modifier.height(8.dp))
-                                for ((mIdx, vIdx, oIdx, lbl, col) in listOf(
-                                    listOf(0, 4, 5, "A · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(maIdx) { "Dyn 57" }}", StudioColors.Accent),
-                                    listOf(1, 5, 4, "B · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(mbIdx) { "Rib 121" }}", StudioColors.Amber),
+                                for ((mIdx, vIdx, oIdx, lbl) in listOf(
+                                    listOf(0, 4, 5, "A · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(maIdx) { "Dyn 57" }}"),
+                                    listOf(1, 5, 4, "B · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(mbIdx) { "Rib 121" }}"),
                                 )) {
                                     val mi = mIdx as Int
                                     val vi = vIdx as Int
@@ -1097,10 +1093,11 @@ fun RigScreen(
                                     ) {
                                         Text(
                                             lbl as String,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (curVol > 0.1f) col as Color else StudioColors.Muted,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.width(88.dp).clickable { micTab = mi },
+                                            fontSize = 12.sp,
+                                            color = if (curVol > 0.1f) cabPal.text else cabPal.muted,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            modifier = Modifier.widthIn(min = 96.dp).clickable { micTab = mi },
                                         )
                                         Slider(
                                             value = curVol,
@@ -1114,8 +1111,9 @@ fun RigScreen(
                                                 val nv = if (curVol <= 0.1f) (if (mi == 0) 80f else 50f) else 0f
                                                 vm.updateBlockParam(mod.slot, vi, nv, commit = true, step = 0.1f)
                                             },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                        ) { Text(if (curVol <= 0.1f) "UNM" else "M", style = MaterialTheme.typography.labelSmall) }
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                        ) { Text(if (curVol <= 0.1f) "Unmute" else "M", fontSize = 12.sp, color = cabPal.text) }
                                         Spacer(Modifier.width(4.dp))
                                         OutlinedButton(
                                             onClick = {
@@ -1124,15 +1122,19 @@ fun RigScreen(
                                                 }
                                                 vm.updateBlockParam(mod.slot, oi, 0f, commit = true, step = 0.1f)
                                             },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                        ) { Text("S", style = MaterialTheme.typography.labelSmall) }
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                        ) { Text("S", fontSize = 12.sp, color = cabPal.text) }
                                     }
                                 }
                                 StudioSegmentedControl(
-                                    options = listOf("Mic A (${BlockCatalog.CAB_MIC_TAGS.getOrElse(maIdx) { "57" }})", "Mic B (${BlockCatalog.CAB_MIC_TAGS.getOrElse(mbIdx) { "121" }})"),
+                                    options = listOf(
+                                        "Mic A · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(maIdx) { "Dyn 57" }}",
+                                        "Mic B · ${BlockCatalog.CAB_MIC_NAMES.getOrElse(mbIdx) { "Rib 121" }}",
+                                    ),
                                     selectedIndex = micTab,
                                     onSelect = { micTab = it },
-                                    accentColor = if (micTab == 0) StudioColors.Accent else StudioColors.Amber,
+                                    accentColor = cabPal.accent,
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 val micIdxs = if (micTab == 0) listOf(7, 8, 9, 14) else listOf(10, 11, 12, 14)
@@ -1149,7 +1151,11 @@ fun RigScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(if (micTab == 0) "Mic A Axis" else "Mic B Axis", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        if (micTab == 0) "Mic A axis" else "Mic B axis",
+                                        fontSize = 12.sp,
+                                        color = cabPal.muted,
+                                    )
                                     StudioSegmentedControl(
                                         options = listOf("0° On-Axis", "45° Off-Axis"),
                                         selectedIndex = if (offAxis) 1 else 0,
@@ -1157,8 +1163,8 @@ fun RigScreen(
                                             val nf = if (sel == 1) (flags or bitAxis) else (flags and bitAxis.inv())
                                             vm.updateBlockParam(mod.slot, 13, nf.toFloat(), commit = true, step = 1f)
                                         },
-                                        accentColor = if (micTab == 0) StudioColors.Accent else StudioColors.Amber,
-                                        modifier = Modifier.width(190.dp),
+                                        accentColor = cabPal.accent,
+                                        modifier = Modifier.width(204.dp),
                                     )
                                 }
                                 if (micTab == 1) {
@@ -1168,7 +1174,7 @@ fun RigScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text("Mic B Phase", style = MaterialTheme.typography.bodySmall)
+                                        Text("Mic B phase", fontSize = 12.sp, color = cabPal.muted)
                                         StudioSegmentedControl(
                                             options = listOf("0° Normal", "180° Invert"),
                                             selectedIndex = if (phaseInv) 1 else 0,
@@ -1176,8 +1182,8 @@ fun RigScreen(
                                                 val nf = if (sel == 1) (flags or 4) else (flags and 4.inv())
                                                 vm.updateBlockParam(mod.slot, 13, nf.toFloat(), commit = true, step = 1f)
                                             },
-                                            accentColor = StudioColors.Red,
-                                            modifier = Modifier.width(190.dp),
+                                            accentColor = cabPal.accent,
+                                            modifier = Modifier.width(204.dp),
                                         )
                                     }
                                 }

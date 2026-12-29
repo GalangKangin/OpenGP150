@@ -182,4 +182,24 @@ class QolAuditTest {
         // Double-tap reset helper sanity
         assertEquals(50f, KnobMath.defaultVal(0f, 100f), 1e-3f)
     }
+
+    @Test
+    fun knobMathHandlesZeroSpanInvertedAndNonFiniteSafely() {
+        // Zero-span & inverted bounds never throw IllegalArgumentException
+        assertEquals(5f, KnobMath.normalize(5f, 5f, 5f).let { 5f + it }, 1e-3f)
+        assertEquals(0f, KnobMath.normalize(Float.NaN, 10f, 10f), 1e-3f)
+        assertEquals(0.5f, KnobMath.normalize(5f, 10f, 0f), 1e-3f)
+        assertEquals(10f, KnobMath.snap(Float.POSITIVE_INFINITY, 10f, 10f, 1f), 1e-3f)
+        assertEquals(50f, KnobMath.dragDeltaRaw(50f, Float.NaN, Float.POSITIVE_INFINITY, 0f, 100f), 1e-3f)
+        assertEquals(50f, KnobMath.dragDeltaValue(50f, Float.NaN, 0f, 100f, 1f), 1e-3f)
+        assertTrue(KnobMath.dragDeltaRaw(50f, 0f, -75f, 0f, 100f) > 90f)
+        assertTrue(KnobMath.dragDeltaRaw(50f, 0f, 75f, 0f, 100f) < 10f)
+
+        // Full untruncated CAB mic names exist
+        val mics = org.opengp150.suite.protocol.BlockCatalog.CAB_MIC_NAMES
+        assertEquals(4, mics.size)
+        for (name in mics) {
+            assertTrue("Unexpected truncated mic label: $name", name.isNotBlank() && !name.contains("..."))
+        }
+    }
 }

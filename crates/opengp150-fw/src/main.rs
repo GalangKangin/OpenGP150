@@ -3553,6 +3553,12 @@ mod bare_metal {
             panel.param_editing = false;
             panel.exp_draft.cancel(&unsafe { with_irq_off(|| node.global) });
             false
+        } else if cur == 16 {
+            panel.exp_cal_target = 0;
+            panel.exp_cal_step = 3;
+            panel.param_editing = false;
+            panel.exp_draft.cancel(&unsafe { with_irq_off(|| node.global) });
+            false
         } else if panel.param_editing {
             panel.param_editing = false;
             unsafe { commit_exp_panel_draft(node, panel, exp1_raw, exp2_raw) }
@@ -4547,7 +4553,65 @@ mod bare_metal {
                                 let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
                                 let descs = effect_param_descs(eid, sel);
                                 let count = descs.len();
-                                if panel.param_editing {
+                                let is_rotary_edit = opengp150_core::is_rotary_block_edit(
+                                    with_irq_off(|| node.global.startup_view),
+                                    eid,
+                                    sel,
+                                );
+                                if is_rotary_edit {
+                                    // Simplified rotary BLOCK EDIT: PARA turn switches Model/Slot in-place
+                                    // without jumping pages; single-model blocks page through params.
+                                    let cur_page = (panel.param_cursor as usize) / 3;
+                                    if let Some(model_row_idx) =
+                                        opengp150_core::block_para_model_desc_index(eid, sel)
+                                    {
+                                        let cur_p_idx = descs
+                                            .get(model_row_idx)
+                                            .map(|d| d.param_idx as usize)
+                                            .unwrap_or(usize::MAX);
+                                        let prev_ir_pref = with_irq_off(|| node.global.ir_taps_pref);
+                                        let needs_muted =
+                                            param_needs_muted_switch(eid, sel, cur_p_idx);
+                                        if needs_muted {
+                                            begin_preset_switch(node);
+                                        }
+                                        let mut apply_model = || {
+                                            adjust_block_param(
+                                                node,
+                                                sel,
+                                                model_row_idx,
+                                                d_para_menu,
+                                            );
+                                            node.save_active_to_bank_if_auto();
+                                            (node.dsp.slots[sel].effect_id, node.global.ir_taps_pref)
+                                        };
+                                        let (new_eid, new_ir_pref) = if needs_muted {
+                                            let e = apply_model();
+                                            finish_switch_fade_in(node);
+                                            e
+                                        } else {
+                                            with_irq_off(apply_model)
+                                        };
+                                        panel.param_editing = false;
+                                        let new_count = effect_param_descs(new_eid, sel).len();
+                                        let max_page = new_count.saturating_sub(1) / 3;
+                                        panel.param_cursor = (cur_page.min(max_page) * 3)
+                                            .min(new_count.saturating_sub(1)) as u8;
+                                        panel.param_scroll = 0;
+                                        pending_bank_save =
+                                            Some((node.active_slot, now_ms.wrapping_add(600)));
+                                        if new_ir_pref != prev_ir_pref {
+                                            global_save_due_ms = Some(now_ms.wrapping_add(800));
+                                        }
+                                    } else if count > 0 {
+                                        let total_pages = count.div_ceil(3).max(1);
+                                        let next_page = (cur_page as i32 + d_para_menu as i32)
+                                            .rem_euclid(total_pages as i32) as usize;
+                                        panel.param_cursor =
+                                            (next_page * 3).min(count.saturating_sub(1)) as u8;
+                                        panel.param_editing = false;
+                                    }
+                                } else if panel.param_editing {
                                     let was_model = descs
                                         .get(panel.param_cursor as usize)
                                         .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
@@ -4864,10 +4928,11 @@ mod bare_metal {
                                         && with_irq_off(|| {
                                             node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
                                         }) < 0.5);
-                                let is_rotary_edit = !is_3row
-                                    && with_irq_off(|| {
-                                        node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED
-                                    });
+                                let is_rotary_edit = opengp150_core::is_rotary_block_edit(
+                                    with_irq_off(|| node.global.startup_view),
+                                    eid,
+                                    sel,
+                                );
                                 let scroll = if is_rotary_edit {
                                     ((panel.param_cursor as usize) / 3) * 3
                                 } else if is_3row {
@@ -4905,6 +4970,9 @@ mod bare_metal {
                                 let mut apply_knobs = || {
                                     for (k, &dk) in knob_deltas.iter().enumerate() {
                                         if dk != 0 {
+                                            if is_rotary_edit && scroll + k < descs.len() {
+                                                panel.param_cursor = (scroll + k) as u8;
+                                            }
                                             adjust_block_param(node, sel, scroll + k, dk);
                                         }
                                     }
@@ -5589,7 +5657,7 @@ mod bare_metal {
                                         }
                                     });
                                     panel.exp_cal_step = 2;
-                                } else {
+                                } else if panel.exp_cal_step == 2 {
                                     let pct = with_irq_off(|| {
                                         let min_v = if cal_tgt == 0 {
                                             node.global.exp_cal_min
@@ -5624,13 +5692,27 @@ mod bare_metal {
                                             pct
                                         }
                                     });
-                                    panel.exp_cal_step = 0;
-                                    panel.exp_draft.begin(&with_irq_off(|| node.global));
                                     if cal_tgt == 0 {
                                         panel.exp_pct = pct;
+                                        panel.exp_cal_step = 3;
+                                        persist_globals(node);
+                                        global_save_due_ms = None;
                                     } else {
+                                        panel.exp_cal_step = 0;
+                                        panel.exp_draft.begin(&with_irq_off(|| node.global));
                                         panel.exp2_pct = pct;
+                                        persist_globals(node);
+                                        global_save_due_ms = None;
+                                        save_banner_until = now_ms.wrapping_add(1200);
+                                        panel.save_banner = true;
                                     }
+                                } else {
+                                    // Step 3 (EXP1 only): capture heavy toe-press raw ADC value.
+                                    with_irq_off(|| {
+                                        node.global.exp1_toe_cal_raw = cal_raw.min(4095);
+                                    });
+                                    panel.exp_cal_step = 0;
+                                    panel.exp_draft.begin(&with_irq_off(|| node.global));
                                     persist_globals(node);
                                     global_save_due_ms = None;
                                     save_banner_until = now_ms.wrapping_add(1200);
@@ -6169,7 +6251,24 @@ mod bare_metal {
                                             }
                                         }
                                         lpspi::UiPage::BlockParams => {
-                                            panel.param_editing = !panel.param_editing;
+                                            let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                            let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                            if opengp150_core::is_rotary_block_edit(
+                                                with_irq_off(|| node.global.startup_view),
+                                                eid,
+                                                sel,
+                                            ) {
+                                                let count = effect_param_descs(eid, sel).len();
+                                                let total_pages = count.div_ceil(3).max(1);
+                                                let next_page =
+                                                    ((panel.param_cursor as usize / 3) + 1)
+                                                        % total_pages;
+                                                panel.param_cursor = (next_page * 3)
+                                                    .min(count.saturating_sub(1)) as u8;
+                                                panel.param_editing = false;
+                                            } else {
+                                                panel.param_editing = !panel.param_editing;
+                                            }
                                         }
                                         lpspi::UiPage::EditChain => {
                                             let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
