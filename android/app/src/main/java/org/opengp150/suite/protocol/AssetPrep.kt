@@ -93,7 +93,8 @@ object AssetPrep {
         out[1] = ((tag ushr 8) and 0xFF).toByte()
         out[2] = (IMPORT_RECORD_LEN and 0xFF).toByte()
         out[3] = ((IMPORT_RECORD_LEN ushr 8) and 0xFF).toByte()
-        val s = slot.coerceIn(0, 9)
+        val maxSlot = if (isNam) BlockCatalog.NAM_BANK - 1 else 9
+        val s = slot.coerceIn(0, maxSlot)
         out[4] = (s and 0xFF).toByte()
         out[5] = ((s ushr 8) and 0xFF).toByte()
         out[8] = (uploadCmd and 0xFF).toByte()
@@ -116,6 +117,7 @@ object AssetPrep {
      * Converts a RIFF/WAVE IR (PCM 16/24/32 or IEEE Float32) to 2048 signed 24-bit-scaled i32 LE taps (8192 bytes).
      */
     fun prepareIrWav(wavBytes: ByteArray, targetRate: Int = 48000): Result<ByteArray> = runCatching {
+        require(targetRate in 8_000..192_000) { "Unsupported target sample rate: $targetRate" }
         require(wavBytes.size >= 44 &&
             wavBytes[0] == 'R'.code.toByte() && wavBytes[1] == 'I'.code.toByte() &&
             wavBytes[2] == 'F'.code.toByte() && wavBytes[3] == 'F'.code.toByte() &&
@@ -134,9 +136,9 @@ object AssetPrep {
 
         while (pos + 8 <= wavBytes.size) {
             val id = String(wavBytes, pos, 4, Charsets.US_ASCII)
-            val sz = (bb.getInt(pos + 4).toLong() and 0xFFFF_FFFFL).toInt().coerceAtLeast(0)
+            val szLong = bb.getInt(pos + 4).toLong() and 0xFFFF_FFFFL
             val bodyStart = pos + 8
-            val bodyEnd = (bodyStart + sz).coerceAtMost(wavBytes.size)
+            val bodyEnd = (bodyStart.toLong() + szLong).coerceAtMost(wavBytes.size.toLong()).toInt()
             if (id == "fmt " && bodyEnd - bodyStart >= 16) {
                 audioFmt = bb.getShort(bodyStart).toInt() and 0xFFFF
                 channels = bb.getShort(bodyStart + 2).toInt() and 0xFFFF
@@ -146,21 +148,26 @@ object AssetPrep {
                 dataOffset = bodyStart
                 dataSize = bodyEnd - bodyStart
             }
-            pos = bodyEnd + (sz and 1)
+            val pad = (szLong and 1L).toInt()
+            val nextPos = bodyEnd.toLong() + pad
+            if (nextPos <= pos.toLong() || nextPos > wavBytes.size.toLong()) break
+            pos = nextPos.toInt()
         }
 
-        require(dataOffset >= 0 && channels > 0 && sampleRate > 0) { "WAV file missing valid fmt/data chunks." }
+        require(dataOffset >= 0 && channels in 1..64 && sampleRate in 4_000..384_000) {
+            "WAV file missing valid fmt/data chunks."
+        }
         val bytesPerSample = bitsPerSample / 8
         val frameStride = bytesPerSample * channels
         require(frameStride > 0) { "Invalid WAV bit depth: $bitsPerSample-bit" }
 
         val frameCount = dataSize / frameStride
-        require(frameCount > 0) { "WAV audio data is empty." }
+        require(frameCount in 1..4_800_000) { "WAV audio data is empty or exceeds safe limit." }
 
         val mono = DoubleArray(frameCount)
         for (f in 0 until frameCount) {
             val base = dataOffset + f * frameStride
-            mono[f] = when {
+            val s = when {
                 audioFmt == 1 && bitsPerSample == 16 -> bb.getShort(base).toDouble() / 32768.0
                 audioFmt == 1 && bitsPerSample == 24 -> {
                     val b0 = wavBytes[base].toInt() and 0xFF
@@ -173,6 +180,7 @@ object AssetPrep {
                 audioFmt == 3 && bitsPerSample == 64 -> bb.getDouble(base)
                 else -> error("Unsupported WAV format=$audioFmt ($bitsPerSample-bit). Use 16/24/32-bit PCM or float32.")
             }
+            mono[f] = if (s.isFinite()) s else 0.0
         }
 
         val resampled = if (sampleRate == targetRate) {
@@ -879,9 +887,16 @@ object AssetPrep {
     /** Minimal dependency-free JSON parser so `.nam` parsing works identically on Android and JVM tests. */
     private class MiniJson(private val src: String) {
         private var pos = 0
+        private var depth = 0
 
         private fun skipWs() {
             while (pos < src.length && src[pos].isWhitespace()) pos++
+        }
+
+        private fun parseLiteral(lit: String, value: Any?): Any? {
+            require(src.startsWith(lit, pos)) { "Invalid JSON literal at $pos" }
+            pos += lit.length
+            return value
         }
 
         private fun parseValue(): Any? {
@@ -891,61 +906,71 @@ object AssetPrep {
                 '{' -> parseObj()
                 '[' -> parseArr()
                 '"' -> parseStr()
-                't' -> { pos += 4; true }
-                'f' -> { pos += 5; false }
-                'n' -> { pos += 4; null }
+                't' -> parseLiteral("true", true)
+                'f' -> parseLiteral("false", false)
+                'n' -> parseLiteral("null", null)
                 '-', in '0'..'9' -> parseNum()
                 else -> error("Unexpected JSON token '$c' at $pos")
             }
         }
 
         private fun parseObj(): Map<String, Any?> {
-            pos++ // '{'
-            val map = LinkedHashMap<String, Any?>()
-            skipWs()
-            if (pos < src.length && src[pos] == '}') {
-                pos++
-                return map
-            }
-            while (pos < src.length) {
+            require(++depth <= MAX_DEPTH) { "JSON nesting too deep" }
+            try {
+                pos++ // '{'
+                val map = LinkedHashMap<String, Any?>()
                 skipWs()
-                val k = parseStr()
-                skipWs()
-                require(pos < src.length && src[pos] == ':') { "Expected ':' at $pos" }
-                pos++
-                map[k] = parseValue()
-                skipWs()
-                if (pos < src.length && src[pos] == ',') {
+                if (pos < src.length && src[pos] == '}') {
                     pos++
-                } else {
-                    require(pos < src.length && src[pos] == '}') { "Expected '}' at $pos" }
-                    pos++
-                    break
+                    return map
                 }
+                while (pos < src.length) {
+                    skipWs()
+                    val k = parseStr()
+                    skipWs()
+                    require(pos < src.length && src[pos] == ':') { "Expected ':' at $pos" }
+                    pos++
+                    map[k] = parseValue()
+                    skipWs()
+                    if (pos < src.length && src[pos] == ',') {
+                        pos++
+                    } else {
+                        require(pos < src.length && src[pos] == '}') { "Expected '}' at $pos" }
+                        pos++
+                        break
+                    }
+                }
+                return map
+            } finally {
+                depth--
             }
-            return map
         }
 
         private fun parseArr(): List<Any?> {
-            pos++ // '['
-            val list = ArrayList<Any?>()
-            skipWs()
-            if (pos < src.length && src[pos] == ']') {
-                pos++
-                return list
-            }
-            while (pos < src.length) {
-                list.add(parseValue())
+            require(++depth <= MAX_DEPTH) { "JSON nesting too deep" }
+            try {
+                pos++ // '['
+                val list = ArrayList<Any?>()
                 skipWs()
-                if (pos < src.length && src[pos] == ',') {
+                if (pos < src.length && src[pos] == ']') {
                     pos++
-                } else {
-                    require(pos < src.length && src[pos] == ']') { "Expected ']' at $pos" }
-                    pos++
-                    break
+                    return list
                 }
+                while (pos < src.length) {
+                    list.add(parseValue())
+                    skipWs()
+                    if (pos < src.length && src[pos] == ',') {
+                        pos++
+                    } else {
+                        require(pos < src.length && src[pos] == ']') { "Expected ']' at $pos" }
+                        pos++
+                        break
+                    }
+                }
+                return list
+            } finally {
+                depth--
             }
-            return list
         }
 
         private fun parseStr(): String {
@@ -965,7 +990,8 @@ object AssetPrep {
                         'r' -> sb.append('\r')
                         't' -> sb.append('\t')
                         'u' -> {
-                            val hex = src.substring(pos, (pos + 4).coerceAtMost(src.length))
+                            require(pos + 4 <= src.length) { "Truncated unicode escape at $pos" }
+                            val hex = src.substring(pos, pos + 4)
                             sb.append(hex.toInt(16).toChar())
                             pos += 4
                         }
@@ -1001,6 +1027,7 @@ object AssetPrep {
         }
 
         companion object {
+            private const val MAX_DEPTH = 32
             fun parseObject(json: String): Map<String, Any?>? =
                 runCatching { MiniJson(json).parseValue() as? Map<String, Any?> }.getOrNull()
 

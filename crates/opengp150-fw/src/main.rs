@@ -262,14 +262,20 @@ mod bare_metal {
     #[unsafe(naked)]
     #[unsafe(link_section = ".text.Reset_Handler")]
     pub unsafe extern "C" fn Reset_Handler() -> ! {
-        // Mask interrupts, clear any residual NVIC enables/pendings from the bootloader,
-        // and ensure MSP points to top of 32 KiB DTCM before any stack push occurs.
+        // Mask interrupts, point VTOR immediately at ITCM VECTOR_TABLE, clear BASEPRI/FAULTMASK,
+        // clear any residual NVIC enables/pendings from the bootloader, and set MSP to top of DTCM.
         core::arch::naked_asm!(
             "cpsid i",
             "ldr r0, =_stack_start",
             "msr msp, r0",
             "movs r0, #0",
             "msr control, r0",
+            "msr basepri, r0",
+            "cpsie f",
+            "ldr r1, =0xE000ED08",
+            "ldr r2, =VECTOR_TABLE",
+            "str r2, [r1]",
+            "dsb sy",
             "isb sy",
             "ldr r1, =0xE000E180",
             "ldr r2, =0xE000E280",
@@ -288,12 +294,21 @@ mod bare_metal {
         );
     }
 
+    static BOOT_PREV_LPGPR: AtomicU32 = AtomicU32::new(0);
+    static BOOT_SRSR: AtomicU32 = AtomicU32::new(0);
+    static BOOT_ENTRY_FLAGS: AtomicU32 = AtomicU32::new(0);
+
     #[unsafe(link_section = ".text.Reset_Handler")]
     unsafe extern "C" fn reset_init() -> ! {
         unsafe {
+            let (prev_lpgpr, srsr, entry_flags) = clocks::read_prev_boot_diag();
+            clocks::boot_stage_mark(0x01, srsr as u16);
             clocks::sanitize_dirty_bootloader_jump();
+            clocks::boot_stage_mark(0x02, srsr as u16);
             hal::system_init(&raw const VECTOR_TABLE as u32);
+            clocks::boot_stage_mark(0x03, srsr as u16);
             clocks::configure_clocks();
+            clocks::boot_stage_mark(0x04, srsr as u16);
 
             // Reload Region 0x62 SDRAM segment (`s2` -> `0x8000_0000`) directly from SPI NOR in ITCM
             // while L1 caches are still OFF so physical SDRAM matches flash byte-for-byte with zero
@@ -341,6 +356,10 @@ mod bare_metal {
                 src = src.add(1);
             }
             FLASH_QE_STATE.store(qe_code, core::sync::atomic::Ordering::Relaxed);
+            BOOT_PREV_LPGPR.store(prev_lpgpr, Ordering::Relaxed);
+            BOOT_SRSR.store(srsr, Ordering::Relaxed);
+            BOOT_ENTRY_FLAGS.store(entry_flags, Ordering::Relaxed);
+            clocks::boot_stage_mark(0x05, srsr as u16);
 
             firmware_main()
         }
@@ -383,6 +402,12 @@ mod bare_metal {
         unsafe {
             let icsr = read_volatile(0xE000_ED04 as *const u32);
             let vec = icsr & 0x1FF;
+            let fault_pc = if !frame.is_null() {
+                read_volatile(frame.add(6))
+            } else {
+                0
+            };
+            clocks::boot_fault_mark(vec, fault_pc);
             if LCD_READY.load(core::sync::atomic::Ordering::Acquire) {
                 let cfsr = read_volatile(0xE000_ED28 as *const u32);
                 let hfsr = read_volatile(0xE000_ED2C as *const u32);
@@ -3579,6 +3604,7 @@ mod bare_metal {
             early_hardware_init();
             clocks::clear_sticky_boot_flags();
             edma::init();
+            clocks::boot_stage_mark(0x06, BOOT_SRSR.load(Ordering::Relaxed) as u16);
 
             hal::init_audio_and_spi_peripherals();
             lpspi::init_lpspi1_slave();
@@ -3587,6 +3613,7 @@ mod bare_metal {
             LCD_READY.store(true, core::sync::atomic::Ordering::Release);
             lpspi::init_backlight_pwm(75);
             lpspi::lcd_draw_boot_splash_init(opengp150_core::FW_VERSION_STR.as_bytes());
+            clocks::boot_stage_mark(0x07, BOOT_SRSR.load(Ordering::Relaxed) as u16);
             lpspi::lcd_draw_boot_progress(12);
             let _ = controls_uart::init_adc_and_etc();
             lpspi::lcd_draw_boot_progress(25);
@@ -3726,11 +3753,19 @@ mod bare_metal {
             USB_LOOP_MODE.store(node.global.usb_mode == opengp150_core::USB_MODE_FX_LOOP, Ordering::Relaxed);
             USB_REC_GAIN_BITS.store(usb_rec_vol_to_gain(node.global.usb_rec_vol).to_bits(), Ordering::Relaxed);
             hal::nvic_enable_irq(10, 2, 0);
+            clocks::boot_stage_mark(0x08, BOOT_SRSR.load(Ordering::Relaxed) as u16);
             lpspi::lcd_draw_boot_progress(92);
             usb1::init();
             lpspi::lcd_draw_boot_progress(96);
             // The stock USB bootloader jumps into firmware with PRIMASK=1; enable IRQs so PIT/USB/UART run.
             core::arch::asm!("cpsie i", options(nomem, nostack));
+            let srsr_now = BOOT_SRSR.load(Ordering::Relaxed);
+            clocks::boot_stage_mark(0x0F, srsr_now as u16);
+            let cur_lpgpr = 0xB00F_0000 | (srsr_now & 0xFFFF);
+            node.boot_diag[0..4].copy_from_slice(&BOOT_PREV_LPGPR.load(Ordering::Relaxed).to_le_bytes());
+            node.boot_diag[4..8].copy_from_slice(&cur_lpgpr.to_le_bytes());
+            node.boot_diag[8..12].copy_from_slice(&srsr_now.to_le_bytes());
+            node.boot_diag[12..16].copy_from_slice(&BOOT_ENTRY_FLAGS.load(Ordering::Relaxed).to_le_bytes());
             lpspi::lcd_draw_boot_progress(100);
             clocks::configure_wfi_run_mode();
             clocks::tempmon_init();
@@ -5423,8 +5458,10 @@ mod bare_metal {
                                         | lpspi::UiPage::GlobalEqMenu
                                         | lpspi::UiPage::QuickKnobMenu
                                         | lpspi::UiPage::ExpMenu
+                                        | lpspi::UiPage::AutoTrimWizard
                                         | lpspi::UiPage::HelpGuide
                                 ) {
+                                    panel.auto_trim_until_ms = 0;
                                     panel.page = panel.nav.pop_return_screen();
                                     panel.global_subpage = None;
                                 } else {
@@ -5543,9 +5580,12 @@ mod bare_metal {
                                             panel.param_editing = false;
                                         }
                                         panel.save_prev_page = match panel.page {
-                                            lpspi::UiPage::BlockParams => lpspi::UiPage::BlockParams,
-                                            lpspi::UiPage::EditChain => lpspi::UiPage::EditChain,
-                                            _ => lpspi::UiPage::Home,
+                                            lpspi::UiPage::BlockParams
+                                            | lpspi::UiPage::EditChain
+                                            | lpspi::UiPage::StompGig
+                                            | lpspi::UiPage::CustomMain
+                                            | lpspi::UiPage::SetlistDeck => panel.page,
+                                            _ => panel.nav.main_view,
                                         };
                                         panel.save_orig_slot = node.active_slot;
                                         panel.save_name =
@@ -5693,7 +5733,7 @@ mod bare_metal {
                                             ui_dirty = true;
                                         }
                                         lpspi::UiPage::SetlistDeck => {
-                                            panel.page = lpspi::UiPage::Home;
+                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::SetlistDeck);
                                             full_clear_next = true;
                                             ui_dirty = true;
                                         }
@@ -5806,7 +5846,18 @@ mod bare_metal {
                                             panel.stomp_help_open = false;
                                             panel.param_editing = false;
                                             full_clear_next = true;
+                                        } else if node.global.footswitch_mode == 4 {
+                                            panel.page = lpspi::UiPage::SetlistDeck;
+                                            panel.stomp_help_open = false;
+                                            panel.param_editing = false;
+                                            full_clear_next = true;
                                         }
+                                    } else if panel.page == lpspi::UiPage::AutoTrimWizard {
+                                        panel.auto_trim_until_ms = 0;
+                                        panel.global_subpage = Some(1);
+                                        panel.page = lpspi::UiPage::GlobalMenu;
+                                        panel.param_editing = false;
+                                        full_clear_next = true;
                                     } else if panel.page == lpspi::UiPage::GlobalMenu && panel.factory_reset_arm {
                                         panel.factory_reset_arm = false;
                                     } else if panel.page == lpspi::UiPage::GlobalMenu && panel.param_editing {
@@ -5818,14 +5869,17 @@ mod bare_metal {
                                         panel.param_editing = false;
                                         panel.factory_reset_arm = false;
                                         full_clear_next = true;
-                                    } else if panel.page != panel.nav.pop_return_screen() {
-                                        panel.page = panel.nav.pop_return_screen();
-                                        panel.global_subpage = None;
-                                        panel.stomp_help_open = false;
-                                        panel.param_editing = false;
-                                        panel.exp_cal_step = 0;
-                                        panel.factory_reset_arm = false;
-                                        full_clear_next = true;
+                                    } else {
+                                        let ret = panel.nav.pop_return_screen();
+                                        if panel.page != ret {
+                                            panel.page = ret;
+                                            panel.global_subpage = None;
+                                            panel.stomp_help_open = false;
+                                            panel.param_editing = false;
+                                            panel.exp_cal_step = 0;
+                                            panel.factory_reset_arm = false;
+                                            full_clear_next = true;
+                                        }
                                     }
                                     ui_dirty = true;
                                 }
@@ -5995,7 +6049,10 @@ mod bare_metal {
                                                 global_save_due_ms = Some(now_ms.wrapping_add(800));
                                             }
                                         }
-                                        lpspi::UiPage::SetlistDeck => {}
+                                        lpspi::UiPage::SetlistDeck => {
+                                            panel.page = panel.nav.enter_home_from(lpspi::UiPage::SetlistDeck);
+                                            full_clear_next = true;
+                                        }
                                         lpspi::UiPage::AutoTrimWizard => {
                                             if apply_auto_trim_wizard(
                                                 node,
@@ -6063,6 +6120,7 @@ mod bare_metal {
                     {
                         edit_hold_triggered = true;
                         edit_press_ms = None;
+                        panel.nav.record_enter_overlay(panel.page);
                         panel.page = lpspi::UiPage::EditChain;
                         panel.param_editing = false;
                         full_clear_next = true;
@@ -6076,11 +6134,12 @@ mod bare_metal {
                     {
                         drum_hold_triggered = true;
                         drum_press_ms = None;
-                        panel.page = if panel.page == lpspi::UiPage::DrumMenu {
-                            lpspi::UiPage::Home
+                        if panel.page == lpspi::UiPage::DrumMenu {
+                            panel.page = panel.nav.pop_return_screen();
                         } else {
-                            lpspi::UiPage::DrumMenu
-                        };
+                            panel.nav.record_enter_overlay(panel.page);
+                            panel.page = lpspi::UiPage::DrumMenu;
+                        }
                         panel.param_editing = false;
                         panel.stomp_help_open = false;
                         full_clear_next = true;

@@ -529,7 +529,11 @@ fn render_node_to_fb(
     let mut params = [[0.0f32; opengp150_core::MAX_SLOT_PARAMS]; BLOCK_COUNT];
     let need_all_slots = matches!(
         rs.page,
-        UiPage::StompGig | UiPage::Home | UiPage::CustomMain | UiPage::QuickKnobMenu
+        UiPage::StompGig
+            | UiPage::Home
+            | UiPage::CustomMain
+            | UiPage::BlockParams
+            | UiPage::QuickKnobMenu
     );
     if need_all_slots {
         for i in 0..BLOCK_COUNT {
@@ -724,6 +728,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
 
     let page;
     let mut selected_block = 4u8;
+    let mut param_cursor = 0u8;
     let mut global_subpage: Option<u8> = None;
     let mut global_cursor = 0u8;
     let mut auto_trim_rem_ms = 0u16;
@@ -732,6 +737,8 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
     let mut meter_level = 36u8;
     let mut cpu_pct = 58u8;
     let mut dsp_warn = 0u8;
+    let mut tuner_page = 0u8;
+    let mut mode_toast: Option<&'static [u8]> = None;
 
     match key.as_str() {
         "home" => {
@@ -741,6 +748,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             meter_level = 64;
         }
         "params" | "cab" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
             page = UiPage::BlockParams;
             selected_block = 6; // CAB slot (shows IR Res, Out Mode, Dual Mics)
             node.set_slot_power(6, true);
@@ -784,6 +792,18 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             global_subpage = Some(5);
             global_cursor = 0;
         }
+        "global_eq" => {
+            page = UiPage::GlobalEqMenu;
+        }
+        "exp" | "exp_menu" => {
+            page = UiPage::ExpMenu;
+        }
+        "save" | "save_prompt" => {
+            page = UiPage::SavePrompt;
+        }
+        "help" | "help_guide" => {
+            page = UiPage::HelpGuide;
+        }
         "setlist" => {
             node.global.footswitch_mode = 4;
             page = UiPage::SetlistDeck;
@@ -809,17 +829,52 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             page = UiPage::Home;
             meter_level = 58;
         }
-        "fx_grid" | "grid" => {
+        "fx_grid" | "grid" | "rig_view" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
             node.global.footswitch_mode = 0;
             page = UiPage::Home;
             selected_block = 4;
             meter_level = 54;
         }
-        "fx_edit_knobs" => {
+        "fx_edit_knobs" | "fx_edit_k1" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
             page = UiPage::BlockParams;
             selected_block = 4;
+            param_cursor = 0;
+            meter_level = 60;
+        }
+        "fx_edit_k2" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            param_cursor = 1; // K2 active (Master)
+            meter_level = 60;
+        }
+        "fx_edit_mid" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            node.dsp.slots[4].params[3] = 50.0;
+            node.dsp.slots[4].params[4] = 62.0;
+            node.dsp.slots[4].params[5] = 48.0;
+            param_cursor = 4; // Page 2, K2 active (~mid values)
+            meter_level = 60;
+        }
+        "fx_edit_max" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            node.dsp.slots[4].params[0] = 100.0;
+            node.dsp.slots[4].params[1] = 100.0;
+            node.dsp.slots[4].params[2] = 100.0;
+            param_cursor = 2; // K3 active at max
+            meter_level = 60;
+        }
+        "fx_edit_knobs_p2" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            param_cursor = 3; // Page 2 of 4
             meter_level = 60;
         }
         "tuner" | "tuner_fs" => {
@@ -830,28 +885,44 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             node.tuner.octave = 1;
             node.tuner.cents = 0;
             node.tuner.freq_hz = 58.27;
+            tuner_page = 0;
             meter_level = 52;
+        }
+        "tuner_fs_p2" | "tuner_p2" => {
+            page = UiPage::Home;
+            node.tuner.enabled = true;
+            node.tuner.mode = 0; // BYPASS
+            node.tuner.note_idx = 4; // E
+            node.tuner.octave = 2;
+            node.tuner.cents = -14; // flat
+            node.tuner.freq_hz = 81.75;
+            tuner_page = 1;
+            meter_level = 52;
+        }
+        "toast" | "mode_toast" => {
+            node.global.footswitch_mode = 1;
+            page = UiPage::StompGig;
+            mode_toast = Some(FootswitchCtrl::mode_toast_label(1));
+            meter_level = 46;
         }
         "custom" | "custom_lcd" | "custom_dashboard" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
-            node.set_custom_lcd_screen(
+            let mut layout = opengp150_core::CustomLcdLayout::factory_template_for_screen(
+                0,
                 opengp150_core::CUSTOM_LCD_SCREEN_HOME,
-                opengp150_core::CustomLcdLayout::factory_template_for_screen(
-                    0,
-                    opengp150_core::CUSTOM_LCD_SCREEN_HOME,
-                ),
             );
+            layout.flags |= opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+            node.set_custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_HOME, layout);
             page = UiPage::CustomMain;
             meter_level = 68;
         }
         "custom_fx_edit" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
-            node.set_custom_lcd_screen(
+            let mut layout = opengp150_core::CustomLcdLayout::default_for_screen(
                 opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT,
-                opengp150_core::CustomLcdLayout::default_for_screen(
-                    opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT,
-                ),
             );
+            layout.flags |= opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+            node.set_custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_FX_EDIT, layout);
             page = UiPage::BlockParams;
             selected_block = 4;
             meter_level = 62;
@@ -859,12 +930,11 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         "custom_stomp" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
             node.global.footswitch_mode = 1;
-            node.set_custom_lcd_screen(
+            let mut layout = opengp150_core::CustomLcdLayout::default_for_screen(
                 opengp150_core::CUSTOM_LCD_SCREEN_STOMP,
-                opengp150_core::CustomLcdLayout::default_for_screen(
-                    opengp150_core::CUSTOM_LCD_SCREEN_STOMP,
-                ),
             );
+            layout.flags |= opengp150_core::CUSTOM_LCD_FLAG_ENABLED;
+            node.set_custom_lcd_screen(opengp150_core::CUSTOM_LCD_SCREEN_STOMP, layout);
             page = UiPage::StompGig;
             meter_level = 50;
         }
@@ -889,7 +959,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
     let rs = EmuRenderState {
         page,
         selected_block,
-        param_cursor: 0,
+        param_cursor,
         param_scroll: 0,
         param_editing: false,
         global_subpage,
@@ -910,7 +980,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         meter_clip: false,
         preset_dirty: false,
         gr_db_x10: 0,
-        mode_toast: None,
+        mode_toast,
         tap_tempo_active: false,
         tap_blink_on: false,
         stomp_help_open: false,
@@ -922,7 +992,7 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
         cpu_pct,
         dsp_warn,
         full_clear: true,
-        tuner_page: 0,
+        tuner_page,
     };
     render_node_to_fb(&node, &mut fb, &mut cache, &rs);
     (key, fb)
@@ -1283,11 +1353,12 @@ impl EmulatorApp {
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
                         } else if adjust_global_item(&mut self.node, cur, delta) && cur == 32 {
-                            self.nav.set_main_view(match self.node.global.startup_view {
-                                opengp150_core::STARTUP_VIEW_SIMPLIFIED => UiPage::StompGig,
-                                opengp150_core::STARTUP_VIEW_CUSTOM => UiPage::CustomMain,
-                                _ => UiPage::Home,
-                            });
+                            let target = LcdNavState::new_for_boot(
+                                self.node.global.startup_view,
+                                self.node.global.footswitch_mode,
+                            )
+                            .main_view;
+                            self.nav.set_main_view(target);
                         }
                     } else {
                         self.factory_reset_arm = false;
@@ -1504,11 +1575,12 @@ impl EmulatorApp {
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
                         } else if adjust_global_item(&mut self.node, cur, 1) && cur == 32 {
-                            self.nav.set_main_view(match self.node.global.startup_view {
-                                opengp150_core::STARTUP_VIEW_SIMPLIFIED => UiPage::StompGig,
-                                opengp150_core::STARTUP_VIEW_CUSTOM => UiPage::CustomMain,
-                                _ => UiPage::Home,
-                            });
+                            let target = LcdNavState::new_for_boot(
+                                self.node.global.startup_view,
+                                self.node.global.footswitch_mode,
+                            )
+                            .main_view;
+                            self.nav.set_main_view(target);
                         }
                     }
                     _ => {
@@ -1531,7 +1603,7 @@ impl EmulatorApp {
                 }
             }
             UiPage::SetlistDeck => {
-                self.page = UiPage::Home;
+                self.page = self.nav.enter_home_from(UiPage::SetlistDeck);
                 self.dirty_full = true;
             }
             UiPage::AutoTrimWizard => {
@@ -1544,7 +1616,8 @@ impl EmulatorApp {
                     self.status_msg = format!("Applied Gain Calibration: {rec:+} dB");
                 }
                 self.auto_trim_until_ms = 0;
-                self.page = UiPage::Home;
+                self.global_subpage = Some(1);
+                self.page = UiPage::GlobalMenu;
                 self.dirty_full = true;
             }
             UiPage::SavePrompt => {
@@ -1592,11 +1665,16 @@ impl EmulatorApp {
             self.param_editing = false;
             self.factory_reset_arm = false;
             self.dirty_full = true;
+        } else if self.page == UiPage::ExpMenu && self.exp_cal_step != 0 {
+            self.exp_cal_step = 0;
+            self.exp_draft.begin(&self.node.global);
+            self.dirty_full = true;
         } else if self.page == UiPage::ExpMenu && self.exp_draft.dirty {
             self.exp_draft.cancel(&self.node.global);
             self.param_editing = false;
         } else if self.page == UiPage::AutoTrimWizard {
             self.auto_trim_until_ms = 0;
+            self.global_subpage = Some(1);
             self.page = UiPage::GlobalMenu;
             self.dirty_full = true;
         } else if self.page == UiPage::SavePrompt {
@@ -1616,6 +1694,9 @@ impl EmulatorApp {
         } else if self.page == UiPage::Home {
             if let Some(target) = self.nav.back_from_home(self.node.global.footswitch_mode) {
                 self.page = target;
+                self.dirty_full = true;
+            } else if self.node.global.footswitch_mode == 4 {
+                self.page = UiPage::SetlistDeck;
                 self.dirty_full = true;
             }
         } else if self.page == UiPage::StompGig || self.page == UiPage::CustomMain {
@@ -1701,9 +1782,20 @@ impl EmulatorApp {
             }
             UiPage::BlockParams => {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
-                let row = self.param_cursor as usize;
-                adjust_block_param(&mut self.node, sel, row, delta);
-                self.preset_dirty = true;
+                let eid = self.node.dsp.slots[sel].effect_id;
+                let descs = effect_param_descs(eid, sel);
+                let base = if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED {
+                    ((self.param_cursor as usize) / 3) * 3
+                } else {
+                    self.param_scroll as usize
+                };
+                let row = base + idx.min(2);
+                if row < descs.len() {
+                    let was_model = descs[row].unit == opengp150_core::ParamUnit::ModelIndex;
+                    adjust_block_param(&mut self.node, sel, row, delta);
+                    self.clamp_param_menu(was_model);
+                    self.preset_dirty = true;
+                }
             }
             UiPage::GlobalMenu => match self.global_subpage {
                 None => {
@@ -1712,10 +1804,52 @@ impl EmulatorApp {
                 }
                 Some(cat) => {
                     let items = global_category_items(cat);
-                    self.global_cursor = ((self.global_cursor as i16 + delta as i16)
-                        .rem_euclid(items.len() as i16)) as u8;
+                    let cur = (self.global_cursor as usize).min(items.len().saturating_sub(1));
+                    let scroll = opengp150_core::lcd_ui::global_subpage_item_scroll(cat, cur);
+                    if let Some(&item_idx_u8) = items.get(scroll + idx.min(2)) {
+                        let item_idx = item_idx_u8 as usize;
+                        if item_idx == 7 {
+                            self.bt_active = !self.bt_active;
+                        } else if adjust_global_item(&mut self.node, item_idx, delta) && item_idx == 32 {
+                            let target = LcdNavState::new_for_boot(
+                                self.node.global.startup_view,
+                                self.node.global.footswitch_mode,
+                            )
+                            .main_view;
+                            self.nav.set_main_view(target);
+                        }
+                    }
                 }
             },
+            UiPage::GlobalEqMenu => {
+                let cur = (self.global_eq_cursor as usize).min(GLOBAL_EQ_MENU_ITEMS - 1);
+                let scroll = cur.saturating_sub(3);
+                let _ = adjust_global_eq_item(&mut self.node, scroll + idx.min(2), delta);
+            }
+            UiPage::ExpMenu => {
+                if self.exp_cal_step == 0 {
+                    let cur = (self.exp_cursor as usize).min(EXP_MENU_ITEMS - 1);
+                    let scroll = cur.saturating_sub(4);
+                    let _ = self.exp_draft.step_item(scroll + idx.min(2), delta);
+                }
+            }
+            UiPage::Looper => match idx {
+                0 => self.node.looper.post_fx = !self.node.looper.post_fx,
+                1 => {
+                    self.node.looper.level_pct =
+                        (self.node.looper.level_pct as i32 + delta as i32).clamp(0, 100) as u8;
+                }
+                _ => {
+                    self.node.looper.feedback_pct =
+                        (self.node.looper.feedback_pct as i32 + delta as i32).clamp(0, 100) as u8;
+                }
+            },
+            UiPage::AutoTrimWizard => {
+                if idx == 2 {
+                    self.node.global.input_level_db =
+                        (self.node.global.input_level_db as i32 + delta as i32).clamp(-20, 20) as i8;
+                }
+            }
             UiPage::QuickKnobMenu => {
                 let cur = (self.global_eq_cursor as usize).min(QUICK_KNOB_MENU_ITEMS - 1);
                 let scroll = cur.saturating_sub(4);
@@ -1818,7 +1952,15 @@ impl EmulatorApp {
                     next_mode
                 };
                 self.node.global.footswitch_mode = eff_mode;
-                self.page = page_for_fs_mode(eff_mode);
+                self.page = if eff_mode == 1 {
+                    UiPage::StompGig
+                } else if eff_mode == 4 {
+                    UiPage::SetlistDeck
+                } else if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM {
+                    UiPage::CustomMain
+                } else {
+                    page_for_fs_mode(eff_mode)
+                };
                 self.nav.sync_main_page(self.page);
                 self.mode_toast_code = eff_mode;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
@@ -1834,7 +1976,15 @@ impl EmulatorApp {
                 let wrap = if self.node.global.setlist_in_cycle { 5 } else { 4 };
                 let m = (self.node.global.footswitch_mode + 1) % wrap;
                 self.node.global.footswitch_mode = m;
-                self.page = page_for_fs_mode(m);
+                self.page = if m == 1 {
+                    UiPage::StompGig
+                } else if m == 4 {
+                    UiPage::SetlistDeck
+                } else if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_CUSTOM {
+                    UiPage::CustomMain
+                } else {
+                    page_for_fs_mode(m)
+                };
                 self.nav.sync_main_page(self.page);
                 self.mode_toast_code = m;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
@@ -2123,10 +2273,24 @@ impl eframe::App for EmulatorApp {
                         }
                     }
                     if ui.button("GLOBAL").clicked() {
-                        self.nav.record_enter_overlay(self.page);
-                        self.page = UiPage::GlobalMenu;
-                        self.global_subpage = None;
-                        self.global_cursor = 0;
+                        if matches!(
+                            self.page,
+                            UiPage::GlobalMenu
+                                | UiPage::GlobalEqMenu
+                                | UiPage::QuickKnobMenu
+                                | UiPage::ExpMenu
+                                | UiPage::AutoTrimWizard
+                                | UiPage::HelpGuide
+                        ) {
+                            self.auto_trim_until_ms = 0;
+                            self.page = self.nav.pop_return_screen();
+                            self.global_subpage = None;
+                        } else {
+                            self.nav.record_enter_overlay(self.page);
+                            self.page = UiPage::GlobalMenu;
+                            self.global_subpage = None;
+                            self.global_cursor = 0;
+                        }
                         self.param_editing = false;
                         self.factory_reset_arm = false;
                         self.dirty_full = true;
@@ -2358,6 +2522,118 @@ pub fn verify_emulator_fssd_home_navigation() {
     app.apply_back();
     assert!(!app.node.tuner.enabled);
     assert_eq!(app.page, UiPage::StompGig);
+}
+
+/// Headless regression helper verifying all QoL encoder, knob, and navigation flows in `EmulatorApp`.
+pub fn verify_emulator_qol_navigation() {
+    let mut app = EmulatorApp::new();
+
+    // 1. BlockParams K1/K2/K3 map 1:1 to visible page knobs (Page 1 and Page 2), not all to param_cursor.
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+    app.node.global.footswitch_mode = 0;
+    app.page = UiPage::BlockParams;
+    app.selected_block = 4; // AMP
+    app.param_cursor = 0;
+    let p0_before = app.node.dsp.slots[4].params[0];
+    let p1_before = app.node.dsp.slots[4].params[1];
+    let p2_before = app.node.dsp.slots[4].params[2];
+    app.apply_knob(1, 2); // K2 -> param 1 (Master)
+    assert_eq!(app.node.dsp.slots[4].params[0], p0_before, "K2 must not edit param 0");
+    assert_ne!(app.node.dsp.slots[4].params[1], p1_before, "K2 must edit param 1");
+    app.apply_knob(2, 2); // K3 -> param 2 (Bass)
+    assert_ne!(app.node.dsp.slots[4].params[2], p2_before, "K3 must edit param 2");
+
+    // Page 2 (param_cursor = 3 -> Middle/Treble/Presence)
+    app.param_cursor = 3;
+    let p4_before = app.node.dsp.slots[4].params[4];
+    app.apply_knob(1, 2); // K2 on Page 2 -> desc 4
+    assert_ne!(app.node.dsp.slots[4].params[4], p4_before, "K2 on Page 2 must edit desc 4");
+
+    // 2. GlobalMenu sub-page K1/K2/K3 adjust badged settings directly (AUDIO K1 = Output Vol).
+    app.page = UiPage::GlobalMenu;
+    app.global_subpage = Some(0);
+    app.global_cursor = 0;
+    let vol_before = app.node.global.output_vol;
+    app.apply_knob(0, 1);
+    assert_ne!(app.node.global.output_vol, vol_before, "AUDIO K1 must adjust output_vol");
+
+    // SYSTEM Def View (item 32): cycling startup_view keeps nav.main_view synced with LcdNavState::new_for_boot.
+    app.node.global.footswitch_mode = 0;
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+    app.global_subpage = Some(5);
+    app.global_cursor = 1; // item 32 = Def View
+    app.apply_para_push(100);
+    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_SIMPLIFIED);
+    assert_eq!(
+        app.nav.main_view,
+        LcdNavState::new_for_boot(app.node.global.startup_view, app.node.global.footswitch_mode).main_view
+    );
+    app.apply_para_push(110);
+    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_CUSTOM);
+    assert_eq!(app.nav.main_view, UiPage::CustomMain);
+    app.apply_para_push(120);
+    assert_eq!(app.node.global.startup_view, opengp150_core::STARTUP_VIEW_RIG_VIEW);
+    assert_eq!(app.nav.main_view, UiPage::Home);
+
+    // 3. Looper K1/K2/K3 adjust Route, Level, Feedback matching LCD hint.
+    app.page = UiPage::Looper;
+    let post_before = app.node.looper.post_fx;
+    let lvl_before = app.node.looper.level_pct;
+    let fb_before = app.node.looper.feedback_pct;
+    app.apply_knob(0, 1);
+    app.apply_knob(1, -5);
+    app.apply_knob(2, -5);
+    assert_ne!(app.node.looper.post_fx, post_before, "Looper K1 must toggle Route");
+    assert_ne!(app.node.looper.level_pct, lvl_before, "Looper K2 must adjust Level");
+    assert_ne!(app.node.looper.feedback_pct, fb_before, "Looper K3 must adjust Feedback");
+
+    // 4. ExpMenu BACK during calibration cancels exp_cal_step instead of exiting stuck.
+    app.page = UiPage::ExpMenu;
+    app.exp_cal_step = 1;
+    app.apply_back();
+    assert_eq!(app.exp_cal_step, 0, "BACK during EXP cal must reset exp_cal_step=0");
+    assert_eq!(app.page, UiPage::ExpMenu, "BACK during EXP cal must stay on ExpMenu");
+
+    // 5. AutoTrimWizard BACK and PARA push both return cleanly to GlobalMenu CALIB subpage.
+    app.page = UiPage::AutoTrimWizard;
+    app.auto_trim_until_ms = 5000;
+    app.apply_back();
+    assert_eq!(app.page, UiPage::GlobalMenu);
+    assert_eq!(app.global_subpage, Some(1));
+    assert_eq!(app.auto_trim_until_ms, 0);
+
+    app.page = UiPage::AutoTrimWizard;
+    app.auto_trim_peak = 0.5;
+    app.apply_para_push(200);
+    assert_eq!(app.page, UiPage::GlobalMenu);
+    assert_eq!(app.global_subpage, Some(1));
+
+    // 6. SetlistDeck -> PARA push -> Home -> BACK -> SetlistDeck roundtrip.
+    app.node.global.footswitch_mode = 4;
+    app.nav.sync_main_page(UiPage::SetlistDeck);
+    app.page = UiPage::SetlistDeck;
+    app.apply_para_push(300);
+    assert_eq!(app.page, UiPage::Home);
+    app.apply_back();
+    assert_eq!(app.page, UiPage::SetlistDeck);
+
+    // 7. CustomMain preserved across CycleQuickMode when startup_view == STARTUP_VIEW_CUSTOM.
+    app.node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;
+    app.node.global.footswitch_mode = 1;
+    app.page = UiPage::StompGig;
+    app.apply_fs_action(FsAction::CycleQuickMode(0), 400);
+    assert_eq!(app.page, UiPage::CustomMain, "CycleQuickMode to Preset mode must keep CustomMain");
+
+    // 8. Tuner Page 1 <-> Page 2 toggle via PARA turn & push.
+    app.apply_fs_action(FsAction::TunerToggle, 500);
+    assert!(app.node.tuner.enabled);
+    assert_eq!(app.tuner_page, 0);
+    app.apply_para_turn(1, 510);
+    assert_eq!(app.tuner_page, 1);
+    app.apply_para_push(520);
+    assert_eq!(app.tuner_page, 0);
+    app.apply_back();
+    assert!(!app.node.tuner.enabled);
 }
 
 /// Opens the interactive 1:1 GP-150 Hardware Emulator window.

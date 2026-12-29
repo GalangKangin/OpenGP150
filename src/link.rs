@@ -1396,6 +1396,16 @@ impl TargetLink {
             .map_err(|_| format!("invalid flash diag length: {} bytes", pkt.body.len()))
     }
 
+    pub fn boot_diag(&mut self) -> Result<[u8; 16], String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_FL_INSPECT, &[1], true)?
+            .ok_or_else(|| "missing boot diagnostic reply".to_string())?;
+        pkt.body
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("invalid boot diag length: {} bytes", pkt.body.len()))
+    }
+
     pub fn audio_hw_diag(&mut self) -> Result<[u8; 32], String> {
         let pkt = self
             .command(3, CMD_CUSTOM_AUDIO_DIAG, &[], true)?

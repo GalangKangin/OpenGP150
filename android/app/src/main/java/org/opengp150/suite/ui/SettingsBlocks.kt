@@ -286,43 +286,13 @@ private fun SettingsSegmented(
     accentColor: Color? = null,
     modifier: Modifier = Modifier,
 ) {
-    val pal = LocalStudioColors.current
-    val ac = accentColor ?: pal.amber
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(pal.canvas)
-            .border(1.dp, pal.border, RoundedCornerShape(8.dp))
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEachIndexed { idx, lbl ->
-            val sel = idx == selectedIndex
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 38.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (sel) ac else Color.Transparent)
-                    .clickable { if (!sel) onSelect(idx) }
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    lbl,
-                    color = if (sel) pal.canvas else pal.text,
-                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
+    StudioSegmentedControl(
+        options = options,
+        selectedIndex = selectedIndex,
+        onSelect = onSelect,
+        modifier = modifier.fillMaxWidth(),
+        accentColor = accentColor,
+    )
 }
 
 @Composable
@@ -1274,20 +1244,13 @@ internal fun EngineTelemetryBlock(
         SettingsSubHeader("CPU & IR ENGINE", pal.teal)
 
         Text("CPU Power Mode", style = MaterialTheme.typography.labelMedium, color = pal.muted)
-        val cpuModes = listOf("Auto", "Eco 528", "Stock 600", "Boost 720", "Turbo 792", "Extreme 864")
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            cpuModes.forEachIndexed { idx, lbl ->
-                FilterChip(
-                    selected = g.cpuMode == idx,
-                    onClick = { vm.updateGlobal(g.copy(cpuMode = idx)) },
-                    label = { Text(lbl) },
-                    modifier = Modifier.heightIn(min = 44.dp),
-                )
-            }
-        }
+        val cpuModes = listOf("Auto", "Eco", "600", "720", "792", "864")
+        SettingsSegmented(
+            options = cpuModes,
+            selectedIndex = g.cpuMode.coerceIn(0, cpuModes.lastIndex),
+            onSelect = { idx -> vm.updateGlobal(g.copy(cpuMode = idx)) },
+            accentColor = pal.accentOrange,
+        )
 
         Text("IR Length (persists across presets)", style = MaterialTheme.typography.labelMedium, color = pal.muted)
         val irIdx = when (vm.irTaps) {
@@ -1485,7 +1448,7 @@ internal fun LooperRhythmBlock(
         }
         Text(
             "BPM: ${dr.bpm}  |  Volume: ${dr.volume}%  |  Tone: ${g.drumTone}%",
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
             color = pal.muted,
         )
         Slider(value = dr.bpm.toFloat(), onValueChange = { vm.updateDrum(dr.copy(bpm = it.roundToInt().coerceIn(40, 250))) }, valueRange = 40f..250f)
@@ -1896,6 +1859,13 @@ internal fun DeviceFirmwareBlock(
         }
         if (vm.setlistStatus.isNotBlank()) {
             Text(vm.setlistStatus, style = MaterialTheme.typography.labelSmall, color = pal.muted)
+        }
+        if (sl.songCount == 0) {
+            Text(
+                "No songs in this setlist yet. Add a song below or tap Load to fetch from the pedal.",
+                style = MaterialTheme.typography.bodySmall,
+                color = pal.muted,
+            )
         }
         for (si in 0 until sl.songCount.coerceIn(0, 32)) {
             val song = sl.songs[si]

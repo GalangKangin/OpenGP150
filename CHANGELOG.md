@@ -2,6 +2,26 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.1](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.4...v0.6.1) (2026-12-29)
+
+### Fixes & Improvements
+
+* **boot,diag,fw:** harden post-flash warm-boot recovery and add `SNVS_LPGPR` **`BootDiag`** breadcrumbs — clear `SCB_VTOR`, `BASEPRI`, `FAULTMASK`, and pending NVIC interrupts in `Reset_Handler`, power down and gate `USBPHY1` before `PLL_USB1` lock, match QE `FLSHA1CR2` on FlexSPI1 reset, and surface `BootDiag:` markers in `opengp150 --audio-diag`
+* **lcd,fw,emu:** 29-screen hardware LCD & emulator QoL audit (`tests/qol_lcd_tests.rs`):
+  * Replace square rotary-knob box outlines with 2-pass circular scanline knobs (`r=15`/`r=14` in flash `.rodata`), move Looper `180s MN/ST` badge out of the timer path, open clean spacing before `DR:---` on the Classic FX Grid footer, fix `EDIT:On/Off` / `BACK:Home` / `BACK:Exit` hardware hints, vertically stack narrow Custom LCD `ActiveModel` cards, and center the Precision Tuner `MUTED`/`THRU`/`BYPASS` badge with clean `0c` offset formatting.
+  * Fix `SW_BACK` double-pop skipping intermediate `Home`, preserve `StompGig`/`CustomMain`/`SetlistDeck` return pages across `SW_SAVE`, `SetlistDeck`, `AutoTrimWizard`, `EDIT`, and `DRUM`, and align 1:1 `--emulator` `K1–K3` bindings across `BlockParams`, `GlobalMenu`, `Looper`, `GlobalEqMenu`, `ExpMenu`, and `AutoTrimWizard`.
+* **dsp,audio,core:** 48-scenario offline real-DI audio audit & deep parser hardening (`tests/qol_dsp_tests.rs`):
+  * Tighten 8-amp built-in Whitebox real-DI level spread from `16.01 dB` to `12.67 dB` (`P002 Clean` `+2.55 dB`, preserving `-18 dBFS ± 2 dB` matched-gain calibration at `Gain=50, Master=50` and keeping `P001 Punky` unchanged with green DSP load) and fix `SHIMMR` reverb tail collapse so decays bloom monotonically with zero runaway feedback.
+  * Eliminate panic/overflow sites across `ExpMorphTarget`, `SongEntry`, `StompTarget`, `UserFxSlotSummary`, `MicroDoublerState`, `AcousticSimState`, `BulkTransferEngine`, `NamA2LiteEngine`, and `FwNode` (malformed `.nam`/`.wav`/`.ogp`/`.amp`, corrupt `0xFF` flash chain orders, non-finite params, and orphan SysEx chunks).
+* **ui,desktop:** Desktop Suite multi-viewport/multi-theme QoL & persistence audit (`tests/qol_ui_tests.rs`, `--desktop-qa-shots`):
+  * Fix Whitebox signal-flow & Card F stage-card stacking, replace missing-glyph chevrons with painted vector triangles, move `OGP1` Share Code into a centered modal, wrap `Vault` & `Module Deck` in scroll areas, add the **`Daylight Studio`** light theme, and remove remaining hardcoded RGB color leaks.
+  * Add double-click reset-to-default on knobs & Whitebox sliders, guarded keyboard shortcuts (`1–4` scenes, `[`/`]` preset step, `Esc` close modals), floating auto-fading toasts, unsaved `*` title indicator, offline Vault / empty Setlist states, active-drag stale-poll guard (`should_defer_remote_poll`), and full `DesktopPrefs` persistence (`ui_prefs.json`).
+* **android:** Android Suite breakpoint, QoL, stability & persistence audit (`QolAuditTest.kt`):
+  * Remove remaining hardcoded hex / Material purple colors in `StudioEqVisualizer`, raise all `< 44 dp` controls to `>= 44 dp`, add Portrait horizontal scroll on `SCENES` + ellipsis on long labels, add double-tap/long-press reset on knobs & Whitebox sliders, add non-blocking snackbar toasts and empty Setlist / Offline Demo Vault cards.
+  * Add 8-key `StudioPersistedState` persistence across restarts, scoped `StalePollGuard` cooldown, clean transport/job shutdown on `ViewModel.onCleared()`, and malformed-input hardening in `AssetPrep` (incl. 15-slot NAM import clamp), `MiniJson`, `OgpBundle`, and `WhiteboxModels`.
+* **ui,knobs,lcd,desktop,android:** redesign rotary quick-knob controls & selectors across GP-150 LCD/emulator, Desktop Suite, and Android Suite — smooth anti-aliased `270°` (`7:30`–`4:30`) circular dials with rounded arc caps, matte high-contrast palette with a single deliberate active accent, contrast-only active focus (removing red/square selection boxes and inner square bezels), plain typographic `Route:` status text, smooth anti-aliased round page dots aligned with `< P1/4 >`, strict 3-size tabular numeric hierarchy, connected segmented controls for discrete choices, and reduced-motion-aware `cubic-bezier(0.22, 1, 0.36, 1)` transitions (pure integer SDF `.rodata` LUTs on LCD with `0 B` DTCM/OCRAM overhead)
+* **ci,release:** automate GitHub Release notes in `.github/workflows/build-release.yml` (`publish-release`) by extracting the exact matching tag section from `CHANGELOG.md` alongside `build_id` & `commit` metadata, falling back gracefully to GitHub auto-generated notes only if absent
+
 ## [0.6.0-hotfix.4](https://github.com/GalangKangin/OpenGP150/compare/v0.6.0-hotfix.3...v0.6.0-hotfix.4) (2026-12-29)
 
 ### Fixes & Improvements

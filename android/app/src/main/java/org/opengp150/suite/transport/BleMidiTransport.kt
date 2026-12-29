@@ -190,7 +190,12 @@ class BleMidiTransport private constructor(
     private var lastError: String? = null
 
     private val readyDeferred = CompletableDeferred<Boolean>()
-    private val rxEventQueue = LinkedBlockingQueue<RxEvent>()
+    private val rxEventQueue = LinkedBlockingQueue<RxEvent>(MAX_RX_QUEUE)
+    private fun enqueueRxEvent(ev: RxEvent) {
+        while (!rxEventQueue.offer(ev)) {
+            rxEventQueue.poll()
+        }
+    }
     private val rxParseLock = Any()
     private val ioMutex = Mutex()
     private val parser = SysExParser()
@@ -294,7 +299,7 @@ class BleMidiTransport private constructor(
                                     }
                                     if (isUnsolicitedPush) return@feed
                                     // Polled reply (tag != 0): fall through to offer to rxEventQueue without spurious ACK.
-                                    rxEventQueue.offer(ev)
+                                    enqueueRxEvent(ev)
                                     return@feed
                                 }
                                 Log.d(TAG, "RX PKT sub=${ev.sub} cmd=0x${ev.cmd.toString(16)} body=${ev.body.size}B tag=${parser.lastPacketTag}")
@@ -308,7 +313,7 @@ class BleMidiTransport private constructor(
                                 Log.d(TAG, "RX CTRL kind=${ev.kind}")
                             }
                         }
-                        rxEventQueue.offer(ev)
+                        enqueueRxEvent(ev)
                     }
                 },
                 onShortMidi = { shortMsg ->
@@ -1011,15 +1016,26 @@ class BleMidiTransport private constructor(
 
     override fun close() {
         isConnected = false
+        onHardwarePresetChanged = null
+        onSceneSync = null
         clearGattQueue()
+        rxEventQueue.clear()
+        if (!readyDeferred.isCompleted) {
+            readyDeferred.complete(false)
+        }
+        val g = gatt
+        gatt = null
+        txChar = null
+        rxChar = null
         runCatching {
-            gatt?.disconnect()
-            gatt?.close()
+            g?.disconnect()
+            g?.close()
         }
         bleScope.cancel()
     }
 
     companion object {
+        private const val MAX_RX_QUEUE = 256
         private const val MIN_TX_GAP_MS = 6L
         private const val MULTI_PKT_TX_GAP_MS = 10L
         private const val ERROR_WRITE_BUSY = 201

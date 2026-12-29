@@ -724,8 +724,13 @@ pub unsafe fn prepare_for_soc_reset() {
         mmio_write32(INTR, 0xFFFF_FFFF);
         mmio_write32(IPRXFCR, 1);
         mmio_write32(IPTXFCR, 1);
-        // Hand FlexSPI1 to Boot ROM on Seq 0 (universal standard 0x03 Read, valid for any LUT/QE state).
-        mmio_write32(FLSHA1CR2, 0);
+        // Restore pre-Step-8 AHB read sequence based on QE bit while keeping WIP=0 & idle waits.
+        let a1_seq = if check_quad_enabled_sr2() == Some(true) {
+            LutSeq::FastReadQuadIo as u32
+        } else {
+            LutSeq::FastReadSingle as u32
+        };
+        mmio_write32(FLSHA1CR2, a1_seq);
         mmio_modify32(MCR0, |v| (v & !(1 << 1)) | (1 << 0)); // Clear MDIS, trigger SWRESET
         let _ = spin_wait_mask32(MCR0, 1 << 0, false, 100_000);
         mmio_modify32(MCR0, |v| v & !(1 << 1));

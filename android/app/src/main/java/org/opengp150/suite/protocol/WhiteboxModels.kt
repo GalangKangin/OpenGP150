@@ -402,13 +402,20 @@ data class WhiteboxSpec(
         }
 
         private fun parseNum(raw: String): Float? {
-            val clean = raw.trim()
-                .replace("kHz", "000", ignoreCase = true)
-                .replace("Hz", "", ignoreCase = true)
-                .replace("dB", "", ignoreCase = true)
-                .replace("%", "")
-                .trim()
-            return clean.toFloatOrNull()?.takeIf { it.isFinite() }
+            var s = raw.trim()
+            var scale = 1f
+            when {
+                s.endsWith("kHz", ignoreCase = true) -> {
+                    s = s.dropLast(3).trim()
+                    scale = 1000f
+                }
+                s.endsWith("Hz", ignoreCase = true) -> s = s.dropLast(2).trim()
+                s.endsWith("dB", ignoreCase = true) -> s = s.dropLast(2).trim()
+                s.endsWith("%") -> s = s.dropLast(1).trim()
+            }
+            val v = s.toFloatOrNull() ?: return null
+            val out = v * scale
+            return out.takeIf { it.isFinite() }
         }
 
         fun fromAmpNetlist(text: String, base: WhiteboxSpec = WhiteboxSpec()): WhiteboxSpec {
@@ -416,7 +423,8 @@ data class WhiteboxSpec(
             var explicitOrder = false
             var parsedPreset: WhiteboxRoutingPreset? = null
             var section = ""
-            for (rawLine in text.lineSequence()) {
+            val bounded = if (text.length > 65_536) text.substring(0, 65_536) else text
+            for (rawLine in bounded.lineSequence()) {
                 val line = stripComment(rawLine)
                 if (line.isEmpty()) continue
                 if (line.startsWith("[") && line.endsWith("]")) {
@@ -441,7 +449,7 @@ data class WhiteboxSpec(
                     }
                     "amp" -> when (key) {
                         "name" -> s = s.copy(name = valStr.take(16))
-                        "topology" -> parseNum(valStr)?.let { s = s.copy(topology = it.toInt()) }
+                        "topology" -> parseNum(valStr)?.let { s = s.copy(topology = it.coerceIn(0f, 4f).toInt()) }
                         "enabled" -> s = s.copy(enabled = valStr == "1" || valStr.equals("true", true) || valStr.equals("on", true))
                     }
                     "preamp" -> parseNum(valStr)?.let { v ->

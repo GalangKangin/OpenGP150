@@ -44,8 +44,12 @@ class UsbMidiTransport private constructor(
 ) : Gp150Transport {
 
     override val kind: TransportKind = TransportKind.USB_OTG
-    override val isConnected: Boolean = true
+    @Volatile
+    override var isConnected: Boolean = true
+        private set
+    @Volatile
     override var onHardwarePresetChanged: ((Int) -> Unit)? = null
+    @Volatile
     override var onSceneSync: ((org.opengp150.suite.protocol.SceneSyncEvent) -> Unit)? = null
 
     private val ioMutex = Mutex()
@@ -86,7 +90,13 @@ class UsbMidiTransport private constructor(
                         syx.add(b)
                         inSyx = true
                     } else if (inSyx) {
-                        syx.add(b)
+                        if (syx.size < MAX_SYSEX_LEN) {
+                            syx.add(b)
+                        } else {
+                            syx.clear()
+                            inSyx = false
+                            continue
+                        }
                         if (u == 0xF7) {
                             inSyx = false
                             val ev = runCatching { parser.receive(syx.toByteArray()) }.getOrNull()
@@ -183,7 +193,13 @@ class UsbMidiTransport private constructor(
                     if (u == 0xF0) {
                         syx.clear(); syx.add(b); inSyx = true
                     } else if (inSyx) {
-                        syx.add(b)
+                        if (syx.size < MAX_SYSEX_LEN) {
+                            syx.add(b)
+                        } else {
+                            syx.clear()
+                            inSyx = false
+                            continue
+                        }
                         if (u == 0xF7) {
                             inSyx = false
                             val raw = syx.toByteArray()
@@ -286,7 +302,13 @@ class UsbMidiTransport private constructor(
                     if (u == 0xF0) {
                         syx.clear(); syx.add(b); inSyx = true
                     } else if (inSyx) {
-                        syx.add(b)
+                        if (syx.size < MAX_SYSEX_LEN) {
+                            syx.add(b)
+                        } else {
+                            syx.clear()
+                            inSyx = false
+                            continue
+                        }
                         if (u == 0xF7) {
                             inSyx = false
                             val raw = syx.toByteArray()
@@ -826,6 +848,9 @@ class UsbMidiTransport private constructor(
     }
 
     override fun close() {
+        isConnected = false
+        onHardwarePresetChanged = null
+        onSceneSync = null
         runCatching {
             conn.releaseInterface(iface)
             conn.close()
@@ -833,6 +858,7 @@ class UsbMidiTransport private constructor(
     }
 
     companion object {
+        private const val MAX_SYSEX_LEN = 65_536
         fun findDevice(context: Context): UsbDevice? {
             val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
             return mgr.deviceList.values.firstOrNull {

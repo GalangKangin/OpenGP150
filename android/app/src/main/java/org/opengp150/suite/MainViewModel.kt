@@ -407,6 +407,22 @@ class MainViewModel : ViewModel() {
     var ctrlMap by mutableStateOf(org.opengp150.suite.protocol.PresetControlMap())
         private set
     private var prefs: SharedPreferences? = null
+    private var prefsStore: StudioPrefsStore? = null
+    private val pollGuard = StalePollGuard(cooldownMs = 1500L)
+    var lastFolderUri by mutableStateOf<String?>(null)
+        private set
+    var transientToast by mutableStateOf<String?>(null)
+        private set
+    var toastSeq by mutableIntStateOf(0)
+        private set
+    fun showToast(message: String) {
+        if (message.isBlank()) return
+        transientToast = message
+        toastSeq += 1
+    }
+    fun clearToast() {
+        transientToast = null
+    }
     var pendingSequentialRig by mutableStateOf<Pair<String, org.opengp150.suite.protocol.AssetPrep.SequentialRig>?>(null)
         private set
     var activeScene by mutableIntStateOf(0)
@@ -456,9 +472,10 @@ class MainViewModel : ViewModel() {
                 }
                 delay(pollDelay)
                 val nowLoop = System.currentTimeMillis()
-                val draggingNow = isUserDragging && (nowLoop - lastDragMs < 1500L)
+                val draggingNow = isUserDragging && pollGuard.isPresetPollBlocked(nowLoop)
                 if (!draggingNow && isUserDragging) {
                     isUserDragging = false
+                    pollGuard.endDrag(nowLoop)
                 }
                 if (presetScanActive || draggingNow || isSaving || uploadProgress != null || otaFlashing || isBootloaderConnected) continue
                 if (connectionKind != TransportKind.DEMO && firmwareInfo == null) {
@@ -727,33 +744,79 @@ class MainViewModel : ViewModel() {
     fun initPrefs(context: Context) {
         val p = context.applicationContext.getSharedPreferences("opengp150_prefs", Context.MODE_PRIVATE)
         prefs = p
-        selectedTheme = SuiteTheme.fromPrefKey(p.getString("suite_theme", null))
-        defaultStompVisual = p.getBoolean("default_stomp_visual", true)
+        val store = SharedPrefsStudioStore(p)
+        prefsStore = store
+        val saved = StudioPersistedState.load(store)
+        selectedTheme = saved.theme
+        defaultStompVisual = saved.defaultStompVisual
+        settingsCollapsedMask = saved.settingsCollapsedMask
+        settingsFilterIdx = saved.settingsFilterIdx
+        irSampleRate = saved.irSampleRate
+        irTaps = when (saved.irTapsPref) {
+            2 -> 2048
+            1 -> 1024
+            else -> 512
+        }
+        lastFolderUri = saved.lastFolderUri
+        globalSession.patchLocal {
+            it.copy(startupView = saved.preferredStartupView, irTapsPref = saved.irTapsPref)
+        }
+    }
+
+    private fun persistCurrentState() {
+        val store = prefsStore ?: return
+        StudioPersistedState(
+            theme = selectedTheme,
+            defaultStompVisual = defaultStompVisual,
+            preferredStartupView = global.startupView,
+            irTapsPref = global.irTapsPref,
+            irSampleRate = irSampleRate,
+            settingsCollapsedMask = settingsCollapsedMask,
+            settingsFilterIdx = settingsFilterIdx,
+            lastFolderUri = lastFolderUri,
+        ).saveAll(store)
     }
 
     fun setSuiteTheme(theme: SuiteTheme) {
         selectedTheme = theme
-        prefs?.edit()?.putString("suite_theme", theme.prefKey)?.apply()
+        prefsStore?.putString(StudioPersistedState.KEY_THEME, theme.prefKey)
+            ?: prefs?.edit()?.putString("suite_theme", theme.prefKey)?.apply()
     }
 
     fun updateDefaultStompVisual(visual: Boolean) {
         defaultStompVisual = visual
-        prefs?.edit()?.putBoolean("default_stomp_visual", visual)?.apply()
+        prefsStore?.putBoolean(StudioPersistedState.KEY_DEFAULT_STOMP_VISUAL, visual)
+            ?: prefs?.edit()?.putBoolean("default_stomp_visual", visual)?.apply()
+    }
+
+    fun updateSettingsFilter(idx: Int) {
+        val next = idx.coerceIn(0, 5)
+        settingsFilterIdx = next
+        prefsStore?.putInt(StudioPersistedState.KEY_SETTINGS_FILTER_IDX, next)
+    }
+
+    fun recordLastFolderUri(uri: String?) {
+        val clean = uri?.takeIf { it.isNotBlank() } ?: return
+        lastFolderUri = clean
+        prefsStore?.putString(StudioPersistedState.KEY_LAST_FOLDER_URI, clean)
     }
 
     fun toggleSettingsBlock(blockIdx: Int) {
         if (blockIdx !in 0..5) return
         val bit = 1 shl blockIdx
         settingsCollapsedMask = settingsCollapsedMask xor bit
+        prefsStore?.putInt(StudioPersistedState.KEY_SETTINGS_COLLAPSED_MASK, settingsCollapsedMask and 0x3F)
     }
 
     fun setCabIrPrecision44k(use44k: Boolean) {
         val sr = if (use44k) 44_100 else 48_000
         irSampleRate = sr
+        prefsStore?.putInt(StudioPersistedState.KEY_IR_SAMPLE_RATE, sr)
         viewModelScope.launch {
             transport.setAudioCfg(sr, irTaps)?.let { (rSr, rTaps) ->
                 irSampleRate = rSr
                 irTaps = rTaps
+                prefsStore?.putInt(StudioPersistedState.KEY_IR_SAMPLE_RATE, if (rSr == 44_100) 44_100 else 48_000)
             }
         }
     }
@@ -770,6 +833,7 @@ class MainViewModel : ViewModel() {
             else -> 1
         }
         irTaps = norm
+        prefsStore?.putInt(StudioPersistedState.KEY_IR_TAPS_PREF, pref)
         val nextGlobal = global.copy(irTapsPref = pref)
         val generation = connectionGeneration
         val cabSlot = preset.modules.indexOfFirst {
@@ -1197,8 +1261,11 @@ class MainViewModel : ViewModel() {
         if (commit) {
             isUserDragging = false
             lastDragMs = 0L
+            pollGuard.endDrag(System.currentTimeMillis())
         } else {
-            lastDragMs = System.currentTimeMillis()
+            val nowDrag = System.currentTimeMillis()
+            lastDragMs = nowDrag
+            pollGuard.touchDrag(nowDrag)
         }
         localEditCooldownUntilMs = System.currentTimeMillis() + 600L
         val key = slot to paramIdx
@@ -1225,11 +1292,19 @@ class MainViewModel : ViewModel() {
 
     fun updateGlobal(next: GlobalSettings) {
         if (next.usbMode == GlobalSettings.USB_MODE_FX_LOOP && !supportsUsbFxLoop) {
-            statusText = "USB FX Loop requires compatible firmware."
+            val msg = "USB FX Loop requires compatible firmware."
+            statusText = msg
+            showToast(msg)
             return
         }
+        pollGuard.markGlobalEdit(System.currentTimeMillis())
+        prefsStore?.putInt(StudioPersistedState.KEY_STARTUP_VIEW, next.startupView.coerceIn(0, 2))
+        prefsStore?.putInt(StudioPersistedState.KEY_IR_TAPS_PREF, next.irTapsPref.coerceIn(0, 2))
         viewModelScope.launch {
-            globalSession.write(transport, next)?.let { statusText = it }
+            globalSession.write(transport, next)?.let {
+                statusText = it
+                showToast(it)
+            }
         }
     }
 
@@ -1318,6 +1393,7 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch {
             transport.getWhitebox()?.let {
                 if (generation != connectionGeneration) return@launch
+                if (pollGuard.isWhiteboxPollBlocked(System.currentTimeMillis())) return@launch
                 applyRemoteWhitebox(it)
             }
             transport.getNamDiag()?.let {
@@ -1329,6 +1405,7 @@ class MainViewModel : ViewModel() {
 
     fun pushWhitebox(spec: org.opengp150.suite.protocol.WhiteboxSpec) {
         val clean = spec.clamped()
+        pollGuard.markWhiteboxEdit(System.currentTimeMillis())
         _whiteboxSpec.value = clean
         whiteboxNetlistText = clean.toAmpNetlist()
         // Keep Slot 4 enabled when custom mode is toggled OFF so built-in schematic amp runs.
@@ -1340,7 +1417,9 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch {
             transport.setWhitebox(clean)?.let { ack ->
                 if (generation != connectionGeneration) return@launch
-                applyRemoteWhitebox(ack)
+                if (!pollGuard.isWhiteboxPollBlocked(System.currentTimeMillis() - 100L)) {
+                    applyRemoteWhitebox(ack)
+                }
             }
         }
     }
@@ -1694,7 +1773,14 @@ class MainViewModel : ViewModel() {
     }
 
     override fun onCleared() {
+        presetScanJob?.cancel()
+        presetSwitchJob?.cancel()
+        bleJob?.cancel()
+        btBridgeJob?.cancel()
+        autoTrimJob?.cancel()
+        saveBannerJob?.cancel()
         btMidiBridge.close()
+        runCatching { transport.close() }
         super.onCleared()
     }
 

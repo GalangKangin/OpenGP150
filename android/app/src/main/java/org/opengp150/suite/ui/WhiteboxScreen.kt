@@ -4,7 +4,9 @@ package org.opengp150.suite.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -54,6 +56,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,23 +92,35 @@ fun WhiteboxScreen(
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            vm.recordLastFolderUri(uri.toString())
             val text = runCatching {
                 context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
             }.getOrNull()
             if (!text.isNullOrBlank()) {
                 vm.applyWhiteboxNetlist(text)
                 statusMsg = "Imported .amp netlist & applied."
+                vm.showToast(statusMsg)
+            } else {
+                statusMsg = "Could not read .amp file."
+                vm.showToast(statusMsg)
             }
         }
     }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri != null) {
+            vm.recordLastFolderUri(uri.toString())
             runCatching {
                 context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
                     it.write(spec.toAmpNetlist())
                 }
-            }.onSuccess { statusMsg = "Exported .amp netlist." }
+            }.onSuccess {
+                statusMsg = "Exported .amp netlist."
+                vm.showToast(statusMsg)
+            }.onFailure {
+                statusMsg = "Failed to export .amp netlist."
+                vm.showToast(statusMsg)
+            }
         }
     }
 
@@ -306,40 +322,35 @@ fun WhiteboxScreen(
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("INTERACTIVE SIGNAL FLOW (${spec.routingPreset().label})", color = pal.teal, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
 
-                // Quick Routing Preset Chips
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(
-                        WhiteboxRoutingPreset.CLASSIC to "Classic",
-                        WhiteboxRoutingPreset.MID_STACK to "Mid-Stack",
-                        WhiteboxRoutingPreset.PRE_STACK to "EQ -> Gain",
-                        WhiteboxRoutingPreset.POST_PREAMP_EQ to "Gain -> EQ",
-                    ).forEach { (preset, lbl) ->
-                        val sel = spec.routingPreset() == preset
-                        FilterChip(
-                            selected = sel,
-                            onClick = { vm.pushWhitebox(spec.withRoutingPreset(preset)) },
-                            label = { Text(lbl, color = if (sel) pal.teal else pal.text) },
-                            modifier = Modifier.heightIn(min = 44.dp),
-                        )
-                    }
-                }
+                // Connected Routing Preset Segmented Control
+                val routingPresets = listOf(
+                    WhiteboxRoutingPreset.CLASSIC to "Classic",
+                    WhiteboxRoutingPreset.MID_STACK to "Mid-Stack",
+                    WhiteboxRoutingPreset.PRE_STACK to "EQ -> Gain",
+                    WhiteboxRoutingPreset.POST_PREAMP_EQ to "Gain -> EQ",
+                )
+                val activeRoutingIdx = routingPresets.indexOfFirst { it.first == spec.routingPreset() }
+                StudioSegmentedControl(
+                    options = routingPresets.map { it.second },
+                    selectedIndex = activeRoutingIdx,
+                    onSelect = { idx -> vm.pushWhitebox(spec.withRoutingPreset(routingPresets[idx].first)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    accentColor = pal.teal,
+                )
 
-                // Horizontal chain [Input] -> [1..4] -> [Out] with ◀ / ▶ reorder buttons
+                // Horizontal chain IN -> [1..4] -> OUT with ◀ / ▶ reorder buttons
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Surface(
-                        color = pal.surfaceDark,
-                        border = BorderStroke(1.dp, pal.border),
-                        shape = RoundedCornerShape(8.dp),
-                    ) {
-                        Text("IN", color = pal.muted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp))
-                    }
+                    Text(
+                        "IN",
+                        color = pal.muted,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
                     spec.routingOrder.forEachIndexed { pos, stId ->
                         val stageColor = when (stId) {
                             WhiteboxStage.PRE -> pal.amber
@@ -396,60 +407,61 @@ fun WhiteboxScreen(
         }
 
         // Cards A–D: 2x2 grid on wide, 1-col stack on portrait
+        val baseSpec = WhiteboxSpec.fromBuiltin(spec.activeSchematicId)
         val cardA: @Composable (Modifier) -> Unit = { mod ->
             WbSectionCard("A. PRE-EQ & INPUT", pal.amber, mod) {
-                WbSlider("Input Tight HPF", spec.preHpfHz, 20f..1200f, "${spec.preHpfHz.toInt()} Hz", pal.amber) {
+                WbSlider("Input Tight HPF", spec.preHpfHz, 20f..1200f, "${spec.preHpfHz.toInt()} Hz", pal.amber, baseSpec.preHpfHz) {
                     vm.pushWhitebox(spec.copy(preHpfHz = it))
                 }
-                WbSlider("Bright Cap Pre-Emp", spec.brightDb, -6f..12f, String.format(Locale.US, "%+.1f dB", spec.brightDb), pal.amber) {
+                WbSlider("Bright Cap Pre-Emp", spec.brightDb, -6f..12f, String.format(Locale.US, "%+.1f dB", spec.brightDb), pal.amber, baseSpec.brightDb) {
                     vm.pushWhitebox(spec.copy(brightDb = it))
                 }
             }
         }
         val cardB: @Composable (Modifier) -> Unit = { mod ->
             WbSectionCard("B. PREAMP GAIN & CLIP", pal.accentOrange, mod) {
-                WbSlider("Preamp Gain", spec.driveDb, 0f..48f, String.format(Locale.US, "%.1f dB", spec.driveDb), pal.accentOrange) {
+                WbSlider("Preamp Gain", spec.driveDb, 0f..48f, String.format(Locale.US, "%.1f dB", spec.driveDb), pal.accentOrange, baseSpec.driveDb) {
                     vm.pushWhitebox(spec.copy(driveDb = it))
                 }
-                WbSlider("Bias Asymmetry", spec.biasAsym, 0f..1f, String.format(Locale.US, "%.2f", spec.biasAsym), pal.accentOrange) {
+                WbSlider("Bias Asymmetry", spec.biasAsym, 0f..1f, String.format(Locale.US, "%.2f", spec.biasAsym), pal.accentOrange, baseSpec.biasAsym) {
                     vm.pushWhitebox(spec.copy(biasAsym = it))
                 }
-                WbSlider("Knee Hardness", spec.hardness, 0.4f..4f, String.format(Locale.US, "%.2f", spec.hardness), pal.accentOrange) {
+                WbSlider("Knee Hardness", spec.hardness, 0.4f..4f, String.format(Locale.US, "%.2f", spec.hardness), pal.accentOrange, baseSpec.hardness) {
                     vm.pushWhitebox(spec.copy(hardness = it))
                 }
-                WbSlider("Miller Cap LPF", spec.millerLpfHz, 1500f..18000f, "${spec.millerLpfHz.toInt()} Hz", pal.accentOrange) {
+                WbSlider("Miller Cap LPF", spec.millerLpfHz, 1500f..18000f, "${spec.millerLpfHz.toInt()} Hz", pal.accentOrange, baseSpec.millerLpfHz) {
                     vm.pushWhitebox(spec.copy(millerLpfHz = it))
                 }
             }
         }
         val cardC: @Composable (Modifier) -> Unit = { mod ->
             WbSectionCard("C. TONE STACK EQ", pal.teal, mod) {
-                WbSlider("Tone Bass", spec.bass, 0f..100f, "${spec.bass.toInt()}%", pal.teal) {
+                WbSlider("Tone Bass", spec.bass, 0f..100f, "${spec.bass.toInt()}%", pal.teal, baseSpec.bass) {
                     vm.pushWhitebox(spec.copy(bass = it))
                 }
-                WbSlider("Tone Mid", spec.mid, 0f..100f, "${spec.mid.toInt()}%", pal.teal) {
+                WbSlider("Tone Mid", spec.mid, 0f..100f, "${spec.mid.toInt()}%", pal.teal, baseSpec.mid) {
                     vm.pushWhitebox(spec.copy(mid = it))
                 }
-                WbSlider("Tone Treble", spec.treble, 0f..100f, "${spec.treble.toInt()}%", pal.teal) {
+                WbSlider("Tone Treble", spec.treble, 0f..100f, "${spec.treble.toInt()}%", pal.teal, baseSpec.treble) {
                     vm.pushWhitebox(spec.copy(treble = it))
                 }
-                WbSlider("Tone Presence", spec.presence, 0f..100f, "${spec.presence.toInt()}%", pal.teal) {
+                WbSlider("Tone Presence", spec.presence, 0f..100f, "${spec.presence.toInt()}%", pal.teal, baseSpec.presence) {
                     vm.pushWhitebox(spec.copy(presence = it))
                 }
             }
         }
         val cardD: @Composable (Modifier) -> Unit = { mod ->
             WbSectionCard("D. POWER, SAG & OUTPUT", pal.accent, mod) {
-                WbSlider("PSU Rectifier Sag", spec.psuSag, 0f..1f, "${(spec.psuSag * 100).toInt()}%", pal.accent) {
+                WbSlider("PSU Rectifier Sag", spec.psuSag, 0f..1f, "${(spec.psuSag * 100).toInt()}%", pal.accent, baseSpec.psuSag) {
                     vm.pushWhitebox(spec.copy(psuSag = it))
                 }
-                WbSlider("Output Tx Sat", spec.txSat, 0f..1f, "${(spec.txSat * 100).toInt()}%", pal.accent) {
+                WbSlider("Output Tx Sat", spec.txSat, 0f..1f, "${(spec.txSat * 100).toInt()}%", pal.accent, baseSpec.txSat) {
                     vm.pushWhitebox(spec.copy(txSat = it))
                 }
-                WbSlider("Dry / Wet Mix", spec.mix, 0f..100f, "${spec.mix.toInt()}%", pal.accent) {
+                WbSlider("Dry / Wet Mix", spec.mix, 0f..100f, "${spec.mix.toInt()}%", pal.accent, baseSpec.mix) {
                     vm.pushWhitebox(spec.copy(mix = it))
                 }
-                WbSlider("Output Trim", spec.levelDb, -24f..18f, String.format(Locale.US, "%+.1f dB", spec.levelDb), pal.accent) {
+                WbSlider("Output Trim", spec.levelDb, -24f..18f, String.format(Locale.US, "%+.1f dB", spec.levelDb), pal.accent, baseSpec.levelDb) {
                     vm.pushWhitebox(spec.copy(levelDb = it))
                 }
             }
@@ -609,6 +621,7 @@ private fun WbSectionCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun WbSlider(
     label: String,
@@ -616,29 +629,47 @@ private fun WbSlider(
     range: ClosedFloatingPointRange<Float>,
     valueLabel: String,
     accent: Color,
+    defaultValue: Float? = null,
     onChange: (Float) -> Unit,
 ) {
     val pal = LocalStudioColors.current
     Column(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .combinedClickable(
+                    enabled = defaultValue != null,
+                    onClick = {},
+                    onDoubleClick = { defaultValue?.let { onChange(it.coerceIn(range.start, range.endInclusive)) } },
+                    onLongClick = { defaultValue?.let { onChange(it.coerceIn(range.start, range.endInclusive)) } },
+                )
+                .semantics {
+                    contentDescription = if (defaultValue != null) {
+                        "$label $valueLabel, double-tap or long-press to reset"
+                    } else {
+                        "$label $valueLabel"
+                    }
+                },
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(label, color = pal.text, style = MaterialTheme.typography.bodySmall)
-            Surface(
-                color = pal.surfaceDark,
-                border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
-                shape = RoundedCornerShape(6.dp),
-            ) {
-                Text(
-                    valueLabel,
-                    color = accent,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                )
-            }
+            Text(
+                label,
+                color = pal.text,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                valueLabel,
+                color = accent,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
         }
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),

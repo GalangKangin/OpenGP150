@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package org.opengp150.suite.ui
 
+import android.provider.Settings
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -18,6 +25,7 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -56,7 +64,9 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -539,36 +549,73 @@ fun StudioBottomNav(
     }
 }
 
+const val STUDIO_MOTION_MS = 160
+val StudioMotionEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+/** Respects system reduced-motion (`ANIMATOR_DURATION_SCALE == 0f`). */
+@Composable
+fun rememberMotionEnabled(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) > 0f
+        }.getOrDefault(true)
+    }
+}
+
+fun <T> studioMotionSpec(enabled: Boolean, durationMs: Int = STUDIO_MOTION_MS): AnimationSpec<T> =
+    if (enabled) tween(durationMillis = durationMs, easing = StudioMotionEasing) else snap()
+
 @Composable
 fun StudioSegmentedControl(
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    accentColor: Color = StudioColors.Amber,
+    accentColor: Color? = null,
 ) {
+    val pal = LocalStudioColors.current
+    val ac = accentColor ?: pal.accent
+    val motionEnabled = rememberMotionEnabled()
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(StudioColors.Canvas)
-            .border(1.dp, StudioColors.Border, RoundedCornerShape(6.dp))
-            .padding(2.dp),
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(pal.canvas)
+            .border(1.dp, pal.border, RoundedCornerShape(8.dp))
+            .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEachIndexed { idx, lbl ->
             val sel = idx == selectedIndex
+            val bgColor by animateColorAsState(
+                targetValue = if (sel) ac else Color.Transparent,
+                animationSpec = studioMotionSpec(motionEnabled),
+                label = "segBg",
+            )
+            val txtColor by animateColorAsState(
+                targetValue = if (sel) pal.canvas else pal.text,
+                animationSpec = studioMotionSpec(motionEnabled),
+                label = "segTxt",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (sel) accentColor else Color.Transparent)
+                    .heightIn(min = 38.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(bgColor)
                     .clickable { if (!sel) onSelect(idx) }
                     .padding(horizontal = 6.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     lbl,
-                    color = if (sel) StudioColors.Canvas else StudioColors.Text,
+                    color = txtColor,
                     fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                     style = MaterialTheme.typography.labelSmall,
                     maxLines = 1,
@@ -584,24 +631,47 @@ fun StudioSegmentedControl(
 fun StudioCompactSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    accentColor: Color = StudioColors.Green,
+    accentColor: Color? = null,
 ) {
+    val pal = LocalStudioColors.current
+    val ac = accentColor ?: pal.green
+    val motionEnabled = rememberMotionEnabled()
+    val biasX by animateFloatAsState(
+        targetValue = if (checked) 1f else -1f,
+        animationSpec = studioMotionSpec(motionEnabled),
+        label = "swBias",
+    )
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) ac.copy(alpha = 0.24f) else pal.canvas,
+        animationSpec = studioMotionSpec(motionEnabled),
+        label = "swTrack",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (checked) ac else pal.border,
+        animationSpec = studioMotionSpec(motionEnabled),
+        label = "swBorder",
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) ac else pal.muted,
+        animationSpec = studioMotionSpec(motionEnabled),
+        label = "swThumb",
+    )
     Box(
         modifier = Modifier
             .width(44.dp)
             .height(24.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (checked) accentColor.copy(alpha = 0.25f) else StudioColors.Canvas)
-            .border(1.dp, if (checked) accentColor else StudioColors.Border, RoundedCornerShape(12.dp))
+            .background(trackColor)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
             .clickable { onCheckedChange(!checked) }
             .padding(horizontal = 3.dp),
-        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+        contentAlignment = BiasAlignment(biasX, 0f),
     ) {
         Box(
             modifier = Modifier
                 .size(16.dp)
                 .clip(CircleShape)
-                .background(if (checked) accentColor else StudioColors.Muted),
+                .background(thumbColor),
         )
     }
 }
@@ -637,8 +707,32 @@ fun StudioRotaryKnob(
     var dragVal by remember(spec.idx, spec.min, spec.max) { mutableFloatStateOf(curVal) }
     var isDragging by remember { mutableStateOf(false) }
     var showValueDialog by remember(spec.idx) { mutableStateOf(false) }
+    val pal = LocalStudioColors.current
+    val motionEnabled = rememberMotionEnabled()
     val displayVal = if (isDragging) dragVal else curVal
-    val norm = KnobMath.normalize(displayVal, spec.min, spec.max)
+    val isDiscrete = spec.step >= 0.99f && (spec.max - spec.min) in 1f..16f
+    val rawNorm = if (isDiscrete) {
+        val steps = ((spec.max - spec.min) / spec.step).roundToInt().coerceAtLeast(1)
+        val idx = ((displayVal - spec.min) / spec.step).roundToInt().coerceIn(0, steps)
+        idx.toFloat() / steps.toFloat()
+    } else {
+        KnobMath.normalize(displayVal, spec.min, spec.max)
+    }
+    val norm by animateFloatAsState(
+        targetValue = rawNorm,
+        animationSpec = if (isDragging) snap() else studioMotionSpec(motionEnabled),
+        label = "knobNorm",
+    )
+    val arcColor by animateColorAsState(
+        targetValue = if (isDragging) accentColor else accentColor.copy(alpha = 0.82f),
+        animationSpec = studioMotionSpec(motionEnabled),
+        label = "knobArc",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (isDragging) pal.text else pal.muted,
+        animationSpec = studioMotionSpec(motionEnabled),
+        label = "knobLabel",
+    )
 
     if (showValueDialog) {
         val seed = if (kotlin.math.abs(curVal - curVal.roundToInt()) < 1e-4f) {
@@ -689,81 +783,86 @@ fun StudioRotaryKnob(
         )
     }
 
-    Surface(
-        color = StudioColors.CardDark,
-        border = BorderStroke(1.dp, if (isDragging) accentColor else StudioColors.Border),
-        shape = RoundedCornerShape(8.dp),
-        modifier = modifier,
+    // Matte borderless container — contrast-only focus, zero red/square selection box.
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isDragging) pal.surfaceDark else Color.Transparent)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+        // Tier 2 (Medium): parameter label
+        Text(
+            spec.label,
+            fontSize = 11.sp,
+            color = labelColor,
+            fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(5.dp))
+        Canvas(
+            modifier = Modifier
+                .size(56.dp)
+                .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            onValueChange(KnobMath.defaultVal(spec.min, spec.max), true)
+                        },
+                        onLongPress = { showValueDialog = true },
+                    )
+                }
+                .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
+                    detectDragGestures(
+                        onDragStart = {
+                            rawDragVal = curVal
+                            dragVal = curVal
+                            isDragging = true
+                        },
+                        onDragEnd = {
+                            isDragging = false
+                            onValueChange(dragVal, true)
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            onValueChange(dragVal, true)
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            rawDragVal = KnobMath.dragDeltaRaw(
+                                rawDragVal,
+                                dragAmount.x,
+                                dragAmount.y,
+                                spec.min,
+                                spec.max,
+                            )
+                            val snapped = KnobMath.snap(rawDragVal, spec.min, spec.max, stepInc)
+                            if (snapped != dragVal) {
+                                dragVal = snapped
+                                onValueChange(dragVal, false)
+                            }
+                        },
+                    )
+                },
         ) {
-            Text(
-                spec.label,
-                style = MaterialTheme.typography.labelSmall,
-                color = StudioColors.Muted,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
+            val strokeW = 4.dp.toPx()
+            val arcSize = Size(size.width - strokeW * 2, size.height - strokeW * 2)
+            val tl = Offset(strokeW, strokeW)
+            // Matte 270° track (7:30 -> 4:30) with rounded caps
+            drawArc(
+                color = if (isDragging) pal.cardElevated else pal.border.copy(alpha = 0.72f),
+                startAngle = 135f,
+                sweepAngle = 270f,
+                useCenter = false,
+                topLeft = tl,
+                size = arcSize,
+                style = Stroke(width = strokeW, cap = StrokeCap.Round),
             )
-            Spacer(Modifier.height(4.dp))
-            Canvas(
-                modifier = Modifier
-                    .size(54.dp)
-                    .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
-                        detectTapGestures(
-                            onDoubleTap = { showValueDialog = true },
-                        )
-                    }
-                    .pointerInput(spec.idx, spec.min, spec.max, stepInc) {
-                        detectDragGestures(
-                            onDragStart = {
-                                rawDragVal = curVal
-                                dragVal = curVal
-                                isDragging = true
-                            },
-                            onDragEnd = {
-                                isDragging = false
-                                onValueChange(dragVal, true)
-                            },
-                            onDragCancel = {
-                                isDragging = false
-                                onValueChange(dragVal, true)
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                rawDragVal = KnobMath.dragDeltaRaw(
-                                    rawDragVal,
-                                    dragAmount.x,
-                                    dragAmount.y,
-                                    spec.min,
-                                    spec.max,
-                                )
-                                val snapped = KnobMath.snap(rawDragVal, spec.min, spec.max, stepInc)
-                                if (snapped != dragVal) {
-                                    dragVal = snapped
-                                    onValueChange(dragVal, false)
-                                }
-                            },
-                        )
-                    },
-            ) {
-                val strokeW = 4.dp.toPx()
-                val arcSize = Size(size.width - strokeW * 2, size.height - strokeW * 2)
-                val tl = Offset(strokeW, strokeW)
+            // Crisp proportional active progress arc
+            if (norm > 0.002f) {
                 drawArc(
-                    color = StudioColors.Border,
-                    startAngle = 135f,
-                    sweepAngle = 270f,
-                    useCenter = false,
-                    topLeft = tl,
-                    size = arcSize,
-                    style = Stroke(width = strokeW, cap = StrokeCap.Round),
-                )
-                drawArc(
-                    color = accentColor,
+                    color = arcColor,
                     startAngle = 135f,
                     sweepAngle = 270f * norm,
                     useCenter = false,
@@ -771,93 +870,90 @@ fun StudioRotaryKnob(
                     size = arcSize,
                     style = Stroke(width = strokeW, cap = StrokeCap.Round),
                 )
-                val cx = size.width * 0.5f
-                val cy = size.height * 0.5f
-                val capR = size.minDimension * 0.34f
-                drawCircle(
-                    brush = Brush.verticalGradient(
-                        listOf(StudioColors.CardElevated, StudioColors.Canvas),
-                    ),
-                    radius = capR,
-                    center = Offset(cx, cy),
-                )
-                drawCircle(
-                    color = StudioColors.Border,
-                    radius = capR,
-                    center = Offset(cx, cy),
-                    style = Stroke(width = 1.dp.toPx()),
-                )
-                val angRad = Math.toRadians((135.0 + 270.0 * norm))
-                val ix = cx + cos(angRad).toFloat() * (capR * 0.78f)
-                val iy = cy + sin(angRad).toFloat() * (capR * 0.78f)
-                drawLine(
-                    color = accentColor,
-                    start = Offset(cx + cos(angRad).toFloat() * (capR * 0.25f), cy + sin(angRad).toFloat() * (capR * 0.25f)),
-                    end = Offset(ix, iy),
-                    strokeWidth = 2.4.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
             }
-            Spacer(Modifier.height(3.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "−",
-                    color = StudioColors.Muted,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable {
-                            val next = KnobMath.snap(curVal - stepInc, spec.min, spec.max, stepInc)
-                            onValueChange(next, true)
-                        }
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                )
-                Text(
-                    BlockCatalog.formatValue(spec, displayVal, cat),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = accentColor,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { showValueDialog = true }
-                        .padding(horizontal = 3.dp, vertical = 1.dp),
-                )
-                Text(
-                    "+",
-                    color = StudioColors.Muted,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable {
-                            val next = KnobMath.snap(curVal + stepInc, spec.min, spec.max, stepInc)
-                            onValueChange(next, true)
-                        }
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                )
-            }
-            Spacer(Modifier.height(2.dp))
-            Box(
+            // Flat matte circular center disc (zero square bezel / gradient noise)
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val capR = size.minDimension * 0.34f
+            drawCircle(
+                color = if (isDragging) pal.cardElevated else pal.cardDark,
+                radius = capR,
+                center = Offset(cx, cy),
+            )
+            // Minimal radial indicator dot matching arc angle
+            val angRad = Math.toRadians((135.0 + 270.0 * norm))
+            val dotR = 2.4.dp.toPx()
+            val dx = cx + cos(angRad).toFloat() * (capR * 0.66f)
+            val dy = cy + sin(angRad).toFloat() * (capR * 0.66f)
+            drawCircle(
+                color = if (isDragging) pal.text else arcColor,
+                radius = dotR,
+                center = Offset(dx, dy),
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        // Tier 1 (Largest): centered tabular value readout with touch-friendly +/- steppers
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                "−",
+                color = pal.muted,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier
-                    .fillMaxWidth()
                     .clip(RoundedCornerShape(4.dp))
-                    .background(StudioColors.Canvas)
-                    .clickable { onArmLearn() }
-                    .padding(vertical = 2.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    if (boundCc != null) "CC#$boundCc" else "MIDI",
-                    fontSize = 9.sp,
-                    color = if (boundCc != null) accentColor else StudioColors.Muted,
-                    maxLines = 1,
-                )
-            }
+                    .clickable {
+                        val next = KnobMath.snap(curVal - stepInc, spec.min, spec.max, stepInc)
+                        onValueChange(next, true)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+            Text(
+                BlockCatalog.formatValue(spec, displayVal, cat),
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontSize = 13.sp,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = if (isDragging) pal.text else pal.text.copy(alpha = 0.92f),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { showValueDialog = true }
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+            )
+            Text(
+                "+",
+                color = pal.muted,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable {
+                        val next = KnobMath.snap(curVal + stepInc, spec.min, spec.max, stepInc)
+                        onValueChange(next, true)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+        }
+        // Tier 3 (Smallest): subtle MIDI learn / CC tag (zero bordered box)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(4.dp))
+                .clickable { onArmLearn() }
+                .padding(vertical = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                if (boundCc != null) "CC#$boundCc" else "MIDI",
+                fontSize = 9.sp,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = if (boundCc != null) arcColor else pal.muted.copy(alpha = 0.8f),
+                maxLines = 1,
+            )
         }
     }
 }
@@ -872,12 +968,13 @@ fun StudioEqVisualizer(
     onBandDrag: ((bandIdx: Int, freqHz: Float, gainDb: Float, commit: Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val pal = LocalStudioColors.current
     val bandColors = listOf(
-        Color(0xFFE8C547),
-        Color(0xFF43D158),
-        Color(0xFF29B6F6),
-        Color(0xFFAB47BC),
-        Color(0xFFFF7043),
+        pal.amber,
+        pal.green,
+        pal.accent,
+        pal.magenta,
+        pal.accentOrange,
     )
     var activeDragBand by remember { mutableStateOf<Int?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }

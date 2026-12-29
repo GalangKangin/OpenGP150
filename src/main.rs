@@ -471,6 +471,26 @@ fn cmd_audio_diag() -> i32 {
         Ok(md) => print_midi_diag(&md),
         Err(e) => println!("MidiDiag: err={e}"),
     }
+    match link.boot_diag() {
+        Ok(bd) => {
+            let prev = u32::from_le_bytes(bd[0..4].try_into().unwrap());
+            let cur = u32::from_le_bytes(bd[4..8].try_into().unwrap());
+            let srsr = u32::from_le_bytes(bd[8..12].try_into().unwrap());
+            let ent = u32::from_le_bytes(bd[12..16].try_into().unwrap());
+            println!(
+                "BootDiag: prev=0x{prev:08X} cur=0x{cur:08X} srsr=0x{srsr:08X} entry=0x{ent:08X} \
+                 (usb_clk={} rs={} addr={} dc={} ic={} mpu={} gpr0=0x{:04X})",
+                (ent & 1) != 0,
+                (ent & 2) != 0,
+                (ent & 4) != 0,
+                (ent & 8) != 0,
+                (ent & 16) != 0,
+                (ent & 32) != 0,
+                ent >> 16
+            );
+        }
+        Err(e) => println!("BootDiag: err={e}"),
+    }
     0
 }
 
@@ -1770,6 +1790,19 @@ fn main() {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("Emulator screenshot error: {e}");
+                        1
+                    }
+                }
+            }
+            "--desktop-qa-shots" => {
+                let Some(out_dir) = args.get(1) else {
+                    eprintln!("--desktop-qa-shots requires <output_dir>");
+                    process::exit(2);
+                };
+                match opengp150::ui::launch_suite_gui_with_qa_shots(out_dir) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("Desktop QA capture error: {e}");
                         1
                     }
                 }

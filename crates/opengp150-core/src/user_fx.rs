@@ -475,6 +475,9 @@ impl UserFxSlotSummary {
     }
 
     pub fn encode(&self, out: &mut [u8]) {
+        if out.len() < Self::WIRE_LEN {
+            return;
+        }
         out[0] = self.slot;
         out[1] = u8::from(self.occupied);
         out[2] = self.category;

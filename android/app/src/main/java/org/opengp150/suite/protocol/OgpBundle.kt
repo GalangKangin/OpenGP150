@@ -19,12 +19,14 @@ data class OgpSharePayload(
     val sceneLedColors: List<Int> = listOf(2, 3, 5, 6),
 ) {
     fun presetName(): String {
+        if (preset.size < 0x3C) return ""
         val slice = preset.copyOfRange(0x2C, 0x3C)
         val end = slice.indexOfFirst { it.toInt() == 0 }.let { if (it < 0) 16 else it }
         return String(slice, 0, end, Charsets.UTF_8).trim()
     }
 
     fun requiredAssets(): Pair<List<Int>, List<Int>> {
+        if (preset.size < 0x84 + 12 * 0x44) return emptyList<Int>() to emptyList()
         val nams = mutableListOf<Int>()
         val irs = mutableListOf<Int>()
         val bb = ByteBuffer.wrap(preset).order(ByteOrder.LITTLE_ENDIAN)

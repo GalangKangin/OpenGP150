@@ -549,6 +549,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -576,6 +579,57 @@ jobs:
           fi
           echo "Release tag=${TAG} prerelease=${IS_PRE}"
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          BUILD_ID: ${{ needs.build-firmware.outputs.build_id || '0' }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          ver = tag[1:] if tag.startswith("v") else tag
+          build_id = os.environ.get("BUILD_ID", "0").strip() or "0"
+          commit_sha = os.environ.get("COMMIT_SHA", "").strip()
+
+          heading_re = re.compile(
+              rf"^##\s+(?:\[v?{re.escape(ver)}\]|v?{re.escape(ver)})(?:\s|\(|$)"
+          )
+          next_h2_re = re.compile(r"^##\s+")
+
+          section_lines = []
+          found = False
+          changelog = Path("CHANGELOG.md")
+          if changelog.is_file():
+              in_section = False
+              for line in changelog.read_text(encoding="utf-8").splitlines():
+                  if not in_section:
+                      if heading_re.match(line):
+                          in_section = True
+                          found = True
+                  else:
+                      if next_h2_re.match(line):
+                          break
+                      section_lines.append(line)
+
+          body = "\n".join(section_lines).strip()
+          meta = f"build_id: {build_id}\ncommit: {commit_sha}\n"
+          if found and body:
+              notes_text = f"{body}\n\n---\n{meta}"
+              out_found = "true"
+          else:
+              notes_text = meta
+              out_found = "false"
+
+          Path("release-notes.md").write_text(notes_text, encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"found={out_found}\n")
+          print(f"CHANGELOG extraction for {tag}: found={out_found} ({len(notes_text)} bytes)")
+          PYEOF
+
       - name: Create GitHub Release from manual tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
@@ -583,10 +637,8 @@ jobs:
           name: OpenGP150 ${{ github.ref_name }}
           prerelease: ${{ steps.channel.outputs.is_prerelease == 'true' }}
           make_latest: ${{ steps.channel.outputs.make_latest }}
-          generate_release_notes: true
-          body: |
-            build_id: ${{ needs.build-firmware.outputs.build_id || '0' }}
-            commit: ${{ github.sha }}
+          generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
+          body_path: release-notes.md
           files: |
             release-dist/OpenGP150-FW-*.bin
             release-dist/OpenGP150-Suite-*.zip

@@ -7205,7 +7205,7 @@ impl DspEngine {
                 lens[c] = l_samp;
                 lens_f32[c] = l_samp as f32;
                 let delay_s = (l_samp as f32) / sr;
-                let g_cap = if model == 4 { 0.92 } else { 0.985 };
+                let g_cap = if model == 4 { 0.96 } else { 0.985 };
                 rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, g_cap);
             }
             self.rvb_rt60_key[bank] = rt60_key;
@@ -7231,7 +7231,7 @@ impl DspEngine {
         let shimmer_mix_tgt = if model == 4 { (spec_amt * 0.22).clamp(0.0, 0.24) } else { 0.0 };
         let dry_gain_tgt = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
         let wet_gain_tgt = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
-        let g_scale_tgt = (1.0 - 0.14 * spec_amt * u8::from(model == 4) as f32).clamp(0.76, 1.0);
+        let g_scale_tgt = (1.0 - 0.045 * spec_amt * u8::from(model == 4) as f32).clamp(0.88, 1.0);
         let sm_alpha = one_pole_ms_coeff(20.0, sr);
         let mut g_scale_s = if self.rvb_g_smooth[bank] < 0.0 || !self.rvb_g_smooth[bank].is_finite() { g_scale_tgt } else { self.rvb_g_smooth[bank] };
         let mut shim_s = if self.rvb_shim_smooth[bank] < 0.0 || !self.rvb_shim_smooth[bank].is_finite() { shimmer_mix_tgt } else { self.rvb_shim_smooth[bank] };
@@ -7304,7 +7304,7 @@ impl DspEngine {
             wet_s = wet_gain_tgt;
             dry_s = dry_gain_tgt;
             for c in 0..8 {
-                g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.94);
+                g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.96);
             }
         }
 
@@ -7385,7 +7385,7 @@ impl DspEngine {
                     let mod_d = fdn_lens_f32[c] + mod_amp * lfo_8[c];
                     let s = read_linear_pow2::<_, RVB_FDN_MASK>(&fdn_buf[c], w, mod_d);
                     damp_lp[c] = flush_denorm(damp_lp[c] + damp_a_s * (s - damp_lp[c]));
-                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.94) } else { g_eff_fix[c] };
+                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.96) } else { g_eff_fix[c] };
                     fdn_out[c] = damp_lp[c] * g;
                 }
             } else {
@@ -7394,7 +7394,7 @@ impl DspEngine {
                     let r_pos = (w + RVB_FDN_LEN - fdn_lens[c]) & RVB_FDN_MASK;
                     let s = fdn_buf[c][r_pos];
                     damp_lp[c] = flush_denorm(damp_lp[c] + damp_a_s * (s - damp_lp[c]));
-                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.94) } else { g_eff_fix[c] };
+                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.96) } else { g_eff_fix[c] };
                     fdn_out[c] = damp_lp[c] * g;
                 }
             }
@@ -7623,7 +7623,7 @@ impl DspEngine {
                 lens[c] = l_samp;
                 lens_f32[c] = l_samp as f32;
                 let delay_s = (l_samp as f32) / sr;
-                let g_cap = if model == 4 { 0.92 } else { 0.985 };
+                let g_cap = if model == 4 { 0.96 } else { 0.985 };
                 rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, g_cap);
             }
             self.rvb_rt60_key[bank] = rt60_key;
@@ -7649,7 +7649,7 @@ impl DspEngine {
         let shimmer_mix_tgt = if model == 4 { (spec_amt * 0.22).clamp(0.0, 0.24) } else { 0.0 };
         let dry_gain_tgt = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
         let wet_gain_tgt = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
-        let g_scale_tgt = (1.0 - 0.14 * spec_amt * u8::from(model == 4) as f32).clamp(0.76, 1.0);
+        let g_scale_tgt = (1.0 - 0.045 * spec_amt * u8::from(model == 4) as f32).clamp(0.88, 1.0);
         let mut g_scale_s = if self.rvb_g_smooth[bank] < 0.0 || !self.rvb_g_smooth[bank].is_finite() { g_scale_tgt } else { self.rvb_g_smooth[bank] };
         let mut shim_s = if self.rvb_shim_smooth[bank] < 0.0 || !self.rvb_shim_smooth[bank].is_finite() { shimmer_mix_tgt } else { self.rvb_shim_smooth[bank] };
         let mut damp_a_s = if self.rvb_damp_smooth[bank] < 0.0 || !self.rvb_damp_smooth[bank].is_finite() { damp_a_tgt } else { self.rvb_damp_smooth[bank] };
@@ -7704,7 +7704,7 @@ impl DspEngine {
         wet_s = wet_gain_tgt;
         dry_s = dry_gain_tgt;
         for c in 0..4 {
-            g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.94);
+            g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.96);
         }
 
         // Lean steady-state mono reverb fast path (zero shimmer/spring/smooth branches, zero spills).
@@ -7868,7 +7868,7 @@ impl DspEngine {
                 lens[c] = l_samp;
                 lens_f32[c] = l_samp as f32;
                 let delay_s = (l_samp as f32) / sr;
-                let g_cap = if model == 4 { 0.92 } else { 0.985 };
+                let g_cap = if model == 4 { 0.96 } else { 0.985 };
                 rt60[c] = exp10_db(-60.0 * delay_s / rt60_s).clamp(0.05, g_cap);
             }
             self.rvb_rt60_key[bank] = rt60_key;
@@ -7894,7 +7894,7 @@ impl DspEngine {
         let shimmer_mix_tgt = if model == 4 { (spec_amt * 0.22).clamp(0.0, 0.24) } else { 0.0 };
         let dry_gain_tgt = if mix >= 0.995 { 0.0 } else { fast_cos_rad(mix * FRAC_PI_2) };
         let wet_gain_tgt = fast_sin_rad(mix * FRAC_PI_2) * 0.95;
-        let g_scale_tgt = (1.0 - 0.14 * spec_amt * u8::from(model == 4) as f32).clamp(0.76, 1.0);
+        let g_scale_tgt = (1.0 - 0.045 * spec_amt * u8::from(model == 4) as f32).clamp(0.88, 1.0);
         let sm_alpha = one_pole_ms_coeff(20.0, sr);
         let mut g_scale_s = if self.rvb_g_smooth[bank] < 0.0 || !self.rvb_g_smooth[bank].is_finite() { g_scale_tgt } else { self.rvb_g_smooth[bank] };
         let mut shim_s = if self.rvb_shim_smooth[bank] < 0.0 || !self.rvb_shim_smooth[bank].is_finite() { shimmer_mix_tgt } else { self.rvb_shim_smooth[bank] };
@@ -7956,7 +7956,7 @@ impl DspEngine {
             wet_s = wet_gain_tgt;
             dry_s = dry_gain_tgt;
             for c in 0..4 {
-                g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.94);
+                g_eff_fix[c] = (g_rt60[c] * g_scale_s).min(0.96);
             }
         }
 
@@ -8014,7 +8014,7 @@ impl DspEngine {
                     let mod_d = fdn_lens_f32[c] + mod_amp * lfo_4[c];
                     let s = read_linear_pow2::<_, RVB_FDN_MASK>(&fdn_buf[c], w, mod_d);
                     damp_lp[c] = flush_denorm(damp_lp[c] + damp_a_s * (s - damp_lp[c]));
-                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.94) } else { g_eff_fix[c] };
+                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.96) } else { g_eff_fix[c] };
                     fdn_out[c] = damp_lp[c] * g;
                 }
             } else {
@@ -8023,7 +8023,7 @@ impl DspEngine {
                     let r_pos = (w + RVB_FDN_LEN - fdn_lens[c]) & RVB_FDN_MASK;
                     let s = fdn_buf[c][r_pos];
                     damp_lp[c] = flush_denorm(damp_lp[c] + damp_a_s * (s - damp_lp[c]));
-                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.94) } else { g_eff_fix[c] };
+                    let g = if smooth_active { (g_rt60[c] * g_scale_s).min(0.96) } else { g_eff_fix[c] };
                     fdn_out[c] = damp_lp[c] * g;
                 }
             }

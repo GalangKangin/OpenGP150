@@ -293,6 +293,7 @@ pub struct FwNode {
     pub dirty_nam_mask: u16,
     pub dirty_save_slot: Option<u16>,
     pub flash_diag: [u8; 16],
+    pub boot_diag: [u8; 16],
     pub audio_diag: [u8; 32],
     pub bt_diag: [u8; 32],
     pub bt_corr: [i8; 3],
@@ -457,6 +458,7 @@ impl FwNode {
             dirty_nam_mask: 0,
             dirty_save_slot: None,
             flash_diag: [0u8; 16],
+            boot_diag: [0u8; 16],
             audio_diag: [0u8; 32],
             bt_diag: [0u8; 32],
             bt_corr: [0; 3],
@@ -914,7 +916,24 @@ impl FwNode {
         for (dst, &src) in self.dsp.routes.iter_mut().zip(self.active_preset[0x6c..0x78].iter()) {
             *dst = src.min(2);
         }
-        self.dsp.order.copy_from_slice(&self.active_preset[0x78..0x84]);
+        // Validate & heal corrupt flash chain order (must be a permutation of 0..BLOCK_COUNT).
+        let mut seen = 0u16;
+        let mut order_valid = true;
+        for &b in &self.active_preset[0x78..0x84] {
+            let s = b as usize;
+            if s >= BLOCK_COUNT || ((seen >> s) & 1) != 0 {
+                order_valid = false;
+                break;
+            }
+            seen |= 1u16 << s;
+        }
+        if order_valid {
+            self.dsp.order.copy_from_slice(&self.active_preset[0x78..0x84]);
+        } else {
+            let def_order: [u8; BLOCK_COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            self.dsp.order = def_order;
+            self.active_preset[0x78..0x84].copy_from_slice(&def_order);
+        }
         for i in 0..BLOCK_COUNT {
             let base = 0x84 + i * 0x44;
             self.dsp.slots[i].effect_id = u32::from_le_bytes([
@@ -931,14 +950,23 @@ impl FwNode {
                 self.dsp.slots[i].enabled =
                     self.active_preset[base] != 0 || self.active_preset[base + 1] != 0;
             }
+            let defs = default_params_for_effect(self.dsp.slots[i].effect_id, i);
             for p in 0..MAX_SLOT_PARAMS {
                 let off = preset_param_offset(i, p);
-                self.dsp.slots[i].params[p] = f32::from_le_bytes([
+                let raw = f32::from_le_bytes([
                     self.active_preset[off],
                     self.active_preset[off + 1],
                     self.active_preset[off + 2],
                     self.active_preset[off + 3],
                 ]);
+                let val = if raw.is_finite() {
+                    raw
+                } else {
+                    let d = defs[p];
+                    self.active_preset[off..off + 4].copy_from_slice(&d.to_le_bytes());
+                    d
+                };
+                self.dsp.slots[i].params[p] = val;
             }
         }
         // Heal legacy saved presets where slot 3 (`NAM`) was overwritten with a duplicate `0xE404` AMP ID.
@@ -2943,6 +2971,7 @@ impl FwNode {
             let r_base = 16 + n * 4;
             {
                 let bank_l = self.cab_ir_bank_mut();
+                bank_l[bank_idx].fill(0);
                 for i in 0..n {
                     let o = 16 + i * 4;
                     let s = i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
@@ -2951,6 +2980,7 @@ impl FwNode {
             }
             {
                 let bank_r = self.cab_ir_bank_r_mut();
+                bank_r[bank_idx].fill(0);
                 for i in 0..n {
                     let o = r_base + i * 4;
                     let s = i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
@@ -2964,6 +2994,7 @@ impl FwNode {
         let n = (payload.len() / 4).min(CAB_IR_BANK_TAPS);
         {
             let bank = self.cab_ir_bank_mut();
+            bank[bank_idx].fill(0);
             for i in 0..n {
                 let o = i * 4;
                 let s = i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
@@ -5259,7 +5290,11 @@ impl FwNode {
                 self.emit_packet(3, CMD_CUSTOM_SLOT_ROUTES, &routes, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_FL_INSPECT => {
-                let diag = self.flash_diag;
+                let diag = if body.first() == Some(&1) {
+                    self.boot_diag
+                } else {
+                    self.flash_diag
+                };
                 self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &diag, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_AUDIO_DIAG => {
@@ -6302,10 +6337,13 @@ impl FwSysExReceiver {
             return Err("SysEx chunk lengths out of bounds");
         }
 
-        if offset == 0 || tag != self.active_tag || total_len != self.expected_total {
+        if offset == 0 {
             self.expected_total = total_len;
             self.received = 0;
             self.active_tag = tag;
+            self.buf[..total_len].fill(0);
+        } else if tag != self.active_tag || total_len != self.expected_total || offset != self.received {
+            return Err("SysEx chunk out of sequence");
         }
 
         for i in 0..payload_len {

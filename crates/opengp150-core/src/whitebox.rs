@@ -3442,7 +3442,7 @@ impl WhiteboxEngine {
                 let a_cut = one_pole_alpha_fast(14_000.0, fs);
                 let pwr_drive = m_drive * 0.72;
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.45);
-                let master_g = m_comp * 0.22;
+                let master_g = m_comp * 0.295;
 
                 let pwr_pc = PowerStagePrecomp::new(0.85, 0.14);
                 let asym_v1a = TriodeAsym::from_bias(0.08);
@@ -3553,7 +3553,7 @@ impl WhiteboxEngine {
                 // 250k pot + 4.7nF bridged across opposing LTP PI outputs (`fc ~ 1.1..11 kHz`)
                 let tone_cut_fc = (11_000.0 - cut01 * 9800.0).clamp(1100.0, 11_000.0);
                 let a_cut = one_pole_alpha_fast(tone_cut_fc, fs);
-                let master_g = m_comp * if normal_ch { 0.175 } else { 0.185 };
+                let master_g = m_comp * if normal_ch { 0.245 } else { 0.260 };
 
                 let pwr_pc = PowerStagePrecomp::new(push_hard, 0.44);
                 let asym_v1a = TriodeAsym::from_bias(0.14);
@@ -3895,9 +3895,9 @@ impl WhiteboxEngine {
                 let pres_g = pres_norm * (0.65 - 0.35 * 0.35);
                 let depth_boost = depth_norm * 0.42 + m_nfb_bloom * 0.6;
                 let master_g = m_comp * match chan {
-                    2 => 0.195,
+                    2 => 0.240,
                     1 => 0.132,
-                    _ => 0.145,
+                    _ => 0.134,
                 };
 
                 let pwr_pc = PowerStagePrecomp::new(push_hard, 0.28);
@@ -4014,7 +4014,7 @@ impl WhiteboxEngine {
                 let ot_sat = if el34_tubes { 0.34 } else { 0.20 };
                 let pwr_drive = m_drive * if pushed { 1.05 } else { 0.78 };
                 let pres_g = pres_norm * 0.52;
-                let master_g = m_comp * if pushed { 0.180 } else { 0.21 };
+                let master_g = m_comp * if pushed { 0.240 } else { 0.285 };
 
                 let pwr_pc = PowerStagePrecomp::new(push_hard, ot_sat);
                 let asym_v1a = TriodeAsym::from_bias(0.08);

@@ -1411,9 +1411,9 @@ fn block_params_rotary_renders_lr_routing_indicator_below_efx_name() {
     let d_lr_l = band_diff(&lr, &l_only);
     let d_lr_r = band_diff(&lr, &r_only);
     let d_l_r = band_diff(&l_only, &r_only);
-    assert!(d_lr_l > 80, "L+R vs L ONLY routing pill must differ in y=66..80 ({d_lr_l})");
-    assert!(d_lr_r > 80, "L+R vs R ONLY routing pill must differ in y=66..80 ({d_lr_r})");
-    assert!(d_l_r > 40, "L ONLY vs R ONLY routing pill must differ in y=66..80 ({d_l_r})");
+    assert!(d_lr_l > 40, "Route: L+R vs Route: L only text must differ in y=66..80 ({d_lr_l})");
+    assert!(d_lr_r > 40, "Route: L+R vs Route: R only text must differ in y=66..80 ({d_lr_r})");
+    assert!(d_l_r > 5, "Route: L only vs Route: R only text must differ in y=66..80 ({d_l_r})");
 }
 
 #[test]

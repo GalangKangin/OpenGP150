@@ -1640,15 +1640,32 @@ impl BulkTransferEngine {
         if self.state != BulkState::Receiving {
             return (self.status(), true);
         }
-        let end = offset.saturating_add(data.len() as u32);
-        if data.is_empty() || end > self.total_len || (end as usize) > stage_buf.len() {
+        let data_len_u32 = match u32::try_from(data.len()) {
+            Ok(v) if v > 0 => v,
+            _ => {
+                self.state = BulkState::Error;
+                self.error = BulkError::InvalidArgs;
+                return (self.status(), true);
+            }
+        };
+        let Some(end) = offset.checked_add(data_len_u32) else {
+            self.state = BulkState::Error;
+            self.error = BulkError::InvalidArgs;
+            return (self.status(), true);
+        };
+        let off_usize = offset as usize;
+        let Some(end_usize) = off_usize.checked_add(data.len()) else {
+            self.state = BulkState::Error;
+            self.error = BulkError::InvalidArgs;
+            return (self.status(), true);
+        };
+        if end > self.total_len || end_usize > stage_buf.len() {
             self.state = BulkState::Error;
             self.error = BulkError::InvalidArgs;
             return (self.status(), true);
         }
         if offset == self.confirmed_offset {
-            let off = offset as usize;
-            stage_buf[off..off + data.len()].copy_from_slice(data);
+            stage_buf[off_usize..end_usize].copy_from_slice(data);
             self.confirmed_offset = end;
             self.progress_pct = ((end as u64 * 90) / self.total_len as u64) as u8;
             (self.status(), req_ack || self.confirmed_offset == self.total_len)

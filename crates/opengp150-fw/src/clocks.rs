@@ -708,8 +708,8 @@ pub unsafe fn gpt_init_free_run(base: usize) {
     }
 }
 
-/// Explicitly clears sticky boot/updater flags in `IOMUXC_SNVS_GPR0` and `SNVS_LPGPR`
-/// so subsequent warm/cold reboots always launch normal application firmware.
+/// Explicitly clears sticky boot/updater flags in `IOMUXC_SNVS_GPR0` and `IOMUXC_SNVS_GPR1`
+/// while preserving `SNVS_LPGPR` (`0xB0xx_xxxx` boot-stage / fault breadcrumb).
 #[unsafe(link_section = ".text.itcm")]
 pub unsafe fn clear_sticky_boot_flags() {
     unsafe {
@@ -718,55 +718,93 @@ pub unsafe fn clear_sticky_boot_flags() {
         dsb();
         isb();
         IOMUXC_SNVS_GPR0.write(0);
-        SNVS_LPGPR.write(0);
+        IOMUXC_SNVS_GPR1.write(0);
         dsb();
         isb();
     }
 }
 
+/// Writes a persistent boot-stage breadcrumb into `SNVS_LPGPR` (`0x400D_4068`), surviving
+/// soft resets and black-screen hangs so the next boot reports the exact last reached stage.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn boot_stage_mark(stage: u8, detail: u16) {
+    unsafe {
+        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
+        dsb();
+        SNVS_LPGPR.write(0xB000_0000 | ((stage as u32) << 16) | (detail as u32));
+        dsb();
+    }
+}
+
+/// Writes a persistent exception breadcrumb (`0xBFVV_PPPP`) into `SNVS_LPGPR` before LCD checks.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn boot_fault_mark(vec: u32, pc: u32) {
+    unsafe {
+        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
+        dsb();
+        SNVS_LPGPR.write(0xBF00_0000 | ((vec & 0xFF) << 16) | (pc & 0xFFFF));
+        dsb();
+    }
+}
+
+/// Captures `(prev_lpgpr, src_srsr, entry_flags)` on entry to `reset_init()` strictly in ITCM
+/// (zero DTCM reads/writes). Clears `IOMUXC_SNVS_GPR0/1` afterward while preserving `SNVS_LPGPR`.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn read_prev_boot_diag() -> (u32, u32, u32) {
+    const SRC_SRSR: usize = 0x400F_8008;
+    const USB1_USBCMD: usize = 0x402E_0140;
+    const USB1_DEVICEADDR: usize = 0x402E_0154;
+    unsafe {
+        mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
+        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
+        dsb();
+        isb();
+        let prev_lpgpr = SNVS_LPGPR.read();
+        let gpr0 = IOMUXC_SNVS_GPR0.read();
+        let srsr = mmio_read32(SRC_SRSR);
+        let usb_clk_on = (mmio_read32(CCM_CCGR6) & 0x3) != 0;
+        let usb_rs = usb_clk_on && (mmio_read32(USB1_USBCMD) & 1) != 0;
+        let usb_addr = usb_clk_on && (mmio_read32(USB1_DEVICEADDR) >> 25) != 0;
+        let dcache_was_on = (SCB_CCR.read() & (1 << 16)) != 0;
+        let icache_was_on = (SCB_CCR.read() & (1 << 17)) != 0;
+        let mpu_was_on = (MPU_CTRL.read() & 1) != 0;
+        let entry_flags = u32::from(usb_clk_on)
+            | (u32::from(usb_rs) << 1)
+            | (u32::from(usb_addr) << 2)
+            | (u32::from(dcache_was_on) << 3)
+            | (u32::from(icache_was_on) << 4)
+            | (u32::from(mpu_was_on) << 5)
+            | ((gpr0 & 0xFFFF) << 16);
+        IOMUXC_SNVS_GPR0.write(0);
+        IOMUXC_SNVS_GPR1.write(0);
+        dsb();
+        (prev_lpgpr, srsr, entry_flags)
+    }
+}
+
 /// Performs clean, self-contained in-place hardware sanitization when arriving via a warm
 /// software jump from the stock Mode 2 USB bootloader (where USB1 is still active/addressed).
-/// Never triggers a redundant mid-boot `SCB_AIRCR.SYSRESETREQ` before FlexSPI1 reset, avoiding
-/// Boot ROM / USB warm-reset hangs and black screens right after `--flash-fw`.
+/// Detaches & resets USB1, powers down & clock-gates USBPHY1 BEFORE `configure_clocks()` touches
+/// `PLL_USB1`, and leaves watchdog disabling to `hal::system_init()`.
 #[unsafe(link_section = ".text.itcm")]
 pub unsafe fn sanitize_dirty_bootloader_jump() {
     const USB1_USBCMD: usize = 0x402E_0140;
     const USB1_USBINTR: usize = 0x402E_0148;
     const USB1_DEVICEADDR: usize = 0x402E_0154;
+    const USBPHY1_PWD: usize = 0x400D_9000;
     const USBPHY1_CTRL_SET: usize = 0x400D_9034;
-    const USBPHY1_CTRL_CLR: usize = 0x400D_9038;
-    const RTWDOG_CS: usize = 0x400B_C000;
-    const RTWDOG_CNT: usize = 0x400B_C004;
-    const RTWDOG_TOVAL: usize = 0x400B_C008;
     unsafe {
-        // 1) Un-gate SNVS GPRs and clear any stale bootloader/updater flags.
+        // Un-gate SNVS GPRs and clear any stale bootloader/updater flags (preserve SNVS_LPGPR breadcrumb).
         mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
         mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
         dsb();
         isb();
         IOMUXC_SNVS_GPR0.write(0);
         IOMUXC_SNVS_GPR1.write(0);
-        SNVS_LPGPR.write(0);
         dsb();
 
-        // 2) Disable WDOG1 / WDOG2 / RTWDOG early so no watchdog fires during USB detach delay.
-        WDOG1_WMCR.modify(|v| v & !1);
-        WDOG1_WCR.modify(|v| v & !(1 << 2));
-        crate::hal::mmio_modify16(0x400D_0008, |v| v & !1); // WDOG2_WMCR
-        crate::hal::mmio_modify16(0x400D_0000, |v| v & !(1 << 2)); // WDOG2_WCR
-        let rtw_cs = mmio_read32(RTWDOG_CS);
-        if (rtw_cs & (1 << 13)) != 0 {
-            mmio_write32(RTWDOG_CNT, 0xD928_C520);
-        } else {
-            mmio_write32(RTWDOG_CNT, 0xC520);
-            mmio_write32(RTWDOG_CNT, 0xD928);
-        }
-        mmio_write32(RTWDOG_TOVAL, 0xFFFF);
-        mmio_write32(RTWDOG_CS, (rtw_cs & !(1 << 7)) | (1 << 5));
-        dsb();
-
-        // 3) If USB1 is running/addressed (warm Mode 2 jump), detach & reset USB1 + USBPHY1 in-place
-        //    so the host drops the bootloader session cleanly before `usb1::init()` re-enumerates.
+        // If USB1 is running/addressed (warm Mode 2 jump), detach & reset USB1 + power down/gate USBPHY1
+        // cleanly BEFORE `configure_clocks()` reprograms `PLL_USB1`.
         let usb_clk_on = (mmio_read32(CCM_CCGR6) & 0x3) != 0;
         if usb_clk_on
             && ((mmio_read32(USB1_USBCMD) & 1) != 0 || (mmio_read32(USB1_DEVICEADDR) >> 25) != 0)
@@ -774,20 +812,16 @@ pub unsafe fn sanitize_dirty_bootloader_jump() {
             mmio_write32(USB1_USBINTR, 0);
             mmio_modify32(USB1_USBCMD, |v| v & !1); // Clear RS (detach pull-up)
             dsb();
-            for _ in 0..200_000u32 {
+            for _ in 0..1_500_000u32 {
                 core::hint::spin_loop();
             }
             mmio_modify32(USB1_USBCMD, |v| v | (1 << 1)); // Controller RST
             let _ = spin_wait_mask32(USB1_USBCMD, 1 << 1, false, 200_000);
-            mmio_write32(USBPHY1_CTRL_SET, 1 << 31); // PHY SFTRST
+            mmio_write32(USBPHY1_PWD, 0x001E_1C00); // Power down all USBPHY1 analog blocks
+            mmio_write32(USBPHY1_CTRL_SET, (1 << 31) | (1 << 30)); // Assert SFTRST | CLKGATE
             dsb();
-            for _ in 0..20_000u32 {
-                core::hint::spin_loop();
-            }
-            mmio_write32(USBPHY1_CTRL_CLR, (1 << 31) | (1 << 30)); // Clear SFTRST & CLKGATE
-            dsb();
-            // Pure CPU spin (~150 ms) so macOS/Windows drops the Mode 2 bootloader cleanly.
-            for _ in 0..18_000_000u32 {
+            // Pure CPU spin (~120–150 ms) so macOS/Windows drops the Mode 2 bootloader cleanly.
+            for _ in 0..12_000_000u32 {
                 core::hint::spin_loop();
             }
             dsb();
@@ -864,13 +898,15 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
         mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
         dsb();
         IOMUXC_SNVS_GPR0.write(gpr0_val);
-        if gpr0_val == 0 {
-            SNVS_LPGPR.write(0);
-            dsb();
-            if IOMUXC_SNVS_GPR0.read() != 0 || SNVS_LPGPR.read() != 0 {
-                IOMUXC_SNVS_GPR0.write(0);
-                SNVS_LPGPR.write(0);
-            }
+        let mark = if gpr0_val == 0x5A5A_5A5A {
+            0xB0DF_5A5A
+        } else {
+            0xB0AA_0000
+        };
+        SNVS_LPGPR.write(mark);
+        dsb();
+        if gpr0_val == 0 && IOMUXC_SNVS_GPR0.read() != 0 {
+            IOMUXC_SNVS_GPR0.write(0);
         }
         dsb();
         isb();

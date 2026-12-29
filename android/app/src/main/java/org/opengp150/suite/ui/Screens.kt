@@ -241,8 +241,8 @@ fun RigScreen(
                         val prevSlot = if (preset.slot <= 1) 99 else preset.slot - 1
                         vm.switchPresetSlot(prevSlot)
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) { Text("<", fontWeight = FontWeight.Bold) }
                 Text(
                     "P%03d%s  %s".format(preset.slot, if (vm.presetDirty) "*" else "", preset.name),
@@ -258,8 +258,8 @@ fun RigScreen(
                         val nextSlot = if (preset.slot >= 99) 1 else preset.slot + 1
                         vm.switchPresetSlot(nextSlot)
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) { Text(">", fontWeight = FontWeight.Bold) }
                 Button(
                     onClick = { vm.saveCurrentPreset(preset.slot, preset.name) },
@@ -269,7 +269,7 @@ fun RigScreen(
                         contentColor = if (vm.presetDirty) StudioColors.Canvas else StudioColors.Text,
                     ),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Icon(Icons.Rounded.Save, contentDescription = "Save Preset", modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
@@ -289,7 +289,7 @@ fun RigScreen(
                     onClick = { showSaveAsDialog = true },
                     enabled = !vm.isSaving,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text("Rename", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
@@ -305,7 +305,7 @@ fun RigScreen(
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -328,7 +328,7 @@ fun RigScreen(
                                 contentColor = if (active) StudioColors.Canvas else col,
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp),
+                            modifier = Modifier.heightIn(min = 44.dp),
                         ) {
                             Text("S${sIdx + 1}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                         }
@@ -344,31 +344,30 @@ fun RigScreen(
                         },
                         border = BorderStroke(1.dp, curLedCol),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("LED:${ledNames[curSceneCode]}", color = curLedCol, style = MaterialTheme.typography.labelSmall) }
-                    Spacer(Modifier.weight(1f))
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("LED:${ledNames[curSceneCode]}", color = curLedCol, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.copySceneToNext() },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Copy->", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Copy->", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.resetActiveScene() },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Reset", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Reset", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.armLearnParam(MidiCcParamMap.SLOT_SCENE_SELECT, 0) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Learn Scn", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Learn Scn", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     var showHwKnobsDialog by remember { mutableStateOf(false) }
                     var showLcdMakerDialog by remember { mutableStateOf(false) }
                     OutlinedButton(
                         onClick = { showHwKnobsDialog = true },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("HW Knobs / LCD Maker", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("HW Knobs / LCD Maker", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     if (showHwKnobsDialog) {
                         val pal = LocalStudioColors.current
                         AlertDialog(
@@ -426,33 +425,30 @@ fun RigScreen(
                     Button(
                         onClick = { vm.looperAction(0) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Rec/Play", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Rec/Play", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.looperAction(1) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Stop", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Stop", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.looperAction(2) },
                         enabled = lp.undoAvail,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Undo", style = MaterialTheme.typography.labelSmall) }
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Undo", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     OutlinedButton(
                         onClick = { vm.looperAction(3) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) { Text("Clear", style = MaterialTheme.typography.labelSmall) }
-                    FilterChip(
-                        selected = !lp.postFx,
-                        onClick = { vm.updateLooperConfig(lp.levelPct, lp.feedbackPct, false) },
-                        label = { Text("Pre-FX", style = MaterialTheme.typography.labelSmall) },
-                    )
-                    FilterChip(
-                        selected = lp.postFx,
-                        onClick = { vm.updateLooperConfig(lp.levelPct, lp.feedbackPct, true) },
-                        label = { Text("Post-FX", style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Clear", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                    StudioSegmentedControl(
+                        options = listOf("Pre-FX", "Post-FX"),
+                        selectedIndex = if (lp.postFx) 1 else 0,
+                        onSelect = { idx -> vm.updateLooperConfig(lp.levelPct, lp.feedbackPct, idx == 1) },
+                        modifier = Modifier.width(148.dp),
+                        accentColor = StudioColors.Accent,
                     )
                     FilterChip(
                         selected = vm.global.looperBarSync,
@@ -509,7 +505,7 @@ fun RigScreen(
                     val slot = preset.order.getOrElse(pos) { pos }.coerceIn(0, 11)
                     val m = preset.modules.getOrNull(slot)
                     val isEmpty = m == null || BlockCatalog.isEmptyEffect(m.effectId)
-                    val on = !isEmpty && m!!.enabled
+                    val on = m != null && !BlockCatalog.isEmptyEffect(m.effectId) && m.enabled
                     val colTint = BlockCatalog.slotColor(slot, m?.effectId ?: 0L)
                     val sel = vm.selectedBlock == slot
                     val isDragSrc = dragFromPos == pos
@@ -575,7 +571,7 @@ fun RigScreen(
                             )
                         )
                         Spacer(Modifier.height(4.dp))
-                        val slotCat = if (isEmpty) slot else BlockCatalog.categoryFromId(slot, m!!.effectId)
+                        val slotCat = if (m == null || isEmpty) slot else BlockCatalog.categoryFromId(slot, m.effectId)
                         Text(
                             if (isEmpty) BlockCatalog.SLOT_NAMES[slot] else BlockCatalog.categoryShortName(slotCat),
                             fontWeight = FontWeight.Bold,
@@ -869,7 +865,7 @@ fun RigScreen(
                                             }
                                         },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.height(28.dp),
+                                        modifier = Modifier.heightIn(min = 44.dp),
                                     ) { Text("Flat", style = MaterialTheme.typography.labelSmall) }
                                 }
                                 Spacer(Modifier.height(4.dp))
@@ -1332,7 +1328,7 @@ private fun BlockParamRow(
                         vm.updateBlockParam(slot, spec.idx, next, commit = true, step = stepInc)
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) { Text("-") }
                 Slider(
                     value = curVal,
@@ -1354,7 +1350,7 @@ private fun BlockParamRow(
                         vm.updateBlockParam(slot, spec.idx, next, commit = true, step = stepInc)
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) { Text("+") }
             }
         }
@@ -1748,14 +1744,14 @@ fun StompDeckScreen(vm: MainViewModel) {
                             OutlinedButton(
                                 onClick = { vm.disconnectBtMidiController() },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
+                                modifier = Modifier.heightIn(min = 44.dp),
                             ) { Text("Disconnect", style = MaterialTheme.typography.labelSmall) }
                         } else {
                             OutlinedButton(
                                 onClick = { vm.scanBtMidiControllers(context) },
                                 enabled = !vm.btBridgeScanning,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
+                                modifier = Modifier.heightIn(min = 44.dp),
                             ) { Text(if (vm.btBridgeScanning) "Scanning..." else "Scan BT Pedal", style = MaterialTheme.typography.labelSmall) }
                         }
                     }
@@ -1765,9 +1761,9 @@ fun StompDeckScreen(vm: MainViewModel) {
                                 OutlinedButton(
                                     onClick = { vm.connectBtMidiController(context, dev) },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(26.dp),
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
-                                    Text("${dev.name} (${dev.rssi}dBm)", style = MaterialTheme.typography.labelSmall)
+                                    Text("${dev.name} (${dev.rssi}dBm)", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -1809,7 +1805,7 @@ fun StompDeckScreen(vm: MainViewModel) {
                         OutlinedButton(
                             onClick = { vm.armLearnStomp(sIdx) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp),
+                            modifier = Modifier.heightIn(min = 44.dp),
                         ) { Text("MIDI Learn", style = MaterialTheme.typography.labelSmall) }
                         StudioCompactSwitch(
                             checked = cur.enabled,
@@ -2036,7 +2032,7 @@ fun StompDeckScreen(vm: MainViewModel) {
                                         containerColor = if (selected) StudioColors.Accent.copy(alpha = 0.2f) else StudioColors.SurfaceDark,
                                     ),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    modifier = Modifier.height(34.dp),
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
                                     Text(
                                         tile.label,
@@ -2087,7 +2083,7 @@ fun StompDeckScreen(vm: MainViewModel) {
             OutlinedButton(
                 onClick = { vm.applyFourSwitchTemplate() },
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp).weight(1f),
+                modifier = Modifier.heightIn(min = 44.dp).weight(1f),
             ) {
                 Text("Quick Setup: 4-Switch MIDI (A-D)", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -2279,20 +2275,20 @@ fun MidiMapperScreen(vm: MainViewModel) {
                                 vm.saveCcMap(idx, m.copy(blockSlot = nextSlot))
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp),
-                        ) { Text("Tgt: $blkName", style = MaterialTheme.typography.labelSmall) }
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) { Text("Tgt: $blkName", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         OutlinedButton(
                             onClick = {
                                 val pMod = if (m.blockSlot == MidiCcParamMap.SLOT_GLOBAL_PARAM) 9 else 18
                                 vm.saveCcMap(idx, m.copy(paramIdx = (m.paramIdx + 1) % pMod))
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp),
-                        ) { Text("Prm: $paramLbl", style = MaterialTheme.typography.labelSmall) }
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) { Text("Prm: $paramLbl", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         OutlinedButton(
                             onClick = { vm.saveCcMap(idx, m.copy(ccNum = (m.ccNum + 1) and 0x7F)) },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp),
+                            modifier = Modifier.heightIn(min = 44.dp),
                         ) { Text("CC+", style = MaterialTheme.typography.labelSmall) }
                     }
                 }
@@ -2308,6 +2304,7 @@ fun VaultScreen(vm: MainViewModel) {
     var pendingSlot by remember { mutableIntStateOf(0) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
+            vm.recordLastFolderUri(uri.toString())
             vm.importVaultFile(context, uri, pendingIsNam == 1, pendingSlot)
         }
     }
@@ -2346,6 +2343,22 @@ fun VaultScreen(vm: MainViewModel) {
                             Text(vm.statusText, style = MaterialTheme.typography.bodySmall, color = StudioColors.Text)
                         }
                     }
+                }
+            }
+        }
+        if (vm.connectionKind == org.opengp150.suite.transport.TransportKind.DEMO) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = StudioColors.CardDark),
+                    border = BorderStroke(1.dp, StudioColors.Amber.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Offline Demo Mode — connect a GP-150 via BLE or USB-C OTG in Setup to sync or flash Vault assets to hardware.",
+                        modifier = Modifier.padding(10.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioColors.Amber,
+                    )
                 }
             }
         }
@@ -2413,12 +2426,12 @@ fun VaultScreen(vm: MainViewModel) {
                             OutlinedButton(
                                 onClick = { saveAmpLauncher.launch("${seqName}_stage0_amp.nam") },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.height(26.dp),
+                                modifier = Modifier.heightIn(min = 44.dp),
                             ) { Text("Extract Amp", style = MaterialTheme.typography.labelSmall) }
                             OutlinedButton(
                                 onClick = { saveCabLauncher.launch("${seqName}_stage1_cab.nam") },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.height(26.dp),
+                                modifier = Modifier.heightIn(min = 44.dp),
                             ) { Text("Extract Cab", style = MaterialTheme.typography.labelSmall) }
                         }
                     }
@@ -2688,7 +2701,7 @@ fun SettingsTunerScreen(
         stickyHeader(key = "filter_bar") {
             SettingsFilterBar(
                 selectedIndex = filterIdx,
-                onSelect = { vm.settingsFilterIdx = it },
+                onSelect = { vm.updateSettingsFilter(it) },
             )
         }
 

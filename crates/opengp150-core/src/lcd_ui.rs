@@ -1165,21 +1165,20 @@ fn draw_quick_knob_dock<S: LcdSink>(
     prev_knobs: Option<&[QuickKnobView; 3]>,
     full_redraw: bool,
 ) {
-    const DOCK_BG: u16 = rgb565(30, 35, 43);      // #1E232B
-    const DOCK_DIV: u16 = rgb565(12, 14, 18);
-    const DOCK_TROUGH: u16 = rgb565(8, 10, 13);   // #080A0D
-    const DOCK_CYAN: u16 = rgb565(14, 165, 233);  // #0EA5E9
-    const DOCK_AMBER: u16 = rgb565(242, 84, 27);  // #F2541B
-    const DOCK_LABEL: u16 = rgb565(200, 208, 220);
-    const DOCK_VAL: u16 = rgb565(255, 255, 255);  // #FFFFFF
-    const DOCK_BORDER: u16 = rgb565(42, 45, 52);
+    const DOCK_BG: u16 = UI_MATTE_TOP;
+    const DOCK_DIV: u16 = UI_MATTE_HAIRLINE;
+    const DOCK_TROUGH: u16 = UI_MATTE_TRACK;
+    const DOCK_ACCENT: u16 = UI_MATTE_ACCENT;
+    const DOCK_LABEL: u16 = UI_MATTE_TEXT_SEC;
+    const DOCK_VAL: u16 = UI_MATTE_TEXT_PRI;
+    const DOCK_BORDER: u16 = UI_MATTE_HAIRLINE;
 
     unsafe {
         if full_redraw {
             lcd_draw_rect(sink, 0, QUICK_DOCK_Y - 1, LCD_WIDTH, 1, DOCK_BORDER);
             lcd_draw_rect(sink, 0, QUICK_DOCK_Y, LCD_WIDTH, QUICK_DOCK_H, DOCK_BG);
-            lcd_draw_rect(sink, 106, QUICK_DOCK_Y, 1, QUICK_DOCK_H, DOCK_DIV);
-            lcd_draw_rect(sink, 213, QUICK_DOCK_Y, 1, QUICK_DOCK_H, DOCK_DIV);
+            lcd_draw_rect(sink, 106, QUICK_DOCK_Y + 8, 1, QUICK_DOCK_H - 16, DOCK_DIV);
+            lcd_draw_rect(sink, 213, QUICK_DOCK_Y + 8, 1, QUICK_DOCK_H - 16, DOCK_DIV);
         }
 
         const COL_X: [u16; 3] = [0, 107, 214];
@@ -1199,20 +1198,19 @@ fn draw_quick_knob_dock<S: LcdSink>(
             if ll > 0 {
                 let lw = (ll as u16) * 6;
                 let lx = cx + (cw.saturating_sub(lw)) / 2;
-                lcd_draw_bytes(sink, lx, QUICK_DOCK_Y + 7, &k.label[..ll], DOCK_LABEL, DOCK_BG, 1);
+                lcd_draw_bytes(sink, lx, QUICK_DOCK_Y + 8, &k.label[..ll], DOCK_LABEL, DOCK_BG, 1);
             }
-            // Thick 10 px filled horizontal bar inside #080A0D trough
-            let bar_w = 88u16;
-            let bar_h = 10u16;
+            // Clean 6 px filled horizontal bar inside matte track trough (single deliberate accent)
+            let bar_w = 82u16;
+            let bar_h = 6u16;
             let bx = cx + (cw - bar_w) / 2;
-            let by = QUICK_DOCK_Y + 20;
+            let by = QUICK_DOCK_Y + 23;
             lcd_draw_rect(sink, bx, by, bar_w, bar_h, DOCK_TROUGH);
             let fill_w = (((k.pct.min(100) as u32) * (bar_w as u32) + 50) / 100) as u16;
             if fill_w > 0 {
-                let fill_col = if k.accent_amber { DOCK_AMBER } else { DOCK_CYAN };
-                lcd_draw_rect(sink, bx, by, fill_w.min(bar_w), bar_h, fill_col);
+                lcd_draw_rect(sink, bx, by, fill_w.min(bar_w), bar_h, DOCK_ACCENT);
             }
-            // Bottom bold centered pure-white value (2x up to 7 chars, 1x fallback for >=8 chars)
+            // Bottom bold centered pure-white tabular value (2x up to 7 chars, 1x fallback for >=8 chars)
             let vl = (k.value_len as usize).min(10);
             if vl > 0 {
                 let scale: u8 = if vl <= 7 { 2 } else { 1 };
@@ -2996,7 +2994,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     }
 
                     if panel_fresh {
-                        lcd_draw_bytes(sink, 12, 219, b"PARA:Ed EDIT:On Hold:Chn", MUTED, TOP_BG, 1);
+                        lcd_draw_bytes(sink, 12, 219, b"PARA:Ed ED:On Hld:Chn", MUTED, TOP_BG, 1);
                         lcd_draw_bytes(
                             sink,
                             238,
@@ -3955,7 +3953,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         if redraw_all {
                             lcd_draw_rect(sink, 8, 218, 304, 18, TOP_BG);
                             lcd_draw_rect(sink, 8, 218, 304, 1, BORDER);
-                            let hint = b"PARA:Select  EDIT:Enter  HOME:Back";
+                            let hint = b"PARA:Select  EDIT:Enter  BACK:Exit";
                             let hx = 8 + (304 - (hint.len() as u16) * 6) / 2;
                             lcd_draw_bytes(sink, hx, 224, hint, MUTED, TOP_BG, 1);
                         }
@@ -4923,7 +4921,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 if redraw_all {
                     lcd_draw_rect(sink, 8, 34, 304, 184, CARD_BG);
                     draw_box_outline(sink, 8, 34, 304, 184, 1, BORDER);
-                    lcd_draw_bytes(sink, 16, 44, b"SDRAM HARDWARE LOOPER", CYAN, CARD_BG, 2);
+                    lcd_draw_bytes(sink, 16, 44, b"HARDWARE LOOPER", CYAN, CARD_BG, 2);
                     lcd_draw_bytes(sink, 16, 178, b"K1:Route  K2:Level  K3:Feedback", AMBER, CARD_BG, 1);
                     lcd_draw_bytes(sink, 16, 194, b"FSA:Rec/Play/Odub  FSB:Stop/Hold:Clr", MUTED, CARD_BG, 1);
                     lcd_draw_bytes(sink, 16, 224, b"PARA:Undo   FSA+B(Hold)/BACK:Home", MUTED, BG, 1);
@@ -4939,7 +4937,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     lcd_draw_rect(sink, 16, 72, 92, 26, bg_c);
                     lcd_draw_bytes(sink, 22, 78, &tag, BG, bg_c, 2);
                     let ch_lbl = if lp.stereo_hw { b"180s ST" } else { b"180s MN" };
-                    lcd_draw_bytes(sink, 246, 78, ch_lbl, MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(sink, 260, 48, ch_lbl, MUTED, CARD_BG, 1);
                 }
                 if redraw_all
                     || lp.pos_ms / 100 != plp.pos_ms / 100
@@ -5787,20 +5785,422 @@ fn draw_stomp_fx_icon<S: LcdSink>(sink: &mut S, x: u16, y: u16, icon_idx: usize,
     }
 }
 
-/// 25-point integer circular arc table (`-135° .. +135°`, radius 22 px) in `.rodata` (0 DTCM).
-const KNOB_ARC_R22: [(i8, i8); 25] = [
-    (-16, 16), (-18, 12), (-20, 8), (-22, 4), (-22, -1),
-    (-21, -6), (-19, -10), (-16, -15), (-13, -18), (-9, -20),
-    (-5, -21), (-2, -22), (0, -22), (2, -22), (5, -21),
-    (9, -20), (13, -18), (16, -15), (19, -10), (21, -6),
-    (22, -1), (22, 4), (20, 8), (18, 12), (16, 16),
+// Shared matte high-contrast RGB565 palette tokens (flash `.rodata`, zero DTCM).
+// Secondary/muted text tokens meet >= 4.5:1 contrast against both `UI_MATTE_BG` and `UI_MATTE_SURFACE`.
+const UI_MATTE_BG: u16 = rgb565(11, 13, 16);          // #0B0D10 deep matte obsidian
+const UI_MATTE_TOP: u16 = rgb565(17, 19, 23);         // #111317 subtle matte bar
+const UI_MATTE_SURFACE: u16 = rgb565(24, 27, 33);     // #181B21 neutral lifted dial/card
+const UI_MATTE_SURFACE_HI: u16 = rgb565(31, 35, 42);  // #1F232A active dial center
+const UI_MATTE_TRACK: u16 = rgb565(46, 52, 62);       // #2E343E unfilled 270° track
+const UI_MATTE_TRACK_DIM: u16 = rgb565(33, 37, 45);   // #21252D inactive dimmed track
+const UI_MATTE_RIM: u16 = rgb565(68, 76, 90);         // #444C5A crisp active center rim
+const UI_MATTE_RIM_DIM: u16 = rgb565(36, 41, 49);     // #242931 quiet inactive center rim
+const UI_MATTE_HAIRLINE: u16 = rgb565(38, 43, 52);    // #262B34 subtle hairline divider
+const UI_MATTE_TEXT_PRI: u16 = rgb565(244, 246, 250); // #F4F6FA primary (~18.0:1 on BG)
+const UI_MATTE_TEXT_SEC: u16 = rgb565(164, 172, 186); // #A4ACBA secondary (~8.5:1 on BG)
+const UI_MATTE_TEXT_DIM: u16 = rgb565(126, 135, 150); // #7E8796 small labels (~5.4:1 on BG)
+const UI_MATTE_ACCENT: u16 = rgb565(66, 188, 228);    // #42BCE4 single active accent (~8.8:1)
+const UI_MATTE_ACCENT_DIM: u16 = rgb565(88, 114, 128);// #587280 dimmed inactive arc fill
+const UI_MATTE_SEM_EDIT: u16 = rgb565(238, 178, 62);  // #EEB23E semantic editing state (~10.3:1)
+const UI_MATTE_SEM_OK: u16 = rgb565(67, 209, 88);     // #43D158 semantic active / in-tune
+const UI_MATTE_SEM_WARN: u16 = rgb565(229, 57, 53);   // #E53935 semantic clip / critical
+
+/// Exact integer Q8 sine table over `[0°, 90°]` (`sin(i * 90° / 64) * 256`) in `.rodata`.
+const SIN_Q8_QUAD: [u16; 65] = [
+    0, 6, 13, 19, 25, 31, 38, 44, 50, 56, 62, 68, 74, 80, 86, 92, 98, 104, 109, 115, 121, 126,
+    132, 137, 142, 147, 152, 157, 162, 167, 172, 177, 181, 185, 190, 194, 198, 202, 206, 209, 213,
+    216, 220, 223, 226, 229, 231, 234, 237, 239, 241, 243, 245, 247, 248, 250, 251, 252, 253, 254,
+    255, 255, 256, 256, 256,
 ];
 
-/// Draws one crisp circular rotary Quick Knob (`r = 22 px`) with progress arc, pointer needle,
-/// top label, and bottom value readout — zero floating-point trig, zero DTCM.
+/// Exact integer Q2 arctan table over `[0, 1]` (`round(atan(i/64) * 180 / pi * 4)`) in `.rodata`.
+const ATAN_Q2_OCT: [u8; 65] = [
+    0, 4, 7, 11, 14, 18, 21, 25, 29, 32, 36, 39, 42, 46, 49, 53, 56, 60, 63, 66, 69, 73, 76, 79,
+    82, 85, 88, 91, 95, 98, 100, 103, 106, 109, 112, 115, 117, 120, 123, 125, 128, 131, 133, 136,
+    138, 140, 143, 145, 147, 150, 152, 154, 156, 159, 161, 163, 165, 167, 169, 171, 173, 175, 176,
+    178, 180,
+];
+
+#[inline]
+fn blend_rgb565(bg: u16, fg: u16, alpha: u8) -> u16 {
+    if alpha == 0 {
+        return bg;
+    }
+    if alpha == 255 {
+        return fg;
+    }
+    let a = (alpha as u32) + ((alpha as u32) >> 7); // 1..=256 exact
+    let inv = 256 - a;
+    let r = (((bg >> 11) as u32 * inv + (fg >> 11) as u32 * a) >> 8) & 0x1F;
+    let g = ((((bg >> 5) & 0x3F) as u32 * inv + ((fg >> 5) & 0x3F) as u32 * a) >> 8) & 0x3F;
+    let b = (((bg & 0x1F) as u32 * inv + (fg & 0x1F) as u32 * a) >> 8) & 0x1F;
+    ((r << 11) | (g << 5) | b) as u16
+}
+
+#[inline]
+fn isqrt_u32(n: u32) -> u32 {
+    let mut x = n;
+    let mut r = 0u32;
+    let mut bit = 1u32 << 30;
+    while bit > x {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if x >= r + bit {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    r
+}
+
+/// Returns `(sin, cos)` in Q8 (`-256..=256`) for angle in quarter-degrees (`-720..=720`, 0 = 12:00).
+#[inline]
+fn sin_cos_q8_deg_q2(deg_q2: i32) -> (i32, i32) {
+    let mut a = deg_q2.rem_euclid(1440);
+    let q = |x: i32| -> i32 {
+        let idx = ((x * 64 + 180) / 360).clamp(0, 64) as usize;
+        SIN_Q8_QUAD[idx] as i32
+    };
+    if a <= 360 {
+        (q(a), q(360 - a))
+    } else if a <= 720 {
+        a -= 360;
+        (q(360 - a), -q(a))
+    } else if a <= 1080 {
+        a -= 720;
+        (-q(a), -q(360 - a))
+    } else {
+        a -= 1080;
+        (-q(360 - a), q(a))
+    }
+}
+
+/// Returns clockwise angle from 12:00 (`dx=0, dy<0`) in quarter-degrees (`-720..=720`).
+#[inline]
+fn atan2_clock_deg_q2(dx: i32, dy: i32) -> i32 {
+    let up = -dy;
+    let ax = dx.abs();
+    let ay = up.abs();
+    let base = if ax == 0 && ay == 0 {
+        0
+    } else if ay >= ax {
+        let idx = ((ax * 64 + ay / 2) / ay).clamp(0, 64) as usize;
+        ATAN_Q2_OCT[idx] as i32
+    } else {
+        let idx = ((ay * 64 + ax / 2) / ax).clamp(0, 64) as usize;
+        360 - (ATAN_Q2_OCT[idx] as i32)
+    };
+    let ang = if up >= 0 { base } else { 720 - base };
+    if dx >= 0 { ang } else { -ang }
+}
+
+/// Converts a signed distance in Q4 (`1/16 px`, negative = inside) into 0..=255 anti-aliased coverage.
+#[inline]
+fn sdf_cov(sd_q4: i32) -> u8 {
+    (((8 - sd_q4).clamp(0, 16) * 255 + 8) >> 4) as u8
+}
+
+/// Draws a smooth anti-aliased filled circle centered at `(cx, cy)` with radius `r_q4` (1/16 px).
+#[allow(unused_unsafe)]
+fn draw_aa_round_dot<S: LcdSink>(sink: &mut S, cx: i32, cy: i32, r_q4: i32, fg: u16, bg: u16) {
+    let rad_px = ((r_q4 + 23) >> 4).max(1);
+    for dy in -rad_px..=rad_px {
+        let py = cy + dy;
+        if !(0..LCD_HEIGHT as i32).contains(&py) {
+            continue;
+        }
+        for dx in -rad_px..=rad_px {
+            let px = cx + dx;
+            if !(0..LCD_WIDTH as i32).contains(&px) {
+                continue;
+            }
+            let d_q4 = isqrt_u32(((dx * dx + dy * dy) << 8) as u32) as i32;
+            let cov = sdf_cov(d_q4 - r_q4);
+            if cov > 0 {
+                let col = blend_rgb565(bg, fg, cov);
+                sink.fill_solid(px as u16, py as u16, px as u16, py as u16, col);
+            }
+        }
+    }
+}
+
+/// Draws a smooth anti-aliased rounded horizontal pagination pill centered at `(cx, cy)`.
+#[allow(unused_unsafe)]
+fn draw_aa_pill<S: LcdSink>(sink: &mut S, cx: i32, cy: i32, half_len_q4: i32, r_q4: i32, fg: u16, bg: u16) {
+    let rx_px = ((half_len_q4 + r_q4 + 23) >> 4).max(1);
+    let ry_px = ((r_q4 + 23) >> 4).max(1);
+    for dy in -ry_px..=ry_px {
+        let py = cy + dy;
+        if !(0..LCD_HEIGHT as i32).contains(&py) {
+            continue;
+        }
+        let dy_q4 = dy << 4;
+        for dx in -rx_px..=rx_px {
+            let px = cx + dx;
+            if !(0..LCD_WIDTH as i32).contains(&px) {
+                continue;
+            }
+            let ax = ((dx << 4).abs() - half_len_q4).max(0);
+            let d_q4 = isqrt_u32((ax * ax + dy_q4 * dy_q4) as u32) as i32;
+            let cov = sdf_cov(d_q4 - r_q4);
+            if cov > 0 {
+                let col = blend_rgb565(bg, fg, cov);
+                sink.fill_solid(px as u16, py as u16, px as u16, py as u16, col);
+            }
+        }
+    }
+}
+
+/// Renders a row of smooth anti-aliased round page dots (active page is a subtle rounded pill).
+fn draw_aa_page_dots<S: LcdSink>(
+    sink: &mut S,
+    center_x: i32,
+    center_y: i32,
+    total: usize,
+    active: usize,
+    active_col: u16,
+    inactive_col: u16,
+    bg: u16,
+) {
+    let n = total.clamp(1, 8);
+    let act = active.min(n - 1);
+    const STEP: i32 = 10;
+    let total_w = (n as i32 - 1) * STEP + 6;
+    let mut x = center_x - total_w / 2;
+    for p in 0..n {
+        if p == act {
+            draw_aa_pill(sink, x + 3, center_y, 32, 34, active_col, bg);
+            x += STEP + 6;
+        } else {
+            draw_aa_round_dot(sink, x, center_y, 31, inactive_col, bg);
+            x += STEP;
+        }
+    }
+}
+
+/// Formats a parameter label in clean sentence case while preserving short technical acronyms
+/// (`IR`, `EQ`, `NR`, `FX`, `LP`, `HP`, `LR`, `DB`, `HZ`, `MS`).
+fn format_knob_label(raw: &[u8], out: &mut [u8; 12]) -> usize {
+    let len = raw.len().min(12);
+    let mut word_start = 0usize;
+    for i in 0..=len {
+        let is_end = i == len || raw[i] == b' ' || raw[i] == b'-' || raw[i] == b'/';
+        if is_end && i > word_start {
+            let wlen = i - word_start;
+            let all_caps_acronym = wlen <= 2
+                || matches!(
+                    &raw[word_start..i],
+                    b"BPM" | b"VOL" | b"DRY" | b"WET" | b"MIX" | b"LOW" | b"MID" | b"PAN" | b"EXP"
+                        | b"USB" | b"AMP" | b"CAB" | b"NAM" | b"DLY" | b"RVB" | b"MOD" | b"DST"
+                        | b"WAH" | b"PRE"
+                );
+            let is_first = word_start == 0;
+            for j in word_start..i {
+                let c = raw[j];
+                out[j] = if all_caps_acronym {
+                    c
+                } else if j == word_start && is_first {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+            }
+            if i < len {
+                out[i] = raw[i];
+            }
+            word_start = i + 1;
+        }
+    }
+    len
+}
+
+/// Renders one smooth anti-aliased matte 270° (`7:30` to `4:30`) circular rotary dial inside a
+/// tight `53 × 53` bounding box using pure integer SDF math (zero floats, zero DTCM, zero boxes).
+/// `pct_q10` is `0..=1000` (smooth continuous fill or evenly stepped discrete selector index).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[allow(unused_unsafe)]
+fn draw_rotary_dial_sdf<S: LcdSink>(
+    sink: &mut S,
+    cx: i32,
+    cy: i32,
+    pct_q10: u16,
+    accent: u16,
+    active: bool,
+    bg: u16,
+) {
+    const R_ARC_Q4: i32 = 336;    // 21.0 px
+    const HALF_T_Q4: i32 = 38;    // 2.375 px (~4.75 px plush stroke)
+    const R_DISC_Q4: i32 = 224;   // 14.0 px matte center disc (clean gap to arc)
+    const R_RIM_IN_Q4: i32 = 208; // 13.0 px (1.0 px machined AA rim)
+    const R_DOT_Q4: i32 = 144;    // 9.0 px minimal radial indicator dot orbit
+    const DOT_R_Q4: i32 = 28;     // 1.75 px dot radius
+    const P0_X: i32 = -238;       // -21 * sqrt(0.5) in Q4 (7:30 start cap)
+    const P0_Y: i32 = 238;
+    const P1_X: i32 = 238;        // +21 * sqrt(0.5) in Q4 (4:30 end cap)
+    const P1_Y: i32 = 238;
+    const BOX_R: i32 = 26;
+
+    let pq = pct_q10.min(1000) as i32;
+    let theta_end_q2 = -540 + (pq * 1080 + 500) / 1000; // -135° .. +135° in quarter-degrees
+    let (sn, cs) = sin_cos_q8_deg_q2(theta_end_q2);
+    let pv_x = (sn * R_ARC_Q4) >> 8;
+    let pv_y = (-cs * R_ARC_Q4) >> 8;
+    let dot_x = (sn * R_DOT_Q4) >> 8;
+    let dot_y = (-cs * R_DOT_Q4) >> 8;
+
+    let disc_col = if active { UI_MATTE_SURFACE_HI } else { UI_MATTE_SURFACE };
+    let rim_col = if active { UI_MATTE_RIM } else { UI_MATTE_RIM_DIM };
+    let track_col = if active { UI_MATTE_TRACK } else { UI_MATTE_TRACK_DIM };
+    let arc_col = if active { accent } else { UI_MATTE_ACCENT_DIM };
+    let dot_col = if active { UI_MATTE_TEXT_PRI } else { UI_MATTE_TEXT_DIM };
+
+    for dy in -BOX_R..=BOX_R {
+        let py = cy + dy;
+        if !(0..LCD_HEIGHT as i32).contains(&py) {
+            continue;
+        }
+        let dy_q4 = dy << 4;
+        for dx in -BOX_R..=BOX_R {
+            let px = cx + dx;
+            if !(0..LCD_WIDTH as i32).contains(&px) {
+                continue;
+            }
+            let dx_q4 = dx << 4;
+            let d_q4 = isqrt_u32(((dx * dx + dy * dy) << 8) as u32) as i32;
+            let mut out = bg;
+
+            // Layer 1: Clean matte circular center disc + 1 px machined rim (zero square outline)
+            if d_q4 <= R_DISC_Q4 + 10 {
+                let disc_cov = sdf_cov(d_q4 - R_DISC_Q4);
+                if disc_cov > 0 {
+                    let rim_cov = sdf_cov(R_RIM_IN_Q4 - d_q4);
+                    let inner = blend_rgb565(disc_col, rim_col, rim_cov);
+                    out = blend_rgb565(out, inner, disc_cov);
+                }
+            }
+
+            // Layer 2 & 3: Smooth 270° track + proportional value progress arc with rounded SDF caps
+            if d_q4 >= R_ARC_Q4 - HALF_T_Q4 - 12 && d_q4 <= R_ARC_Q4 + HALF_T_Q4 + 12 {
+                let ang = atan2_clock_deg_q2(dx, dy);
+                let ring_sd = (d_q4 - R_ARC_Q4).abs() - HALF_T_Q4;
+                let t_sd = if (-540..=540).contains(&ang) {
+                    ring_sd
+                } else {
+                    let vx0 = dx_q4 - P0_X;
+                    let vy0 = dy_q4 - P0_Y;
+                    let vx1 = dx_q4 - P1_X;
+                    let vy1 = dy_q4 - P1_Y;
+                    let d0 = isqrt_u32((vx0 * vx0 + vy0 * vy0) as u32) as i32;
+                    let d1 = isqrt_u32((vx1 * vx1 + vy1 * vy1) as u32) as i32;
+                    d0.min(d1) - HALF_T_Q4
+                };
+                let t_cov = sdf_cov(t_sd);
+                if t_cov > 0 {
+                    out = blend_rgb565(out, track_col, t_cov);
+                }
+
+                let v_sd = if pq == 0 {
+                    let vx0 = dx_q4 - P0_X;
+                    let vy0 = dy_q4 - P0_Y;
+                    isqrt_u32((vx0 * vx0 + vy0 * vy0) as u32) as i32 - HALF_T_Q4
+                } else if (-540..=theta_end_q2).contains(&ang) {
+                    ring_sd
+                } else {
+                    let vx0 = dx_q4 - P0_X;
+                    let vy0 = dy_q4 - P0_Y;
+                    let vxv = dx_q4 - pv_x;
+                    let vyv = dy_q4 - pv_y;
+                    let d0 = isqrt_u32((vx0 * vx0 + vy0 * vy0) as u32) as i32;
+                    let dv = isqrt_u32((vxv * vxv + vyv * vyv) as u32) as i32;
+                    d0.min(dv) - HALF_T_Q4
+                };
+                let v_cov = sdf_cov(v_sd);
+                if v_cov > 0 {
+                    out = blend_rgb565(out, arc_col, v_cov);
+                }
+            }
+
+            // Layer 4: Minimal anti-aliased radial indicator dot inside center disc
+            if d_q4 <= R_DOT_Q4 + DOT_R_Q4 + 12 && d_q4 >= R_DOT_Q4 - DOT_R_Q4 - 12 {
+                let ddx = dx_q4 - dot_x;
+                let ddy = dy_q4 - dot_y;
+                let dd_q4 = isqrt_u32((ddx * ddx + ddy * ddy) as u32) as i32;
+                let dot_cov = sdf_cov(dd_q4 - DOT_R_Q4);
+                if dot_cov > 0 {
+                    out = blend_rgb565(out, dot_col, dot_cov);
+                }
+            }
+
+            if out != bg {
+                sink.fill_solid(px as u16, py as u16, px as u16, py as u16, out);
+            }
+        }
+    }
+}
+
+/// Draws one clean matte anti-aliased rotary Quick Knob (`270°` SDF dial, zero boxes,
+/// strict 3-size type hierarchy, tabular value spacing) — zero floating-point trig, zero DTCM.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+#[allow(unused_unsafe)]
+fn draw_rotary_knob_q10<S: LcdSink>(
+    sink: &mut S,
+    cx: u16,
+    cy: u16,
+    label: &[u8],
+    value: &[u8],
+    pct_q10: u16,
+    accent: u16,
+    active: bool,
+    bg: u16,
+) {
+    unsafe {
+        let x0 = cx.saturating_sub(38);
+        let y0 = cy.saturating_sub(41);
+        lcd_draw_rect(sink, x0, y0, 76, 86, bg);
+
+        let mut lbl_buf = [b' '; 12];
+        let ll = format_knob_label(label, &mut lbl_buf);
+        if ll > 0 {
+            let lw = (ll as u16) * 6;
+            lcd_draw_bytes(
+                sink,
+                cx.saturating_sub(lw / 2),
+                cy.saturating_sub(37),
+                &lbl_buf[..ll],
+                if active { UI_MATTE_TEXT_PRI } else { UI_MATTE_TEXT_DIM },
+                bg,
+                1,
+            );
+        }
+
+        draw_rotary_dial_sdf(sink, cx as i32, cy as i32, pct_q10, accent, active, bg);
+
+        let vl = value.len().min(10);
+        if vl > 0 {
+            let sc: u8 = if vl <= 6 { 2 } else { 1 };
+            let vw = (vl as u16) * 6 * (sc as u16);
+            let vy = if sc == 2 { cy + 30 } else { cy + 33 };
+            lcd_draw_bytes(
+                sink,
+                cx.saturating_sub(vw / 2),
+                vy,
+                &value[..vl],
+                if active { UI_MATTE_TEXT_PRI } else { UI_MATTE_TEXT_SEC },
+                bg,
+                sc,
+            );
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn draw_rotary_knob<S: LcdSink>(
     sink: &mut S,
     cx: u16,
@@ -5809,66 +6209,20 @@ fn draw_rotary_knob<S: LcdSink>(
     value: &[u8],
     pct: u8,
     accent: u16,
-    highlight_ring: bool,
+    active: bool,
     bg: u16,
 ) {
-    const TROUGH: u16 = rgb565(34, 40, 50);
-    const BODY: u16 = rgb565(18, 22, 28);
-    const WHITE: u16 = 0xFFFF;
-    const MUTED: u16 = rgb565(150, 160, 174);
-    const BORDER: u16 = rgb565(56, 66, 80);
-
-    let p = pct.min(100) as usize;
-    let active_steps = (p * 24 + 50) / 100; // 0..=24
-    unsafe {
-        let x0 = cx.saturating_sub(38);
-        let y0 = cy.saturating_sub(40);
-        lcd_draw_rect(sink, x0, y0, 76, 84, bg);
-
-        let ll = label.len().min(11);
-        if ll > 0 {
-            let lw = (ll as u16) * 6;
-            lcd_draw_bytes(
-                sink,
-                cx.saturating_sub(lw / 2),
-                cy.saturating_sub(38),
-                &label[..ll],
-                if highlight_ring { WHITE } else { MUTED },
-                bg,
-                1,
-            );
-        }
-
-        let cap_col = if highlight_ring { rgb565(28, 36, 48) } else { BODY };
-        let rim_col = if highlight_ring { accent } else { BORDER };
-        lcd_draw_rect(sink, cx - 10, cy - 15, 21, 31, cap_col);
-        lcd_draw_rect(sink, cx - 14, cy - 11, 29, 23, cap_col);
-        lcd_draw_rect(sink, cx - 15, cy - 7, 31, 15, cap_col);
-        draw_box_outline(sink, cx - 14, cy - 14, 29, 29, 1, rim_col);
-
-        for (i, &(dx, dy)) in KNOB_ARC_R22.iter().enumerate() {
-            let px = (cx as i32 + dx as i32).clamp(1, (LCD_WIDTH - 3) as i32) as u16;
-            let py = (cy as i32 + dy as i32).clamp(1, (LCD_HEIGHT - 3) as i32) as u16;
-            let col = if i <= active_steps && (p > 0 || i == 0) { accent } else { TROUGH };
-            lcd_draw_rect(sink, px - 1, py - 1, 3, 3, col);
-        }
-
-        let (tx, ty) = KNOB_ARC_R22[active_steps.min(24)];
-        for step in 3..=7i32 {
-            let px = (cx as i32 + (tx as i32 * step) / 10).clamp(0, (LCD_WIDTH - 2) as i32) as u16;
-            let py = (cy as i32 + (ty as i32 * step) / 10).clamp(0, (LCD_HEIGHT - 2) as i32) as u16;
-            lcd_draw_rect(sink, px, py, 2, 2, WHITE);
-        }
-        lcd_draw_rect(sink, cx - 1, cy - 1, 3, 3, accent);
-
-        let vl = value.len().min(10);
-        if vl > 0 {
-            let sc: u8 = if vl <= 5 { 2 } else { 1 };
-            let vw = (vl as u16) * 6 * (sc as u16);
-            let vy = if sc == 2 { cy + 25 } else { cy + 28 };
-            lcd_draw_bytes(sink, cx.saturating_sub(vw / 2), vy, &value[..vl], WHITE, bg, sc);
-        }
-    }
+    draw_rotary_knob_q10(
+        sink,
+        cx,
+        cy,
+        label,
+        value,
+        (pct.min(100) as u16) * 10,
+        accent,
+        active,
+        bg,
+    );
 }
 
 /// Unified Full-Screen Precision Tuner across ALL view modes (`Rig View`, `Simplified`, `Custom`, `FSSD`).
@@ -5937,13 +6291,14 @@ fn render_fullscreen_tuner<S: LcdSink>(
 
         // Mode badge in top bar
         if redraw_all || state.tuner_mode != prev.tuner_mode {
-            let (m_txt, m_bg, m_fg) = match state.tuner_mode {
-                2 => (b"MUTED ", RED, WHITE),
-                1 => (b"THRU  ", rgb565(20, 56, 36), GREEN),
+            let (m_txt, m_bg, m_fg): (&[u8], u16, u16) = match state.tuner_mode {
+                2 => (b"MUTED", RED, WHITE),
+                1 => (b"THRU", rgb565(20, 56, 36), GREEN),
                 _ => (b"BYPASS", rgb565(18, 62, 74), CYAN),
             };
             lcd_draw_rect(sink, 254, 4, 58, 16, m_bg);
-            lcd_draw_bytes(sink, 263, 8, m_txt, m_fg, m_bg, 1);
+            let mx = 254 + (58u16.saturating_sub((m_txt.len() as u16) * 6)) / 2;
+            lcd_draw_bytes(sink, mx, 8, m_txt, m_fg, m_bg, 1);
         }
 
         // 3 knob-bound Quick-Knob cards (Page 1: Input / Ref Hz / Offset; Page 2: Output / Drop / In Gain)
@@ -5985,7 +6340,7 @@ fn render_fullscreen_tuner<S: LcdSink>(
                             lcd_draw_bytes(sink, px + 24, 191, b"OFFSET", MUTED, CARD_BG, 1);
                             let mut obuf = *b"+00c";
                             if off_c == 0 {
-                                obuf = *b" 0c ";
+                                obuf = *b"0c  ";
                             } else {
                                 obuf[0] = if off_c < 0 { b'-' } else { b'+' };
                                 let m = off_c.unsigned_abs();
@@ -6148,17 +6503,17 @@ fn render_simplified_home<S: LcdSink>(
     preset_name: &[u8; 13],
     redraw_all: bool,
 ) {
-    const BG: u16 = rgb565(11, 13, 16);
-    const TOP_BG: u16 = rgb565(18, 22, 28);
-    const CARD_BG: u16 = rgb565(20, 24, 31);
-    const BORDER: u16 = rgb565(46, 54, 66);
-    const WHITE: u16 = 0xFFFF;
-    const MUTED: u16 = rgb565(138, 148, 160);
-    const CYAN: u16 = rgb565(64, 210, 232);
-    const AMBER: u16 = rgb565(245, 166, 35);
-    const GREEN: u16 = rgb565(56, 212, 108);
-    const RED: u16 = rgb565(235, 64, 52);
-    const BLUE: u16 = rgb565(88, 166, 255);
+    const BG: u16 = UI_MATTE_BG;
+    const TOP_BG: u16 = UI_MATTE_TOP;
+    const CARD_BG: u16 = UI_MATTE_SURFACE;
+    const BORDER: u16 = UI_MATTE_HAIRLINE;
+    const WHITE: u16 = UI_MATTE_TEXT_PRI;
+    const MUTED: u16 = UI_MATTE_TEXT_SEC;
+    const CYAN: u16 = UI_MATTE_ACCENT;
+    const AMBER: u16 = UI_MATTE_SEM_EDIT;
+    const GREEN: u16 = UI_MATTE_SEM_OK;
+    const RED: u16 = UI_MATTE_SEM_WARN;
+    const BLUE: u16 = UI_MATTE_ACCENT;
     const CAT_COLORS: [u16; 12] = [
         rgb565(76, 175, 80), rgb565(171, 71, 188), rgb565(245, 130, 32),
         rgb565(229, 57, 53), rgb565(229, 57, 53), rgb565(232, 197, 71),
@@ -6217,15 +6572,15 @@ fn render_simplified_home<S: LcdSink>(
         {
             let is_empty = ((state.empty_mask >> sel) & 1) != 0;
             let on = !is_empty && ((state.active_mask >> sel) & 1) != 0;
-            let ccol = if is_empty { BORDER } else { CAT_COLORS[sel_cat] };
-            lcd_draw_rect(sink, 6, 34, 66, 140, CARD_BG);
-            draw_box_outline(sink, 6, 34, 66, 140, 1, if on { ccol } else { BORDER });
-            lcd_draw_rect(sink, 6, 34, 66, 4, ccol);
+            let ccol = if is_empty { UI_MATTE_TEXT_DIM } else { UI_MATTE_TEXT_PRI };
+            lcd_draw_rect(sink, 6, 36, 66, 136, CARD_BG);
+            lcd_draw_rect(sink, 6, 36, 66, 1, BORDER);
+            lcd_draw_rect(sink, 6, 171, 66, 1, BORDER);
             let icon_idx = if is_empty { crate::CATEGORY_COUNT } else { sel_cat };
-            lcd_draw_icon_16x12(sink, 31, 52, &BLOCK_ICONS_16X12[icon_idx], ccol, CARD_BG);
+            lcd_draw_icon_16x12(sink, 31, 52, &BLOCK_ICONS_16X12[icon_idx], if on { CYAN } else { UI_MATTE_TEXT_DIM }, CARD_BG);
             let tag = short_cat_tag(sel_cat);
             let tx = 39u16.saturating_sub((tag.len() as u16) * 6);
-            lcd_draw_bytes(sink, tx, 74, tag, WHITE, CARD_BG, 2);
+            lcd_draw_bytes(sink, tx, 74, tag, ccol, CARD_BG, 2);
 
             let lbl_str = crate::decode_cstr(state.selected_model_label).trim();
             let fallback = crate::model_name(
@@ -6236,33 +6591,37 @@ fn render_simplified_home<S: LcdSink>(
             let mut m1 = [b' '; 9];
             copy_label(&mut m1, name_b);
             lcd_draw_bytes(sink, 12, 102, &m1, MUTED, CARD_BG, 1);
-            let st_txt = if is_empty { b"EMPTY " } else if on { b"ACTIVE" } else { b"BYPASS" };
-            let st_col = if on { GREEN } else { MUTED };
-            lcd_draw_bytes(sink, 21, 152, st_txt, st_col, CARD_BG, 1);
+            let st_txt = if is_empty { b"Empty " } else if on { b"Active" } else { b"Bypass" };
+            let st_col = if on { GREEN } else { UI_MATTE_TEXT_DIM };
+            draw_aa_round_dot(sink, 15, 153, 30, if on { GREEN } else { UI_MATTE_TRACK }, CARD_BG);
+            lcd_draw_bytes(sink, 22, 150, st_txt, st_col, CARD_BG, 1);
         }
 
-        let knobs_changed = redraw_all || state.fssd_knobs != prev.fssd_knobs;
+        let knobs_changed = redraw_all
+            || state.fssd_knobs != prev.fssd_knobs
+            || state.active_knob_flash != prev.active_knob_flash;
         if knobs_changed {
             const CX: [u16; 3] = [115, 195, 275];
+            let flash = state.active_knob_flash;
             for k in 0..3usize {
                 let q = &state.fssd_knobs[k];
                 let ll = (q.label_len as usize).min(12);
                 let vl = (q.value_len as usize).min(10);
-                let col = if q.accent_amber { AMBER } else { CYAN };
+                let active = flash >= 3 || (flash as usize) == k;
                 draw_rotary_knob(
                     sink,
                     CX[k],
-                    98,
+                    96,
                     &q.label[..ll],
                     &q.value[..vl],
                     q.pct,
-                    col,
-                    q.accent_amber,
+                    UI_MATTE_ACCENT,
+                    active,
                     BG,
                 );
             }
             lcd_draw_rect(sink, 76, 156, 238, 18, BG);
-            lcd_draw_bytes(sink, 82, 161, b"K1-3:Knobs  PARA:Edit  EDIT:Grid", MUTED, BG, 1);
+            lcd_draw_bytes(sink, 82, 161, b"K1-3:Knobs  PARA:Edit  EDIT:On/Off", UI_MATTE_TEXT_DIM, BG, 1);
         }
 
         if redraw_all
@@ -6282,20 +6641,23 @@ fn render_simplified_home<S: LcdSink>(
                 let is_empty = ((state.empty_mask >> slot) & 1) != 0;
                 let on = !is_empty && ((state.active_mask >> slot) & 1) != 0;
                 let is_sel = slot == sel;
-                let ccol = if is_empty { BORDER } else if on { CAT_COLORS[cat] } else { MUTED };
-                let tbg = if on { rgb565(26, 33, 44) } else { CARD_BG };
+                let dot_col = if is_empty { UI_MATTE_TRACK_DIM } else if on { CAT_COLORS[cat] } else { UI_MATTE_TRACK };
+                let tbg = if is_sel { UI_MATTE_SURFACE_HI } else if on { CARD_BG } else { BG };
                 lcd_draw_rect(sink, bx, by, 24, 42, tbg);
-                lcd_draw_rect(sink, bx, by, 24, 4, ccol);
-                if is_sel {
-                    draw_box_outline(sink, bx, by, 24, 42, 1, WHITE);
-                } else {
-                    draw_box_outline(sink, bx, by, 24, 42, 1, BORDER);
-                }
+                lcd_draw_rect(sink, bx, by, 24, if is_sel { 2 } else { 1 }, if is_sel { WHITE } else { dot_col });
                 let tag = short_cat_tag(cat);
                 let show = tag.len().min(3);
                 let tx = bx + (24u16.saturating_sub((show as u16) * 6)) / 2;
-                lcd_draw_bytes(sink, tx, by + 16, &tag[..show], if is_empty { BORDER } else if on { WHITE } else { MUTED }, tbg, 1);
-                lcd_draw_rect(sink, bx + 10, by + 32, 4, 4, if on { ccol } else { BORDER });
+                lcd_draw_bytes(
+                    sink,
+                    tx,
+                    by + 16,
+                    &tag[..show],
+                    if is_empty { UI_MATTE_TRACK } else if on { WHITE } else { UI_MATTE_TEXT_DIM },
+                    tbg,
+                    1,
+                );
+                lcd_draw_rect(sink, bx + 10, by + 32, 4, 4, if on { dot_col } else { UI_MATTE_TRACK_DIM });
             }
         }
     }
@@ -6313,20 +6675,18 @@ fn render_block_params_rotary<S: LcdSink>(
     prev: &CachedUiState,
     sel: usize,
     sel_cat: usize,
-    block_col: u16,
+    _block_col: u16,
     descs: &[crate::BlockParamDesc],
     cursor: usize,
     force_redraw: bool,
 ) {
-    const BG: u16 = rgb565(11, 13, 16);
-    const TOP_BG: u16 = rgb565(18, 22, 28);
-    const BORDER: u16 = rgb565(46, 54, 66);
-    const WHITE: u16 = 0xFFFF;
-    const MUTED: u16 = rgb565(138, 148, 160);
-    const AMBER: u16 = rgb565(245, 166, 35);
-    const CYAN: u16 = rgb565(64, 210, 232);
-    const BLUE: u16 = rgb565(88, 178, 255);
-    const CARD_BG: u16 = rgb565(22, 26, 33);
+    const BG: u16 = UI_MATTE_BG;
+    const TOP_BG: u16 = UI_MATTE_TOP;
+    const BORDER: u16 = UI_MATTE_HAIRLINE;
+    const MUTED: u16 = UI_MATTE_TEXT_SEC;
+    const DIM: u16 = UI_MATTE_TEXT_DIM;
+    const ACCENT: u16 = UI_MATTE_ACCENT;
+    const EDIT_ACCENT: u16 = UI_MATTE_SEM_EDIT;
 
     let count = descs.len();
     let page_idx = cursor / 3;
@@ -6348,25 +6708,35 @@ fn render_block_params_rotary<S: LcdSink>(
 
     unsafe {
         if force_redraw || page_idx != prev_page {
-            lcd_draw_rect(sink, 0, 66, LCD_WIDTH, 174, BG);
+            lcd_draw_rect(sink, 0, 64, LCD_WIDTH, 176, BG);
         }
-        // Prominent L / R / L+R routing pill directly below the EFX name header.
+        // Plain typographic route indicator (zero bordered box / non-interactive pill clutter).
         let eff_route = if sel_cat == crate::CAT_USB_FX_LOOP { 0 } else { cur_route };
-        let (route_txt, route_col): (&[u8], u16) = match eff_route {
-            1 => (b"ROUTE: L ONLY", BLUE),
-            2 => (b"ROUTE: R ONLY", AMBER),
-            _ => (b"ROUTE: L+R   ", CYAN),
+        let route_txt: &[u8] = match eff_route {
+            1 => b"Route: L only",
+            2 => b"Route: R only",
+            _ => b"Route: L+R   ",
         };
-        lcd_draw_rect(sink, 10, 66, 98, 14, CARD_BG);
-        draw_box_outline(sink, 10, 66, 98, 14, 1, route_col);
-        lcd_draw_bytes(sink, 15, 70, route_txt, route_col, CARD_BG, 1);
+        lcd_draw_rect(sink, 10, 66, 120, 12, BG);
+        lcd_draw_bytes(sink, 12, 68, route_txt, MUTED, BG, 1);
+
         const CX: [u16; 3] = [58, 160, 262];
+        let focus_accent = if state.param_editing { EDIT_ACCENT } else { ACCENT };
         for k in 0..3usize {
             let idx = page_base + k;
             if let Some(d) = descs.get(idx) {
                 let val = read_desc_param_val(d, state.selected_effect_id, sel, state.block_params);
-                let range = (d.max - d.min).max(1.0e-5);
-                let pct = (((val - d.min) / range).clamp(0.0, 1.0) * 100.0 + 0.5) as u8;
+                let span = (d.max - d.min).max(1.0e-5);
+                // Evenly stepped arc fill for discrete selectors; smooth proportional fill for continuous.
+                let pct_q10: u16 = if d.unit == crate::ParamUnit::Toggle {
+                    if val > (d.min + span * 0.5) { 1000 } else { 0 }
+                } else if d.step >= 1.0 && span <= 16.0 {
+                    let max_idx = (span / d.step + 0.5) as i32;
+                    let step_idx = (((val - d.min) / d.step) + 0.5) as i32;
+                    ((step_idx.clamp(0, max_idx) * 1000) / max_idx.max(1)) as u16
+                } else {
+                    (((val - d.min) / span).clamp(0.0, 1.0) * 1000.0 + 0.5) as u16
+                };
                 let mut tmp = [0u8; 16];
                 let tn = crate::format_param_value(d, val, sel_cat, &mut tmp);
                 let trimmed = tmp[..tn]
@@ -6375,39 +6745,53 @@ fn render_block_params_rotary<S: LcdSink>(
                     .map(|s| &tmp[s..tn])
                     .unwrap_or(&tmp[..tn]);
                 let is_cur = idx == cursor;
-                let col = if is_cur && state.param_editing { AMBER } else { block_col };
-                draw_rotary_knob(
+                let knob_accent = if is_cur { focus_accent } else { UI_MATTE_ACCENT_DIM };
+                draw_rotary_knob_q10(
                     sink,
                     CX[k],
-                    124,
+                    122,
                     d.name.as_bytes(),
                     trimmed,
-                    pct,
-                    col,
+                    pct_q10,
+                    knob_accent,
                     is_cur,
                     BG,
                 );
                 let ktag = [b'K', b'1' + (k as u8)];
-                lcd_draw_bytes(sink, CX[k].saturating_sub(6), 174, &ktag, if is_cur { AMBER } else { MUTED }, BG, 1);
+                lcd_draw_rect(sink, CX[k].saturating_sub(10), 172, 20, 11, BG);
+                lcd_draw_bytes(
+                    sink,
+                    CX[k].saturating_sub(6),
+                    174,
+                    &ktag,
+                    if is_cur { focus_accent } else { DIM },
+                    BG,
+                    1,
+                );
             } else {
-                lcd_draw_rect(sink, CX[k].saturating_sub(38), 84, 76, 98, BG);
+                lcd_draw_rect(sink, CX[k].saturating_sub(38), 82, 76, 102, BG);
             }
         }
 
-        lcd_draw_rect(sink, 0, 190, LCD_WIDTH, 22, BG);
+        lcd_draw_rect(sink, 0, 189, LCD_WIDTH, 22, BG);
         let mut pg = *b"< P1/1 >";
         pg[3] = b'1' + (page_idx.min(8) as u8);
         pg[5] = b'1' + (total_pages.saturating_sub(1).min(8) as u8);
-        lcd_draw_bytes(sink, 16, 196, &pg, AMBER, BG, 1);
-        let dots_w = (total_pages as u16) * 10;
-        let dx0 = 160u16.saturating_sub(dots_w / 2);
-        for p in 0..total_pages.min(8) {
-            lcd_draw_rect(sink, dx0 + (p as u16) * 10, 197, 6, 6, if p == page_idx { WHITE } else { BORDER });
-        }
+        lcd_draw_bytes(sink, 14, 195, &pg, MUTED, BG, 1);
+        draw_aa_page_dots(
+            sink,
+            160,
+            198,
+            total_pages,
+            page_idx,
+            focus_accent,
+            UI_MATTE_TRACK,
+            BG,
+        );
 
-        lcd_draw_rect(sink, 0, 214, LCD_WIDTH, 1, BORDER);
-        lcd_draw_rect(sink, 0, 215, LCD_WIDTH, 25, TOP_BG);
-        lcd_draw_bytes(sink, 10, 224, b"K1-3:Turn  PARA:Select/Edit  BACK:Grid", MUTED, TOP_BG, 1);
+        lcd_draw_rect(sink, 0, 213, LCD_WIDTH, 1, BORDER);
+        lcd_draw_rect(sink, 0, 214, LCD_WIDTH, 26, TOP_BG);
+        lcd_draw_bytes(sink, 10, 223, b"K1-3:Turn  PARA:Select/Edit  BACK:Home", DIM, TOP_BG, 1);
     }
 }
 
@@ -6934,7 +7318,7 @@ pub fn render_custom_lcd_page<S: LcdSink>(
                         let q = &state.fssd_knobs[k];
                         let ll = (q.label_len as usize).min(12);
                         let vl = (q.value_len as usize).min(10);
-                        let fill_col = if q.accent_amber { AMBER } else { col };
+                        let fill_col = UI_MATTE_ACCENT;
                         if w.arg0 == 2 && rh >= 68 && col_w >= 76 {
                             draw_rotary_knob(
                                 sink,
@@ -6944,7 +7328,7 @@ pub fn render_custom_lcd_page<S: LcdSink>(
                                 &q.value[..vl],
                                 q.pct,
                                 fill_col,
-                                q.accent_amber,
+                                true,
                                 fill_card,
                             );
                             continue;
@@ -7043,16 +7427,51 @@ pub fn render_custom_lcd_page<S: LcdSink>(
                     let sel = (state.selected_block as usize).min(11);
                     let cat = (state.block_categories[sel] as usize).min(11);
                     let tag = short_cat_tag(cat);
-                    let ty = y + (rh.saturating_sub(7)) / 2;
-                    lcd_draw_rect(sink, x + 3, ty.saturating_sub(1), (tag.len() as u16) * 6 + 4, 9, CAT_COLORS[cat]);
-                    lcd_draw_bytes(sink, x + 5, ty, tag, bg, CAT_COLORS[cat], 1);
-                    let mx = x + (tag.len() as u16) * 6 + 11;
-                    if mx < x + rw {
-                        let mlen = state.selected_model_label.iter().rposition(|&c| c != 0 && c != b' ').map(|i| i + 1).unwrap_or(0);
-                        let max_c = ((x + rw - mx) / 6) as usize;
-                        let show = mlen.min(max_c);
-                        if show > 0 {
-                            lcd_draw_bytes(sink, mx, ty, &state.selected_model_label[..show], WHITE, fill_card, 1);
+                    let mlen = state.selected_model_label
+                        .iter()
+                        .rposition(|&c| c != 0 && c != b' ')
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    if rw <= 96 && rh >= 64 {
+                        // Tall narrow card (e.g. Compact 3-Knob left AMP card): stack pill + icon + 1-2 line model name.
+                        let pill_w = (tag.len() as u16) * 6 + 6;
+                        let px = x + (rw.saturating_sub(pill_w)) / 2;
+                        lcd_draw_rect(sink, px, y + 6, pill_w, 11, CAT_COLORS[cat]);
+                        lcd_draw_bytes(sink, px + 3, y + 8, tag, bg, CAT_COLORS[cat], 1);
+                        let icon_idx = cat.min(STOMP_FX_ICONS.len().saturating_sub(1));
+                        let ix = x + (rw.saturating_sub(11)) / 2;
+                        draw_stomp_fx_icon(sink, ix, y + 24, icon_idx, CAT_COLORS[cat]);
+                        let max_c = ((rw.saturating_sub(8)) / 6).max(1) as usize;
+                        let name_slice = &state.selected_model_label[..mlen];
+                        let (l1, l2): (&[u8], &[u8]) = if name_slice.len() <= max_c {
+                            (name_slice, &[])
+                        } else if let Some(sp) = name_slice[..max_c].iter().rposition(|&b| b == b' ') {
+                            let rest = &name_slice[sp + 1..];
+                            (&name_slice[..sp], &rest[..rest.len().min(max_c)])
+                        } else {
+                            let rest = &name_slice[max_c..];
+                            (&name_slice[..max_c], &rest[..rest.len().min(max_c)])
+                        };
+                        let y1 = if l2.is_empty() { y + 48 } else { y + 42 };
+                        if !l1.is_empty() {
+                            let x1 = x + (rw.saturating_sub((l1.len() as u16) * 6)) / 2;
+                            lcd_draw_bytes(sink, x1, y1, l1, WHITE, fill_card, 1);
+                        }
+                        if !l2.is_empty() {
+                            let x2 = x + (rw.saturating_sub((l2.len() as u16) * 6)) / 2;
+                            lcd_draw_bytes(sink, x2, y1 + 11, l2, MUTED, fill_card, 1);
+                        }
+                    } else {
+                        let ty = y + (rh.saturating_sub(7)) / 2;
+                        lcd_draw_rect(sink, x + 3, ty.saturating_sub(1), (tag.len() as u16) * 6 + 4, 9, CAT_COLORS[cat]);
+                        lcd_draw_bytes(sink, x + 5, ty, tag, bg, CAT_COLORS[cat], 1);
+                        let mx = x + (tag.len() as u16) * 6 + 11;
+                        if mx < x + rw {
+                            let max_c = ((x + rw - mx) / 6) as usize;
+                            let show = mlen.min(max_c);
+                            if show > 0 {
+                                lcd_draw_bytes(sink, mx, ty, &state.selected_model_label[..show], WHITE, fill_card, 1);
+                            }
                         }
                     }
                 }
@@ -7127,7 +7546,7 @@ pub fn render_custom_lcd_page<S: LcdSink>(
                         &kv.label[..ll],
                         &kv.value[..vl],
                         kv.pct,
-                        if kv.accent_amber { AMBER } else { col },
+                        UI_MATTE_ACCENT,
                         border,
                         bg,
                     );

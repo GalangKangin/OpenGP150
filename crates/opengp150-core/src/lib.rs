@@ -2984,7 +2984,12 @@ impl ExpMorphTarget {
         lo + (hi - lo) * curved
     }
 
+    pub const WIRE_LEN: usize = 7;
+
     pub fn encode_to(&self, out: &mut [u8]) {
+        if out.len() < Self::WIRE_LEN {
+            return;
+        }
         out[0] = self.slot.min((BLOCK_COUNT - 1) as u8);
         out[1] = self.param.min(17);
         out[2..4].copy_from_slice(&self.min_tenths.min(1000).to_le_bytes());
@@ -2993,6 +2998,9 @@ impl ExpMorphTarget {
     }
 
     pub fn decode_from(bytes: &[u8]) -> Self {
+        if bytes.len() < Self::WIRE_LEN {
+            return Self::disabled();
+        }
         Self {
             slot: bytes[0].min((BLOCK_COUNT - 1) as u8),
             param: bytes[1].min(17),

@@ -343,11 +343,12 @@ impl NamA2LiteEngine {
         loudness_db: Option<f32>,
     ) -> (f32, f32) {
         let in_gain = in_dbu
+            .filter(|v| v.is_finite())
             .map(|dbu| crate::dsp::exp10_db(12.0 - dbu).clamp(0.0625, 16.0))
             .unwrap_or(1.0);
-        let out_gain = if let Some(loud) = loudness_db {
+        let out_gain = if let Some(loud) = loudness_db.filter(|v| v.is_finite()) {
             crate::dsp::exp10_db(-18.0 - loud).clamp(0.0625, 16.0)
-        } else if let Some(odbu) = out_dbu {
+        } else if let Some(odbu) = out_dbu.filter(|v| v.is_finite()) {
             crate::dsp::exp10_db(odbu - 12.0).clamp(0.0625, 16.0)
         } else {
             1.0

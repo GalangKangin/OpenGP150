@@ -61,6 +61,10 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -72,6 +76,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -136,6 +141,12 @@ class MainActivity : ComponentActivity() {
                 }
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 var showWhitebox by rememberSaveable { mutableStateOf(false) }
+                val snackbarHostState = remember { SnackbarHostState() }
+                LaunchedEffect(vm.toastSeq) {
+                    val msg = vm.transientToast ?: return@LaunchedEffect
+                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+                    vm.clearToast()
+                }
                 val blePermLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
                 ) { grants ->
@@ -161,6 +172,16 @@ class MainActivity : ComponentActivity() {
                     "Setup" to Icons.Default.Settings,
                 )
                 Scaffold(
+                    snackbarHost = {
+                        SnackbarHost(hostState = snackbarHostState) { data ->
+                            Snackbar(
+                                snackbarData = data,
+                                containerColor = StudioColors.CardElevated,
+                                contentColor = StudioColors.Text,
+                                actionColor = StudioColors.Amber,
+                            )
+                        }
+                    },
                     topBar = {
                         StudioTopBar(
                             connectionKind = vm.connectionKind,

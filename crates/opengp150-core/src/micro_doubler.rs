@@ -98,23 +98,24 @@ impl MicroDoublerState {
         fs: f32,
     ) {
         let n = left.len().min(right.len());
-        let cents = if p[0].is_finite() { p[0].clamp(0.0, 35.0) } else { 9.0 };
-        let spread_ms = if p[1].is_finite() { p[1].clamp(5.0, 35.0) } else { 18.0 };
-        let hicut_hz = if p[2].is_finite() { p[2].clamp(2000.0, 16_000.0) } else { 10_000.0 };
+        let fs = if fs.is_finite() { fs.clamp(8_000.0, 192_000.0) } else { 48_000.0 };
+        let p_at = |i: usize, def: f32| {
+            p.get(i)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(def)
+        };
+        let cents = p_at(0, 9.0).clamp(0.0, 35.0);
+        let spread_ms = p_at(1, 18.0).clamp(5.0, 35.0);
+        let hicut_hz = p_at(2, 10_000.0).clamp(2000.0, 16_000.0);
         let out_stereo = p.get(crate::MOD_STEREO_PARAM_IDX).copied().unwrap_or(1.0) >= 0.5;
         let width = if !out_stereo {
             0.0
-        } else if p[3].is_finite() {
-            p[3].clamp(0.0, 100.0) * 0.01
         } else {
-            0.85
+            p_at(3, 85.0).clamp(0.0, 100.0) * 0.01
         };
-        let mix = if p[4].is_finite() { p[4].clamp(0.0, 100.0) * 0.01 } else { 0.45 };
-        let lvl_gain = if p[5].is_finite() {
-            crate::dsp::exp10_db_pub((p[5].clamp(0.0, 100.0) - 50.0) * 0.24)
-        } else {
-            1.0
-        };
+        let mix = p_at(4, 45.0).clamp(0.0, 100.0) * 0.01;
+        let lvl_gain = crate::dsp::exp10_db_pub((p_at(5, 50.0).clamp(0.0, 100.0) - 50.0) * 0.24);
 
         // 2^(cents/1200) ≈ 1 + ln(2)/1200 * cents for tiny micro-pitch offsets (<=0.02% error)
         let ratio_delta = (cents * 0.000_577_622_65).clamp(0.0, 0.025);

@@ -422,6 +422,9 @@ impl StompTarget {
     }
 
     pub fn encode(&self, out: &mut [u8]) {
+        if out.len() < Self::WIRE_LEN {
+            return;
+        }
         out[0] = self.kind.min(17);
         out[1] = self.slot.min((BLOCK_COUNT - 1) as u8);
         out[2] = self.param.min((crate::MAX_SLOT_PARAMS - 1) as u8);

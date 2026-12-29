@@ -72,6 +72,9 @@ impl SongEntry {
     }
 
     pub fn encode_to(&self, out: &mut [u8]) {
+        if out.len() < Self::WIRE_LEN {
+            return;
+        }
         out[0..16].copy_from_slice(&self.name);
         out[16] = self
             .preset_idx
@@ -81,6 +84,9 @@ impl SongEntry {
     }
 
     pub fn decode_from(bytes: &[u8]) -> Self {
+        if bytes.len() < Self::WIRE_LEN {
+            return Self::empty();
+        }
         let mut name = [0u8; SETLIST_NAME_LEN];
         name.copy_from_slice(&bytes[0..16]);
         let bpm_raw = u16::from_le_bytes([bytes[18], bytes[19]]);

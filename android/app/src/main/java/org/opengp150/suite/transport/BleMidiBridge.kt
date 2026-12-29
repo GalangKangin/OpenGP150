@@ -175,15 +175,19 @@ class BleMidiBridge(
     }
 
     fun disconnect() {
+        val wasConnected = isConnected || gatt != null
         isConnected = false
         connectedName = null
         synchronized(parseLock) { parser.reset() }
-        runCatching {
-            gatt?.disconnect()
-            gatt?.close()
-        }
+        val g = gatt
         gatt = null
-        onConnectionChanged(false, null)
+        runCatching {
+            g?.disconnect()
+            g?.close()
+        }
+        if (wasConnected) {
+            onConnectionChanged(false, null)
+        }
     }
 
     fun close() {

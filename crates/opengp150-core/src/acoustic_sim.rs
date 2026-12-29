@@ -155,12 +155,19 @@ impl AcousticSimState {
     /// Params: `p[0]=Body (0=Jumbo,1=Dread,2=Parlor,3=Piezo Clean)`, `p[1]=Size/Top`,
     /// `p[2]=Body Res`, `p[3]=Treble/Air`, `p[4]=Input (0=Mag,1=Piezo)`, `p[5]=Level (50=unity)`.
     pub fn configure(&mut self, p: &[f32], fs: f32) {
-        let body = if p[0].is_finite() { (p[0].clamp(0.0, 3.0) + 0.5) as u8 } else { 0 };
-        let size = if p[1].is_finite() { p[1].clamp(0.0, 100.0) } else { 55.0 };
-        let res = if p[2].is_finite() { p[2].clamp(0.0, 100.0) } else { 50.0 };
-        let air = if p[3].is_finite() { p[3].clamp(0.0, 100.0) } else { 55.0 };
-        let piezo_in = p[4].is_finite() && p[4] >= 0.5;
-        let lvl = if p[5].is_finite() { p[5].clamp(0.0, 100.0) } else { 50.0 };
+        let fs = if fs.is_finite() { fs.clamp(8_000.0, 192_000.0) } else { 48_000.0 };
+        let p_at = |i: usize, def: f32| {
+            p.get(i)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(def)
+        };
+        let body = (p_at(0, 0.0).clamp(0.0, 3.0) + 0.5) as u8;
+        let size = p_at(1, 55.0).clamp(0.0, 100.0);
+        let res = p_at(2, 50.0).clamp(0.0, 100.0);
+        let air = p_at(3, 55.0).clamp(0.0, 100.0);
+        let piezo_in = p_at(4, 0.0) >= 0.5;
+        let lvl = p_at(5, 50.0).clamp(0.0, 100.0);
 
         let fs_q = if fs < 46_000.0 { 0u64 } else { 1u64 };
         let key = ((body as u64) << 40)
