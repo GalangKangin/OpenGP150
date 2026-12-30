@@ -1224,6 +1224,256 @@ pub struct FxLineMemory {
     pub acoustic_sim: crate::acoustic_sim::AcousticSimState,
     pub micro_doubler: crate::micro_doubler::MicroDoublerBuf,
     pub spillover: crate::spillover::SpilloverBuf,
+    pub pitch_fx: PitchFxSdram,
+}
+
+pub const PITCH_FX_BUF_LEN: usize = 4096;
+const PITCH_FX_MASK: usize = PITCH_FX_BUF_LEN - 1;
+const PITCH_DECIM_LEN: usize = 256;
+const PITCH_DECIM_MASK: usize = PITCH_DECIM_LEN - 1;
+
+/// SDRAM-resident state & ring buffers for PRE Pitch FX (`PITCH`, `SMHARM`, `EXPPCH`).
+/// Adds **0 B** DTCM and **0 B** `.ocram_bss` (`~18 KiB` in `.sdram_bss`).
+#[repr(C)]
+pub struct PitchFxSdram {
+    pub buf_l: [f32; PITCH_FX_BUF_LEN],
+    pub buf_r: [f32; PITCH_FX_BUF_LEN],
+    pub decim: [f32; PITCH_DECIM_LEN],
+    pub w_idx: usize,
+    pub d_idx: usize,
+    pub decim_phase: u8,
+    pub decim_acc: f32,
+    pub yin_counter: u16,
+    pub detected_midi: f32,
+    pub cand_midi: i8,
+    pub cand_count: u8,
+    pub ph: f32,
+    pub d0: f32,
+    pub d1: f32,
+    pub ratio_s: f32,
+    pub mix_s: f32,
+    pub level_s: f32,
+    pub aa_l: [f32; 4],
+    pub aa_r: [f32; 4],
+    pub tone_l: f32,
+    pub tone_r: f32,
+    pub last_model: u8,
+    pub harm_shift_semis: f32,
+}
+
+impl PitchFxSdram {
+    pub const fn zeroed() -> Self {
+        Self {
+            buf_l: [0.0; PITCH_FX_BUF_LEN],
+            buf_r: [0.0; PITCH_FX_BUF_LEN],
+            decim: [0.0; PITCH_DECIM_LEN],
+            w_idx: 0,
+            d_idx: 0,
+            decim_phase: 0,
+            decim_acc: 0.0,
+            yin_counter: 0,
+            detected_midi: 60.0,
+            cand_midi: 60,
+            cand_count: 0,
+            ph: 0.0,
+            d0: 1024.0,
+            d1: 512.0,
+            ratio_s: 1.0,
+            mix_s: -1.0,
+            level_s: -1.0,
+            aa_l: [0.0; 4],
+            aa_r: [0.0; 4],
+            tone_l: 0.0,
+            tone_r: 0.0,
+            last_model: 255,
+            harm_shift_semis: 7.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.decim.fill(0.0);
+        self.w_idx = 0;
+        self.d_idx = 0;
+        self.decim_phase = 0;
+        self.decim_acc = 0.0;
+        self.yin_counter = 0;
+        self.ph = 0.0;
+        self.d0 = 1024.0;
+        self.d1 = 512.0;
+        self.ratio_s = 1.0;
+        self.mix_s = -1.0;
+        self.level_s = -1.0;
+        self.aa_l = [0.0; 4];
+        self.aa_r = [0.0; 4];
+        self.tone_l = 0.0;
+        self.tone_r = 0.0;
+        self.last_model = 255;
+    }
+}
+
+#[inline]
+fn log2_pos_fast(x: f32) -> f32 {
+    let bits = x.max(1e-6).to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    exp as f32 + t * (2.885_39 + t2 * (0.961_796_7 + 0.577_078 * t2))
+}
+
+#[inline]
+fn pitch_buf_read_frac(buf: &[f32; PITCH_FX_BUF_LEN], w_idx: usize, delay: f32) -> f32 {
+    let d = delay.clamp(2.0, (PITCH_FX_BUF_LEN - 4) as f32);
+    let di = d as usize;
+    let frac = d - di as f32;
+    let i0 = w_idx.wrapping_sub(di) & PITCH_FX_MASK;
+    let i1 = i0.wrapping_sub(1) & PITCH_FX_MASK;
+    buf[i0] + frac * (buf[i1] - buf[i0])
+}
+
+#[inline]
+fn pitch_wsola_snap_delay(
+    buf: &[f32; PITCH_FX_BUF_LEN],
+    w_idx: usize,
+    ref_delay: f32,
+    base_delay: f32,
+) -> f32 {
+    const CORR_LEN: usize = 32;
+    const SEARCH: i32 = 128;
+    let ri = (w_idx.wrapping_sub(ref_delay.clamp(4.0, (PITCH_FX_BUF_LEN - 64) as f32) as usize))
+        & PITCH_FX_MASK;
+    let mut best_d = base_delay;
+    let mut best_corr = -1.0e9_f32;
+    let mut off = -SEARCH;
+    while off <= SEARCH {
+        let cand = (base_delay + off as f32).clamp(64.0, (PITCH_FX_BUF_LEN - 64) as f32);
+        let ci = (w_idx.wrapping_sub(cand as usize)) & PITCH_FX_MASK;
+        let mut dot = 0.0f32;
+        for k in (0..CORR_LEN).step_by(2) {
+            dot += buf[(ri.wrapping_sub(k)) & PITCH_FX_MASK]
+                * buf[(ci.wrapping_sub(k)) & PITCH_FX_MASK];
+        }
+        if dot > best_corr {
+            best_corr = dot;
+            best_d = cand;
+        }
+        off += 8;
+    }
+    best_d
+}
+
+/// Computes diatonic harmony shift in semitones from `detected_midi` given `key (0..11)`,
+/// `scale (0..5)`, and `interval_idx (0..9)`.
+fn diatonic_harmony_semitones(detected_midi: f32, key: usize, scale: usize, interval_idx: usize) -> f32 {
+    if interval_idx == 0 {
+        return -12.0;
+    }
+    if interval_idx == 9 {
+        return 12.0;
+    }
+    const SCALES: [(&[i32], usize); 6] = [
+        (&[0, 2, 4, 5, 7, 9, 11], 7), // Major
+        (&[0, 2, 3, 5, 7, 8, 10], 7), // Minor
+        (&[0, 2, 3, 5, 7, 9, 10], 7), // Dorian
+        (&[0, 2, 4, 5, 7, 9, 10], 7), // Mixolydian
+        (&[0, 2, 3, 5, 7, 8, 11], 7), // Harm Minor
+        (&[0, 2, 4, 7, 9, 12, 14], 5), // Pentatonic
+    ];
+    let (degs, n_deg) = SCALES[scale.min(5)];
+    let midi_i = (detected_midi + 0.5) as i32;
+    let rel = (midi_i - key as i32).rem_euclid(12);
+    let oct_base = midi_i - rel;
+    let mut best_deg = 0usize;
+    let mut best_dist = 99i32;
+    for d in 0..n_deg {
+        let dist = (degs[d] - rel).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_deg = d;
+        }
+    }
+    let deg_delta: i32 = match interval_idx {
+        1 => -5, // -6th
+        2 => -4, // -5th
+        3 => -3, // -4th
+        4 => -2, // -3rd
+        5 => 2,  // +3rd
+        6 => 3,  // +4th
+        7 => 4,  // +5th
+        _ => 5,  // +6th
+    };
+    let tot = best_deg as i32 + deg_delta;
+    let n_i = n_deg as i32;
+    let tgt_oct = tot.div_euclid(n_i);
+    let tgt_deg = tot.rem_euclid(n_i) as usize;
+    let tgt_midi = oct_base + tgt_oct * 12 + degs[tgt_deg];
+    (tgt_midi - midi_i).clamp(-24, 24) as f32
+}
+
+/// Runs a lightweight YIN-style normalized autocorrelation pitch check over the 4x-decimated
+/// mono ring buffer (covering `~75 Hz..1330 Hz` at `sr / 4`).
+fn pitch_fx_detect_midi(st: &mut PitchFxSdram, sr: f32) {
+    const WIN: usize = 64;
+    let fs_d = sr * 0.25;
+    let mut energy = 0.0f32;
+    for k in 0..WIN {
+        let s = st.decim[(st.d_idx.wrapping_sub(k)) & PITCH_DECIM_MASK];
+        energy += s * s;
+    }
+    if energy < 0.004 {
+        return;
+    }
+    let tau_min = ((fs_d / 1320.0) as usize).max(6);
+    let tau_max = ((fs_d / 75.0) as usize).min(PITCH_DECIM_LEN - WIN - 2);
+    let mut running_sum = 0.0f32;
+    let mut best_tau = 0usize;
+    let mut best_cmnd = 1.0f32;
+    let mut prev_cmnd = 1.0f32;
+    for tau in 1..=tau_max {
+        let mut diff = 0.0f32;
+        for k in (0..WIN).step_by(2) {
+            let a = st.decim[(st.d_idx.wrapping_sub(k)) & PITCH_DECIM_MASK];
+            let b = st.decim[(st.d_idx.wrapping_sub(k + tau)) & PITCH_DECIM_MASK];
+            let e = a - b;
+            diff += e * e;
+        }
+        running_sum += diff;
+        let cmnd = if running_sum > 1e-6 {
+            diff * (tau as f32) / running_sum
+        } else {
+            1.0
+        };
+        if tau >= tau_min {
+            if cmnd < 0.16 && cmnd < best_cmnd {
+                best_cmnd = cmnd;
+                best_tau = tau;
+                if prev_cmnd < cmnd && cmnd < 0.12 {
+                    best_tau = tau - 1;
+                    break;
+                }
+            } else if best_tau == 0 && cmnd < best_cmnd {
+                best_cmnd = cmnd;
+                best_tau = tau;
+            }
+        }
+        prev_cmnd = cmnd;
+    }
+    if best_tau >= tau_min && best_cmnd < 0.35 {
+        let freq = fs_d / best_tau as f32;
+        let midi = (69.0 + 12.0 * log2_pos_fast(freq / 440.0)).clamp(36.0, 96.0);
+        let midi_i = (midi + 0.5) as i8;
+        if (midi_i - st.cand_midi).abs() <= 1 {
+            st.cand_count = st.cand_count.saturating_add(1);
+            if st.cand_count >= 2 {
+                st.detected_midi = midi;
+            }
+        } else {
+            st.cand_midi = midi_i;
+            st.cand_count = 1;
+        }
+    }
 }
 
 impl FxLineMemory {
@@ -1259,6 +1509,7 @@ impl FxLineMemory {
             acoustic_sim: crate::acoustic_sim::AcousticSimState::new(),
             micro_doubler: crate::micro_doubler::MicroDoublerBuf::zeroed(),
             spillover: crate::spillover::SpilloverBuf::zeroed(),
+            pitch_fx: PitchFxSdram::zeroed(),
         }
     }
 
@@ -1325,6 +1576,7 @@ impl FxLineMemory {
         self.clear_cab_delay();
         self.acoustic_sim.reset();
         self.micro_doubler.clear();
+        self.pitch_fx.clear();
     }
 }
 
@@ -3501,6 +3753,11 @@ impl DspEngine {
                         if let Some(lines) = self.fx_lines.try_get_mut() {
                             lines.acoustic_sim.process_block(left, right, &slot.params, eff_route, sr);
                         }
+                        blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                    }
+                    0 if (6..=8).contains(&model) => {
+                        let t0 = dwt_cyccnt_inline();
+                        self.run_pitch_fx_stereo(model, left, right, &slot.params, eff_route);
                         blk_other = blk_other.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
                     0 | 1 | 2 => {
@@ -6178,6 +6435,176 @@ impl DspEngine {
     }
 
     /// Polyphonic down-tuning pitch shifter (`Poly Drop`): autocorrelation-aligned dual-grain
+    /// Dual-window Hann/WSOLA pitch FX for PRE slots `6=PITCH`, `7=SMHARM`, `8=EXPPCH`.
+    /// All delay/grain/YIN buffers live strictly inside `FxLineMemory` (`.sdram_bss` on ARM).
+    #[inline(never)]
+    fn run_pitch_fx_stereo(
+        &mut self,
+        model: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        p: &[f32],
+        route: u8,
+    ) {
+        let sr = self.sample_rate.max(44_100) as f32;
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return;
+        }
+        let st = &mut self.fx_lines.get_mut().pitch_fx;
+        if st.last_model != model as u8 {
+            st.clear();
+            st.last_model = model as u8;
+        }
+
+        let (ratio_tgt, mix_tgt, level_tgt, tone_norm, mono_wsola, exp_smooth) = match model {
+            6 => {
+                // PITCH: 0=Semi(-24..24), 1=Detune(-50..50ct), 2=Mix, 3=Tone, 4=Track(0=Mono,1=Poly), 5=Level
+                let semi = if p[0].is_finite() { p[0].clamp(-24.0, 24.0) } else { 0.0 };
+                let detune_ct = if p[1].is_finite() { p[1].clamp(-50.0, 50.0) } else { 0.0 };
+                let mix = norm_0_100(p[2]);
+                let tone = norm_0_100(p[3]);
+                let poly = p[4].is_finite() && p[4] >= 0.5;
+                let lvl = norm_0_100(p[5]) * 2.0;
+                (exp2_f32((semi + detune_ct * 0.01) * (1.0 / 12.0)), mix, lvl, tone, !poly, false)
+            }
+            7 => {
+                // SMHARM: 0=Key(0..11), 1=Scale(0..5), 2=Interval(0..9), 3=Mix, 4=Tone, 5=Level
+                let key = if p[0].is_finite() { ((p[0] + 0.5) as usize).min(11) } else { 0 };
+                let scale = if p[1].is_finite() { ((p[1] + 0.5) as usize).min(5) } else { 0 };
+                let iv = if p[2].is_finite() { ((p[2] + 0.5) as usize).min(9) } else { 5 };
+                let mix = norm_0_100(p[3]);
+                let tone = norm_0_100(p[4]);
+                let lvl = norm_0_100(p[5]) * 2.0;
+                st.harm_shift_semis = diatonic_harmony_semitones(st.detected_midi, key, scale, iv);
+                (exp2_f32(st.harm_shift_semis * (1.0 / 12.0)), mix, lvl, tone, true, false)
+            }
+            _ => {
+                // EXPPCH: 0=Sweep(0..100%), 1=Heel(-24..24), 2=Toe(-24..24), 3=Preset(0..5), 4=Mix, 5=Level
+                let sweep = norm_0_100(p[0]);
+                let preset = if p[3].is_finite() { ((p[3] + 0.5) as usize).min(5) } else { 1 };
+                let (heel, toe) = match preset {
+                    1 => (0.0, 12.0),
+                    2 => (0.0, 24.0),
+                    3 => (0.0, -12.0),
+                    4 => (0.0, -24.0),
+                    5 => (0.0, 7.0),
+                    _ => (
+                        if p[1].is_finite() { p[1].clamp(-24.0, 24.0) } else { 0.0 },
+                        if p[2].is_finite() { p[2].clamp(-24.0, 24.0) } else { 12.0 },
+                    ),
+                };
+                let semi = heel + (toe - heel) * sweep;
+                let mix = norm_0_100(p[4]);
+                let lvl = norm_0_100(p[5]) * 2.0;
+                (exp2_f32(semi * (1.0 / 12.0)), mix, lvl, 0.85, false, true)
+            }
+        };
+
+        if st.mix_s < 0.0 {
+            st.ratio_s = ratio_tgt;
+            st.mix_s = mix_tgt;
+            st.level_s = level_tgt;
+        }
+        let max_ratio = st.ratio_s.max(ratio_tgt);
+        let [aa_b0, aa_b1, aa_b2, aa_a1, aa_a2] = if max_ratio > 1.04 {
+            let fc = (0.34 * sr / max_ratio).clamp(2400.0, 18_500.0);
+            biquad_butterworth_lpf(fc, sr)
+        } else {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        };
+        let tone_hz = 1200.0 + tone_norm * tone_norm * 16_000.0;
+        let tone_alpha = (1.0 - exp2_f32(-6.283_185_5 * 1.442_695 * tone_hz / sr)).clamp(0.05, 0.99);
+        let win_len = if mono_wsola { 1024.0f32 } else { 1280.0f32 };
+        let ratio_coef = if exp_smooth { 0.008f32 } else { 0.04f32 };
+        let proc_l = route != 2;
+        let proc_r = route != 1;
+
+        let mut prev_ph = st.ph;
+        for i in 0..n {
+            let dry_l = if left[i].is_finite() { left[i] } else { 0.0 };
+            let dry_r = if right[i].is_finite() { right[i] } else { 0.0 };
+
+            // Decimated mono feed for Smart Harm autocorrelation pitch tracking.
+            if model == 7 {
+                let mono = 0.5 * (dry_l + dry_r);
+                st.decim_acc += mono;
+                st.decim_phase = st.decim_phase.wrapping_add(1);
+                if st.decim_phase >= 4 {
+                    st.decim_phase = 0;
+                    st.decim[st.d_idx] = st.decim_acc * 0.25;
+                    st.decim_acc = 0.0;
+                    st.d_idx = (st.d_idx + 1) & PITCH_DECIM_MASK;
+                }
+                st.yin_counter = st.yin_counter.wrapping_add(1);
+            }
+
+            // Pre-shift anti-alias Butterworth LPF
+            let al = aa_b0 * dry_l + aa_b1 * st.aa_l[0] + aa_b2 * st.aa_l[1]
+                - aa_a1 * st.aa_l[2]
+                - aa_a2 * st.aa_l[3];
+            st.aa_l = [dry_l, st.aa_l[0], al, st.aa_l[2]];
+            let ar = aa_b0 * dry_r + aa_b1 * st.aa_r[0] + aa_b2 * st.aa_r[1]
+                - aa_a1 * st.aa_r[2]
+                - aa_a2 * st.aa_r[3];
+            st.aa_r = [dry_r, st.aa_r[0], ar, st.aa_r[2]];
+
+            st.buf_l[st.w_idx] = if proc_l { al } else { dry_l };
+            st.buf_r[st.w_idx] = if proc_r { ar } else { dry_r };
+
+            st.ratio_s += ratio_coef * (ratio_tgt - st.ratio_s);
+            st.mix_s += 0.02 * (mix_tgt - st.mix_s);
+            st.level_s += 0.02 * (level_tgt - st.level_s);
+
+            let delta = 1.0 - st.ratio_s;
+            let ph_inc = (st.ratio_s - 1.0).abs() / win_len;
+            st.d0 = (st.d0 + delta).clamp(48.0, (PITCH_FX_BUF_LEN - 64) as f32);
+            st.d1 = (st.d1 + delta).clamp(48.0, (PITCH_FX_BUF_LEN - 64) as f32);
+            st.ph += ph_inc.max(0.000_05);
+            if st.ph >= 1.0 {
+                st.ph -= 1.0;
+            }
+            let base_d = if st.ratio_s >= 1.0 { win_len + 160.0 } else { 128.0 };
+            if st.ph < prev_ph {
+                st.d0 = if mono_wsola {
+                    pitch_wsola_snap_delay(&st.buf_l, st.w_idx, st.d1, base_d)
+                } else {
+                    base_d
+                };
+            }
+            let ph1 = if st.ph >= 0.5 { st.ph - 0.5 } else { st.ph + 0.5 };
+            let prev_ph1 = if prev_ph >= 0.5 { prev_ph - 0.5 } else { prev_ph + 0.5 };
+            if ph1 < prev_ph1 {
+                st.d1 = if mono_wsola {
+                    pitch_wsola_snap_delay(&st.buf_l, st.w_idx, st.d0, base_d)
+                } else {
+                    base_d
+                };
+            }
+            prev_ph = st.ph;
+
+            let w0 = 0.5 * (1.0 - fast_cos_rad(st.ph * core::f32::consts::TAU));
+            let w1 = 1.0 - w0;
+            if proc_l {
+                let wet_l = w0 * pitch_buf_read_frac(&st.buf_l, st.w_idx, st.d0)
+                    + w1 * pitch_buf_read_frac(&st.buf_l, st.w_idx, st.d1);
+                st.tone_l += tone_alpha * (wet_l - st.tone_l);
+                left[i] = (dry_l * (1.0 - st.mix_s) + st.tone_l * st.mix_s) * st.level_s;
+            }
+            if proc_r {
+                let wet_r = w0 * pitch_buf_read_frac(&st.buf_r, st.w_idx, st.d0)
+                    + w1 * pitch_buf_read_frac(&st.buf_r, st.w_idx, st.d1);
+                st.tone_r += tone_alpha * (wet_r - st.tone_r);
+                right[i] = (dry_r * (1.0 - st.mix_s) + st.tone_r * st.mix_s) * st.level_s;
+            }
+            st.w_idx = (st.w_idx + 1) & PITCH_FX_MASK;
+        }
+        if model == 7 && st.yin_counter >= 128 {
+            st.yin_counter = 0;
+            pitch_fx_detect_midi(st, sr);
+        }
+    }
+
     /// Hann-windowed WSOLA overlap-add with transient detection.
     /// Params: `p[0]` Drop (`0..=11 => -1..-12 st`, `12 => Oct+Dry`), `p[1]` Mix (`0..=100%`),
     /// `p[2]` Tracking (`0=Fast 22ms, 1=Smooth 32ms`), `p[3]` Level (`0..=100%`, `50%` = unity).

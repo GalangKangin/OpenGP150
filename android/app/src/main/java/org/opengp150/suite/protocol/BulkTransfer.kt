@@ -13,8 +13,14 @@ object BulkConst {
     const val OP_REBOOT: Byte = 0x06
 
     const val CHUNK_SIZE = 96
+    const val BLE_CHUNK_SIZE = 80
+    const val BLE_RETRY_CHUNK_SIZE = 64
     const val WINDOW_CHUNKS = 4
+    const val BLE_WINDOW_CHUNKS = 2
     const val MAX_WINDOW_RETRIES = 5
+    const val BLE_MAX_WINDOW_RETRIES = 12
+    const val BLE_RETRY_BACKOFF_BASE_MS = 80L
+    const val BLE_RETRY_BACKOFF_MAX_MS = 320L
     const val COMMIT_WATCHDOG_MS = 30_000L
     const val STATUS_POLL_INTERVAL_MS = 1_500L
 }
@@ -130,8 +136,12 @@ object BulkTransferRunner {
         data: ByteArray,
         windowChunks: Int = BulkConst.WINDOW_CHUNKS,
         interChunkDelayMs: Long = 4L,
+        isBle: Boolean = false,
         onProgress: (Float, String) -> Unit,
     ): Result<BulkStatus> {
+        val maxRetries = if (isBle) BulkConst.BLE_MAX_WINDOW_RETRIES else BulkConst.MAX_WINDOW_RETRIES
+        var activeChunkSize = if (isBle) BulkConst.BLE_CHUNK_SIZE else BulkConst.CHUNK_SIZE
+        var activeWindowChunks = if (isBle) windowChunks.coerceIn(1, BulkConst.BLE_WINDOW_CHUNKS) else windowChunks.coerceAtLeast(1)
         val crc32 = crc32Ieee(data)
         val startReq = ByteArray(12)
         startReq[0] = BulkConst.OP_START
@@ -164,9 +174,9 @@ object BulkTransferRunner {
             var winStatus: BulkStatus? = null
             var txBroken = false
 
-            while (cursor < data.size && sentInWin < windowChunks) {
-                val end = (cursor + BulkConst.CHUNK_SIZE).coerceAtMost(data.size)
-                val isWinEnd = end == data.size || sentInWin + 1 == windowChunks
+            while (cursor < data.size && sentInWin < activeWindowChunks) {
+                val end = (cursor + activeChunkSize).coerceAtMost(data.size)
+                val isWinEnd = end == data.size || sentInWin + 1 == activeWindowChunks
                 val chunkPayload = ByteArray(6 + (end - cursor))
                 chunkPayload[0] = BulkConst.OP_CHUNK
                 chunkPayload[1] = if (isWinEnd) 1 else 0
@@ -193,12 +203,24 @@ object BulkTransferRunner {
 
             if (winStatus == null) {
                 windowRetries++
-                if (windowRetries > BulkConst.MAX_WINDOW_RETRIES) {
+                if (isBle) {
+                    activeChunkSize = BulkConst.BLE_RETRY_CHUNK_SIZE
+                    activeWindowChunks = 1
+                }
+                if (windowRetries > maxRetries) {
+                    adapter.sendCommandAndWaitStatus(byteArrayOf(BulkConst.OP_ABORT), 800L)
                     return Result.failure(
                         IllegalStateException(
                             "${adapter.transportLabel} link dropped at $offset/${data.size} B — tap Retry to resume",
                         ),
                     )
+                }
+                if (isBle) {
+                    val backoffMs = minOf(
+                        BulkConst.BLE_RETRY_BACKOFF_MAX_MS,
+                        BulkConst.BLE_RETRY_BACKOFF_BASE_MS shl minOf(windowRetries - 1, 2),
+                    )
+                    delay(backoffMs)
                 }
                 continue
             }
@@ -222,12 +244,24 @@ object BulkTransferRunner {
             } else {
                 offset = confirmed
                 windowRetries++
-                if (windowRetries > BulkConst.MAX_WINDOW_RETRIES) {
+                if (isBle) {
+                    activeChunkSize = BulkConst.BLE_RETRY_CHUNK_SIZE
+                    activeWindowChunks = 1
+                }
+                if (windowRetries > maxRetries) {
+                    adapter.sendCommandAndWaitStatus(byteArrayOf(BulkConst.OP_ABORT), 800L)
                     return Result.failure(
                         IllegalStateException(
-                            "${adapter.transportLabel} chunk loss at $offset/${data.size} B after ${BulkConst.MAX_WINDOW_RETRIES} retries",
+                            "${adapter.transportLabel} chunk loss at $offset/${data.size} B after $maxRetries retries",
                         ),
                     )
+                }
+                if (isBle) {
+                    val backoffMs = minOf(
+                        BulkConst.BLE_RETRY_BACKOFF_MAX_MS,
+                        BulkConst.BLE_RETRY_BACKOFF_BASE_MS shl minOf(windowRetries - 1, 2),
+                    )
+                    delay(backoffMs)
                 }
             }
         }

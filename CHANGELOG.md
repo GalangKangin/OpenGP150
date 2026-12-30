@@ -2,6 +2,17 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.2-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2-hotfix.2...v0.6.2-hotfix.3) (2026-12-30)
+
+### Features & Improvements
+
+* **amp,whitebox,core,ui,android:** retune `DBLCAL` (`Twin Cali Clean`) for classic dual-6L6 headroom sparkle and expand the built-in Whitebox schematic amp library from `8` to `16` gain-matched real-circuit models (`DOM30`, `TWD59`, `PLX68`, `USHI65`, `BTQODS`, `BASS15`, `BS300`, `ACPRE`) grouped by category (`Clean`, `Crunch`, `High-Gain`, `Bass`, `Acoustic`) across pedal LCD, Desktop Suite, and Android Suite; pack `active_schematic_id` high bits into `OWBX` `out[6]` bits `1..=3` keeping `80 B` v1 flash compatibility; real-DI audited across all 16 amps (`median = -24.71 dBFS`, `spread = 12.17 dB`, `0` NaN/Inf, `DC <= 0.00007`, `ACPRE` `-56.09 -> -30.39 dBFS`, `DBLCAL` Bright taper & `PLX68`/`USHI65`/`BTQODS` gain-sweep compression verified, `0 B` DTCM/OCRAM growth)
+* **dsp,pitch,core,ui,android:** add 3 zero-alloc M7F-safe Pitch FX models in `PRE` (`6=PITCH` Pitch Shift `±24 st`, `7=SMHARM` Intelligent Diatonic Harmonizer with 4×-decimated YIN pitch tracker, `8=EXPPCH` smooth click-free EXP Pitch Bender wired to `EXP` target `7`, default `Preset=0 Custom`) with ring buffers placed strictly in `.sdram_bss` (`0 B` DTCM / `0 B` `.ocram_bss` growth)
+* **lcd,stomp,fw,emu:** add unified **Simplified Stomp Edit** screen (`2×6` 12-block chain + 3 inline smooth AA circular rotary Quick Knobs dynamically bound to the highlighted block; `PARA` turn switches block, `K1–K3` edit live, `PARA` press opens paged `BlockParams`, `BACK` returns cleanly to `StompGig`), widen Simplified Stomp preset title display, and add a `2 px` vertical scrollbar to overflowing `Global` sub-pages
+* **fs,hybrid,core,fw,ui,android:** add customizable **Footswitch Mode Filter** (`enabled_fs_modes` 5-bit mask with `>= 1` guard) and **3 Hybrid Mode Sub-Layouts** (`Classic`, `Preset-First`, `Scene + Preset`) in `GlobalSettings` (`WIRE_LEN: 88 -> 90`, backward-compatible decode of `<= 88 B` records, legacy `0x07` cycle preserved on `FootswitchCtrl::update()` / `update_with_hold_mode()`) across LCD `MIDI/EXP` (`GLOBAL_MENU_ITEMS = 41`), Desktop Suite, and Android Suite
+* **ble,ota,otg,desktop,android:** harden Windows `btleplug` BLE transport (explicit timeouts on all async operations, `WithoutResponse -> WithResponse` fallback, safe default chunks `96 B` Windows / `120 B` elsewhere, conservative inter-packet pacing, disconnect EOF reporting), add adaptive BLE OTA chunking/windowing/exponential backoff/abort/resume (`80 -> 64 B`, window `2 -> 1`, up to `12` retries) across Desktop & Android Suites, and add fast-fail TX error checks (`bulkTransfer < 0`) in Android USB-OTG transport
+* **docs,guide,ui,android:** add built-in opaque theme-aware **Quick Guide** (`5-Minute Quick Start` + live-searchable categorized `Amp & FX Character Reference`, 100% trademark-free) across Desktop & Android Suites plus `docs/QUICK_START.md`
+
 ## [0.6.2-hotfix.2](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2-hotfix.1...v0.6.2-hotfix.2) (2026-12-29)
 
 ### Fixes & Improvements

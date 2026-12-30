@@ -33,7 +33,7 @@ class OgpBundleTest {
             drumTone = 72,
         )
         val wire = g.encode()
-        assertEquals(88, wire.size)
+        assertEquals(90, wire.size)
         val dec = GlobalSettings.decode(wire)!!
         assertEquals(g, dec)
         // Hot signal (0.99 linear ~ -0.1 dBFS) should recommend ~-6 dB lower trim

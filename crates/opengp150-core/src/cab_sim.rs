@@ -55,16 +55,25 @@ impl WhiteboxCabId {
                     ReactiveCabLoad::OpenBack_2x12 => Self::CaliSilver2x12,
                     ReactiveCabLoad::FlatResistive => Self::BritVCone4x12,
                     ReactiveCabLoad::Matched => match amp {
-                        BuiltinAmpId::CaliDoubleClean | BuiltinAmpId::DualTreadCh1 => {
-                            Self::CaliSilver2x12
+                        BuiltinAmpId::CaliDoubleClean
+                        | BuiltinAmpId::DualTreadCh1
+                        | BuiltinAmpId::BoutiqueOds => Self::CaliSilver2x12,
+                        BuiltinAmpId::BritChime30 | BuiltinAmpId::BritDom30 => {
+                            Self::CobaltBell2x12
                         }
-                        BuiltinAmpId::BritChime30 => Self::CobaltBell2x12,
-                        BuiltinAmpId::BritStack800 => Self::GreenCone4x12,
-                        BuiltinAmpId::CitrusRoar120 => Self::CitrusHeavy4x12,
+                        BuiltinAmpId::Tweed59 | BuiltinAmpId::AcousticStudioPre => {
+                            Self::TweedPine1x12
+                        }
+                        BuiltinAmpId::BritStack800 | BuiltinAmpId::BritPlex68 => {
+                            Self::GreenCone4x12
+                        }
+                        BuiltinAmpId::CitrusRoar120
+                        | BuiltinAmpId::StudioBass15
+                        | BuiltinAmpId::TubeBass300 => Self::CitrusHeavy4x12,
                         BuiltinAmpId::SoloLead100 => Self::BritVCone4x12,
-                        BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => {
-                            Self::Oversized4x12
-                        }
+                        BuiltinAmpId::DualTreadCh2
+                        | BuiltinAmpId::DualTreadCh3
+                        | BuiltinAmpId::UsHigh65 => Self::Oversized4x12,
                     },
                 },
                 None => Self::CaliSilver2x12,
@@ -101,12 +110,19 @@ impl WhiteboxCabId {
 
     pub const fn matched_for_amp(amp: BuiltinAmpId) -> Self {
         match amp {
-            BuiltinAmpId::CaliDoubleClean | BuiltinAmpId::DualTreadCh1 => Self::CaliSilver2x12,
-            BuiltinAmpId::BritChime30 => Self::CobaltBell2x12,
-            BuiltinAmpId::BritStack800 => Self::GreenCone4x12,
-            BuiltinAmpId::CitrusRoar120 => Self::CitrusHeavy4x12,
+            BuiltinAmpId::CaliDoubleClean
+            | BuiltinAmpId::DualTreadCh1
+            | BuiltinAmpId::BoutiqueOds => Self::CaliSilver2x12,
+            BuiltinAmpId::BritChime30 | BuiltinAmpId::BritDom30 => Self::CobaltBell2x12,
+            BuiltinAmpId::Tweed59 | BuiltinAmpId::AcousticStudioPre => Self::TweedPine1x12,
+            BuiltinAmpId::BritStack800 | BuiltinAmpId::BritPlex68 => Self::GreenCone4x12,
+            BuiltinAmpId::CitrusRoar120
+            | BuiltinAmpId::StudioBass15
+            | BuiltinAmpId::TubeBass300 => Self::CitrusHeavy4x12,
             BuiltinAmpId::SoloLead100 => Self::BritVCone4x12,
-            BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => Self::Oversized4x12,
+            BuiltinAmpId::DualTreadCh2
+            | BuiltinAmpId::DualTreadCh3
+            | BuiltinAmpId::UsHigh65 => Self::Oversized4x12,
         }
     }
 }

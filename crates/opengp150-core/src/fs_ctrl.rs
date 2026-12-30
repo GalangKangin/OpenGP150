@@ -46,6 +46,8 @@ pub enum FsAction {
     StompPress(usize),
     /// Momentary/latching stomp switch release (`0 = FS A, 1 = FS B`).
     StompRelease(usize),
+    /// Toggle Hybrid `Preset-First` Stomp/Scene view (`Tap FS B` in `HYBRID_LAYOUT_PRESET_FIRST`).
+    HybridStompSceneToggle,
 }
 
 /// Active screen context affecting `FS A` / `FS B` gesture bindings.
@@ -137,9 +139,66 @@ impl FootswitchCtrl {
         }
     }
 
-    /// Advances state machine using the default `FS A+B` hold mode (`Direct Looper`).
-    /// Kept for full backward compatibility; callers with `GlobalSettings` should use
-    /// [`Self::update_with_hold_mode`].
+    /// Returns the next enabled footswitch mode (`0=Preset, 1=Stomp, 2=Scene, 3=Hybrid, 4=Setlist`)
+    /// respecting the 5-bit `enabled_mask` (fallback `0x01` if empty so modes are never trapped).
+    #[inline]
+    pub const fn next_enabled_mode(current: u8, enabled_mask: u8) -> u8 {
+        let mask = enabled_mask & crate::DEFAULT_ENABLED_FS_MODES;
+        let eff = if mask == 0 { 0x01 } else { mask };
+        let start = if current > 4 { 0 } else { current };
+        let mut step = 1u8;
+        while step <= 5 {
+            let cand = (start + step) % 5;
+            if (eff & (1u8 << cand)) != 0 {
+                return cand;
+            }
+            step += 1;
+        }
+        0
+    }
+
+    /// Filtered `FS A+B Hold = Cycle Modes` step over enabled modes (`Stomp -> Scene -> Preset -> Hybrid -> Setlist -> Looper -> ...`).
+    /// Returns `(next_fs_mode, enter_looper)`.
+    #[inline]
+    pub const fn next_cycle_all_mode_filtered(
+        current: u8,
+        in_looper: bool,
+        enabled_mask: u8,
+    ) -> (u8, bool) {
+        const ORDER: [u8; 5] = [1, 2, 0, 3, 4];
+        let mask = enabled_mask & crate::DEFAULT_ENABLED_FS_MODES;
+        let eff = if mask == 0 { 0x01 } else { mask };
+        if in_looper {
+            let mut i = 0;
+            while i < 5 {
+                if (eff & (1u8 << ORDER[i])) != 0 {
+                    return (ORDER[i], false);
+                }
+                i += 1;
+            }
+            return (0, false);
+        }
+        let mut pos = 5usize;
+        let mut i = 0;
+        while i < 5 {
+            if ORDER[i] == current {
+                pos = i;
+                break;
+            }
+            i += 1;
+        }
+        let mut j = if pos < 5 { pos + 1 } else { 0 };
+        while j < 5 {
+            if (eff & (1u8 << ORDER[j])) != 0 {
+                return (ORDER[j], false);
+            }
+            j += 1;
+        }
+        (if current > 4 { 4 } else { current }, true)
+    }
+
+    /// Advances state machine using the default `FS A+B` hold mode (`Direct Looper`),
+    /// all 5 modes enabled (`0x1F`), and `Classic` hybrid layout (`0`).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -150,7 +209,7 @@ impl FootswitchCtrl {
         fs_mode: u8,
         momentary_mask: u8,
     ) -> FsAction {
-        self.update_with_hold_mode(
+        self.update_with_config(
             sw_mask,
             now_ms,
             ctx,
@@ -158,14 +217,13 @@ impl FootswitchCtrl {
             fs_mode,
             momentary_mask,
             crate::FS_AB_HOLD_DIRECT_LOOPER,
+            0x07, // legacy Preset | Stomp | Scene 3-mode quick cycle
+            crate::HYBRID_LAYOUT_CLASSIC,
         )
     }
 
-    /// Advances state machine for current debounced footswitch bitmask (`FS_BIT_A | FS_BIT_B`).
-    /// `momentary_mask` flags switches whose stomp binding uses momentary (`behavior == 1`) semantics
-    /// so press/release fires immediately without hold delay.
-    /// `fs_ab_hold_mode`: `0 = Direct Looper` (toggle Looper from any context),
-    /// `1 = Cycle Modes` (`Stomp -> Scene -> Preset -> Looper -> Stomp`, never trapped in Looper).
+    /// Advances state machine with configurable `fs_ab_hold_mode` (default mode mask `0x1F`,
+    /// `Classic` hybrid layout `0`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_with_hold_mode(
         &mut self,
@@ -176,6 +234,34 @@ impl FootswitchCtrl {
         fs_mode: u8,
         momentary_mask: u8,
         fs_ab_hold_mode: u8,
+    ) -> FsAction {
+        self.update_with_config(
+            sw_mask,
+            now_ms,
+            ctx,
+            tuner_enabled,
+            fs_mode,
+            momentary_mask,
+            fs_ab_hold_mode,
+            0x07, // legacy Preset | Stomp | Scene 3-mode quick cycle
+            crate::HYBRID_LAYOUT_CLASSIC,
+        )
+    }
+
+    /// Full state-machine entry point supporting `fs_ab_hold_mode`, `enabled_fs_modes` (`5-bit`),
+    /// and `hybrid_layout` (`0=Classic, 1=Preset-First, 2=Scene+Preset`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_config(
+        &mut self,
+        sw_mask: u8,
+        now_ms: u32,
+        ctx: FsContext,
+        tuner_enabled: bool,
+        fs_mode: u8,
+        momentary_mask: u8,
+        fs_ab_hold_mode: u8,
+        enabled_fs_modes: u8,
+        hybrid_layout: u8,
     ) -> FsAction {
         let mask = sw_mask & (FS_BIT_A | FS_BIT_B);
         let rising = mask & !self.prev_mask;
@@ -288,11 +374,15 @@ impl FootswitchCtrl {
             } else if ctx != FsContext::Drum && !self.b_hold_fired && held >= FS_HOLD_MS {
                 self.b_hold_fired = true;
                 self.suppress_release_mask |= FS_BIT_B;
-                let next_mode = match fs_mode {
-                    0 => 1, // PRESET -> STOMP
-                    1 => 2, // STOMP -> SCENE
-                    _ => 0, // SCENE / HYBRID -> PRESET
-                };
+                if fs_mode == 3 && hybrid_layout == crate::HYBRID_LAYOUT_PRESET_FIRST {
+                    self.tap_tempo_active = true;
+                    self.tap_tempo_until_ms = now_ms.wrapping_add(TAP_TEMPO_TIMEOUT_MS);
+                    return FsAction::TapTempoHit;
+                }
+                if fs_mode == 3 && hybrid_layout == crate::HYBRID_LAYOUT_SCENE_PRESET {
+                    return FsAction::StepPreset(1);
+                }
+                let next_mode = Self::next_enabled_mode(fs_mode, enabled_fs_modes);
                 self.mode_toast_code = next_mode;
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
                 self.tap_tempo_active = false;
@@ -309,6 +399,14 @@ impl FootswitchCtrl {
             if !self.a_hold_fired && held >= FS_HOLD_MS {
                 self.a_hold_fired = true;
                 self.suppress_release_mask |= FS_BIT_A;
+                if fs_mode == 3
+                    && matches!(
+                        hybrid_layout,
+                        crate::HYBRID_LAYOUT_PRESET_FIRST | crate::HYBRID_LAYOUT_SCENE_PRESET
+                    )
+                {
+                    return FsAction::StepPreset(-1);
+                }
                 self.tap_tempo_active = true;
                 self.tap_tempo_until_ms = now_ms.wrapping_add(TAP_TEMPO_TIMEOUT_MS);
                 return FsAction::TapTempoHit;
@@ -333,7 +431,13 @@ impl FootswitchCtrl {
                     _ => match fs_mode {
                         1 => FsAction::StompPress(0),
                         2 => FsAction::StepScene(3), // Prev scene (S1..S4)
-                        3 => FsAction::StepPreset(1),
+                        3 => {
+                            if hybrid_layout == crate::HYBRID_LAYOUT_SCENE_PRESET {
+                                FsAction::StepScene(3)
+                            } else {
+                                FsAction::StepPreset(1)
+                            }
+                        }
                         _ => FsAction::StepPreset(-1),
                     },
                 };
@@ -355,7 +459,14 @@ impl FootswitchCtrl {
                     FsContext::Drum => FsAction::DrumTap,
                     _ => match fs_mode {
                         1 => FsAction::StompPress(1),
-                        2 | 3 => FsAction::StepScene(1), // Next scene (S1..S4)
+                        2 => FsAction::StepScene(1), // Next scene (S1..S4)
+                        3 => {
+                            if hybrid_layout == crate::HYBRID_LAYOUT_PRESET_FIRST {
+                                FsAction::HybridStompSceneToggle
+                            } else {
+                                FsAction::StepScene(1)
+                            }
+                        }
                         _ => FsAction::StepPreset(1),
                     },
                 };

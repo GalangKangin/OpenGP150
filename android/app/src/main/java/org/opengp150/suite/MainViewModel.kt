@@ -1425,7 +1425,7 @@ class MainViewModel : ViewModel() {
     }
 
     fun selectBuiltinSchematic(ampId: Int) {
-        val id = ampId.coerceIn(0, 7)
+        val id = ampId.coerceIn(0, org.opengp150.suite.protocol.WhiteboxCatalog.BUILTIN_AMP_COUNT - 1)
         whiteboxInspectIdx = id
         val cur = _whiteboxSpec.value
         val next = if (whiteboxAutoSeed) {
@@ -1447,7 +1447,7 @@ class MainViewModel : ViewModel() {
     }
 
     fun seedCustomFromInspected() {
-        val id = whiteboxInspectIdx.coerceIn(0, 7)
+        val id = whiteboxInspectIdx.coerceIn(0, org.opengp150.suite.protocol.WhiteboxCatalog.BUILTIN_AMP_COUNT - 1)
         val cur = _whiteboxSpec.value
         val seeded = org.opengp150.suite.protocol.WhiteboxSpec.fromBuiltin(id, enabled = cur.enabled)
             .copy(routingOrder = cur.routingOrder, midStackSplit = cur.midStackSplit)

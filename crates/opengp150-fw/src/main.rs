@@ -3350,6 +3350,16 @@ mod bare_metal {
             34 => {
                 g.fs_ab_hold_mode = u8::from(g.fs_ab_hold_mode == 0);
             }
+            35..=39 => {
+                let bit = 1u8 << (item_idx - 35);
+                let next = g.enabled_fs_modes ^ bit;
+                if (next & 0x1F) != 0 {
+                    g.enabled_fs_modes = next & 0x1F;
+                }
+            }
+            40 => {
+                g.hybrid_layout = (g.hybrid_layout as i32 + d).rem_euclid(3) as u8;
+            }
             _ => return false,
         }
         true
@@ -4892,6 +4902,50 @@ mod bare_metal {
                             ui_dirty = true;
                         } else {
                         match panel.page {
+                            lpspi::UiPage::Home
+                                if node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED
+                                    && node.global.footswitch_mode == 1 =>
+                            {
+                                let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
+                                let descs = effect_param_descs(eid, sel);
+                                let mut any_changed = false;
+                                let mut needs_muted = false;
+                                for (k, &dk) in knob_deltas.iter().enumerate() {
+                                    if dk != 0
+                                        && let Some(d) = descs.get(k)
+                                        && param_needs_muted_switch(eid, sel, d.param_idx as usize)
+                                    {
+                                        needs_muted = true;
+                                    }
+                                }
+                                if needs_muted {
+                                    begin_preset_switch(node);
+                                }
+                                let mut apply = || {
+                                    for (k, &dk) in knob_deltas.iter().enumerate() {
+                                        if dk != 0 && k < descs.len() {
+                                            adjust_block_param(node, sel, k, dk);
+                                            any_changed = true;
+                                        }
+                                    }
+                                    if any_changed {
+                                        node.save_active_to_bank_if_auto();
+                                    }
+                                    node.dsp.slots[sel].effect_id
+                                };
+                                let new_eid = if needs_muted {
+                                    let e = apply();
+                                    finish_switch_fade_in(node);
+                                    e
+                                } else {
+                                    with_irq_off(apply)
+                                };
+                                if any_changed {
+                                    sync_panel_param_menu_eid(&mut panel, new_eid, false);
+                                    pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                                }
+                            }
                             lpspi::UiPage::Home => {
                                 let targets = with_irq_off(|| node.global.home_quick_knobs);
                                 step_custom_quick_knobs(
@@ -6341,7 +6395,7 @@ mod bare_metal {
                                                         panel.param_editing = false;
                                                         full_clear_next = true;
                                                     }
-                                                } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32 | 34) {
+                                                } else if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32 | 34 | 35 | 36 | 37 | 38 | 39 | 40) {
                                                     let (_, should_persist) = apply_global_panel_step(
                                                         node, &mut panel, bt, cur, 1,
                                                     );
@@ -6506,7 +6560,7 @@ mod bare_metal {
                             * opengp150_core::fs_ctrl::FS_BIT_B;
                         m0 | m1
                     });
-                    let fs_act = fs_ctrl.update_with_hold_mode(
+                    let fs_act = fs_ctrl.update_with_config(
                         fs_mask,
                         now_ms,
                         fs_ctx,
@@ -6514,6 +6568,8 @@ mod bare_metal {
                         node.global.footswitch_mode,
                         mom_mask,
                         node.global.fs_ab_hold_mode,
+                        node.global.enabled_fs_modes,
+                        node.global.hybrid_layout,
                     );
                     match fs_act {
                         opengp150_core::fs_ctrl::FsAction::None => {}
@@ -6557,15 +6613,12 @@ mod bare_metal {
                             }
                             ui_dirty = true;
                         }
-                        opengp150_core::fs_ctrl::FsAction::CycleQuickMode(next_mode) => {
+                        opengp150_core::fs_ctrl::FsAction::CycleQuickMode(_next_mode) => {
                             let eff_mode = with_irq_off(|| {
-                                let m = if node.global.setlist_in_cycle && node.global.footswitch_mode == 2 {
-                                    4
-                                } else if node.global.footswitch_mode == 4 {
-                                    0
-                                } else {
-                                    next_mode
-                                };
+                                let m = opengp150_core::fs_ctrl::FootswitchCtrl::next_enabled_mode(
+                                    node.global.footswitch_mode,
+                                    node.global.enabled_fs_modes,
+                                );
                                 node.global.footswitch_mode = m;
                                 m
                             });
@@ -6589,10 +6642,12 @@ mod bare_metal {
                         }
                         opengp150_core::fs_ctrl::FsAction::CycleAllMode => {
                             let in_looper = panel.page == lpspi::UiPage::Looper;
-                            let (next_mode, enter_looper) = opengp150_core::fs_ctrl::FootswitchCtrl::next_cycle_all_mode(
-                                node.global.footswitch_mode,
-                                in_looper,
-                            );
+                            let (next_mode, enter_looper) =
+                                opengp150_core::fs_ctrl::FootswitchCtrl::next_cycle_all_mode_filtered(
+                                    node.global.footswitch_mode,
+                                    in_looper,
+                                    node.global.enabled_fs_modes,
+                                );
                             if enter_looper {
                                 panel.looper_return_page = panel.page;
                                 panel.nav.record_enter_overlay(panel.page);
@@ -6619,6 +6674,30 @@ mod bare_metal {
                             panel.param_editing = false;
                             full_clear_next = true;
                             ui_dirty = true;
+                        }
+                        opengp150_core::fs_ctrl::FsAction::HybridStompSceneToggle => {
+                            let has_fsb_stomp = with_irq_off(|| node.midi_cfg.stomps[1].enabled);
+                            if has_fsb_stomp {
+                                let prev_fs_mode = node.global.footswitch_mode;
+                                let out = with_irq_off(|| node.trigger_stomp_slot(1, true, None, now_ms));
+                                apply_midi_outcome_side_effects(
+                                    node,
+                                    bt,
+                                    &mut panel,
+                                    &mut pending_bank_save,
+                                    &mut global_save_due_ms,
+                                    &mut ui_dirty,
+                                    &mut full_clear_next,
+                                    now_ms,
+                                    prev_fs_mode,
+                                    &out,
+                                );
+                            } else {
+                                let next_sc = if node.active_scenes.active_scene == 0 { 1 } else { 0 };
+                                PENDING_SCENE_IDX.store(next_sc, Ordering::Release);
+                                pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
+                                ui_dirty = true;
+                            }
                         }
                         opengp150_core::fs_ctrl::FsAction::TapTempoHit => {
                             with_irq_off(|| {

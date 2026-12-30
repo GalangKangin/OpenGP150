@@ -91,6 +91,7 @@ import org.opengp150.suite.protocol.OtaUpdater
 import org.opengp150.suite.transport.TransportKind
 import org.opengp150.suite.ui.MidiMapperScreen
 import org.opengp150.suite.ui.OpenGp150Theme
+import org.opengp150.suite.ui.QuickGuideDialog
 import org.opengp150.suite.ui.RigScreen
 import org.opengp150.suite.ui.SettingsTunerScreen
 import org.opengp150.suite.ui.StompDeckScreen
@@ -141,6 +142,7 @@ class MainActivity : ComponentActivity() {
                 }
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 var showWhitebox by rememberSaveable { mutableStateOf(false) }
+                var showQuickGuide by rememberSaveable { mutableStateOf(false) }
                 val snackbarHostState = remember { SnackbarHostState() }
                 LaunchedEffect(vm.toastSeq) {
                     val msg = vm.transientToast ?: return@LaunchedEffect
@@ -189,6 +191,7 @@ class MainActivity : ComponentActivity() {
                             batteryCharging = vm.batteryCharging,
                             exp1BActive = vm.exp1BActive,
                             onBleClick = requestBleConnect,
+                            onQuickGuideClick = { showQuickGuide = true },
                         )
                     },
                     bottomBar = {
@@ -264,6 +267,10 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
+                    }
+
+                    if (showQuickGuide) {
+                        QuickGuideDialog(onDismiss = { showQuickGuide = false })
                     }
 
                     if (vm.showBleDialog) {

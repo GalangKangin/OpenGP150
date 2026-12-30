@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use btleplug::api::{Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
+use btleplug::api::{Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures::stream::StreamExt;
 use opengp150_core::bt_proto::BleMidiParser;
@@ -134,11 +134,83 @@ fn ble_runtime() -> Result<&'static Runtime, String> {
 }
 
 pub fn ble_chunk_size() -> usize {
+    #[cfg(target_os = "windows")]
+    const DEFAULT_BLE_CHUNK: usize = 96;
+    #[cfg(not(target_os = "windows"))]
+    const DEFAULT_BLE_CHUNK: usize = 120;
     std::env::var("OPENGP150_BLE_CHUNK")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n.clamp(20, 512))
-        .unwrap_or(180)
+        .unwrap_or(DEFAULT_BLE_CHUNK)
+}
+
+#[inline]
+fn ble_inter_packet_gap(multi_pkt: bool) -> Duration {
+    #[cfg(target_os = "windows")]
+    {
+        if multi_pkt {
+            Duration::from_millis(12)
+        } else {
+            Duration::from_millis(8)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if multi_pkt {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(6)
+        }
+    }
+}
+
+#[inline]
+fn preferred_write_type(ch: &Characteristic) -> WriteType {
+    if ch.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) {
+        WriteType::WithoutResponse
+    } else {
+        WriteType::WithResponse
+    }
+}
+
+#[inline]
+fn can_fallback_write_with_response(ch: &Characteristic) -> bool {
+    ch.properties.contains(CharPropFlags::WRITE)
+}
+
+async fn write_ble_with_fallback(
+    peripheral: &Peripheral,
+    midi_char: &Characteristic,
+    pkt: &[u8],
+    force_with_response: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let wt = if force_with_response.load(Ordering::Relaxed) {
+        WriteType::WithResponse
+    } else {
+        preferred_write_type(midi_char)
+    };
+    let res = tokio::time::timeout(timeout, peripheral.write(midi_char, pkt, wt))
+        .await
+        .map_err(|_| "BLE MIDI write timed out".to_string())?;
+    match res {
+        Ok(()) => Ok(()),
+        Err(e)
+            if wt == WriteType::WithoutResponse
+                && can_fallback_write_with_response(midi_char) =>
+        {
+            force_with_response.store(true, Ordering::Relaxed);
+            tokio::time::timeout(
+                timeout,
+                peripheral.write(midi_char, pkt, WriteType::WithResponse),
+            )
+            .await
+            .map_err(|_| "BLE MIDI WriteWithResponse fallback timed out".to_string())?
+            .map_err(|e2| format!("BLE MIDI write failed (WithoutResponse: {e}; WithResponse: {e2})"))
+        }
+        Err(e) => Err(format!("BLE MIDI write failed: {e}")),
+    }
 }
 
 /// Packs one raw MIDI message (SysEx `F0..F7` or short 1..3-byte channel/real-time message)
@@ -217,21 +289,21 @@ async fn find_ble_candidates(
     scan_duration: Duration,
 ) -> Result<Vec<(Peripheral, BleDeviceInfo)>, String> {
     let midi_svc = Uuid::parse_str(BLE_MIDI_SERVICE_UUID_STR).map_err(|e| e.to_string())?;
-    adapter
-        .start_scan(ScanFilter::default())
+    tokio::time::timeout(Duration::from_secs(5), adapter.start_scan(ScanFilter::default()))
         .await
+        .map_err(|_| "BLE scan start timed out (check Bluetooth adapter state)".to_string())?
         .map_err(|e| format!("BLE scan start failed (check Bluetooth permissions): {e}"))?;
     tokio::time::sleep(scan_duration).await;
-    let _ = adapter.stop_scan().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), adapter.stop_scan()).await;
 
-    let peripherals = adapter
-        .peripherals()
+    let peripherals = tokio::time::timeout(Duration::from_secs(4), adapter.peripherals())
         .await
+        .map_err(|_| "BLE peripheral listing timed out".to_string())?
         .map_err(|e| format!("BLE peripheral listing failed: {e}"))?;
 
     let mut out = Vec::new();
     for p in peripherals {
-        let Ok(Some(props)) = p.properties().await else {
+        let Ok(Ok(Some(props))) = tokio::time::timeout(Duration::from_secs(2), p.properties()).await else {
             continue;
         };
         let raw_name = props.local_name.unwrap_or_default();
@@ -320,19 +392,19 @@ impl BleMidiBridge {
                 }
             })?;
 
-            if !peripheral
-                .is_connected()
+            let is_conn = tokio::time::timeout(Duration::from_secs(3), peripheral.is_connected())
                 .await
-                .map_err(|e| format!("BLE state check failed: {e}"))?
-            {
-                peripheral
-                    .connect()
+                .map_err(|_| "BLE state check timed out".to_string())?
+                .map_err(|e| format!("BLE state check failed: {e}"))?;
+            if !is_conn {
+                tokio::time::timeout(Duration::from_secs(10), peripheral.connect())
                     .await
+                    .map_err(|_| format!("BLE connect to '{}' timed out", info.name))?
                     .map_err(|e| format!("BLE connect to '{}' failed: {e}", info.name))?;
             }
-            peripheral
-                .discover_services()
+            tokio::time::timeout(Duration::from_secs(10), peripheral.discover_services())
                 .await
+                .map_err(|_| format!("BLE GATT discovery timed out on '{}'", info.name))?
                 .map_err(|e| format!("BLE GATT discovery failed: {e}"))?;
             let midi_char = peripheral
                 .characteristics()
@@ -341,13 +413,13 @@ impl BleMidiBridge {
                 .ok_or_else(|| {
                     format!("'{}' has no BLE-MIDI characteristic ({BLE_MIDI_CHAR_UUID_STR}).", info.name)
                 })?;
-            let mut notif_stream = peripheral
-                .notifications()
+            let mut notif_stream = tokio::time::timeout(Duration::from_secs(5), peripheral.notifications())
                 .await
+                .map_err(|_| "BLE notification stream timed out".to_string())?
                 .map_err(|e| format!("BLE notification stream failed: {e}"))?;
-            peripheral
-                .subscribe(&midi_char)
+            tokio::time::timeout(Duration::from_secs(5), peripheral.subscribe(&midi_char))
                 .await
+                .map_err(|_| "BLE MIDI subscribe timed out".to_string())?
                 .map_err(|e| format!("BLE MIDI subscribe failed: {e}"))?;
 
             let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -417,6 +489,7 @@ pub struct BleMidiTransport {
     pub device_name: String,
     peripheral: Peripheral,
     midi_char: Characteristic,
+    force_with_response: Arc<AtomicBool>,
     last_tx: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
     tx_queue: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -462,19 +535,19 @@ impl BleMidiTransport {
                     None => "No GP-150 BLE MIDI peripheral found. Enable Bluetooth on the GP-150 (GLOBAL SETUP -> Bluetooth ON) and retry.".to_string(),
                 })?;
 
-            if !peripheral
-                .is_connected()
+            let is_conn = tokio::time::timeout(Duration::from_secs(3), peripheral.is_connected())
                 .await
-                .map_err(|e| format!("BLE state check failed: {e}"))?
-            {
-                peripheral
-                    .connect()
+                .map_err(|_| "BLE state check timed out".to_string())?
+                .map_err(|e| format!("BLE state check failed: {e}"))?;
+            if !is_conn {
+                tokio::time::timeout(Duration::from_secs(10), peripheral.connect())
                     .await
+                    .map_err(|_| format!("BLE connect to '{}' timed out", info.name))?
                     .map_err(|e| format!("BLE connect to '{}' failed: {e}", info.name))?;
             }
-            peripheral
-                .discover_services()
+            tokio::time::timeout(Duration::from_secs(10), peripheral.discover_services())
                 .await
+                .map_err(|_| format!("BLE GATT discovery timed out on '{}'", info.name))?
                 .map_err(|e| format!("BLE GATT discovery failed: {e}"))?;
 
             let midi_char = peripheral
@@ -488,13 +561,13 @@ impl BleMidiTransport {
                     )
                 })?;
 
-            let mut notif_stream = peripheral
-                .notifications()
+            let mut notif_stream = tokio::time::timeout(Duration::from_secs(5), peripheral.notifications())
                 .await
+                .map_err(|_| "BLE notification stream timed out".to_string())?
                 .map_err(|e| format!("BLE notification stream failed: {e}"))?;
-            peripheral
-                .subscribe(&midi_char)
+            tokio::time::timeout(Duration::from_secs(5), peripheral.subscribe(&midi_char))
                 .await
+                .map_err(|_| "BLE MIDI subscribe timed out".to_string())?
                 .map_err(|e| format!("BLE MIDI subscribe failed: {e}"))?;
             tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -507,7 +580,12 @@ impl BleMidiTransport {
                     tokio::select! {
                         _ = &mut shutdown_rx => break,
                         maybe = notif_stream.next() => {
-                            let Some(notif) = maybe else { break; };
+                            let Some(notif) = maybe else {
+                                if !is_shutting_down() {
+                                    let _ = tx.send(Err("BLE MIDI notification stream closed (device disconnected or subscription dropped) — please reconnect.".to_string()));
+                                }
+                                break;
+                            };
                             if notif.uuid != midi_char_uuid || notif.value.is_empty() {
                                 continue;
                             }
@@ -543,13 +621,19 @@ impl BleMidiTransport {
                 }
             });
 
+            let force_with_response = Arc::new(AtomicBool::new(
+                !midi_char
+                    .properties
+                    .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE),
+            ));
             let last_tx = Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
             let (tx_queue_tx, mut tx_queue_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
             let tx_peripheral = peripheral.clone();
             let tx_char = midi_char.clone();
             let tx_last = Arc::clone(&last_tx);
+            let tx_fwr = Arc::clone(&force_with_response);
             let tx_worker = tokio::spawn(async move {
-                const MIN_GAP: Duration = Duration::from_millis(6);
+                let min_gap = ble_inter_packet_gap(false);
                 while let Some(pkt) = tx_queue_rx.recv().await {
                     if is_shutting_down() {
                         break;
@@ -557,13 +641,16 @@ impl BleMidiTransport {
                     let mut guard = tx_last.lock().await;
                     if let Some(prev) = *guard {
                         let elapsed = prev.elapsed();
-                        if elapsed < MIN_GAP {
-                            tokio::time::sleep(MIN_GAP - elapsed).await;
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
                         }
                     }
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(300),
-                        tx_peripheral.write(&tx_char, &pkt, WriteType::WithoutResponse),
+                    let _ = write_ble_with_fallback(
+                        &tx_peripheral,
+                        &tx_char,
+                        &pkt,
+                        &tx_fwr,
+                        Duration::from_millis(600),
                     )
                     .await;
                     *guard = Some(tokio::time::Instant::now());
@@ -574,6 +661,7 @@ impl BleMidiTransport {
                 device_name: info.name,
                 peripheral,
                 midi_char,
+                force_with_response,
                 last_tx,
                 tx_queue: Some(tx_queue_tx),
                 shutdown_tx: Some(shutdown_tx),
@@ -609,13 +697,10 @@ impl BleMidiTransport {
         }
         let peripheral = self.peripheral.clone();
         let midi_char = self.midi_char.clone();
+        let force_with_response = Arc::clone(&self.force_with_response);
         let last_tx = Arc::clone(&self.last_tx);
         rt.block_on(async move {
-            let min_gap = if pkts.len() > 1 {
-                Duration::from_millis(10)
-            } else {
-                Duration::from_millis(6)
-            };
+            let min_gap = ble_inter_packet_gap(pkts.len() > 1);
             let mut guard = last_tx.lock().await;
             for pkt in &pkts {
                 if is_shutting_down() {
@@ -627,13 +712,14 @@ impl BleMidiTransport {
                         tokio::time::sleep(min_gap - elapsed).await;
                     }
                 }
-                tokio::time::timeout(
+                write_ble_with_fallback(
+                    &peripheral,
+                    &midi_char,
+                    pkt,
+                    &force_with_response,
                     Duration::from_millis(1200),
-                    peripheral.write(&midi_char, pkt, WriteType::WithoutResponse),
                 )
-                .await
-                .map_err(|_| "BLE MIDI write timed out".to_string())?
-                .map_err(|e| format!("BLE MIDI write failed: {e}"))?;
+                .await?;
                 *guard = Some(tokio::time::Instant::now());
             }
             Ok(())

@@ -4,12 +4,12 @@
 
 Open-source bare-metal firmware, real-time guitar DSP engine, NAM A2-Lite / Whitebox / UPOLS IR processor, and cross-platform controller suite for the **GP-150** (NXP i.MX RT1062 Cortex-M7F).
 
-[![Release](https://img.shields.io/badge/Release-v0.6.2--hotfix.2-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
+[![Release](https://img.shields.io/badge/Release-v0.6.2--hotfix.3-orange.svg?style=flat-square)](https://github.com/GalangKangin/OpenGP150/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 [![Live Web Simulator](https://img.shields.io/badge/Live_Sim-Rust_WASM-2ea44f.svg?style=flat-square)](https://galangkangin.github.io/OpenGP150/)
 ![Platforms](https://img.shields.io/badge/Suite-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20Qt6%20%C2%B7%20Android-4c566a.svg?style=flat-square)
 
-**Status:** Release `0.6.2-hotfix.2` (`Build #2026122905`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
+**Status:** Release `0.6.2-hotfix.3` (`Build #2026123001`) · **License:** GNU General Public License v3.0 (`GPL-3.0-only`) <!-- x-release-please-version -->
 
 [Website & Live Web Sim](https://galangkangin.github.io/OpenGP150/) · [Releases](https://github.com/GalangKangin/OpenGP150/releases) · [Hardware Safety](docs/HARDWARE_SAFETY.md) · [Changelog](CHANGELOG.md) · [Custom FX SDK](docs/CUSTOM_FX_SDK.md) · [External USB Host](docs/EXTERNAL_HOST.md)
 
@@ -351,17 +351,17 @@ cd opengp150/android
 
 ```bash
 # Package ARM ELF -> custom HTFW .bin
-./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.6.2-hotfix.2.bin"
+./target/release/opengp150 --pack-fw target/thumbv7em-none-eabihf/release/opengp150-fw "../OpenGP150-FW-0.6.2-hotfix.3.bin"
 
 # Verify hardware safety preflight (must report: SAFE FOR PHYSICAL GP-150 HARDWARE)
-./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.6.2-hotfix.2.bin"
+./target/release/opengp150 --verify-fw "../OpenGP150-FW-0.6.2-hotfix.3.bin"
 
 # Optional: inspect unpacked HTFW regions or dry-run in virtual engine
-./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.6.2-hotfix.2.bin"
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.2-hotfix.2.bin" --virtual
+./target/release/opengp150 --inspect-fw "../OpenGP150-FW-0.6.2-hotfix.3.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.2-hotfix.3.bin" --virtual
 
 # Flash live to connected GP-150 via USB-MIDI (only after --verify-fw passes)
-./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.2-hotfix.2.bin"
+./target/release/opengp150 --flash-fw "../OpenGP150-FW-0.6.2-hotfix.3.bin"
 
 # Launch the OpenGP150 Suite GUI (windowless desktop binary on Windows/macOS, or opengp150)
 ./target/release/gp150-suite

@@ -393,6 +393,7 @@ fun StudioTopBar(
     batteryPct: Int = 255,
     batteryCharging: Boolean = false,
     exp1BActive: Boolean = false,
+    onQuickGuideClick: (() -> Unit)? = null,
 ) {
     Surface(
         color = StudioColors.SurfaceDark,
@@ -488,13 +489,27 @@ fun StudioTopBar(
                     }
                 }
             }
-            val isBle = connectionKind == TransportKind.BLE_MIDI
-            OutlinedButton(
-                onClick = onBleClick,
-                border = BorderStroke(1.dp, if (isBle) StudioColors.Green else StudioColors.Accent),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (onQuickGuideClick != null) {
+                    OutlinedButton(
+                        onClick = onQuickGuideClick,
+                        border = BorderStroke(1.dp, StudioColors.Border),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text("Guide", style = MaterialTheme.typography.labelSmall, color = StudioColors.Text, maxLines = 1)
+                    }
+                }
+                val isBle = connectionKind == TransportKind.BLE_MIDI
+                OutlinedButton(
+                    onClick = onBleClick,
+                    border = BorderStroke(1.dp, if (isBle) StudioColors.Green else StudioColors.Accent),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
                 Icon(
                     if (isBle) Icons.Default.BluetoothConnected else Icons.Default.Bluetooth,
                     contentDescription = "Connect Bluetooth LE",
@@ -514,6 +529,7 @@ fun StudioTopBar(
                     Spacer(Modifier.width(5.dp))
                     Box(Modifier.size(7.dp).clip(CircleShape).background(StudioColors.Green))
                 }
+            }
             }
         }
     }

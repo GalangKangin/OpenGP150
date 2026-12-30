@@ -30,7 +30,7 @@ class ProtocolTest {
             trrsMicRoute = GlobalSettings.TRRS_MIC_ROUTE_USB_34,
         )
         val w0 = g0.encode()
-        assertEquals(88, w0.size)
+        assertEquals(90, w0.size)
         assertEquals(1, w0[77].toInt() and 0xFF)
         assertEquals(1, w0[78].toInt() and 0xFF)
         assertEquals(2, w0[79].toInt() and 0xFF)
@@ -81,7 +81,7 @@ class ProtocolTest {
             homeQuickKnobs = listOf(17, 18, 19),
         )
         val wire87 = simp.encode()
-        assertEquals(88, wire87.size)
+        assertEquals(90, wire87.size)
         assertEquals(1, wire87[80].toInt() and 0xFF)
         assertEquals(listOf(5, 10, 12), listOf(wire87[81].toInt(), wire87[82].toInt(), wire87[83].toInt()))
         assertEquals(listOf(18, 19, 20), listOf(wire87[84].toInt(), wire87[85].toInt(), wire87[86].toInt()))
@@ -170,7 +170,7 @@ class ProtocolTest {
             homeQuickKnobs = listOf(GlobalSettings.encodeSlotParam(11, 17), 0, 14),
         )
         val wire = g.encode()
-        assertEquals(88, wire.size)
+        assertEquals(90, wire.size)
         val dec = GlobalSettings.decode(wire)!!
         assertEquals(GlobalSettings.STARTUP_VIEW_CUSTOM, dec.startupView)
         assertEquals(g.fssdQuickKnobs, dec.fssdQuickKnobs)
@@ -243,7 +243,7 @@ class ProtocolTest {
         assertEquals(GlobalSettings.FS_AB_HOLD_DIRECT_LOOPER, GlobalSettings().fsAbHoldMode)
         val cycleGs = GlobalSettings(fsAbHoldMode = GlobalSettings.FS_AB_HOLD_CYCLE_MODES)
         val cycleWire = cycleGs.encode()
-        assertEquals(88, cycleWire.size)
+        assertEquals(90, cycleWire.size)
         assertEquals(1, cycleWire[87].toInt() and 0xFF)
         assertEquals(GlobalSettings.FS_AB_HOLD_CYCLE_MODES, GlobalSettings.decode(cycleWire)!!.fsAbHoldMode)
         assertEquals(GlobalSettings.FS_AB_HOLD_DIRECT_LOOPER, GlobalSettings.decode(cycleWire.copyOfRange(0, 87))!!.fsAbHoldMode)
@@ -390,7 +390,7 @@ class ProtocolTest {
             globalCcStompMode = 85,
         )
         val wire = g.encode()
-        assertEquals(88, wire.size)
+        assertEquals(90, wire.size)
         assertEquals(1, wire[61].toInt() and 0xFF)
         assertEquals(1, wire[62].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
@@ -406,6 +406,41 @@ class ProtocolTest {
         assertEquals(1, wireCc[13].toInt() and 0xFF)
         assertEquals(1, GlobalSettings.decode(wireCc)!!.midiCcProfile)
         assertEquals("Poly Drop", BlockCatalog.categoryModels(0)[4])
+        assertEquals("Pitch Shift", BlockCatalog.categoryModels(0)[6])
+        assertEquals("Smart Harm", BlockCatalog.categoryModels(0)[7])
+        assertEquals("EXP Pitch", BlockCatalog.categoryModels(0)[8])
+        assertEquals(9, BlockCatalog.categoryModels(0).size)
+        assertEquals(16, BlockCatalog.categoryModels(4).size)
+        val pitchSpecs = BlockCatalog.paramSpecs(0, BlockCatalog.effectIdForModel(0, 6))
+        assertEquals("Poly", BlockCatalog.formatValue(pitchSpecs.first { it.idx == 4 }, 1f, 0))
+        val harmSpecs = BlockCatalog.paramSpecs(0, BlockCatalog.effectIdForModel(0, 7))
+        assertEquals("C", BlockCatalog.formatValue(harmSpecs.first { it.idx == 0 }, 0f, 0))
+        assertEquals("Mixo", BlockCatalog.formatValue(harmSpecs.first { it.idx == 1 }, 3f, 0))
+        assertEquals("+5th", BlockCatalog.formatValue(harmSpecs.first { it.idx == 2 }, 7f, 0))
+        val expPitchSpecs = BlockCatalog.paramSpecs(0, BlockCatalog.effectIdForModel(0, 8))
+        assertEquals("0>+24", BlockCatalog.formatValue(expPitchSpecs.first { it.idx == 3 }, 2f, 0))
+
+        // GlobalSettings 90-byte enabledFsModes & hybridLayout round-trip + legacy 88 B fallback + >=1 guard
+        val fsGs = GlobalSettings(
+            setlistInCycle = false,
+            enabledFsModes = 0b01010, // Stomp + Hybrid
+            hybridLayout = GlobalSettings.HYBRID_LAYOUT_PRESET_FIRST,
+        )
+        val fsWire = fsGs.encode()
+        assertEquals(90, fsWire.size)
+        val fsDec = GlobalSettings.decode(fsWire)!!
+        assertEquals(0b01010, fsDec.enabledFsModes)
+        assertEquals(GlobalSettings.HYBRID_LAYOUT_PRESET_FIRST, fsDec.hybridLayout)
+        assertEquals(3, GlobalSettings.nextEnabledFsMode(1, 0b01010))
+        assertEquals(1, GlobalSettings.nextEnabledFsMode(3, 0b01010))
+        // Guard against 0 mask
+        assertEquals(0x01, GlobalSettings.sanitizeEnabledFsModes(0))
+        // Legacy 88-byte decode falls back to 0x0F (or 0x1F if setlistInCycle)
+        val leg88 = fsWire.copyOfRange(0, 88)
+        assertEquals(0x0F, GlobalSettings.decode(leg88)!!.enabledFsModes)
+        assertEquals(GlobalSettings.HYBRID_LAYOUT_CLASSIC, GlobalSettings.decode(leg88)!!.hybridLayout)
+        val leg88Set = GlobalSettings(setlistInCycle = true).encode().copyOfRange(0, 88)
+        assertEquals(0x1F, GlobalSettings.decode(leg88Set)!!.enabledFsModes)
         val cabSpecs = BlockCatalog.paramSpecs(6, BlockCatalog.effectIdForModel(6, 0))
         val irResSpec = cabSpecs.first { it.idx == 16 }
         assertEquals("512", BlockCatalog.formatValue(irResSpec, 0f, 6))
@@ -1188,7 +1223,7 @@ class ProtocolTest {
             sceneLedColors = listOf(1, 4, 5, GlobalSettings.FS_LED_WHITE),
         )
         val wire = g.encode()
-        assertEquals(88, wire.size)
+        assertEquals(90, wire.size)
         val dec = GlobalSettings.decode(wire)
         assertNotNull(dec)
         assertEquals(75, dec!!.exp1ToeThresh)

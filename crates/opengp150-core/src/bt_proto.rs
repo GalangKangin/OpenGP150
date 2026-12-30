@@ -1682,7 +1682,10 @@ impl BulkTransferEngine {
         if self.state != BulkState::Receiving {
             return Err(BulkError::InvalidArgs);
         }
-        if self.confirmed_offset != self.total_len || (self.total_len as usize) > stage_buf.len() {
+        if self.total_len == 0
+            || self.confirmed_offset != self.total_len
+            || (self.total_len as usize) > stage_buf.len()
+        {
             self.state = BulkState::Error;
             self.error = BulkError::Incomplete;
             return Err(BulkError::Incomplete);

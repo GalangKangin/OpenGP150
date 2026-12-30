@@ -1175,15 +1175,17 @@ impl TargetLink {
             return Err(st.error.message().to_string());
         }
 
-        let via = if self.is_ble() {
+        let is_ble = self.is_ble();
+        let via = if is_ble {
             "BLE"
         } else if self.is_virtual() {
             "Virtual"
         } else {
             "USB"
         };
-        const CHUNK_SIZE: usize = 96;
-        const WINDOW_CHUNKS: usize = 4;
+        let max_retries: usize = if is_ble { 12 } else { 5 };
+        let mut chunk_size: usize = if is_ble { 80 } else { 96 };
+        let mut window_chunks: usize = if is_ble { 2 } else { 4 };
 
         let mut offset = (st.confirmed_offset as usize).min(data.len());
         if offset > 0 {
@@ -1198,10 +1200,10 @@ impl TargetLink {
             let win_start = offset;
             let mut cursor = win_start;
             let mut sent_in_win = 0usize;
-            let mut last_chunk_payload = Vec::with_capacity(6 + CHUNK_SIZE);
-            while cursor < data.len() && sent_in_win < WINDOW_CHUNKS {
-                let end = (cursor + CHUNK_SIZE).min(data.len());
-                let is_win_end = end == data.len() || sent_in_win + 1 == WINDOW_CHUNKS;
+            let mut last_chunk_payload = Vec::with_capacity(6 + chunk_size);
+            while cursor < data.len() && sent_in_win < window_chunks {
+                let end = (cursor + chunk_size).min(data.len());
+                let is_win_end = end == data.len() || sent_in_win + 1 == window_chunks;
                 last_chunk_payload.clear();
                 last_chunk_payload.push(BULK_OP_CHUNK);
                 last_chunk_payload.push(u8::from(is_win_end));
@@ -1216,12 +1218,18 @@ impl TargetLink {
                                 Ok(s) => s,
                                 Err(e) => {
                                     window_retries += 1;
-                                    if window_retries > 5 {
+                                    if is_ble {
+                                        chunk_size = 64;
+                                        window_chunks = 1;
+                                    }
+                                    if window_retries > max_retries {
                                         return Err(format!(
-                                            "BLE/USB link interrupted at {offset}/{} B ({e}) — tap Retry to resume",
+                                            "{via} link interrupted at {offset}/{} B ({e}) — tap Retry to resume",
                                             data.len()
                                         ));
                                     }
+                                    let backoff_ms = (80u64 << window_retries.saturating_sub(1).min(2)).min(320);
+                                    std::thread::sleep(Duration::from_millis(backoff_ms));
                                     continue;
                                 }
                             }
@@ -1255,12 +1263,18 @@ impl TargetLink {
             } else {
                 offset = confirmed;
                 window_retries += 1;
-                if window_retries > 5 {
+                if is_ble {
+                    chunk_size = 64;
+                    window_chunks = 1;
+                }
+                if window_retries > max_retries {
                     return Err(format!(
-                        "BLE chunk loss at {offset}/{} B after 5 retries — tap Retry to resume",
+                        "{via} chunk loss at {offset}/{} B after {max_retries} retries — tap Retry to resume",
                         data.len()
                     ));
                 }
+                let backoff_ms = (80u64 << window_retries.saturating_sub(1).min(2)).min(320);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
             }
         }
 

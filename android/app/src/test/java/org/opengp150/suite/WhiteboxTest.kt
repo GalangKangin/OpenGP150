@@ -79,7 +79,17 @@ class WhiteboxTest {
 
     @Test
     fun ampNetlistRoutingRoundTripAndBuiltinSchematicSeeds() {
-        assertEquals(8, WhiteboxCatalog.BUILTIN_AMPS.size)
+        assertEquals(16, WhiteboxCatalog.BUILTIN_AMPS.size)
+        // Verify OWBX 80 B v1 high-bit activeSchematicId packing (out[6] bits 1..3) across ALL 16 amps
+        for (id in 0 until 16) {
+            val s = WhiteboxSpec.fromBuiltin(id, enabled = (id % 2 == 1))
+            val enc = s.encode()
+            assertEquals(80, enc.size)
+            val dec = WhiteboxSpec.decode(enc)!!
+            assertEquals(id, dec.activeSchematicId)
+            assertEquals(id % 2 == 1, dec.enabled)
+            assertEquals(WhiteboxCatalog.ampCategory(id), WhiteboxCatalog.BUILTIN_AMPS[id].category)
+        }
         val ct = WhiteboxSpec.fromBuiltin(3, enabled = false)
         assertEquals(3, ct.activeSchematicId)
         assertEquals("Citrus Roar 120", ct.name)

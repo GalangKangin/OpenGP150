@@ -96,17 +96,17 @@ object BlockCatalog {
     fun categoryShortName(cat: Int): String = CATEGORY_NAMES.getOrElse(cat) { "BLK" }
 
     fun ampCabMatchParamIdx(model: Int): Int = when (model) {
-        0, 1, 2, 4 -> 9
+        0, 1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15 -> 9
         3 -> 8
         else -> 10
     }
 
     fun matchedCabForAmp(ampModel: Int): Int = when (ampModel) {
         0 -> 1
-        1 -> 2
-        2 -> 3
+        1, 8 -> 2
+        2, 10 -> 3
         3 -> 4
-        4 -> 5
+        4, 11 -> 5
         else -> 6
     }
 
@@ -195,7 +195,10 @@ object BlockCatalog {
     }
 
     fun categoryModels(cat: Int): List<String> = when (cat.coerceIn(0, CATEGORY_COUNT - 1)) {
-        0 -> listOf("Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up", "Poly Drop", "Acoustic Sim")
+        0 -> listOf(
+            "Studio Compressor", "Clean Boost", "Treble Booster", "Octaver Up",
+            "Poly Drop", "Acoustic Sim", "Pitch Shift", "Smart Harm", "EXP Pitch",
+        )
         1 -> listOf("Cryer Wah", "Brit 847 Wah", "Envelope Auto-Wah")
         2 -> listOf(
             "Green Skreamer 9", "Black Rodent Dist", "Yellow Super OD-1", "Big Pie Fuzz",
@@ -207,7 +210,9 @@ object BlockCatalog {
         4 -> listOf(
             "Twin Cali Clean", "Brit Chime 30", "Brit Stack 800",
             "Citrus Roar 120", "Solo Lead 100", "Dual Tread Ch1", "Dual Tread Ch2",
-            "Dual Tread Ch3"
+            "Dual Tread Ch3", "Brit Dom 30", "Tweed 59", "Brit Plex 68",
+            "US High 65", "Boutique ODS", "Studio Bass 15", "Tube Bass 300",
+            "Acoustic Studio Pre"
         )
         5 -> listOf("Noise Gate", "Studio Expander")
         6 -> listOf("Whitebox Cab / IR")
@@ -263,6 +268,30 @@ object BlockCatalog {
                     ParamSpec(2, "Tracking", 0f, 1f, 1f, "", true),
                     ParamSpec(3, "Level", 0f, 100f, 1f, "%"),
                 )
+                6 -> listOf(
+                    ParamSpec(0, "Semitones", -24f, 24f, 1f, "st"),
+                    ParamSpec(1, "Detune", -50f, 50f, 1f, "ct"),
+                    ParamSpec(2, "Mix", 0f, 100f, 1f, "%"),
+                    ParamSpec(3, "Tone", 0f, 100f, 1f, "%"),
+                    ParamSpec(4, "Track", 0f, 1f, 1f, "", true),
+                    ParamSpec(5, "Level", 0f, 100f, 1f, "%"),
+                )
+                7 -> listOf(
+                    ParamSpec(0, "Key", 0f, 11f, 1f, "", true),
+                    ParamSpec(1, "Scale", 0f, 5f, 1f, "", true),
+                    ParamSpec(2, "Interval", 0f, 9f, 1f, "", true),
+                    ParamSpec(3, "Mix", 0f, 100f, 1f, "%"),
+                    ParamSpec(4, "Tone", 0f, 100f, 1f, "%"),
+                    ParamSpec(5, "Level", 0f, 100f, 1f, "%"),
+                )
+                8 -> listOf(
+                    ParamSpec(0, "Sweep", 0f, 100f, 1f, "%"),
+                    ParamSpec(1, "Heel", -24f, 24f, 1f, "st"),
+                    ParamSpec(2, "Toe", -24f, 24f, 1f, "st"),
+                    ParamSpec(3, "Preset", 0f, 5f, 1f, "", true),
+                    ParamSpec(4, "Mix", 0f, 100f, 1f, "%"),
+                    ParamSpec(5, "Level", 0f, 100f, 1f, "%"),
+                )
                 else -> listOf(
                     ParamSpec(0, "Drive", 0f, 100f, 0.1f, "%"),
                     ParamSpec(1, "Level", 0f, 100f, 0.1f, "%"),
@@ -310,23 +339,116 @@ object BlockCatalog {
                 ParamSpec(11, "Presence", 0f, 10f, 0.1f, ""),
                 ParamSpec(12, "Resonance", 0f, 10f, 0.1f, ""),
             )
-            4 -> buildList {
-                add(ParamSpec(0, "Gain", 0f, 100f, 0.1f, ""))
-                add(ParamSpec(1, "Master", 0f, 100f, 0.1f, ""))
-                add(ParamSpec(2, "Bass", 0f, 100f, 0.1f, ""))
-                add(ParamSpec(3, "Middle", 0f, 100f, 0.1f, ""))
-                add(ParamSpec(4, "Treble", 0f, 100f, 0.1f, ""))
-                add(ParamSpec(5, if (model == 1) "Tone Cut" else if (model == 3) "HF Drive" else "Presence", 0f, 100f, 0.1f, ""))
-                add(ParamSpec(6, if (model == 3) "FAC" else "Channel", 0f, if (model == 3) 5f else if (model in listOf(4, 6, 7)) 2f else 1f, 1f, "", true))
-                add(ParamSpec(7, if (model >= 5) "Rectifier" else "Bright", 0f, 1f, 1f, "", true))
-                if (model != 3) {
-                    add(ParamSpec(8, if (model == 4) "Depth" else if (model >= 5) "Tubes" else "Sw 2", 0f, if (model == 4) 100f else 1f, if (model == 4) 0.1f else 1f, if (model == 4) "%" else "", model != 4))
-                    add(ParamSpec(9, if (model >= 5) "Power" else "Cab Match", 0f, 1f, 1f, "", true))
-                    if (model >= 5) add(ParamSpec(10, "Cab Match", 0f, 1f, 1f, "", true))
-                } else {
-                    add(ParamSpec(8, "Cab Match", 0f, 1f, 1f, "", true))
+            4 -> when (model) {
+                8 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Bass", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "Middle", 0f, 100f, 1f, ""),
+                    ParamSpec(4, "Treble", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "Tone Cut", 0f, 100f, 1f, ""),
+                    ParamSpec(6, "Channel", 0f, 1f, 1f, "", true),
+                    ParamSpec(7, "Bright", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "Rectifier", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                9 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Bass", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "Middle", 0f, 100f, 1f, ""),
+                    ParamSpec(4, "Treble", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "Presence", 0f, 100f, 1f, ""),
+                    ParamSpec(6, "Input", 0f, 1f, 1f, "", true),
+                    ParamSpec(7, "Bright", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "Rectifier", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                10 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Bass", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "Middle", 0f, 100f, 1f, ""),
+                    ParamSpec(4, "Treble", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "Presence", 0f, 100f, 1f, ""),
+                    ParamSpec(6, "Input", 0f, 2f, 1f, "", true),
+                    ParamSpec(7, "BrightCap", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "Boost", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                11 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Bass", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "Middle", 0f, 100f, 1f, ""),
+                    ParamSpec(4, "Treble", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "Presence", 0f, 100f, 1f, ""),
+                    ParamSpec(6, "Resonance", 0f, 100f, 1f, "%"),
+                    ParamSpec(7, "Bright", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "Tight", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                12 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Bass", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "Middle", 0f, 100f, 1f, ""),
+                    ParamSpec(4, "Treble", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "Presence", 0f, 100f, 1f, ""),
+                    ParamSpec(6, "Mode", 0f, 1f, 1f, "", true),
+                    ParamSpec(7, "Bright", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "MidBoost", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                13, 14 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Bass", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "Middle", 0f, 100f, 1f, ""),
+                    ParamSpec(4, "Treble", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "Presence", 0f, 100f, 1f, ""),
+                    ParamSpec(6, "Mid Shift", 0f, 4f, 1f, "", true),
+                    ParamSpec(7, "Ultra-Lo", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "Ultra-Hi", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                15 -> listOf(
+                    ParamSpec(0, "Gain", 0f, 100f, 1f, ""),
+                    ParamSpec(1, "Master", 0f, 100f, 1f, ""),
+                    ParamSpec(2, "Body", 0f, 100f, 1f, ""),
+                    ParamSpec(3, "NotchFrq", 0f, 100f, 1f, "%"),
+                    ParamSpec(4, "Air", 0f, 100f, 1f, ""),
+                    ParamSpec(5, "NotchDpt", 0f, 100f, 1f, "%"),
+                    ParamSpec(6, "Comp", 0f, 100f, 1f, "%"),
+                    ParamSpec(7, "Phase", 0f, 1f, 1f, "", true),
+                    ParamSpec(8, "LowCut80", 0f, 1f, 1f, "", true),
+                    ParamSpec(9, "Cab Match", 0f, 1f, 1f, "", true),
+                    ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"),
+                )
+                else -> buildList {
+                    add(ParamSpec(0, "Gain", 0f, 100f, 0.1f, ""))
+                    add(ParamSpec(1, "Master", 0f, 100f, 0.1f, ""))
+                    add(ParamSpec(2, "Bass", 0f, 100f, 0.1f, ""))
+                    add(ParamSpec(3, "Middle", 0f, 100f, 0.1f, ""))
+                    add(ParamSpec(4, "Treble", 0f, 100f, 0.1f, ""))
+                    add(ParamSpec(5, if (model == 1) "Tone Cut" else if (model == 3) "HF Drive" else "Presence", 0f, 100f, 0.1f, ""))
+                    add(ParamSpec(6, if (model == 3) "FAC" else "Channel", 0f, if (model == 3) 5f else if (model in listOf(4, 6, 7)) 2f else 1f, 1f, "", true))
+                    add(ParamSpec(7, if (model >= 5) "Rectifier" else "Bright", 0f, 1f, 1f, "", true))
+                    if (model != 3) {
+                        add(ParamSpec(8, if (model == 4) "Depth" else if (model >= 5) "Tubes" else "Sw 2", 0f, if (model == 4) 100f else 1f, if (model == 4) 0.1f else 1f, if (model == 4) "%" else "", model != 4))
+                        add(ParamSpec(9, if (model >= 5) "Power" else "Cab Match", 0f, 1f, 1f, "", true))
+                        if (model >= 5) add(ParamSpec(10, "Cab Match", 0f, 1f, 1f, "", true))
+                    } else {
+                        add(ParamSpec(8, "Cab Match", 0f, 1f, 1f, "", true))
+                    }
+                    add(ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"))
                 }
-                add(ParamSpec(11, "Output", -18f, 12f, 0.5f, "dB"))
             }
             5 -> listOf(
                 ParamSpec(0, "Thresh", -80f, -10f, 0.1f, "dB"),
@@ -501,6 +623,39 @@ object BlockCatalog {
             }
             if (cat == 0 && spec.label == "Tracking") {
                 return if (v >= 0.5f) "Smooth" else "Fast"
+            }
+            if (cat == 0 && spec.label == "Track") {
+                return if (v >= 0.5f) "Poly" else "Mono"
+            }
+            if (cat == 0 && spec.label == "Key") {
+                return listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B").getOrElse(v.roundToInt()) { "C" }
+            }
+            if (cat == 0 && spec.label == "Scale") {
+                return listOf("Major", "Minor", "Dorian", "Mixo", "HMin", "Penta").getOrElse(v.roundToInt()) { "Major" }
+            }
+            if (cat == 0 && spec.label == "Interval") {
+                return listOf("-Oct", "-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th", "+Oct").getOrElse(v.roundToInt()) { "+3rd" }
+            }
+            if (cat == 0 && spec.label == "Preset") {
+                return listOf("Custom", "0>+12", "0>+24", "0>-12", "0>-24", "0>+7").getOrElse(v.roundToInt()) { "Custom" }
+            }
+            if (cat == 4 && spec.label == "Input" && spec.max >= 2f) {
+                return listOf("JUMPR", "BRIGHT", "NORM").getOrElse(v.roundToInt()) { "JUMPR" }
+            }
+            if (cat == 4 && spec.label == "Input" && spec.max == 1f) {
+                return if (v >= 0.5f) "NORMAL" else "BRIGHT"
+            }
+            if (cat == 4 && spec.label == "Mid Shift") {
+                return listOf("220Hz", "450Hz", "800Hz", "1.6kHz", "3.0kHz").getOrElse(v.roundToInt()) { "800Hz" }
+            }
+            if (cat == 4 && spec.label == "Mode") {
+                return if (v >= 0.5f) "OD" else "CLEAN"
+            }
+            if (cat == 4 && spec.label == "Phase") {
+                return if (v >= 0.5f) "180°" else "0°"
+            }
+            if (cat == 4 && spec.label == "Rectifier") {
+                return if (v >= 0.5f) "Tube" else "Silicon"
             }
             val i = v.roundToInt()
             return when {

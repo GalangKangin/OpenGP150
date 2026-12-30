@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 import org.opengp150.suite.MainViewModel
+import org.opengp150.suite.protocol.AmpCategory
 import org.opengp150.suite.protocol.WhiteboxCatalog
 import org.opengp150.suite.protocol.WhiteboxRoutingPreset
 import org.opengp150.suite.protocol.WhiteboxSpec
@@ -205,32 +206,35 @@ fun WhiteboxScreen(
                     }
                 }
 
-                // 8 Built-in Schematic Chips
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    WhiteboxCatalog.BUILTIN_AMPS.forEach { meta ->
-                        val active = !spec.enabled && spec.activeSchematicId == meta.id
-                        FilterChip(
-                            selected = active,
-                            onClick = {
-                                vm.selectBuiltinSchematic(meta.id)
-                                statusMsg = if (vm.whiteboxAutoSeed) {
-                                    "Switched Slot 4 to ${meta.shortName} & seeded sliders."
-                                } else {
-                                    "Active Slot 4: ${meta.shortName} (Custom Bypassed)."
-                                }
-                            },
-                            label = {
-                                Text(
-                                    meta.shortName,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (active) pal.accentOrange else pal.text,
+                // 16 Built-in Schematic Chips grouped by AmpCategory
+                AmpCategory.entries.forEach { cat ->
+                    val group = WhiteboxCatalog.BUILTIN_AMPS.filter { it.category == cat }
+                    if (group.isNotEmpty()) {
+                        Text(cat.label, color = pal.muted, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            group.forEach { meta ->
+                                val active = !spec.enabled && spec.activeSchematicId == meta.id
+                                FilterChip(
+                                    selected = active,
+                                    onClick = {
+                                        vm.selectBuiltinSchematic(meta.id)
+                                        statusMsg = if (vm.whiteboxAutoSeed) {
+                                            "Switched Slot 4 to ${meta.shortName} & seeded sliders."
+                                        } else {
+                                            "Active Slot 4: ${meta.shortName} (Custom Bypassed)."
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            meta.shortName,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (active) pal.accentOrange else pal.text,
+                                        )
+                                    },
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 )
-                            },
-                            modifier = Modifier.heightIn(min = 44.dp),
-                        )
+                            }
+                        }
                     }
                 }
 
@@ -527,7 +531,7 @@ fun WhiteboxScreen(
 
         // Card F: Whitebox Circuit Inspector (Netlist & M7F Cycles)
         WbSectionCard("F. WHITEBOX CIRCUIT INSPECTOR (NETLIST & M7F CYCLES)", pal.teal, Modifier.fillMaxWidth()) {
-            val inspectIdx = vm.whiteboxInspectIdx.coerceIn(0, 8)
+            val inspectIdx = vm.whiteboxInspectIdx.coerceIn(0, WhiteboxCatalog.BUILTIN_AMP_COUNT)
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -541,8 +545,8 @@ fun WhiteboxScreen(
                     )
                 }
                 FilterChip(
-                    selected = inspectIdx == 8,
-                    onClick = { vm.whiteboxInspectIdx = 8 },
+                    selected = inspectIdx == WhiteboxCatalog.BUILTIN_AMP_COUNT,
+                    onClick = { vm.whiteboxInspectIdx = WhiteboxCatalog.BUILTIN_AMP_COUNT },
                     label = { Text("Custom .amp / Sliders") },
                     modifier = Modifier.heightIn(min = 44.dp),
                 )
@@ -565,7 +569,7 @@ fun WhiteboxScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     HorizontalDivider(color = pal.border.copy(alpha = 0.6f))
-                    if (inspectIdx in 0..7) {
+                    if (inspectIdx in 0 until WhiteboxCatalog.BUILTIN_AMP_COUNT) {
                         val m = WhiteboxCatalog.BUILTIN_AMPS[inspectIdx]
                         Text("${m.shortName} — ${m.fullName}", color = pal.text, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
                         Text("${m.oversample}  ·  Typical ${m.typCycles} cyc/block", color = pal.muted, style = MaterialTheme.typography.labelSmall)

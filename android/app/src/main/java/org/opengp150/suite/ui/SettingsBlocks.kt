@@ -1168,6 +1168,47 @@ internal fun ControlSettingsBlock(
             accentColor = pal.accent,
         )
 
+        Text("Enabled Modes (at least 1 active)", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        val effMask = GlobalSettings.sanitizeEnabledFsModes(g.enabledFsModes)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            GlobalSettings.FS_MODE_LABELS.forEachIndexed { idx, lbl ->
+                val bit = 1 shl idx
+                val checked = (effMask and bit) != 0
+                FilterChip(
+                    selected = checked,
+                    onClick = {
+                        val toggled = effMask xor bit
+                        if ((toggled and 0x1F) != 0) {
+                            vm.updateGlobal(
+                                g.copy(
+                                    enabledFsModes = toggled,
+                                    setlistInCycle = (toggled and 0x10) != 0,
+                                ),
+                            )
+                        } else {
+                            vm.showToast("Keep at least one footswitch mode enabled.")
+                        }
+                    },
+                    label = { Text(lbl, maxLines = 1) },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                )
+            }
+        }
+
+        Text("Hybrid Layout", style = MaterialTheme.typography.labelMedium, color = pal.muted)
+        val hlIdx = g.hybridLayout.coerceIn(0, GlobalSettings.HYBRID_LAYOUT_SCENE_PRESET)
+        SettingsSegmented(
+            options = GlobalSettings.HYBRID_LAYOUT_LABELS,
+            selectedIndex = hlIdx,
+            onSelect = { layout -> vm.updateGlobal(g.copy(hybridLayout = layout)) },
+            accentColor = pal.accent,
+        )
+        Text(
+            GlobalSettings.HYBRID_LAYOUT_SUMMARIES[hlIdx],
+            style = MaterialTheme.typography.labelSmall,
+            color = pal.muted,
+        )
+
         SettingsSwitchRow(
             label = "Include Setlist in Hold FS B",
             checked = g.setlistInCycle,

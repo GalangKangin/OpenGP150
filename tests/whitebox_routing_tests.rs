@@ -100,8 +100,8 @@ fn dft_mag(xs: &[f32], freq_hz: f32) -> f32 {
 
 #[test]
 fn whitebox_all_8_builtin_amps_topologies_gain_match_and_eq_interaction() {
-    assert_eq!(BUILTIN_AMP_COUNT, 8);
-    assert_eq!(BUILTIN_AMP_METAS.len(), 8);
+    assert_eq!(BUILTIN_AMP_COUNT, 16);
+    assert_eq!(BUILTIN_AMP_METAS.len(), 16);
 
     // 1. Verify all 8 schematic amps have unique short names, distinct topologies, and finite gain-matched RMS.
     let mut short_names = Vec::new();
@@ -321,7 +321,8 @@ fn whitebox_owbx_80_byte_wire_roundtrip_all_25_codes_and_legacy_compat() {
             let mut wire = [0u8; OWBX_WIRE_LEN];
             spec.encode(&mut wire);
             assert_eq!(wire[7] & 0x1F, code);
-            assert_eq!((wire[7] >> 5) & 0x07, sch);
+            let packed_sch = ((wire[7] >> 5) & 0x07) | (((wire[6] >> 1) & 0x07) << 3);
+            assert_eq!(packed_sch, sch);
 
             let dec = WhiteboxSpec::decode(&wire).expect("decode OWBX v1");
             assert_eq!(dec.routing_code(), code);

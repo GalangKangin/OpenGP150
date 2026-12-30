@@ -662,21 +662,52 @@ fun RigScreen(
                                 expanded = modelMenuExpanded,
                                 onDismissRequest = { modelMenuExpanded = false },
                             ) {
-                                catModels.forEachIndexed { idx, title ->
-                                    val selected = !isEmpty && cat == menuCat && idx == modelIdx
-                                    DropdownMenuItem(
-                                        text = {
+                                if (menuCat == 4) {
+                                    org.opengp150.suite.protocol.AmpCategory.entries.forEach { ac ->
+                                        val group = org.opengp150.suite.protocol.WhiteboxCatalog.BUILTIN_AMPS.filter { it.category == ac }
+                                        if (group.isNotEmpty()) {
                                             Text(
-                                                title,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (selected) StudioColors.Amber else StudioColors.Text,
+                                                ac.label.uppercase(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = StudioColors.Accent,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                                             )
-                                        },
-                                        onClick = {
-                                            modelMenuExpanded = false
-                                            vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(menuCat, idx))
-                                        },
-                                    )
+                                            group.forEach { meta ->
+                                                val selected = !isEmpty && cat == 4 && meta.id == modelIdx
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            "${meta.fullName} (${meta.shortName})",
+                                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                            color = if (selected) StudioColors.Amber else StudioColors.Text,
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        modelMenuExpanded = false
+                                                        vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(4, meta.id))
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    catModels.forEachIndexed { idx, title ->
+                                        val selected = !isEmpty && cat == menuCat && idx == modelIdx
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    title,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (selected) StudioColors.Amber else StudioColors.Text,
+                                                )
+                                            },
+                                            onClick = {
+                                                modelMenuExpanded = false
+                                                vm.setBlockEffect(mod.slot, BlockCatalog.effectIdForModel(menuCat, idx))
+                                            },
+                                        )
+                                    }
                                 }
                                 if (isEmpty || cat != BlockCatalog.CAT_AMP_MIX) {
                                     DropdownMenuItem(

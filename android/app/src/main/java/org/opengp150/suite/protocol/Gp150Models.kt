@@ -86,6 +86,8 @@ data class GlobalSettings(
     val fssdQuickKnobs: List<Int> = DEFAULT_FSSD_QUICK_KNOBS,
     val homeQuickKnobs: List<Int> = DEFAULT_HOME_QUICK_KNOBS,
     val fsAbHoldMode: Int = FS_AB_HOLD_DIRECT_LOOPER, // 0=Direct Looper, 1=Cycle Modes
+    val enabledFsModes: Int = DEFAULT_ENABLED_FS_MODES, // 5-bit mask: bit0=Preset,1=Stomp,2=Scene,3=Hybrid,4=Setlist
+    val hybridLayout: Int = HYBRID_LAYOUT_CLASSIC, // 0=Classic, 1=Preset-First, 2=Scene+Preset
 ) {
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
@@ -187,13 +189,41 @@ data class GlobalSettings(
             out[84 + i] = (h + 1).toByte()
         }
         out[87] = fsAbHoldMode.coerceIn(0, FS_AB_HOLD_CYCLE_MODES).toByte()
+        out[88] = sanitizeEnabledFsModes(enabledFsModes).toByte()
+        out[89] = hybridLayout.coerceIn(0, HYBRID_LAYOUT_SCENE_PRESET).toByte()
         return out
     }
 
     companion object {
-        const val WIRE_LEN = 88
+        const val WIRE_LEN = 90
         const val FS_AB_HOLD_DIRECT_LOOPER = 0
         const val FS_AB_HOLD_CYCLE_MODES = 1
+        const val DEFAULT_ENABLED_FS_MODES = 0x1F
+        const val HYBRID_LAYOUT_CLASSIC = 0
+        const val HYBRID_LAYOUT_PRESET_FIRST = 1
+        const val HYBRID_LAYOUT_SCENE_PRESET = 2
+        val FS_MODE_LABELS = listOf("Preset", "Stomp", "Scene", "Hybrid", "Setlist")
+        val HYBRID_LAYOUT_LABELS = listOf("Classic", "Preset-First", "Scene + Preset")
+        val HYBRID_LAYOUT_SUMMARIES = listOf(
+            "Tap A: Preset+  ·  Hold A: Tap Tempo  ·  Tap B: Scene+  ·  Hold B: Cycle Mode",
+            "Tap A: Preset+  ·  Hold A: Preset-  ·  Tap B: Stomp/Scene  ·  Hold B: Tap Tempo",
+            "Tap A: Scene-  ·  Hold A: Preset-  ·  Tap B: Scene+  ·  Hold B: Preset+",
+        )
+
+        fun sanitizeEnabledFsModes(mask: Int): Int {
+            val masked = mask and 0x1F
+            return if (masked == 0) 0x01 else masked
+        }
+
+        fun nextEnabledFsMode(current: Int, enabledMask: Int): Int {
+            val mask = sanitizeEnabledFsModes(enabledMask)
+            val cur = current.coerceIn(0, 4)
+            for (step in 1..5) {
+                val cand = (cur + step) % 5
+                if ((mask and (1 shl cand)) != 0) return cand
+            }
+            return 0
+        }
         const val FS_LED_WHITE = 7
         const val FS_LED_MAX = 7
         const val USB_MODE_FX_LOOP = 3
@@ -418,6 +448,17 @@ data class GlobalSettings(
                     (bytes[87].toInt() and 0xFF).coerceIn(0, FS_AB_HOLD_CYCLE_MODES)
                 } else {
                     FS_AB_HOLD_DIRECT_LOOPER
+                },
+                enabledFsModes = if (bytes.size > 88) {
+                    sanitizeEnabledFsModes(bytes[88].toInt() and 0xFF)
+                } else {
+                    val legacySetlist = bytes.size > 75 && bytes[75].toInt() != 0
+                    0x0F or (if (legacySetlist) 0x10 else 0)
+                },
+                hybridLayout = if (bytes.size > 89) {
+                    (bytes[89].toInt() and 0xFF).coerceIn(0, HYBRID_LAYOUT_SCENE_PRESET)
+                } else {
+                    HYBRID_LAYOUT_CLASSIC
                 },
             )
         }

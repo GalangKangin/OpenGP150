@@ -14,8 +14,8 @@ use eframe::egui::{
 
 use opengp150_core::pmu::PmuChargeState;
 use opengp150_core::whitebox::{
-    BUILTIN_AMP_COUNT, BUILTIN_AMP_METAS, BuiltinAmpId, WB_STAGE_POWER, WB_STAGE_PRE,
-    WB_STAGE_PREAMP, WB_STAGE_TONESTACK, WhiteboxRoutingPreset,
+    AmpCategory, BUILTIN_AMP_COUNT, BUILTIN_AMP_METAS, BuiltinAmpId, WB_STAGE_POWER, WB_STAGE_PRE,
+    WB_STAGE_PREAMP, WB_STAGE_TONESTACK, WhiteboxRoutingPreset, amp_category, amp_category_label,
 };
 use opengp150_core::{
     CAB_IR_BANK, NAM_BANK, PRESET_SLOT_MAX, PRESET_SLOT_MIN, apply_exp_curve, decode_cstr,
@@ -788,6 +788,10 @@ pub struct OpenGp150App {
     global_midi_learn_mode: bool,
     midi_map_advanced: bool,
     midi_easy_slot: usize,
+    quick_guide_open: bool,
+    quick_guide_tab: u8,
+    quick_guide_search: String,
+    quick_guide_cat: u8,
     link: Option<TargetLink>,
     demo_mode: bool,
     midi_test_ch: u8,
@@ -1021,6 +1025,7 @@ enum QaSuiteMode {
     PolishBefore,
     PolishAfter,
     Overhaul,
+    CommunityUpdate,
 }
 
 struct DesktopQaShotRunner {
@@ -1039,6 +1044,7 @@ impl DesktopQaShotRunner {
             QaSuiteMode::PolishBefore => 5,
             QaSuiteMode::PolishAfter => 7,
             QaSuiteMode::Overhaul => 13,
+            QaSuiteMode::CommunityUpdate => 4,
         }
     }
     fn new(out_dir: PathBuf) -> Self {
@@ -1047,6 +1053,7 @@ impl DesktopQaShotRunner {
             Ok("polish_before") => QaSuiteMode::PolishBefore,
             Ok("polish_after") => QaSuiteMode::PolishAfter,
             Ok("overhaul") => QaSuiteMode::Overhaul,
+            Ok("community_update") => QaSuiteMode::CommunityUpdate,
             _ => QaSuiteMode::Default,
         };
         Self {
@@ -1059,6 +1066,14 @@ impl DesktopQaShotRunner {
         }
     }
     fn filename(&self, step: usize) -> &'static str {
+        if self.mode == QaSuiteMode::CommunityUpdate {
+            return match step {
+                0 => "suite_amp_grouped.png",
+                1 => "suite_pitch_fx.png",
+                2 => "suite_fs_modes_hybrid.png",
+                _ => "suite_quick_guide.png",
+            };
+        }
         if self.mode == QaSuiteMode::Overhaul {
             return match step {
                 0 => "amp_1024x680_dark.png",
@@ -1327,6 +1342,10 @@ impl Default for OpenGp150App {
             global_midi_learn_mode: false,
             midi_map_advanced: false,
             midi_easy_slot: 0,
+            quick_guide_open: false,
+            quick_guide_tab: 0,
+            quick_guide_search: String::new(),
+            quick_guide_cat: 0,
             midi_test_ch: 1,
             midi_test_cc: 21,
             midi_test_val: 127,
@@ -3134,6 +3153,7 @@ impl eframe::App for OpenGp150App {
         if esc_pressed {
             self.ogp_share_code_open = false;
             self.device_popover_open = false;
+            self.quick_guide_open = false;
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::new("opengp150_lcd_maker_open"), false);
                 d.insert_temp(
@@ -3435,6 +3455,7 @@ impl eframe::App for OpenGp150App {
         self.render_param_picker_window(ctx, pal);
         self.render_custom_lcd_maker_window(ctx, pal);
         self.render_ogp_share_modal(ctx, pal);
+        self.render_quick_guide_modal(ctx, pal);
         self.render_floating_toast(ctx, pal);
         if self.qa_shots.is_some() {
             self.step_qa_shots_post(ctx);
@@ -3577,6 +3598,267 @@ impl OpenGp150App {
         self.ogp_share_code_open = open && !close_now;
     }
 
+    fn render_quick_guide_modal(&mut self, ctx: &egui::Context, pal: Palette) {
+        if !self.quick_guide_open {
+            return;
+        }
+        let mut open = self.quick_guide_open;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("quick_guide_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if self.theme.is_light() { 70 } else { 150 }),
+                );
+                if resp.clicked() {
+                    open = false;
+                }
+            });
+        egui::Window::new("Quick Guide")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .constrain(true)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .frame(
+                Frame::new()
+                    .fill(pal.card)
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.2_f32, pal.border))
+                    .inner_margin(Margin::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if self.theme.is_light() { 40 } else { 150 }),
+                    }),
+            )
+            .default_size(Vec2::new(780.0, 560.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    segmented_control(
+                        ui,
+                        "quick_guide_tab_seg",
+                        &mut self.quick_guide_tab,
+                        &[
+                            (0u8, "5-Minute Quick Start"),
+                            (1, "Amp & FX Character Reference"),
+                        ],
+                        pal.accent,
+                        pal,
+                        false,
+                    );
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if self.quick_guide_tab == 0 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("quick_guide_start_scroll")
+                        .show(ui, |ui| {
+                            let step_card = |ui: &mut Ui, title: &str, body: &str| {
+                                Frame::new()
+                                    .fill(pal.card_alt)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(title)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.accent),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(body).size(12.0).color(pal.text));
+                                    });
+                                ui.add_space(8.0);
+                            };
+
+                            step_card(
+                                ui,
+                                "1. Hardware Controls & Navigation",
+                                "Turn PARA to select a block or scroll settings. Press PARA to open full paged parameters or confirm. Press BACK to step up one level. EDIT switches between the play view and the 2x6 chain editor. Tap FS A / FS B to perform active mode actions; hold FS A+B to toggle Looper directly (or Cycle Modes, selectable in System -> Control -> FS A+B Hold). Use Enabled Modes and Hybrid Layout to tailor gig switching.",
+                            );
+                            step_card(
+                                ui,
+                                "2. LCD View Modes (Simplified | Original | Custom)",
+                                "Simplified: high-contrast play view with inline 2x6 Stomp Edit and 3 rotary quick knobs. Original: classic 12-block signal chain with bottom knob strip. Custom: build your own 320x240 layout and remap EDIT / PARA Press / BACK / GLOBAL in Custom LCD GUI Maker.",
+                            );
+                            step_card(
+                                ui,
+                                "3. 3-Step Expression Pedal (EXP1) Calibration",
+                                "Open System -> Global & EXP (or EXP / FS Assign). Step 1: rock EXP1 fully heel-down and capture Heel. Step 2: rock fully toe-down and capture Toe. Step 3: confirm toe-switch press sensitivity (EXP 1-A <-> EXP 1-B) and optional heel/toe auto-engage for Wah or EXP Pitch.",
+                            );
+                            step_card(
+                                ui,
+                                "4. Loading NAM A2-Lite Neural Models & Cab IRs",
+                                "Open NAM / IR Vault (or click Import inside any NAM or CAB block). Choose any slot 1..20, pick a .nam (WaveNet A2-Lite) or .wav IR file, choose 44.1 kHz or 48.0 kHz IR precision, and upload over USB-MIDI or BLE. IR resolution (512 / 1024 / 2048 taps) persists globally.",
+                            );
+                            step_card(
+                                ui,
+                                "5. Safe Firmware Updates (macOS / Windows / Linux / Android)",
+                                "Always connect via USB cable (or stable BLE on mobile) and open System -> Firmware (.bin). The Suite verifies package headers, CRC-32 checksums, and hardware safety checks before writing flash. Every 4 KB sector is verified atomically; never power off until the pedal auto-reboots. Your P001 bank, IRs, and NAM slots stay preserved.",
+                            );
+                        });
+                } else {
+                    // Tab 2: Live searchable Amp & FX Character Reference (100% trademark-free)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_guide_search)
+                                .desired_width(220.0)
+                                .hint_text("Search topology, tone, or use..."),
+                        );
+                        ui.separator();
+                        for (ci, clbl) in [
+                            (0u8, "All"),
+                            (1, "Clean"),
+                            (2, "Crunch"),
+                            (3, "High-Gain"),
+                            (4, "Bass"),
+                            (5, "Acoustic"),
+                            (6, "Drives"),
+                            (7, "Pitch"),
+                            (8, "Mod/Time"),
+                        ] {
+                            let active = self.quick_guide_cat == ci;
+                            let b = egui::Button::new(
+                                RichText::new(clbl).small().strong().color(if active {
+                                    wcag_contrast_fg(pal.accent)
+                                } else {
+                                    pal.text
+                                }),
+                            )
+                            .fill(if active { pal.accent } else { pal.card_alt })
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add(b).clicked() {
+                                self.quick_guide_cat = ci;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    struct RefEntry {
+                        cat: u8,
+                        cat_lbl: &'static str,
+                        name: &'static str,
+                        topology: &'static str,
+                        character: &'static str,
+                        uses: &'static str,
+                    }
+                    const ENTRIES: &[RefEntry] = &[
+                        // Clean Amps (cat=1)
+                        RefEntry { cat: 1, cat_lbl: "Clean", name: "DBLCAL · Twin Cali Clean", topology: "Dual-6L6 high-headroom clean, passive mid-scoop stack", character: "Glassy top end, scooped midrange, tight punchy lows", uses: "Studio cleans, funk, ambient pedal platform" },
+                        RefEntry { cat: 1, cat_lbl: "Clean", name: "CLNPOP · Clean Pop", topology: "Solid-headroom studio preamp, neutral tilt EQ", character: "Balanced, clear transients, wide stereo platform", uses: "Direct DI, pop rhythm, heavy FX stacks" },
+                        RefEntry { cat: 1, cat_lbl: "Clean", name: "BOUTQ · Boutique Clean", topology: "Cathode-follower clean stage, airy tone recovery", character: "Chimey highs, articulate lows, dynamic bloom", uses: "Neo-soul, indie chords, fingerstyle" },
+                        RefEntry { cat: 1, cat_lbl: "Clean", name: "DOM30 · Brit Dom 30", topology: "EL84 cathode-biased push-pull stage (Norm / TopBst)", character: "Bell-like chime, sweet edge-of-breakup compression", uses: "Jangly rhythm, indie rock, expressive lead" },
+                        RefEntry { cat: 1, cat_lbl: "Clean", name: "TWD59 · Tweed 59", topology: "4x10 cathode-follower passive TMB, tube/diode rect", character: "Warm midrange, loose bloom, tactile sag", uses: "Roots, blues, vintage country grit" },
+                        // Crunch Amps (cat=2)
+                        RefEntry { cat: 2, cat_lbl: "Crunch", name: "STK800 · Brit Stack 800", topology: "3-stage cascaded preamp, EL34 push-pull power", character: "Focused upper-mid bite, tight percussive bark", uses: "Classic rock riffs, boosted hard-rock leads" },
+                        RefEntry { cat: 2, cat_lbl: "Crunch", name: "ROAR120 · Citrus Roar 120", topology: "Thick cathode-coupled preamp, warm plate sag", character: "Woolly low-mids, syrupy harmonic growl", uses: "Alt-rock, fuzzy chords, warm solo sustain" },
+                        RefEntry { cat: 2, cat_lbl: "Crunch", name: "PLX68 · Brit Plex 68", topology: "Non-master 4-input jumper/bright/norm -> EL34", character: "Open roar, woody harmonic bloom, cleans up on volume", uses: "Blues-rock, open arena power chords" },
+                        RefEntry { cat: 2, cat_lbl: "Crunch", name: "BTQODS · Boutique ODS", topology: "Mid-focused TMB -> switchable smooth OD stages", character: "Vocal mid sustain, soft-knee singing compression", uses: "Fusion lead, blues legato, studio soloing" },
+                        // High-Gain Amps (cat=3)
+                        RefEntry { cat: 3, cat_lbl: "High-Gain", name: "SLT515 · High Gain 515", topology: "5-stage high-gain cascade, cold-clipper & tight NFB", character: "Aggressive midrange cut, ultra-fast palm mute tracking", uses: "Modern metal, tight drop-tuned rhythm" },
+                        RefEntry { cat: 3, cat_lbl: "High-Gain", name: "RECTO · Modern Recto", topology: "Dual-rectifier high-gain preamp, deep bass scoop", character: "Massive wall of lows, sizzling upper harmonic bite", uses: "Heavy rock, down-tuned chords, wide doubles" },
+                        RefEntry { cat: 3, cat_lbl: "High-Gain", name: "TRDCH3 · Dual Tread Ch3", topology: "Modern lead voicing, high-headroom 6L6 power stage", character: "Thick saturated low-end with crisp pick attack", uses: "Heavy lead, drop-C rhythm, progressive riffs" },
+                        RefEntry { cat: 3, cat_lbl: "High-Gain", name: "USHI65 · US High 65", topology: "Tight low-cut 5-stage triode + 39k cold clipper", character: "Laser-tight bass, surgical articulation, resonant punch", uses: "Technical metal, djent, fast alternate picking" },
+                        // Bass Amps (cat=4)
+                        RefEntry { cat: 4, cat_lbl: "Bass", name: "BASS15 · Studio Bass 15", topology: "Flat Baxandall/James EQ, Mid Shift, Ultra-Lo/Hi", character: "Round tube warmth, even low-B definition", uses: "Studio tracking, R&B, classic rock bass" },
+                        RefEntry { cat: 4, cat_lbl: "Bass", name: "BS300 · Tube Bass 300", topology: "300W 6550/KT88 tube head, Baxandall + Mid Shift", character: "Authoritative punch, musical harmonic drive", uses: "Live rock bass, picked punk/metal tone" },
+                        // Acoustic (cat=5)
+                        RefEntry { cat: 5, cat_lbl: "Acoustic", name: "ACPRE · Acoustic Studio Pre", topology: "Body resonance EQ, anti-feedback notch, optical comp", character: "Natural airy shimmer, controlled piezo transients", uses: "Steel/nylon acoustic-electric direct to PA" },
+                        // Drives (cat=6)
+                        RefEntry { cat: 6, cat_lbl: "Drives", name: "Green Skreamer", topology: "Mid-hump soft-clip op-amp overdrive", character: "Tightens sub-bass, lifts vocal upper-mids", uses: "Tightening high-gain amps, blues boost" },
+                        RefEntry { cat: 6, cat_lbl: "Drives", name: "Asym OD / Gold Boost", topology: "Asymmetric diode clipping / clean treble boost", character: "Dynamic pick sensitivity, open harmonic grit", uses: "Edge-of-breakup push, solo level lift" },
+                        RefEntry { cat: 6, cat_lbl: "Drives", name: "Ge Fuzz / Classic Fuzz", topology: "Transistor saturator with warm sag", character: "Thick sustaining fuzz, cleans up with guitar vol", uses: "Psychedelic leads, sludgy riffs" },
+                        // Pitch FX (cat=7)
+                        RefEntry { cat: 7, cat_lbl: "Pitch", name: "PITCH · Pitch Shift", topology: "Dual-window Hann/WSOLA shifter in SDRAM", character: "Low-latency +/-24 st, fine detune, Mono/Poly track", uses: "Drop tuning, octave bass/organ textures, detune" },
+                        RefEntry { cat: 7, cat_lbl: "Pitch", name: "SMHARM · Smart Harm", topology: "4x-decimated YIN pitch tracker + diatonic quantizer", character: "Musical scale-locked thirds, fifths, sixths, octaves", uses: "Twin-guitar harmonized leads, soaring hooks" },
+                        RefEntry { cat: 7, cat_lbl: "Pitch", name: "EXPPCH · EXP Pitch", topology: "Exponentially smoothed ratio sweep bound to EXP1", character: "Zipper-free real-time bend with 5 quick presets", uses: "Pitch-bend dives, octave swells, +7th bends" },
+                        // Mod / Time (cat=8)
+                        RefEntry { cat: 8, cat_lbl: "Mod/Time", name: "Stereo Chorus / Tremolo / Phaser", topology: "BBD-voiced LFO modulation & optical/bias tremolo", character: "Lush stereo width, warm vintage swirl", uses: "Clean arpeggios, shimmering pads, surf/blues" },
+                        RefEntry { cat: 8, cat_lbl: "Mod/Time", name: "Studio Digital / Analog Delay", topology: "Clock-synced stereo delay with feedback damping", character: "Crisp modern repeats or dark decaying trails", uses: "Slapback, dotted-8th rhythmic lines, solo air" },
+                        RefEntry { cat: 8, cat_lbl: "Mod/Time", name: "Tight Room / Plate / Hall Reverb", topology: "Multi-tap algorithmic diffusion tanks", character: "Natural cab space through lush ambient decay", uses: "Dry-room realism, ballads, cinematic washes" },
+                    ];
+
+                    let needle = self.quick_guide_search.trim().to_ascii_lowercase();
+                    let filtered: Vec<&RefEntry> = ENTRIES
+                        .iter()
+                        .filter(|e| {
+                            (self.quick_guide_cat == 0 || e.cat == self.quick_guide_cat)
+                                && (needle.is_empty()
+                                    || e.name.to_ascii_lowercase().contains(&needle)
+                                    || e.cat_lbl.to_ascii_lowercase().contains(&needle)
+                                    || e.topology.to_ascii_lowercase().contains(&needle)
+                                    || e.character.to_ascii_lowercase().contains(&needle)
+                                    || e.uses.to_ascii_lowercase().contains(&needle))
+                        })
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("quick_guide_ref_scroll")
+                        .show(ui, |ui| {
+                            if filtered.is_empty() {
+                                ui.label(RichText::new("No models match your search.").color(pal.muted));
+                            } else {
+                                for e in filtered {
+                                    Frame::new()
+                                        .fill(pal.card_alt)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .inner_margin(Margin::symmetric(12, 9))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(e.name)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(pal.text),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(e.cat_lbl)
+                                                                .small()
+                                                                .strong()
+                                                                .color(pal.accent),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new(format!("Topology: {}", e.topology))
+                                                    .size(12.0)
+                                                    .color(pal.muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("Character: {}  |  Best for: {}", e.character, e.uses))
+                                                    .size(12.0)
+                                                    .color(pal.text),
+                                            );
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        });
+                }
+            });
+        self.quick_guide_open = open;
+    }
+
     fn render_floating_toast(&mut self, ctx: &egui::Context, pal: Palette) {
         let Some((msg, kind, since)) = self.toast.clone() else {
             return;
@@ -3683,7 +3965,48 @@ impl OpenGp150App {
             self.ui_scale = 1.0;
             let mut size = Vec2::new(1280.0, 820.0);
             let mut scroll_wb_bot = false;
-            if qa_mode == QaSuiteMode::Overhaul {
+            if qa_mode == QaSuiteMode::CommunityUpdate {
+                self.device_popover_open = false;
+                self.rig_looper_open = false;
+                self.show_sidebar = false;
+                self.quick_guide_open = false;
+                self.theme = ThemeKind::DarkStudio;
+                size = Vec2::new(1366.0, 820.0);
+                match step {
+                    0 => {
+                        self.workspace_view = WorkspaceView::Inspector;
+                        self.whitebox_inspect_choice = 10; // PLX68
+                    }
+                    1 => {
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.preset.modules[0].effect_id =
+                            opengp150_core::effect_id_for_model(0, 8);
+                        self.preset.modules[0].enabled = true;
+                        self.preset.modules[0].params[0] = 35.0;
+                        self.preset.modules[0].params[1] = 0.0;
+                        self.preset.modules[0].params[2] = 12.0;
+                        self.preset.modules[0].params[3] = 1.0;
+                        self.preset.modules[0].params[4] = 100.0;
+                        self.preset.modules[0].params[5] = 80.0;
+                        self.selected_slot_idx = 0;
+                    }
+                    2 => {
+                        self.workspace_view = WorkspaceView::System;
+                        self.system_tab = SystemTab::Global;
+                        self.global_filter_idx = 2; // Control
+                        self.global.enabled_fs_modes = 0b01111; // Preset, Stomp, Scene, Hybrid
+                        self.global.hybrid_layout = opengp150_core::HYBRID_LAYOUT_PRESET_FIRST;
+                        scroll_wb_bot = true;
+                    }
+                    _ => {
+                        self.workspace_view = WorkspaceView::Rig;
+                        self.quick_guide_open = true;
+                        self.quick_guide_tab = 1; // Amp & FX Character Reference
+                        self.quick_guide_cat = 0;
+                        self.quick_guide_search.clear();
+                    }
+                }
+            } else if qa_mode == QaSuiteMode::Overhaul {
                 // Ensure CAB uses built-in Dual-Mic mode (IR slot 0) so Mic A/B layout is exercised.
                 self.preset.modules[6].effect_id =
                     opengp150_core::effect_id_for_model(6, 0);
@@ -4478,6 +4801,30 @@ impl OpenGp150App {
                             }
                         }
                         _ => {}
+                    }
+
+                    let qg_btn = egui::Button::new(
+                        RichText::new("Quick Guide")
+                            .small()
+                            .strong()
+                            .color(if self.quick_guide_open {
+                                wcag_contrast_fg(pal.accent)
+                            } else {
+                                pal.text
+                            }),
+                    )
+                    .fill(if self.quick_guide_open { pal.accent } else { pal.card })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if self.quick_guide_open { pal.accent } else { pal.border },
+                    ))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui
+                        .add(qg_btn)
+                        .on_hover_text("Open 5-Minute Quick Start & Amp/FX Character Reference")
+                        .clicked()
+                    {
+                        self.quick_guide_open = !self.quick_guide_open;
                     }
 
                     let (conn_txt, conn_col, conn_live) = match &self.link {
@@ -6192,7 +6539,7 @@ impl OpenGp150App {
                             let mut picked_fx: Option<EffectDef> = None;
                             egui::ComboBox::from_id_salt(("fx_model_combo", slot_idx, mod_state.effect_id))
                                 .selected_text(current_name)
-                                .width(210.0)
+                                .width(220.0)
                                 .show_ui(ui, |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.fx_search)
@@ -6200,17 +6547,65 @@ impl OpenGp150App {
                                     );
                                     ui.separator();
                                     let needle = self.fx_search.to_lowercase();
-                                    for fx in &group_fx {
-                                        if !needle.is_empty()
-                                            && !fx.name.to_lowercase().contains(&needle)
-                                        {
-                                            continue;
+                                    if cat == 4 {
+                                        const CATS: [AmpCategory; 5] = [
+                                            AmpCategory::Clean,
+                                            AmpCategory::Crunch,
+                                            AmpCategory::HighGain,
+                                            AmpCategory::Bass,
+                                            AmpCategory::Acoustic,
+                                        ];
+                                        for ac in CATS {
+                                            let matches: Vec<&EffectDef> = group_fx
+                                                .iter()
+                                                .filter(|fx| {
+                                                    let m_idx = effect_model_from_id(fx.id, slot_idx);
+                                                    amp_category(m_idx) == ac
+                                                        && (needle.is_empty()
+                                                            || fx.name.to_lowercase().contains(&needle))
+                                                })
+                                                .collect();
+                                            if !matches.is_empty() {
+                                                ui.label(
+                                                    RichText::new(amp_category_label(ac))
+                                                        .small()
+                                                        .strong()
+                                                        .color(pal.muted),
+                                                );
+                                                for fx in matches {
+                                                    if ui
+                                                        .selectable_label(fx.id == mod_state.effect_id, &fx.name)
+                                                        .clicked()
+                                                    {
+                                                        picked_fx = Some(fx.clone());
+                                                    }
+                                                }
+                                                ui.add_space(3.0);
+                                            }
                                         }
+                                        ui.separator();
+                                        let custom_active = self.whitebox.enabled;
                                         if ui
-                                            .selectable_label(fx.id == mod_state.effect_id, &fx.name)
+                                            .selectable_label(custom_active, "Custom Whitebox (.amp)")
                                             .clicked()
                                         {
-                                            picked_fx = Some(fx.clone());
+                                            self.whitebox.enabled = true;
+                                            self.whitebox_inspect_choice = BUILTIN_AMP_COUNT;
+                                            self.workspace_view = WorkspaceView::Inspector;
+                                        }
+                                    } else {
+                                        for fx in &group_fx {
+                                            if !needle.is_empty()
+                                                && !fx.name.to_lowercase().contains(&needle)
+                                            {
+                                                continue;
+                                            }
+                                            if ui
+                                                .selectable_label(fx.id == mod_state.effect_id, &fx.name)
+                                                .clicked()
+                                            {
+                                                picked_fx = Some(fx.clone());
+                                            }
                                         }
                                     }
                                 });
@@ -6832,6 +7227,62 @@ impl OpenGp150App {
                                     .collect();
                                 emit_cards!(ui, &peq_cards);
                                 ui.add_space(4.0);
+                            } else if cat == 0 && model_idx == 8 {
+                                // EXP Pitch Sweep & 1-click range presets
+                                let prev_sw = mod_params[0];
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("EXP Pitch Sweep")
+                                            .small()
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    let vref = &mut mod_params[0];
+                                    let resp = ui.add(
+                                        egui::Slider::new(vref, 0.0..=100.0)
+                                            .suffix("%")
+                                            .text("Heel -> Toe"),
+                                    );
+                                    if (resp.changed() || resp.drag_stopped())
+                                        && (*vref - prev_sw).abs() > 1e-4
+                                    {
+                                        any_param_changed = true;
+                                        if resp.dragged() {
+                                            live_drag_updates.push((0, *vref));
+                                        } else {
+                                            pending_updates.push((0, *vref));
+                                        }
+                                    }
+                                    ui.separator();
+                                    for (pid, lbl, heel, toe) in [
+                                        (1.0_f32, "0->+12", 0.0_f32, 12.0_f32),
+                                        (2.0, "0->+24", 0.0, 24.0),
+                                        (3.0, "0->-12", 0.0, -12.0),
+                                        (4.0, "0->-24", 0.0, -24.0),
+                                        (5.0, "0->+7", 0.0, 7.0),
+                                    ] {
+                                        let active = (mod_params[3] - pid).abs() < 0.25;
+                                        let b = egui::Button::new(
+                                            RichText::new(lbl).small().color(if active {
+                                                wcag_contrast_fg(pal.accent)
+                                            } else {
+                                                pal.text
+                                            }),
+                                        )
+                                        .fill(if active { pal.accent } else { pal.card_alt })
+                                        .corner_radius(CornerRadius::same(5));
+                                        if ui.add(b).clicked() {
+                                            mod_params[1] = heel;
+                                            mod_params[2] = toe;
+                                            mod_params[3] = pid;
+                                            any_param_changed = true;
+                                            pending_updates.push((1, heel));
+                                            pending_updates.push((2, toe));
+                                            pending_updates.push((3, pid));
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
                             } else if cat == 8 && model_idx == 7 {
                                 let prev_p = mod_params[1];
                                 ui.horizontal(|ui| {
@@ -10347,65 +10798,93 @@ impl OpenGp150App {
                     }
                 });
 
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("16 Built-In Schematic Amps (by Category):")
+                        .small()
+                        .strong()
+                        .color(pal.muted),
+                );
+                ui.add_space(3.0);
+                const WB_CATS: [AmpCategory; 5] = [
+                    AmpCategory::Clean,
+                    AmpCategory::Crunch,
+                    AmpCategory::HighGain,
+                    AmpCategory::Bass,
+                    AmpCategory::Acoustic,
+                ];
+                for ac in WB_CATS {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(72.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(72.0);
+                                ui.label(
+                                    RichText::new(format!("{}:", amp_category_label(ac)))
+                                        .small()
+                                        .strong()
+                                        .color(pal.muted),
+                                );
+                            },
+                        );
+                        for (idx, meta) in BUILTIN_AMP_METAS.iter().enumerate() {
+                            if amp_category(idx) != ac {
+                                continue;
+                            }
+                            let is_active_on_slot4 =
+                                !self.whitebox.enabled && idx == active_builtin_idx;
+                            let is_inspected = self.whitebox_inspect_choice == idx;
+                            let (fill, stroke_col, txt_col) = if is_active_on_slot4 {
+                                (pal.accent, pal.accent, wcag_contrast_fg(pal.accent))
+                            } else if is_inspected {
+                                (pal.card_alt, pal.accent, pal.accent)
+                            } else {
+                                (pal.card_alt, pal.border, pal.text)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(meta.short_name)
+                                    .small()
+                                    .strong()
+                                    .color(txt_col),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::new(
+                                if is_active_on_slot4 || is_inspected { 1.5_f32 } else { 1.0_f32 },
+                                stroke_col,
+                            ))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui
+                                .add(btn)
+                                .on_hover_text(format!(
+                                    "{} — {} [{}] ({}x OS, ~{} cyc/blk)",
+                                    meta.short_name,
+                                    meta.full_name,
+                                    amp_category_label(ac),
+                                    meta.oversampling,
+                                    meta.est_total_cycles_64
+                                ))
+                                .clicked()
+                            {
+                                self.status_msg = apply_whitebox_builtin_click(
+                                    &mut self.whitebox,
+                                    &mut self.whitebox_name,
+                                    &mut self.whitebox_inspect_choice,
+                                    &mut self.preset.modules[4],
+                                    idx,
+                                    self.whitebox_auto_seed,
+                                );
+                                if !self.whitebox_auto_seed {
+                                    selected_builtin_fx = Some(self.preset.modules[4].effect_id);
+                                }
+                                push_now = true;
+                                sync_text_from_spec = true;
+                            }
+                        }
+                    });
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("8 Built-In Schematic Amps:")
-                            .small()
-                            .strong()
-                            .color(pal.muted),
-                    );
-                    for (idx, meta) in BUILTIN_AMP_METAS.iter().enumerate() {
-                        let is_active_on_slot4 =
-                            !self.whitebox.enabled && idx == active_builtin_idx;
-                        let is_inspected = self.whitebox_inspect_choice == idx;
-                        let (fill, stroke_col, txt_col) = if is_active_on_slot4 {
-                            (pal.accent, pal.accent, pal.canvas)
-                        } else if is_inspected {
-                            (pal.card_alt, pal.accent, pal.accent)
-                        } else {
-                            (pal.card_alt, pal.border, pal.text)
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(meta.short_name)
-                                .small()
-                                .strong()
-                                .color(txt_col),
-                        )
-                        .fill(fill)
-                        .stroke(Stroke::new(
-                            if is_active_on_slot4 || is_inspected { 1.5_f32 } else { 1.0_f32 },
-                            stroke_col,
-                        ))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui
-                            .add(btn)
-                            .on_hover_text(format!(
-                                "{} — {} ({}x OS, ~{} cyc/blk)",
-                                meta.short_name,
-                                meta.full_name,
-                                meta.oversampling,
-                                meta.est_total_cycles_64
-                            ))
-                            .clicked()
-                        {
-                            self.status_msg = apply_whitebox_builtin_click(
-                                &mut self.whitebox,
-                                &mut self.whitebox_name,
-                                &mut self.whitebox_inspect_choice,
-                                &mut self.preset.modules[4],
-                                idx,
-                                self.whitebox_auto_seed,
-                            );
-                            if !self.whitebox_auto_seed {
-                                selected_builtin_fx = Some(self.preset.modules[4].effect_id);
-                            }
-                            push_now = true;
-                            sync_text_from_spec = true;
-                        }
-                    }
-
-                    ui.separator();
                     let seed_btn = egui::Button::new(
                         RichText::new("Seed Custom from Inspected")
                             .small()
@@ -10434,7 +10913,7 @@ impl OpenGp150App {
 
                     ui.checkbox(&mut self.whitebox_auto_seed, "Auto-seed on click")
                         .on_hover_text(
-                            "When enabled, clicking any of the 8 built-in schematic buttons immediately seeds Custom Whitebox sliders and activates custom mode.",
+                            "When enabled, clicking any of the 16 built-in schematic buttons immediately seeds Custom Whitebox sliders and activates custom mode.",
                         );
                 });
 
@@ -12595,9 +13074,15 @@ impl OpenGp150App {
         let avail_w = ui.available_width();
         let use_two_col = filter_idx == 0 && avail_w >= 760.0;
 
-        egui::ScrollArea::vertical()
-            .id_salt("global_6block_scroll")
-            .show(ui, |ui| {
+        let mut sa = egui::ScrollArea::vertical().id_salt("global_6block_scroll");
+        if self
+            .qa_shots
+            .as_ref()
+            .is_some_and(|q| q.whitebox_scroll_to_bottom)
+        {
+            sa = sa.vertical_scroll_offset(680.0);
+        }
+        sa.show(ui, |ui| {
                 if use_two_col {
                     // Row 1: Audio | Control
                     ui.columns(2, |cols| {
@@ -13667,9 +14152,89 @@ impl OpenGp150App {
                     changed = true;
                 }
             });
-            Self::global_setting_row(ui, "Setlist in Hold FS B", pal, |ui| {
-                changed |= ui.checkbox(&mut self.global.setlist_in_cycle, "Include").changed();
+            Self::global_setting_row(ui, "Enabled Modes", pal, |ui| {
+                let mut mask = self.global.enabled_fs_modes & opengp150_core::DEFAULT_ENABLED_FS_MODES;
+                if mask == 0 {
+                    mask = 0x01;
+                }
+                let on_count = mask.count_ones();
+                for (bit, lbl) in [
+                    (0u8, "Preset"),
+                    (1, "Stomp"),
+                    (2, "Scene"),
+                    (3, "Hybrid"),
+                    (4, "Setlist"),
+                ] {
+                    let is_on = (mask & (1u8 << bit)) != 0;
+                    let can_toggle_off = on_count > 1;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl).small().strong().color(if is_on {
+                            wcag_contrast_fg(pal.accent)
+                        } else {
+                            pal.muted
+                        }),
+                    )
+                    .fill(if is_on { pal.accent } else { pal.card_alt })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_on { pal.accent } else { pal.border },
+                    ))
+                    .corner_radius(CornerRadius::same(5));
+                    let resp = ui.add_enabled(!is_on || can_toggle_off, btn).on_hover_text(
+                        if is_on && !can_toggle_off {
+                            "At least one footswitch mode must remain enabled"
+                        } else {
+                            "Include or hide this mode from Hold FS B / FS A+B cycling"
+                        },
+                    );
+                    if resp.clicked() {
+                        mask ^= 1u8 << bit;
+                        if mask == 0 {
+                            mask = 1u8 << bit;
+                        }
+                        self.global.enabled_fs_modes = mask;
+                        self.global.setlist_in_cycle = (mask & (1u8 << 4)) != 0;
+                        changed = true;
+                    }
+                }
             });
+            Self::global_setting_row(ui, "Hybrid Layout", pal, |ui| {
+                let mut hl = self.global.hybrid_layout.min(opengp150_core::HYBRID_LAYOUT_SCENE_PRESET);
+                if segmented_control(
+                    ui,
+                    "g_hybrid_layout",
+                    &mut hl,
+                    &[
+                        (opengp150_core::HYBRID_LAYOUT_CLASSIC, "Classic"),
+                        (opengp150_core::HYBRID_LAYOUT_PRESET_FIRST, "Preset-First"),
+                        (opengp150_core::HYBRID_LAYOUT_SCENE_PRESET, "Scene + Preset"),
+                    ],
+                    pal.accent,
+                    pal,
+                    true,
+                ) {
+                    self.global.hybrid_layout = hl;
+                    changed = true;
+                }
+            });
+            {
+                let summary = match self.global.hybrid_layout {
+                    opengp150_core::HYBRID_LAYOUT_PRESET_FIRST => {
+                        "Tap A: Preset +  |  Hold A: Preset -  |  Tap B: Stomp/Scene  |  Hold B: Tap Tempo"
+                    }
+                    opengp150_core::HYBRID_LAYOUT_SCENE_PRESET => {
+                        "Tap A: Scene -  |  Tap B: Scene +  |  Hold A: Preset -  |  Hold B: Preset +"
+                    }
+                    _ => {
+                        "Tap A: Preset +  |  Tap B: Scene +  |  Hold A: Tap Tempo  |  Hold B: Cycle Modes"
+                    }
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(132.0);
+                    ui.label(RichText::new(summary).small().color(pal.muted));
+                });
+                ui.add_space(2.0);
+            }
             Self::global_setting_row(ui, "FS A+B Hold", pal, |ui| {
                 changed |= segmented_control(
                     ui,
@@ -16449,12 +17014,79 @@ fn render_param_control(
                 );
                 ui.add_space(4.0);
 
+                let owned_labels: Vec<String> = if !param.labels.is_empty() {
+                    param.labels.clone()
+                } else {
+                    match param.unit {
+                        crate::model::ParamUnit::PitchTrack => vec!["Mono".to_string(), "Poly".to_string()],
+                        crate::model::ParamUnit::HarmKey => [
+                            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::HarmScale => [
+                            "Major", "Minor", "Dorian", "Mixo", "HMin", "Penta",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::HarmInterval => [
+                            "-Oct", "-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th", "+Oct",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::ExpPitchPreset => [
+                            "Custom", "0->+12", "0->+24", "0->-12", "0->-24", "0->+7",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::AmpPlexInput => [
+                            "JUMPR", "BRIGHT", "NORM",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::AmpBassMidShift => [
+                            "220Hz", "450Hz", "800Hz", "1.6kHz", "3.0kHz",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::AmpOdsMode => [
+                            "Clean", "OD",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::AmpDomChan => [
+                            "Norm", "TopBst",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::AmpTweedIn => [
+                            "Bright", "Norm",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        crate::model::ParamUnit::AmpTweedRect => [
+                            "Tube", "Diode",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                        _ => Vec::new(),
+                    }
+                };
                 let seg_font = egui::FontId::proportional(12.0);
-                let labels_fit_seg = !param.labels.is_empty()
-                    && (2..=4).contains(&param.labels.len())
+                let labels_fit_seg = !owned_labels.is_empty()
+                    && (2..=4).contains(&owned_labels.len())
                     && {
-                        let est_w: f32 = param
-                            .labels
+                        let est_w: f32 = owned_labels
                             .iter()
                             .map(|lbl| {
                                 ui.painter()
@@ -16471,9 +17103,8 @@ fn render_param_control(
                     let step = if param.step.is_finite() { param.step.max(0.001) } else { 1.0 };
                     let mut cur_idx =
                         ((*value - lo) / step).round().max(0.0) as usize;
-                    cur_idx = cur_idx.min(param.labels.len() - 1);
-                    let items: Vec<(usize, &str)> = param
-                        .labels
+                    cur_idx = cur_idx.min(owned_labels.len() - 1);
+                    let items: Vec<(usize, &str)> = owned_labels
                         .iter()
                         .enumerate()
                         .map(|(i, s)| (i, s.as_str()))
@@ -16492,18 +17123,18 @@ fn render_param_control(
                         changed = true;
                     }
                     ui.add_space(16.0);
-                } else if !param.labels.is_empty() {
+                } else if !owned_labels.is_empty() {
                     let (lo, _) = safe_param_bounds(param.low, param.high);
                     let step = if param.step.is_finite() { param.step.max(0.001) } else { 1.0 };
                     let idx = (((*value - lo) / step).round().max(0.0) as usize)
-                        .min(param.labels.len() - 1);
-                    let cur_lbl = param.labels.get(idx).map(|s| s.as_str()).unwrap_or("?");
-                    ui.add_space(16.0);
+                        .min(owned_labels.len() - 1);
+                    let cur_lbl = owned_labels.get(idx).map(|s| s.as_str()).unwrap_or("?");
+                    ui.add_space(24.0);
                     egui::ComboBox::from_id_salt(("param_lbl", param.index, &param.name))
                         .selected_text(cur_lbl)
                         .width((inner_w - 4.0).max(112.0))
                         .show_ui(ui, |ui| {
-                            for (i, lbl) in param.labels.iter().enumerate() {
+                            for (i, lbl) in owned_labels.iter().enumerate() {
                                 let v = lo + (i as f32) * step;
                                 if ui.selectable_label(i == idx, lbl).clicked() {
                                     *value = v;
@@ -16511,7 +17142,7 @@ fn render_param_control(
                                 }
                             }
                         });
-                    ui.add_space(16.0);
+                    ui.add_space(10.0);
                 } else if is_bool_switch {
                     let mut on = *value >= 0.5;
                     ui.add_space(16.0);

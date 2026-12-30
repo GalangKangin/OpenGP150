@@ -207,6 +207,16 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
         34 => {
             g.fs_ab_hold_mode = u8::from(g.fs_ab_hold_mode == 0);
         }
+        35..=39 => {
+            let bit = 1u8 << (item_idx - 35);
+            let next = g.enabled_fs_modes ^ bit;
+            if (next & 0x1F) != 0 {
+                g.enabled_fs_modes = next & 0x1F;
+            }
+        }
+        40 => {
+            g.hybrid_layout = (g.hybrid_layout as i32 + d).rem_euclid(3) as u8;
+        }
         _ => return false,
     }
     true
@@ -838,6 +848,61 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             node.global.footswitch_mode = 0;
             page = UiPage::Home;
             meter_level = 58;
+        }
+        "simplified_stomp_inline" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            node.global.footswitch_mode = 1;
+            page = UiPage::Home;
+            selected_block = 4; // AMP
+            meter_level = 58;
+        }
+        "amp_categories" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            node.global.footswitch_mode = 0;
+            node.set_slot_effect_id(4, opengp150_core::effect_id_for_model(4, 10)); // Brit Plex 68 (CRN)
+            node.set_slot_power(4, true);
+            page = UiPage::BlockParams;
+            selected_block = 4;
+            param_cursor = 0;
+            meter_level = 60;
+        }
+        "pitch_shift" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            node.set_slot_effect_id(0, opengp150_core::effect_id_for_model(0, 6)); // PITCH
+            node.set_slot_power(0, true);
+            node.dsp.slots[0].params[0] = 7.0; // +7 semitones
+            node.dsp.slots[0].params[2] = 50.0;
+            page = UiPage::BlockParams;
+            selected_block = 0;
+            param_cursor = 0;
+        }
+        "smart_harm" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            node.set_slot_effect_id(0, opengp150_core::effect_id_for_model(0, 7)); // SMHARM
+            node.set_slot_power(0, true);
+            node.dsp.slots[0].params[0] = 4.0; // E
+            node.dsp.slots[0].params[1] = 1.0; // Minor
+            node.dsp.slots[0].params[2] = 5.0; // +3rd
+            page = UiPage::BlockParams;
+            selected_block = 0;
+            param_cursor = 0;
+        }
+        "exp_pitch" => {
+            node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+            node.set_slot_effect_id(0, opengp150_core::effect_id_for_model(0, 8)); // EXPPCH
+            node.set_slot_power(0, true);
+            node.dsp.slots[0].params[0] = 65.0; // Sweep 65%
+            node.dsp.slots[0].params[1] = 0.0;
+            node.dsp.slots[0].params[2] = 12.0;
+            node.dsp.slots[0].params[3] = 1.0; // 0->+12
+            page = UiPage::BlockParams;
+            selected_block = 0;
+            param_cursor = 0;
+        }
+        "fs_settings" => {
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(2); // MIDI/EXP
+            global_cursor = 12; // scroll to Enabled Modes (En Stomp..En Setlist) + Hybrid Layout
         }
         "fx_grid" | "grid" | "rig_view" => {
             node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
@@ -1627,7 +1692,7 @@ impl EmulatorApp {
                             self.status_msg = "Factory Reset complete (simulated)".to_string();
                         }
                     }
-                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32 | 34) => {
+                    cur if matches!(cur, 2 | 3 | 7 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 29 | 31 | 32 | 34 | 35 | 36 | 37 | 38 | 39 | 40) => {
                         if cur == 7 {
                             self.bt_active = !self.bt_active;
                         } else if adjust_global_item(&mut self.node, cur, 1) && cur == 32 {
@@ -1845,6 +1910,19 @@ impl EmulatorApp {
             return;
         }
         match self.page {
+            UiPage::Home
+                if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED
+                    && self.node.global.footswitch_mode == 1 =>
+            {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let eid = self.node.dsp.slots[sel].effect_id;
+                let descs = effect_param_descs(eid, sel);
+                if idx < descs.len() {
+                    adjust_block_param(&mut self.node, sel, idx, delta);
+                    self.clamp_param_menu(false);
+                    self.preset_dirty = true;
+                }
+            }
             UiPage::StompGig | UiPage::Home | UiPage::CustomMain => {
                 let target_id = match self.page {
                     UiPage::StompGig => self.node.global.fssd_quick_knobs[idx.min(2)],
@@ -2127,14 +2205,11 @@ impl EmulatorApp {
                 self.status_msg = "Tuner Exit".to_string();
                 self.dirty_full = true;
             }
-            FsAction::CycleQuickMode(next_mode) => {
-                let eff_mode = if self.node.global.setlist_in_cycle && self.node.global.footswitch_mode == 2 {
-                    4
-                } else if self.node.global.footswitch_mode == 4 {
-                    0
-                } else {
-                    next_mode
-                };
+            FsAction::CycleQuickMode(_next_mode) => {
+                let eff_mode = FootswitchCtrl::next_enabled_mode(
+                    self.node.global.footswitch_mode,
+                    self.node.global.enabled_fs_modes,
+                );
                 self.node.global.footswitch_mode = eff_mode;
                 self.page = if eff_mode == 1 {
                     UiPage::StompGig
@@ -2158,9 +2233,10 @@ impl EmulatorApp {
             }
             FsAction::CycleAllMode => {
                 let in_looper = self.page == UiPage::Looper;
-                let (m, enter_looper) = FootswitchCtrl::next_cycle_all_mode(
+                let (m, enter_looper) = FootswitchCtrl::next_cycle_all_mode_filtered(
                     self.node.global.footswitch_mode,
                     in_looper,
+                    self.node.global.enabled_fs_modes,
                 );
                 if enter_looper {
                     self.looper_return_page = self.page;
@@ -2184,6 +2260,17 @@ impl EmulatorApp {
                 self.mode_toast_until_ms = now_ms.wrapping_add(MODE_TOAST_MS);
                 self.stomp_help_open = false;
                 self.param_editing = false;
+                self.dirty_full = true;
+            }
+            FsAction::HybridStompSceneToggle => {
+                if self.node.midi_cfg.stomps[1].enabled {
+                    let _ = self.node.trigger_stomp_slot(1, true, None, now_ms);
+                    self.status_msg = "Hybrid: FS B Stomp Toggle".to_string();
+                } else {
+                    let next = if self.node.active_scenes.active_scene == 0 { 1 } else { 0 };
+                    let _ = self.node.select_scene_rt(next);
+                    self.status_msg = format!("Hybrid: Scene S{}", next + 1);
+                }
                 self.dirty_full = true;
             }
             FsAction::TapTempoHit => {
@@ -2293,7 +2380,7 @@ impl eframe::App for EmulatorApp {
             UiPage::DrumMenu => FsContext::Drum,
             _ => FsContext::Normal,
         };
-        let act = self.fs_ctrl.update_with_hold_mode(
+        let act = self.fs_ctrl.update_with_config(
             mask,
             now_ms,
             fctx,
@@ -2301,6 +2388,8 @@ impl eframe::App for EmulatorApp {
             self.node.global.footswitch_mode,
             0,
             self.node.global.fs_ab_hold_mode,
+            self.node.global.enabled_fs_modes,
+            self.node.global.hybrid_layout,
         );
         self.apply_fs_action(act, now_ms);
         if self.mode_toast_until_ms != 0 && !self.fs_ctrl.mode_toast_active(now_ms) {
@@ -2709,6 +2798,7 @@ pub fn verify_emulator_fssd_home_navigation() {
     // Entering Stomp Mode via CycleQuickMode(1) even from Rig View default still allows
     // FSSD -> PARA -> Home -> BACK -> FSSD and BACK on FSSD stays on FSSD.
     app.node.global.startup_view = opengp150_core::STARTUP_VIEW_RIG_VIEW;
+    app.node.global.footswitch_mode = 0;
     app.nav = LcdNavState::new(opengp150_core::STARTUP_VIEW_RIG_VIEW);
     app.page = UiPage::Home;
     app.apply_fs_action(FsAction::CycleQuickMode(1), 400);
@@ -2862,9 +2952,10 @@ pub fn verify_emulator_wave1_v062() {
         assert_eq!(app.page, origin, "Direct Looper must exit back to exact origin {origin:?}");
     }
 
-    // 2. Cycle Modes wraps Stomp(1) -> Scene(2) -> Preset(0) -> Looper -> Stomp(1) (never trapped!).
+    // 2. Cycle Modes wraps all enabled modes + Looper cleanly (default 0x1F and 3-mode 0b00111).
     app.node.global.fs_ab_hold_mode = opengp150_core::FS_AB_HOLD_CYCLE_MODES;
     app.node.global.startup_view = opengp150_core::STARTUP_VIEW_SIMPLIFIED;
+    app.node.global.enabled_fs_modes = opengp150_core::DEFAULT_ENABLED_FS_MODES;
     app.node.global.footswitch_mode = 1;
     app.page = UiPage::StompGig;
     app.apply_fs_action(FsAction::CycleAllMode, 300);
@@ -2872,10 +2963,29 @@ pub fn verify_emulator_wave1_v062() {
     app.apply_fs_action(FsAction::CycleAllMode, 400);
     assert_eq!(app.node.global.footswitch_mode, 0, "Scene -> Preset");
     app.apply_fs_action(FsAction::CycleAllMode, 500);
-    assert_eq!(app.page, UiPage::Looper, "Preset -> Looper");
+    assert_eq!(app.node.global.footswitch_mode, 3, "Preset -> Hybrid");
+    app.apply_fs_action(FsAction::CycleAllMode, 550);
+    assert_eq!(app.node.global.footswitch_mode, 4, "Hybrid -> Setlist");
+    assert_eq!(app.page, UiPage::SetlistDeck, "Setlist mode opens SetlistDeck");
+    app.apply_fs_action(FsAction::CycleAllMode, 580);
+    assert_eq!(app.page, UiPage::Looper, "Setlist -> Looper");
     app.apply_fs_action(FsAction::CycleAllMode, 600);
     assert_eq!(app.node.global.footswitch_mode, 1, "Looper -> Stomp");
     assert_eq!(app.page, UiPage::StompGig, "Cycle must exit Looper back to StompGig");
+
+    app.node.global.enabled_fs_modes = 0b00111; // Preset | Stomp | Scene
+    app.node.global.footswitch_mode = 1;
+    app.page = UiPage::StompGig;
+    app.apply_fs_action(FsAction::CycleAllMode, 620);
+    assert_eq!(app.node.global.footswitch_mode, 2, "0b00111: Stomp -> Scene");
+    app.apply_fs_action(FsAction::CycleAllMode, 640);
+    assert_eq!(app.node.global.footswitch_mode, 0, "0b00111: Scene -> Preset");
+    app.apply_fs_action(FsAction::CycleAllMode, 660);
+    assert_eq!(app.page, UiPage::Looper, "0b00111: Preset -> Looper");
+    app.apply_fs_action(FsAction::CycleAllMode, 680);
+    assert_eq!(app.node.global.footswitch_mode, 1, "0b00111: Looper -> Stomp");
+    assert_eq!(app.page, UiPage::StompGig, "0b00111: Cycle must exit Looper back to StompGig");
+    app.node.global.enabled_fs_modes = opengp150_core::DEFAULT_ENABLED_FS_MODES;
 
     // 3. Custom mode btn_map dispatches [EDIT, PARA_PRESS, BACK, GLOBAL] with safe BACK escape.
     app.node.global.startup_view = opengp150_core::STARTUP_VIEW_CUSTOM;

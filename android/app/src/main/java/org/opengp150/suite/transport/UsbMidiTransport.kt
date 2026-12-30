@@ -71,7 +71,8 @@ class UsbMidiTransport private constructor(
             val frames = SysExFramer.buildCommandFrames(sub, cmd, payload, tag)
             for ((idx, f) in frames.withIndex()) {
                 val pkts = UsbMidiPackets.packSysEx(f)
-                conn.bulkTransfer(epOut, pkts, pkts.size, 800)
+                val txBytes = conn.bulkTransfer(epOut, pkts, pkts.size, 800)
+                if (txBytes < 0) return@withLock null
                 onTxProgress?.invoke(idx + 1, frames.size)
             }
             if (!expectReply && !waitAck) return@withLock null

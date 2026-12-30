@@ -1184,7 +1184,7 @@ fn mode2_firmware_update_packets_encode_and_reassemble() {
 
 #[test]
 fn global_hp_mode_trs_trrs_wire_roundtrip() {
-    assert_eq!(GlobalSettings::WIRE_LEN, 88);
+    assert_eq!(GlobalSettings::WIRE_LEN, 90);
     let mut g = GlobalSettings::default();
     assert_eq!(g.hp_mode, 0);
     assert_eq!(g.usb_charge, 0);
@@ -4589,6 +4589,7 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
                     || desc.unit == opengp150_core::ParamUnit::CabIrRes
                     || (cat == 9 && p_idx == 10) // Trails toggle tested on bypass
                     || (cat == 10 && p_idx == 9)  // Trails toggle tested on bypass
+                    || (cat == 4 && matches!(model, 13..=15) && p_idx == 9) // DI Bass/Acoustic Matched == FlatResistive
                 {
                     continue;
                 }
@@ -4636,6 +4637,12 @@ fn exhaustive_all_blocks_and_submodels_dsp_audit() {
                 } else if cat == 8 && model == 6 && p_idx == 1 {
                     eng_min.slots[8].params[7] = 1.0;
                     eng_max.slots[8].params[7] = 1.0;
+                } else if cat == 0 && model == 8 && matches!(p_idx, 2 | 3) {
+                    eng_min.slots[0].params[0] = 100.0;
+                    eng_max.slots[0].params[0] = 100.0;
+                } else if cat == 4 && model == 15 && p_idx == 3 {
+                    eng_min.slots[4].params[5] = 80.0;
+                    eng_max.slots[4].params[5] = 80.0;
                 }
 
                 eng_min.slots[cat].params[p_idx] = desc.min;
@@ -7074,7 +7081,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
         ..GlobalSettings::defaults()
     };
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
-    assert_eq!(GlobalSettings::WIRE_LEN, 88);
+    assert_eq!(GlobalSettings::WIRE_LEN, 90);
     g.encode(&mut wire);
 
     let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
@@ -7423,6 +7430,7 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                 if !is_switch(d.unit)
                     || (cat == 9 && d.param_idx == 10)
                     || (cat == 10 && d.param_idx == 9)
+                    || (cat == 4 && matches!(model_idx, 13..=15) && d.param_idx == 9)
                     || d.unit == ParamUnit::CabIrRes
                 {
                     continue;
@@ -7430,8 +7438,11 @@ fn priority4_all_45_models_discrete_switches_produce_verified_audio_diff() {
                 let p_idx = d.param_idx as usize;
                 let mut p_a = base_p;
                 p_a[p_idx] = d.min;
-                if cat == 0 {
+                if cat == 0 && model_idx < 6 {
                     p_a[0] = 75.0;
+                } else if cat == 0 && model_idx == 8 && p_idx == 3 {
+                    p_a[0] = 100.0;
+                    p_a[2] = -5.0;
                 } else if cat == 2 {
                     p_a[0] = 72.0;
                 } else if cat == 3 {
@@ -7937,7 +7948,7 @@ fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
 #[test]
 fn global_settings_legacy_34b_migration_and_40b_roundtrip() {
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 88);
+    assert_eq!(GlobalSettings::WIRE_LEN, 90);
     assert_eq!(g.midi_in_source, 3);
     assert_eq!(g.ext_jack_mode, 0);
     assert_eq!(g.footswitch_mode, 0);
@@ -9642,7 +9653,7 @@ fn pass1_global_parametric_eq_response() {
     use opengp150_core::GlobalSettings;
 
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 88);
+    assert_eq!(GlobalSettings::WIRE_LEN, 90);
     g.eq_enabled = true;
     g.eq_post = false; // Pre-EQ path tested via apply_global_pre_eq_stereo
     g.eq_low_cut_hz = 120;
@@ -17290,7 +17301,7 @@ fn trrs_mic_global_settings_wire_roundtrip_and_legacy_compat() {
         TRRS_MIC_ROUTE_USB_34,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 88);
+    assert_eq!(GlobalSettings::WIRE_LEN, 90);
 
     // 1. Defaults match specification.
     let def = GlobalSettings::defaults();
@@ -17705,7 +17716,7 @@ fn global_settings_startup_view_wire_roundtrip_and_legacy_compat() {
         STARTUP_VIEW_SIMPLIFIED,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 88);
+    assert_eq!(GlobalSettings::WIRE_LEN, 90);
     assert_eq!(QUICK_KNOB_TARGET_COUNT, 20);
     assert_eq!(QUICK_KNOB_SHORT_LABELS.len(), 20);
     assert_eq!(QUICK_KNOB_NAMES.len(), 20);

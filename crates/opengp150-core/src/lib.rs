@@ -120,6 +120,15 @@ pub const FS_AB_HOLD_DIRECT_LOOPER: u8 = 0;
 /// `GlobalSettings.fs_ab_hold_mode`: `FS A+B` hold cycles `Stomp -> Scene -> Preset -> Looper -> Stomp`.
 pub const FS_AB_HOLD_CYCLE_MODES: u8 = 1;
 
+/// `GlobalSettings.enabled_fs_modes`: default 5-bit mask enabling all modes (`Preset..=Setlist`).
+pub const DEFAULT_ENABLED_FS_MODES: u8 = 0x1F;
+/// `GlobalSettings.hybrid_layout`: Classic (`Tap A=Preset+, Tap B=Scene+, Hold A=TapTempo, Hold B=Mode`).
+pub const HYBRID_LAYOUT_CLASSIC: u8 = 0;
+/// `GlobalSettings.hybrid_layout`: Preset-First (`Tap A=Preset+, Hold A=Preset-, Tap B=Stomp/Scene, Hold B=TapTempo`).
+pub const HYBRID_LAYOUT_PRESET_FIRST: u8 = 1;
+/// `GlobalSettings.hybrid_layout`: Scene+Preset (`Tap A=Scene-, Tap B=Scene+, Hold A=Preset-, Hold B=Preset+`).
+pub const HYBRID_LAYOUT_SCENE_PRESET: u8 = 2;
+
 /// Number of built-in Quick Knob targets (`0..=19`).
 pub const QUICK_KNOB_TARGET_COUNT: usize = 20;
 /// First direct `(slot, param_idx)` Quick Knob ID (`20 + slot * 18 + param_idx`).
@@ -2441,6 +2450,8 @@ pub struct GlobalSettings {
     pub fssd_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Simplified (FSSD) screen (`0..=235`)
     pub home_quick_knobs: [u8; 3], // Customizable K1..K3 targets on Original (2x6 chain) screen (`0..=235`)
     pub fs_ab_hold_mode: u8,     // 0=Direct Looper (default), 1=Cycle Modes (Stomp->Scene->Preset->Looper)
+    pub enabled_fs_modes: u8,    // 5-bit mask: bit0=Preset, bit1=Stomp, bit2=Scene, bit3=Hybrid, bit4=Setlist (default 0x1F)
+    pub hybrid_layout: u8,       // 0=Classic, 1=Preset-First, 2=Scene+Preset
 }
 
 impl Default for GlobalSettings {
@@ -2524,7 +2535,7 @@ pub fn recommend_input_trim_db(peak_linear: f32, current_trim_db: i8) -> i8 {
 }
 
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 88;
+    pub const WIRE_LEN: usize = 90;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -2594,6 +2605,8 @@ impl GlobalSettings {
             fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
             home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
             fs_ab_hold_mode: FS_AB_HOLD_DIRECT_LOOPER,
+            enabled_fs_modes: DEFAULT_ENABLED_FS_MODES,
+            hybrid_layout: HYBRID_LAYOUT_CLASSIC,
         }
     }
 
@@ -2665,6 +2678,8 @@ impl GlobalSettings {
             fssd_quick_knobs: DEFAULT_FSSD_QUICK_KNOBS,
             home_quick_knobs: DEFAULT_HOME_QUICK_KNOBS,
             fs_ab_hold_mode: FS_AB_HOLD_DIRECT_LOOPER,
+            enabled_fs_modes: DEFAULT_ENABLED_FS_MODES,
+            hybrid_layout: HYBRID_LAYOUT_CLASSIC,
         }
     }
 
@@ -2758,6 +2773,9 @@ impl GlobalSettings {
             out[84 + i] = self.home_quick_knobs[i].min(QK_DIRECT_MAX) + 1;
         }
         out[87] = self.fs_ab_hold_mode.min(FS_AB_HOLD_CYCLE_MODES);
+        let mask = self.enabled_fs_modes & DEFAULT_ENABLED_FS_MODES;
+        out[88] = if mask == 0 { 0x01 } else { mask };
+        out[89] = self.hybrid_layout.min(HYBRID_LAYOUT_SCENE_PRESET);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -2945,6 +2963,20 @@ impl GlobalSettings {
                 .copied()
                 .unwrap_or(FS_AB_HOLD_DIRECT_LOOPER)
                 .min(FS_AB_HOLD_CYCLE_MODES),
+            enabled_fs_modes: {
+                let raw = if bytes.len() >= 89 {
+                    bytes[88] & DEFAULT_ENABLED_FS_MODES
+                } else {
+                    let legacy_setlist = bytes.get(75).copied().unwrap_or(0) != 0;
+                    0x0F | (u8::from(legacy_setlist) << 4)
+                };
+                if raw == 0 { 0x01 } else { raw }
+            },
+            hybrid_layout: bytes
+                .get(89)
+                .copied()
+                .unwrap_or(HYBRID_LAYOUT_CLASSIC)
+                .min(HYBRID_LAYOUT_SCENE_PRESET),
         })
     }
 }
@@ -3625,7 +3657,17 @@ pub const fn nam_slot_flash_addr(bank_idx: usize) -> Option<u32> {
 
 /// Distinct DSP models per category: `(short LCD name <= 6 chars, full name)`.
 pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
-    &[("COMP", "Studio Compressor"), ("BOOST", "Clean Boost"), ("TREBLE", "Treble Booster"), ("OCTUP", "Octave Up Fuzz"), ("PDROP", "Poly Drop"), ("ACOUST", "Acoustic Sim")],
+    &[
+        ("COMP", "Studio Compressor"),
+        ("BOOST", "Clean Boost"),
+        ("TREBLE", "Treble Booster"),
+        ("OCTUP", "Octave Up Fuzz"),
+        ("PDROP", "Poly Drop"),
+        ("ACOUST", "Acoustic Sim"),
+        ("PITCH", "Pitch Shift"),
+        ("SMHARM", "Smart Harm"),
+        ("EXPPCH", "EXP Pitch"),
+    ],
     &[("CRYWAH", "Cryer Wah"), ("BRTWAH", "Brit 847 Wah"), ("AUTO", "Envelope Auto-Wah")],
     &[("GRNSK9", "Green Skreamer 9"), ("RODENT", "Black Rodent Dist"), ("YLWOD1", "Yellow Super OD-1"), ("PIFUZZ", "Big Pie Fuzz"), ("CENTOD", "Gold Centaurian OD"), ("ROUNDZ", "69 Round Face Fuzz"), ("ORGDST", "Tangerine DS-1"), ("MTLZNE", "Metal Zoner"), ("BPREAM", "Blue Driver OD"), ("OBSESS", "Obsessive Comp Drive"), ("SK808", "Green Skreamer 808"), ("BLUBRK", "Brit Blues Cracker"), ("DAWNOD", "Dawn Glory OD")],
     &[("NAM", "NAM A2 Lite Loader")],
@@ -3638,6 +3680,14 @@ pub const MODELS: [&[(&str, &str)]; CATEGORY_COUNT] = [
         ("TRDCH1", "Dual Tread Ch1 (Clean)"),
         ("TRDCH2", "Dual Tread Ch2 (Amber)"),
         ("TRDCH3", "Dual Tread Ch3 (Crimson)"),
+        ("DOM30", "Brit Dom 30"),
+        ("TWD59", "Tweed 59"),
+        ("PLX68", "Brit Plex 68"),
+        ("USHI65", "US High 65"),
+        ("BTQODS", "Boutique ODS"),
+        ("BASS15", "Studio Bass 15"),
+        ("BS300", "Tube Bass 300"),
+        ("ACPRE", "Acoustic Studio Pre"),
     ],
     &[("GATE", "Noise Gate"), ("EXPAND", "Soft Downward Expander")],
     &[("CAB", "Whitebox Dual-Mic Cab / IR")],
@@ -3681,7 +3731,7 @@ pub fn model_name(cat: usize, model: usize) -> (&'static str, &'static str) {
     list[model.min(list.len() - 1)]
 }
 
-/// Returns the parameter index storing `Cab Match` (`0=Off | 1=On`) for AMP block `model` (`0..=7`).
+/// Returns the parameter index storing `Cab Match` (`0=Off | 1=On`) for AMP block `model` (`0..=15`).
 #[inline]
 pub const fn amp_cab_match_param_idx(model: usize) -> usize {
     match model {
@@ -3819,6 +3869,17 @@ pub enum ParamUnit {
     PitchBendMode,
     PitchBendFeel,
     PitchBendDir,
+    PitchTrack,
+    HarmKey,
+    HarmScale,
+    HarmInterval,
+    ExpPitchPreset,
+    AmpPlexInput,
+    AmpBassMidShift,
+    AmpOdsMode,
+    AmpDomChan,
+    AmpTweedIn,
+    AmpTweedRect,
     BbdModMode,
     DualRatio,
     TapeHead,
@@ -3884,35 +3945,35 @@ const PARAMS_PRE_COMP: [BlockParamDesc; 10] = [
     pdesc(6, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(7, "Mode", 0.0, 2.0, 1.0, 0.0, ParamUnit::CompMode, ParamTaper::Linear),
     pdesc(8, "AllBtn/Lim", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_BOOST: [BlockParamDesc; 5] = [
     pdesc(0, "Drive", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Voicing", 0.0, 2.0, 1.0, 0.0, ParamUnit::BoostVoice, ParamTaper::Linear),
     pdesc(3, "Rail", 0.0, 1.0, 1.0, 0.0, ParamUnit::Voltage918, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_TREBLE: [BlockParamDesc; 5] = [
     pdesc(0, "Drive", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Range", 0.0, 2.0, 1.0, 0.0, ParamUnit::TrebleRange, ParamTaper::Linear),
     pdesc(3, "Transistr", 0.0, 1.0, 1.0, 0.0, ParamUnit::TransistorGeSi, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_OCTUP: [BlockParamDesc; 5] = [
     pdesc(0, "Drive", 0.0, 100.0, 1.0, 60.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(1, "Level", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Octave", 0.0, 1.0, 1.0, 0.0, ParamUnit::OctMode, ParamTaper::Linear),
     pdesc(3, "Voicing", 0.0, 1.0, 1.0, 0.0, ParamUnit::OctVoice, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_PRE_POLY_DROP: [BlockParamDesc; 5] = [
     pdesc(0, "Drop", 0.0, 12.0, 1.0, 1.0, ParamUnit::PolyDropInterval, ParamTaper::Linear),
     pdesc(1, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(2, "Tracking", 0.0, 1.0, 1.0, 0.0, ParamUnit::PolyDropTrack, ParamTaper::Linear),
     pdesc(3, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 4.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_WAH_PEDAL: [BlockParamDesc; 5] = [
     pdesc(0, "Position", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -4052,7 +4113,7 @@ const PARAMS_AMP_DBLCAL: [BlockParamDesc; 12] = [
     pdesc(8, "MidBoost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 0.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_CHIM30: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4066,7 +4127,7 @@ const PARAMS_AMP_CHIM30: [BlockParamDesc; 12] = [
     pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpChimeRect, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 1.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_STK800: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4080,7 +4141,7 @@ const PARAMS_AMP_STK800: [BlockParamDesc; 12] = [
     pdesc(8, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 2.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_CT120: [BlockParamDesc; 11] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4093,7 +4154,7 @@ const PARAMS_AMP_CT120: [BlockParamDesc; 11] = [
     pdesc(7, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(8, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 3.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_SOL100: [BlockParamDesc; 12] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 65.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4107,7 +4168,7 @@ const PARAMS_AMP_SOL100: [BlockParamDesc; 12] = [
     pdesc(8, "Depth", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 4.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_TRDCH1: [BlockParamDesc; 13] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 35.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4122,7 +4183,7 @@ const PARAMS_AMP_TRDCH1: [BlockParamDesc; 13] = [
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_TRDCH2: [BlockParamDesc; 13] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 68.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4137,7 +4198,7 @@ const PARAMS_AMP_TRDCH2: [BlockParamDesc; 13] = [
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_AMP_TRDCH3: [BlockParamDesc; 13] = [
     pdesc(0, "Gain", 0.0, 100.0, 1.0, 72.0, ParamUnit::Plain, ParamTaper::Linear),
@@ -4152,7 +4213,119 @@ const PARAMS_AMP_TRDCH3: [BlockParamDesc; 13] = [
     pdesc(9, "Power", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpPowerVariac, ParamTaper::Linear),
     pdesc(10, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 7.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_DOM30: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Tone Cut", 0.0, 100.0, 1.0, 40.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Channel", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpDomChan, ParamTaper::Linear),
+    pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpChimeRect, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 8.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_TWD59: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 56.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Input", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTweedIn, ParamTaper::Linear),
+    pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Rectifier", 0.0, 1.0, 1.0, 0.0, ParamUnit::AmpTweedRect, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 9.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_PLX68: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 62.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 60.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Input", 0.0, 2.0, 1.0, 0.0, ParamUnit::AmpPlexInput, ParamTaper::Linear),
+    pdesc(7, "BrightCap", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Boost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 10.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_USHI65: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 72.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 56.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 62.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Resonance", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Tight", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 11.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_BTQODS: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 64.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 56.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Mode", 0.0, 1.0, 1.0, 1.0, ParamUnit::AmpOdsMode, ParamTaper::Linear),
+    pdesc(7, "Bright", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "MidBoost", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 12.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_BASS15: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 56.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 48.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Mid Shift", 0.0, 4.0, 1.0, 2.0, ParamUnit::AmpBassMidShift, ParamTaper::Linear),
+    pdesc(7, "Ultra-Lo", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Ultra-Hi", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 13.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_BS300: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 55.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Bass", 0.0, 100.0, 1.0, 58.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Middle", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(4, "Treble", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "Presence", 0.0, 100.0, 1.0, 52.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(6, "Mid Shift", 0.0, 4.0, 1.0, 2.0, ParamUnit::AmpBassMidShift, ParamTaper::Linear),
+    pdesc(7, "Ultra-Lo", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(8, "Ultra-Hi", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 14.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_AMP_ACPRE: [BlockParamDesc; 12] = [
+    pdesc(0, "Gain", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Master", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Body", 0.0, 100.0, 1.0, 50.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "NotchFrq", 0.0, 100.0, 1.0, 40.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Air", 0.0, 100.0, 1.0, 54.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(5, "NotchDpt", 0.0, 100.0, 1.0, 0.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(6, "Comp", 0.0, 100.0, 1.0, 25.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(7, "Phase", 0.0, 1.0, 1.0, 0.0, ParamUnit::PhaseInv, ParamTaper::Linear),
+    pdesc(8, "LowCut80", 0.0, 1.0, 1.0, 1.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(9, "Cab Match", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
+    pdesc(11, "Output", -18.0, 12.0, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 15.0, 1.0, 15.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_NR: [BlockParamDesc; 6] = [
     pdesc(0, "Thresh", -80.0, -10.0, 1.0, -52.0, ParamUnit::Db, ParamTaper::Linear),
@@ -4525,7 +4698,34 @@ const PARAMS_PRE_ACOUSTIC: [BlockParamDesc; 7] = [
     pdesc(3, "Air", 0.0, 100.0, 1.0, 55.0, ParamUnit::Percent, ParamTaper::Linear),
     pdesc(4, "Input", 0.0, 1.0, 1.0, 0.0, ParamUnit::Toggle, ParamTaper::Linear),
     pdesc(5, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
-    pdesc(14, "Model", 0.0, 5.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 5.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_PRE_PITCH: [BlockParamDesc; 7] = [
+    pdesc(0, "Semitones", -24.0, 24.0, 1.0, 12.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(1, "Detune", -50.0, 50.0, 1.0, 0.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Mix", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(3, "Tone", 0.0, 100.0, 1.0, 70.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Track", 0.0, 1.0, 1.0, 1.0, ParamUnit::PitchTrack, ParamTaper::Linear),
+    pdesc(5, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 6.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_PRE_SMHARM: [BlockParamDesc; 7] = [
+    pdesc(0, "Key", 0.0, 11.0, 1.0, 0.0, ParamUnit::HarmKey, ParamTaper::Linear),
+    pdesc(1, "Scale", 0.0, 5.0, 1.0, 0.0, ParamUnit::HarmScale, ParamTaper::Linear),
+    pdesc(2, "Interval", 0.0, 9.0, 1.0, 5.0, ParamUnit::HarmInterval, ParamTaper::Linear),
+    pdesc(3, "Mix", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(4, "Tone", 0.0, 100.0, 1.0, 70.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(5, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 7.0, ParamUnit::ModelIndex, ParamTaper::Linear),
+];
+const PARAMS_PRE_EXPPCH: [BlockParamDesc; 7] = [
+    pdesc(0, "Sweep", 0.0, 100.0, 1.0, 0.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(1, "Heel", -24.0, 24.0, 1.0, 0.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(2, "Toe", -24.0, 24.0, 1.0, 12.0, ParamUnit::Plain, ParamTaper::Linear),
+    pdesc(3, "Preset", 0.0, 5.0, 1.0, 0.0, ParamUnit::ExpPitchPreset, ParamTaper::Linear),
+    pdesc(4, "Mix", 0.0, 100.0, 1.0, 100.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(5, "Level", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
+    pdesc(14, "Model", 0.0, 8.0, 1.0, 8.0, ParamUnit::ModelIndex, ParamTaper::Linear),
 ];
 const PARAMS_MOD_MICRO_DOUBLER: [BlockParamDesc; 8] = [
     pdesc(0, "Detune", 0.0, 35.0, 1.0, 9.0, ParamUnit::Percent, ParamTaper::Linear),
@@ -4564,7 +4764,10 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (0, 2) => &PARAMS_PRE_TREBLE,
         (0, 3) => &PARAMS_PRE_OCTUP,
         (0, 4) => &PARAMS_PRE_POLY_DROP,
-        (0, _) => &PARAMS_PRE_ACOUSTIC,
+        (0, 5) => &PARAMS_PRE_ACOUSTIC,
+        (0, 6) => &PARAMS_PRE_PITCH,
+        (0, 7) => &PARAMS_PRE_SMHARM,
+        (0, _) => &PARAMS_PRE_EXPPCH,
         (1, 2) => &PARAMS_WAH_AUTO,
         (1, _) => &PARAMS_WAH_PEDAL,
         (2, 1) => &PARAMS_DST_RODENT,
@@ -4587,6 +4790,14 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (4, 5) => &PARAMS_AMP_TRDCH1,
         (4, 6) => &PARAMS_AMP_TRDCH2,
         (4, 7) => &PARAMS_AMP_TRDCH3,
+        (4, 8) => &PARAMS_AMP_DOM30,
+        (4, 9) => &PARAMS_AMP_TWD59,
+        (4, 10) => &PARAMS_AMP_PLX68,
+        (4, 11) => &PARAMS_AMP_USHI65,
+        (4, 12) => &PARAMS_AMP_BTQODS,
+        (4, 13) => &PARAMS_AMP_BASS15,
+        (4, 14) => &PARAMS_AMP_BS300,
+        (4, 15) => &PARAMS_AMP_ACPRE,
         (4, _) => &PARAMS_AMP_DBLCAL,
         (5, _) => &PARAMS_NR,
         (6, _) => &PARAMS_CAB,
@@ -5042,6 +5253,17 @@ pub fn step_param_value_with_mode(
         | ParamUnit::PitchBendMode
         | ParamUnit::PitchBendFeel
         | ParamUnit::PitchBendDir
+        | ParamUnit::PitchTrack
+        | ParamUnit::HarmKey
+        | ParamUnit::HarmScale
+        | ParamUnit::HarmInterval
+        | ParamUnit::ExpPitchPreset
+        | ParamUnit::AmpPlexInput
+        | ParamUnit::AmpBassMidShift
+        | ParamUnit::AmpOdsMode
+        | ParamUnit::AmpDomChan
+        | ParamUnit::AmpTweedIn
+        | ParamUnit::AmpTweedRect
         | ParamUnit::BbdModMode
         | ParamUnit::DualRatio
         | ParamUnit::TapeHead
@@ -5598,6 +5820,77 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
         }
         ParamUnit::PitchBendDir => {
             push_bytes(out, &mut pos, if v >= 0.5 { b"INVRT" } else { b"NORML" });
+        }
+        ParamUnit::PitchTrack => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"Poly" } else { b"Mono" });
+        }
+        ParamUnit::HarmKey => {
+            const KEYS: [&[u8]; 12] = [
+                b"C", b"C#", b"D", b"D#", b"E", b"F",
+                b"F#", b"G", b"G#", b"A", b"A#", b"B",
+            ];
+            let idx = ((v + 0.5) as usize).min(11);
+            push_bytes(out, &mut pos, KEYS[idx]);
+        }
+        ParamUnit::HarmScale => {
+            let s = match (v + 0.5) as usize {
+                1 => b"Minor" as &[u8],
+                2 => b"Dorian",
+                3 => b"Mixo",
+                4 => b"HMin",
+                5 => b"Penta",
+                _ => b"Major",
+            };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::HarmInterval => {
+            const IVS: [&[u8]; 10] = [
+                b"-Oct", b"-6th", b"-5th", b"-4th", b"-3rd",
+                b"+3rd", b"+4th", b"+5th", b"+6th", b"+Oct",
+            ];
+            let idx = ((v + 0.5) as usize).min(9);
+            push_bytes(out, &mut pos, IVS[idx]);
+        }
+        ParamUnit::ExpPitchPreset => {
+            let s = match (v + 0.5) as usize {
+                1 => b"0>+12" as &[u8],
+                2 => b"0>+24",
+                3 => b"0>-12",
+                4 => b"0>-24",
+                5 => b"0>+7",
+                _ => b"Custom",
+            };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::AmpPlexInput => {
+            let s = match (v + 0.5) as usize {
+                1 => b"BRIGHT" as &[u8],
+                2 => b"NORM",
+                _ => b"JUMPR",
+            };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::AmpBassMidShift => {
+            let s = match (v + 0.5) as usize {
+                0 => b"220Hz" as &[u8],
+                1 => b"450Hz",
+                3 => b"1.6kHz",
+                4 => b"3.0kHz",
+                _ => b"800Hz",
+            };
+            push_bytes(out, &mut pos, s);
+        }
+        ParamUnit::AmpOdsMode => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"OD" } else { b"CLEAN" });
+        }
+        ParamUnit::AmpDomChan => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"BRIGHT" } else { b"NORM" });
+        }
+        ParamUnit::AmpTweedIn => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"NORM" } else { b"BRIGHT" });
+        }
+        ParamUnit::AmpTweedRect => {
+            push_bytes(out, &mut pos, if v >= 0.5 { b"TIGHT" } else { b"5AR4" });
         }
         ParamUnit::Ratio => {
             push_fixed1(out, &mut pos, v, false);

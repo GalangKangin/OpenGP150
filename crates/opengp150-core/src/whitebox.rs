@@ -13,7 +13,43 @@ use crate::{SAMPLE_RATE, decode_cstr};
 pub const OWBX_MAGIC: [u8; 4] = *b"OWBX";
 pub const OWBX_VERSION: u8 = 1;
 pub const OWBX_WIRE_LEN: usize = 80;
-pub const BUILTIN_AMP_COUNT: usize = 8;
+pub const BUILTIN_AMP_COUNT: usize = 16;
+
+/// Neutral UI grouping category for built-in schematic whitebox amp models.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmpCategory {
+    Clean = 0,
+    Crunch = 1,
+    HighGain = 2,
+    Bass = 3,
+    Acoustic = 4,
+}
+
+/// Returns the descriptive [`AmpCategory`] for built-in amp index `0..=15`.
+#[inline]
+pub const fn amp_category(model: usize) -> AmpCategory {
+    match model {
+        0 | 1 | 5 | 8 | 9 => AmpCategory::Clean,
+        2 | 3 | 10 | 12 => AmpCategory::Crunch,
+        4 | 6 | 7 | 11 => AmpCategory::HighGain,
+        13 | 14 => AmpCategory::Bass,
+        15 => AmpCategory::Acoustic,
+        _ => AmpCategory::Clean,
+    }
+}
+
+/// Returns the clean UI label for an [`AmpCategory`].
+#[inline]
+pub const fn amp_category_label(cat: AmpCategory) -> &'static str {
+    match cat {
+        AmpCategory::Clean => "Clean",
+        AmpCategory::Crunch => "Crunch",
+        AmpCategory::HighGain => "High Gain",
+        AmpCategory::Bass => "Bass",
+        AmpCategory::Acoustic => "Acoustic",
+    }
+}
 
 /// Reorderable custom Whitebox stage identifiers (`0..=3`).
 pub const WB_STAGE_PRE: u8 = 0;
@@ -165,7 +201,15 @@ pub const fn whitebox_schematic_token(id: u8) -> &'static str {
         4 => "sol100",
         5 => "trdch1",
         6 => "trdch2",
-        _ => "trdch3",
+        7 => "trdch3",
+        8 => "dom30",
+        9 => "twd59",
+        10 => "plx68",
+        11 => "ushi65",
+        12 => "btqods",
+        13 => "bass15",
+        14 => "bs300",
+        _ => "acpre",
     }
 }
 
@@ -248,14 +292,20 @@ impl ReactiveCabLoad {
             Self::Matched => match amp {
                 BuiltinAmpId::CaliDoubleClean
                 | BuiltinAmpId::BritChime30
-                | BuiltinAmpId::DualTreadCh1 => Self::OpenBack_2x12,
-                BuiltinAmpId::BritStack800 | BuiltinAmpId::CitrusRoar120 => {
-                    Self::GreenCone_4x12
-                }
+                | BuiltinAmpId::DualTreadCh1
+                | BuiltinAmpId::BritDom30
+                | BuiltinAmpId::Tweed59
+                | BuiltinAmpId::BoutiqueOds => Self::OpenBack_2x12,
+                BuiltinAmpId::BritStack800
+                | BuiltinAmpId::CitrusRoar120
+                | BuiltinAmpId::BritPlex68 => Self::GreenCone_4x12,
                 BuiltinAmpId::SoloLead100 => Self::BritVCone_4x12,
-                BuiltinAmpId::DualTreadCh2 | BuiltinAmpId::DualTreadCh3 => {
-                    Self::Oversized_4x12
-                }
+                BuiltinAmpId::DualTreadCh2
+                | BuiltinAmpId::DualTreadCh3
+                | BuiltinAmpId::UsHigh65 => Self::Oversized_4x12,
+                BuiltinAmpId::StudioBass15
+                | BuiltinAmpId::TubeBass300
+                | BuiltinAmpId::AcousticStudioPre => Self::FlatResistive,
             },
             other => other,
         }
@@ -889,7 +939,7 @@ impl ReactiveLoadState {
     }
 }
 
-/// Built-in schematic amp model IDs matching `MODELS[4]` (`0..=7`).
+/// Built-in schematic amp model IDs matching `MODELS[4]` (`0..=15`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinAmpId {
@@ -901,6 +951,14 @@ pub enum BuiltinAmpId {
     DualTreadCh1 = 5,
     DualTreadCh2 = 6,
     DualTreadCh3 = 7,
+    BritDom30 = 8,
+    Tweed59 = 9,
+    BritPlex68 = 10,
+    UsHigh65 = 11,
+    BoutiqueOds = 12,
+    StudioBass15 = 13,
+    TubeBass300 = 14,
+    AcousticStudioPre = 15,
 }
 
 impl BuiltinAmpId {
@@ -914,8 +972,21 @@ impl BuiltinAmpId {
             4 => Self::SoloLead100,
             5 => Self::DualTreadCh1,
             6 => Self::DualTreadCh2,
-            _ => Self::DualTreadCh3,
+            7 => Self::DualTreadCh3,
+            8 => Self::BritDom30,
+            9 => Self::Tweed59,
+            10 => Self::BritPlex68,
+            11 => Self::UsHigh65,
+            12 => Self::BoutiqueOds,
+            13 => Self::StudioBass15,
+            14 => Self::TubeBass300,
+            _ => Self::AcousticStudioPre,
         }
+    }
+
+    #[inline]
+    pub const fn category(self) -> AmpCategory {
+        amp_category(self as usize)
     }
 }
 
@@ -974,6 +1045,50 @@ pub fn parse_builtin_amp_name(s: &str) -> Option<BuiltinAmpId> {
         || trimmed.eq_ignore_ascii_case("dualtread3")
     {
         Some(BuiltinAmpId::DualTreadCh3)
+    } else if trimmed.eq_ignore_ascii_case("8")
+        || trimmed.eq_ignore_ascii_case("dom30")
+        || trimmed.eq_ignore_ascii_case("britdom30")
+    {
+        Some(BuiltinAmpId::BritDom30)
+    } else if trimmed.eq_ignore_ascii_case("9")
+        || trimmed.eq_ignore_ascii_case("twd59")
+        || trimmed.eq_ignore_ascii_case("tweed59")
+        || trimmed.eq_ignore_ascii_case("tweed")
+    {
+        Some(BuiltinAmpId::Tweed59)
+    } else if trimmed.eq_ignore_ascii_case("10")
+        || trimmed.eq_ignore_ascii_case("plx68")
+        || trimmed.eq_ignore_ascii_case("plex68")
+        || trimmed.eq_ignore_ascii_case("britplex")
+    {
+        Some(BuiltinAmpId::BritPlex68)
+    } else if trimmed.eq_ignore_ascii_case("11")
+        || trimmed.eq_ignore_ascii_case("ushi65")
+        || trimmed.eq_ignore_ascii_case("high65")
+    {
+        Some(BuiltinAmpId::UsHigh65)
+    } else if trimmed.eq_ignore_ascii_case("12")
+        || trimmed.eq_ignore_ascii_case("btqods")
+        || trimmed.eq_ignore_ascii_case("ods")
+        || trimmed.eq_ignore_ascii_case("boutiqueods")
+    {
+        Some(BuiltinAmpId::BoutiqueOds)
+    } else if trimmed.eq_ignore_ascii_case("13")
+        || trimmed.eq_ignore_ascii_case("bass15")
+        || trimmed.eq_ignore_ascii_case("studiobass15")
+    {
+        Some(BuiltinAmpId::StudioBass15)
+    } else if trimmed.eq_ignore_ascii_case("14")
+        || trimmed.eq_ignore_ascii_case("bs300")
+        || trimmed.eq_ignore_ascii_case("tubebass300")
+    {
+        Some(BuiltinAmpId::TubeBass300)
+    } else if trimmed.eq_ignore_ascii_case("15")
+        || trimmed.eq_ignore_ascii_case("acpre")
+        || trimmed.eq_ignore_ascii_case("acousticpre")
+        || trimmed.eq_ignore_ascii_case("acoustic")
+    {
+        Some(BuiltinAmpId::AcousticStudioPre)
     } else {
         None
     }
@@ -1350,6 +1465,154 @@ impl WhiteboxSpec {
                 s.mix = 100.0;
                 s.level_db = -2.5;
             }
+            BuiltinAmpId::BritDom30 => {
+                s.set_name("Brit Dom 30");
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 90.0;
+                s.bright_db = 4.8;
+                s.drive_db = 16.0;
+                s.bias_asym = 0.22;
+                s.hardness = 1.05;
+                s.miller_lpf_hz = 10_500.0;
+                s.psu_sag = 0.42;
+                s.tx_sat = 0.34;
+                s.bass = 48.0;
+                s.mid = 54.0;
+                s.treble = 62.0;
+                s.presence = 52.0;
+                s.mix = 100.0;
+                s.level_db = 0.0;
+            }
+            BuiltinAmpId::Tweed59 => {
+                s.set_name("Tweed 59");
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 48.0;
+                s.bright_db = 2.8;
+                s.drive_db = 18.0;
+                s.bias_asym = 0.26;
+                s.hardness = 1.10;
+                s.miller_lpf_hz = 9200.0;
+                s.psu_sag = 0.62;
+                s.tx_sat = 0.44;
+                s.bass = 50.0;
+                s.mid = 62.0;
+                s.treble = 56.0;
+                s.presence = 50.0;
+                s.mix = 100.0;
+                s.level_db = 0.0;
+            }
+            BuiltinAmpId::BritPlex68 => {
+                s.set_name("Brit Plex 68");
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 86.0;
+                s.bright_db = 5.0;
+                s.drive_db = 28.0;
+                s.bias_asym = 0.38;
+                s.hardness = 1.48;
+                s.miller_lpf_hz = 7400.0;
+                s.psu_sag = 0.42;
+                s.tx_sat = 0.40;
+                s.bass = 52.0;
+                s.mid = 64.0;
+                s.treble = 60.0;
+                s.presence = 58.0;
+                s.mix = 100.0;
+                s.level_db = -1.0;
+            }
+            BuiltinAmpId::UsHigh65 => {
+                s.set_name("US High 65");
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 165.0;
+                s.bright_db = 3.8;
+                s.drive_db = 44.0;
+                s.bias_asym = 0.50;
+                s.hardness = 2.10;
+                s.miller_lpf_hz = 5200.0;
+                s.psu_sag = 0.16;
+                s.tx_sat = 0.22;
+                s.bass = 56.0;
+                s.mid = 50.0;
+                s.treble = 62.0;
+                s.presence = 60.0;
+                s.mix = 100.0;
+                s.level_db = -2.5;
+            }
+            BuiltinAmpId::BoutiqueOds => {
+                s.set_name("Boutique ODS");
+                s.set_routing_preset(WhiteboxRoutingPreset::PreStack);
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 62.0;
+                s.bright_db = 2.6;
+                s.drive_db = 26.0;
+                s.bias_asym = 0.24;
+                s.hardness = 1.18;
+                s.miller_lpf_hz = 7800.0;
+                s.psu_sag = 0.26;
+                s.tx_sat = 0.24;
+                s.bass = 54.0;
+                s.mid = 68.0;
+                s.treble = 56.0;
+                s.presence = 50.0;
+                s.mix = 100.0;
+                s.level_db = -0.5;
+            }
+            BuiltinAmpId::StudioBass15 => {
+                s.set_name("Studio Bass 15");
+                s.set_routing_preset(WhiteboxRoutingPreset::MidStack);
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 24.0;
+                s.bright_db = 1.2;
+                s.drive_db = 14.0;
+                s.bias_asym = 0.18;
+                s.hardness = 0.85;
+                s.miller_lpf_hz = 9500.0;
+                s.psu_sag = 0.22;
+                s.tx_sat = 0.30;
+                s.bass = 58.0;
+                s.mid = 52.0;
+                s.treble = 50.0;
+                s.presence = 48.0;
+                s.mix = 100.0;
+                s.level_db = 0.0;
+            }
+            BuiltinAmpId::TubeBass300 => {
+                s.set_name("Tube Bass 300");
+                s.set_routing_preset(WhiteboxRoutingPreset::MidStack);
+                s.topology = WhiteboxTopology::Triode12AX7 as u8;
+                s.pre_hpf_hz = 22.0;
+                s.bright_db = 1.8;
+                s.drive_db = 18.0;
+                s.bias_asym = 0.20;
+                s.hardness = 0.95;
+                s.miller_lpf_hz = 10_200.0;
+                s.psu_sag = 0.14;
+                s.tx_sat = 0.34;
+                s.bass = 60.0;
+                s.mid = 54.0;
+                s.treble = 52.0;
+                s.presence = 52.0;
+                s.mix = 100.0;
+                s.level_db = 0.0;
+            }
+            BuiltinAmpId::AcousticStudioPre => {
+                s.set_name("Acoustic Pre");
+                s.set_routing_preset(WhiteboxRoutingPreset::PreStack);
+                s.topology = WhiteboxTopology::JfetClassA as u8;
+                s.pre_hpf_hz = 28.0;
+                s.bright_db = 2.0;
+                s.drive_db = 4.0;
+                s.bias_asym = 0.0;
+                s.hardness = 0.4;
+                s.miller_lpf_hz = 18_000.0;
+                s.psu_sag = 0.0;
+                s.tx_sat = 0.0;
+                s.bass = 50.0;
+                s.mid = 50.0;
+                s.treble = 54.0;
+                s.presence = 0.0;
+                s.mix = 100.0;
+                s.level_db = 0.0;
+            }
         }
         s
     }
@@ -1383,7 +1646,7 @@ impl WhiteboxSpec {
         out[0..4].copy_from_slice(&OWBX_MAGIC);
         out[4] = OWBX_VERSION;
         out[5] = s.topology;
-        out[6] = u8::from(s.enabled);
+        out[6] = u8::from(s.enabled) | (((s.active_schematic_id >> 3) & 0x07) << 1);
         out[7] = (s.routing_code() & 0x1F) | ((s.active_schematic_id & 0x07) << 5);
         out[8..24].copy_from_slice(&s.name);
         let vals = [
@@ -1415,14 +1678,15 @@ impl WhiteboxSpec {
         let mut name = [0u8; 16];
         name.copy_from_slice(&bytes[8..24]);
         let (routing_order, mid_stack_split) = whitebox_order_from_code(bytes[7] & 0x1F);
-        let active_schematic_id = (bytes[7] >> 5) & 0x07;
+        let active_schematic_id =
+            ((bytes[7] >> 5) & 0x07) | (((bytes[6] >> 1) & 0x07) << 3);
         let rd = |idx: usize| -> f32 {
             let off = 24 + idx * 4;
             f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         };
         Some(
             Self {
-                enabled: bytes[6] != 0,
+                enabled: (bytes[6] & 0x01) != 0,
                 topology: bytes[5],
                 name,
                 pre_hpf_hz: rd(0),
@@ -1779,7 +2043,7 @@ impl PowerAmpStage {
 
         let (sag_amt, sag_dec, pi_drive, push_hard, nfb_amount, tx_amt, tone_cut_fc, depth_boost, has_nfb_pres) =
             match amp {
-                BuiltinAmpId::CaliDoubleClean => (0.14, 0.9996, 0.72, 0.85, 0.45, 0.14, 14_000.0, 0.0, true),
+                BuiltinAmpId::CaliDoubleClean => (0.11, 0.9996, 0.66, 0.80, 0.50, 0.11, 16_000.0, 0.0, true),
                 BuiltinAmpId::BritChime30 => (0.58, 0.9993, 1.35, 1.25, 0.0, 0.42, (11_000.0 - (pres_0_100.clamp(0.0, 100.0) * 0.01) * 9800.0).clamp(1100.0, 11_000.0), 0.0, false),
                 BuiltinAmpId::BritStack800 => (0.36, 0.9994, 1.32, 1.35, 0.30, 0.38, 9500.0, 0.08, true),
                 BuiltinAmpId::CitrusRoar120 => (0.54, 0.9993, 1.28, 1.28, 0.25, 0.46, 5600.0, 0.14, true),
@@ -1787,6 +2051,14 @@ impl PowerAmpStage {
                 BuiltinAmpId::DualTreadCh1 => (0.18, 0.9994, 0.88, 1.00, 0.40, 0.20, 12_500.0, 0.0, true),
                 BuiltinAmpId::DualTreadCh2 => (0.38, 0.9994, 1.38, 1.25, 0.25, 0.26, 5800.0, 0.12, true),
                 BuiltinAmpId::DualTreadCh3 => (0.20, 0.9992, 1.56, 1.32, 0.00, 0.22, 8200.0, 0.18, false),
+                BuiltinAmpId::BritDom30 => (0.42, 0.9993, 1.18, 1.10, 0.08, 0.34, (11_800.0 - (pres_0_100.clamp(0.0, 100.0) * 0.01) * 9200.0).clamp(1400.0, 11_800.0), 0.0, false),
+                BuiltinAmpId::Tweed59 => (0.62, 0.9992, 1.22, 1.08, 0.24, 0.44, 10_800.0, 0.10, true),
+                BuiltinAmpId::BritPlex68 => (0.42, 0.9994, 1.34, 1.30, 0.28, 0.40, 9800.0, 0.10, true),
+                BuiltinAmpId::UsHigh65 => (0.16, 0.9995, 1.48, 1.36, 0.42, 0.22, 8600.0, 0.24, true),
+                BuiltinAmpId::BoutiqueOds => (0.26, 0.9995, 1.05, 0.98, 0.38, 0.24, 10_500.0, 0.06, true),
+                BuiltinAmpId::StudioBass15 => (0.22, 0.9995, 0.92, 0.86, 0.40, 0.30, 11_000.0, 0.26, true),
+                BuiltinAmpId::TubeBass300 => (0.14, 0.9996, 0.98, 0.92, 0.44, 0.34, 12_000.0, 0.30, true),
+                BuiltinAmpId::AcousticStudioPre => (0.00, 0.9996, 0.50, 0.30, 0.80, 0.00, 18_500.0, 0.0, false),
             };
 
         // B+ rectifier sag envelope
@@ -3422,32 +3694,32 @@ impl WhiteboxEngine {
                 let a_in = one_pole_alpha_fast(22.0, fs_os2);
                 let a_br = one_pole_alpha_fast(2200.0, fs_os2);
                 let a_fk = one_pole_alpha_fast(4.24, fs_os2); // 1.5k || 25uF
-                let a_cc = one_pole_alpha_fast(if vibrato_ch { 15.0 } else { 7.2 }, fs_os2);
-                let a_mil = one_pole_alpha_fast(13_000.0, fs_os2);
-                let g_v1a = (2.1 + gain_taper * 12.5) * if vibrato_ch { 1.18 } else { 1.0 };
-                let g_v1b = (2.0 + gain_taper * 2.1) * if mid_boost { 1.32 } else { 1.0 };
-                let g_vib = 1.45 + gain_taper * 1.25;
-                let bright_wt = if bright_on { 0.98 * (1.0 - gain_norm * 0.92) } else { 0.0 };
+                let a_cc = one_pole_alpha_fast(if vibrato_ch { 16.0 } else { 7.5 }, fs_os2);
+                let a_mil = one_pole_alpha_fast(15_500.0, fs_os2);
+                let g_v1a = (2.10 + gain_taper * 12.0) * if vibrato_ch { 1.18 } else { 1.0 };
+                let g_v1b = (2.00 + gain_taper * 2.05) * if mid_boost { 1.32 } else { 1.0 };
+                let g_vib = 1.42 + gain_taper * 1.22;
+                let bright_wt = if bright_on { 1.12 * (1.0 - gain_norm * 0.90) } else { 0.0 };
 
-                let mid_eff = if mid_boost { (m_norm + 0.42).min(1.35) } else { m_norm };
-                let a_ts_lo = one_pole_alpha_fast(115.0, fs_os2);
-                let a_ts_mid = one_pole_alpha_fast(500.0, fs_os2);
-                let a_ts_hi = one_pole_alpha_fast(2200.0, fs_os2);
-                let g_ts_lo = 0.34 + b_norm * 0.86;
-                let g_ts_mid = 0.16 + mid_eff * 0.72;
-                let g_ts_hi = 0.28 + t_norm * 1.18;
-                let ts_makeup = 1.04;
+                let mid_eff = if mid_boost { (m_norm + 0.44).min(1.35) } else { m_norm };
+                let a_ts_lo = one_pole_alpha_fast(105.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(440.0, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(1950.0, fs_os2);
+                let g_ts_lo = 0.34 + b_norm * 0.90;
+                let g_ts_mid = 0.12 + mid_eff * 0.74;
+                let g_ts_hi = 0.30 + t_norm * 1.28;
+                let ts_makeup = 1.06;
 
-                let a_nfb = one_pole_alpha_fast(1900.0, fs);
-                let a_cut = one_pole_alpha_fast(14_000.0, fs);
-                let pwr_drive = m_drive * 0.72;
-                let pres_g = pres_norm * (0.65 - 0.35 * 0.45);
-                let master_g = m_comp * 0.295;
+                let a_nfb = one_pole_alpha_fast(2100.0, fs);
+                let a_cut = one_pole_alpha_fast(16_000.0, fs);
+                let pwr_drive = m_drive * 0.66;
+                let pres_g = pres_norm * (0.72 - 0.35 * 0.50);
+                let master_g = m_comp * 0.312;
 
-                let pwr_pc = PowerStagePrecomp::new(0.85, 0.14);
-                let asym_v1a = TriodeAsym::from_bias(0.08);
-                let asym_v1b = TriodeAsym::from_bias(0.06);
-                let asym_vib = TriodeAsym::from_bias(0.07);
+                let pwr_pc = PowerStagePrecomp::new(0.80, 0.11);
+                let asym_v1a = TriodeAsym::from_bias(0.06);
+                let asym_v1b = TriodeAsym::from_bias(0.05);
+                let asym_vib = TriodeAsym::from_bias(0.06);
 
                 for sample in buf.iter_mut() {
                     let dry = if sample.is_finite() { *sample } else { 0.0 };
@@ -3483,16 +3755,16 @@ impl WhiteboxEngine {
                         pwr_drive,
                         pc: pwr_pc,
                         bias_asym: m_warm_asym * 0.65,
-                        sag_amt: 0.14,
+                        sag_amt: 0.11,
                         sag_atk: 0.020,
                         sag_dec: 0.9996,
                         variac_scale: 1.0,
                         a_nfb,
                         pres_g,
                         a_depth: one_pole_alpha_fast(95.0, fs),
-                        depth_boost: m_nfb_bloom * 0.5,
+                        depth_boost: m_nfb_bloom * 0.45,
                         a_cut,
-                        ot_sat: 0.14,
+                        ot_sat: 0.11,
                         a_ot_hpf,
                         a_ot_lpf: a_ot_lpf_hi,
                     },
@@ -4212,6 +4484,554 @@ impl WhiteboxEngine {
                     },
                 )
             }
+            BuiltinAmpId::BritDom30 => {
+                // Brit Dom 30 (Clean/Edge): ECC83/EF86-style tight voiced preamp -> chime TMB
+                // -> cathode-biased push-pull EL84 power stage with sweet sag & Tone Cut.
+                let bright_ch = p6 >= 0.5;
+                let bright_on = p7 >= 0.5;
+                let tube_rect = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.72, pres_norm, fs);
+
+                let a_in = one_pole_alpha_fast(if bright_ch { 95.0 } else { 58.0 }, fs_os2);
+                let a_br = one_pole_alpha_fast(2350.0, fs_os2);
+                let a_fk = one_pole_alpha_fast(5.6, fs_os2);
+                let a_cc = one_pole_alpha_fast(24.0, fs_os2);
+                let a_mil = one_pole_alpha_fast(11_200.0, fs_os2);
+                let g_v1 = (2.15 + gain_taper * 14.0) * if bright_ch { 1.18 } else { 1.0 };
+                let g_v2 = 1.75 + gain_taper * 3.8;
+                let bright_wt = if bright_on { 0.85 * (1.0 - gain_norm * 0.85) } else { 0.0 };
+
+                let a_ts_lo = one_pole_alpha_fast(125.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(620.0, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(2500.0, fs_os2);
+                let g_ts_lo = 0.28 + b_norm * 0.80;
+                let g_ts_mid = 0.24 + m_norm * 0.76;
+                let g_ts_hi = 0.30 + t_norm * 1.12;
+
+                let cut_fc = (11_800.0 - pres * 92.0).clamp(1400.0, 11_800.0);
+                let pwr_pc = PowerStagePrecomp::new(1.10, 0.34);
+                let asym1 = TriodeAsym::from_bias(0.14);
+                let asym2 = TriodeAsym::from_bias(0.20);
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    let (u_even, u_odd) = st.os2.upsample(dry);
+                    let mut os_out = [0.0f32; 2];
+                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
+                        st.in_hpf += a_in * (u0 - st.in_hpf);
+                        let hp = u0 - st.in_hpf;
+                        let sig = if bright_wt > 0.0 {
+                            st.bright_lp += a_br * (hp - st.bright_lp);
+                            hp + (hp - st.bright_lp) * bright_wt
+                        } else {
+                            hp
+                        };
+                        let v1 = st.pre[0].process_fast_precomp(sig, g_v1, 1.0, 1.0, a_fk, 0.32, a_cc, a_mil, asym1);
+                        pk_st[0] = pk_st[0].max(v1.abs());
+                        let v2 = st.pre[1].process_fast_precomp(v1, g_v2, 1.0, 1.0, a_fk, 0.28, a_cc, a_mil, asym2);
+                        pk_st[1] = pk_st[1].max(v2.abs());
+                        os_out[k] = st.tmb.process_fast(v2, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, 0.98);
+                    }
+                    *sample = st.os2.downsample(os_out[0], os_out[1]);
+                }
+                (
+                    m_comp * 0.255,
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * 1.18,
+                        pc: pwr_pc,
+                        bias_asym: m_warm_asym * 0.72,
+                        sag_amt: if tube_rect { 0.56 } else { 0.28 },
+                        sag_atk: 0.022,
+                        sag_dec: if tube_rect { 0.9992 } else { 0.9995 },
+                        variac_scale: 1.0,
+                        a_nfb: one_pole_alpha_fast(1800.0, fs),
+                        pres_g: 0.0,
+                        a_depth: one_pole_alpha_fast(100.0, fs),
+                        depth_boost: m_nfb_bloom * 0.35,
+                        a_cut: one_pole_alpha_fast(cut_fc, fs),
+                        ot_sat: 0.34,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
+            }
+            BuiltinAmpId::Tweed59 => {
+                // Tweed 59 (Clean/Warm Bloom): 4x10 cathode-follower passive TMB stack,
+                // warm midrange focus, pronounced 5AR4 tube-rectifier sag & bloom.
+                let norm_in = p6 >= 0.5;
+                let bright_on = p7 >= 0.5;
+                let tight_rect = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.68, pres_norm, fs);
+
+                let a_in = one_pole_alpha_fast(if norm_in { 36.0 } else { 62.0 }, fs_os2);
+                let a_br = one_pole_alpha_fast(1900.0, fs_os2);
+                let a_fk = one_pole_alpha_fast(4.8, fs_os2);
+                let a_cc = one_pole_alpha_fast(18.0, fs_os2);
+                let a_mil = one_pole_alpha_fast(9600.0, fs_os2);
+                let g_v1 = (2.25 + gain_taper * 15.0) * if norm_in { 0.92 } else { 1.12 };
+                let g_v2 = 1.9 + gain_taper * 4.2;
+                let bright_wt = if bright_on { 0.72 * (1.0 - gain_norm * 0.85) } else { 0.0 };
+
+                let a_ts_lo = one_pole_alpha_fast(135.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(560.0, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(2100.0, fs_os2);
+                let g_ts_lo = 0.34 + b_norm * 0.84;
+                let g_ts_mid = 0.32 + m_norm * 0.84;
+                let g_ts_hi = 0.24 + t_norm * 1.00;
+
+                let pwr_pc = PowerStagePrecomp::new(1.08, 0.44);
+                let asym1 = TriodeAsym::from_bias(0.18);
+                let asym2 = TriodeAsym::from_bias(0.24);
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    let (u_even, u_odd) = st.os2.upsample(dry);
+                    let mut os_out = [0.0f32; 2];
+                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
+                        st.in_hpf += a_in * (u0 - st.in_hpf);
+                        let hp = u0 - st.in_hpf;
+                        let sig = if bright_wt > 0.0 {
+                            st.bright_lp += a_br * (hp - st.bright_lp);
+                            hp + (hp - st.bright_lp) * bright_wt
+                        } else {
+                            hp
+                        };
+                        let v1 = st.pre[0].process_fast_precomp(sig, g_v1, 1.0, 1.0, a_fk, 0.35, a_cc, a_mil, asym1);
+                        pk_st[0] = pk_st[0].max(v1.abs());
+                        let v2 = st.pre[1].process_fast_precomp(v1, g_v2, 1.0, 1.0, a_fk, 0.32, a_cc, a_mil, asym2);
+                        let cf = st.process_cf(v2);
+                        pk_st[1] = pk_st[1].max(cf.abs());
+                        os_out[k] = st.tmb.process_fast(cf, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, 0.96);
+                    }
+                    *sample = st.os2.downsample(os_out[0], os_out[1]);
+                }
+                (
+                    m_comp * 0.250,
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * 1.22,
+                        pc: pwr_pc,
+                        bias_asym: m_warm_asym * 0.85,
+                        sag_amt: if tight_rect { 0.26 } else { 0.62 },
+                        sag_atk: 0.026,
+                        sag_dec: if tight_rect { 0.9995 } else { 0.9991 },
+                        variac_scale: 0.98,
+                        a_nfb: one_pole_alpha_fast(1700.0, fs),
+                        pres_g: pres_norm * 0.55,
+                        a_depth: one_pole_alpha_fast(110.0, fs),
+                        depth_boost: 0.10 + m_nfb_bloom * 0.55,
+                        a_cut: one_pole_alpha_fast(10_800.0, fs),
+                        ot_sat: 0.44,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_mid,
+                    },
+                )
+            }
+            BuiltinAmpId::BritPlex68 => {
+                // Brit Plex 68 (Crunch): 4-input jumper bright/normal parallel blend
+                // -> cascaded EL34 power stage with bright cap & touch-sensitive crunch.
+                let in_sel = (p6 + 0.5) as usize; // 0=Jumper, 1=Bright, 2=Normal
+                let bright_on = p7 >= 0.5;
+                let boost_on = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.78, pres_norm, fs);
+
+                let a_in_br = one_pole_alpha_fast(135.0, fs_os2);
+                let a_in_nm = one_pole_alpha_fast(45.0, fs_os2);
+                let a_br = one_pole_alpha_fast(1850.0, fs_os2);
+                let a_fk = one_pole_alpha_fast(6.4, fs_os2);
+                let a_cc = one_pole_alpha_fast(28.0, fs_os2);
+                let a_mil = one_pole_alpha_fast(8200.0, fs_os2);
+                let boost_g = if boost_on { 1.48 } else { 1.0 };
+                let g_v1 = (1.35 + gain_taper * 22.0) * boost_g;
+                let g_v2 = (1.25 + gain_taper * 8.2) * if boost_on { 1.18 } else { 1.0 };
+                let bright_wt = if bright_on { 0.82 * (1.0 - gain_norm * 0.82) } else { 0.0 };
+
+                let a_ts_lo = one_pole_alpha_fast(125.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(650.0, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(2350.0, fs_os2);
+                let g_ts_lo = 0.28 + b_norm * 0.85;
+                let g_ts_mid = 0.30 + m_norm * 0.88;
+                let g_ts_hi = 0.30 + t_norm * 1.14;
+
+                let pwr_pc = PowerStagePrecomp::new(1.30, 0.40);
+                let asym1 = TriodeAsym::from_bias(0.24);
+                let asym2 = TriodeAsym::from_bias(0.32);
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    let (u_even, u_odd) = st.os2.upsample(dry);
+                    let mut os_out = [0.0f32; 2];
+                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
+                        st.in_hpf += a_in_br * (u0 - st.in_hpf);
+                        st.boost_hpf += a_in_nm * (u0 - st.boost_hpf);
+                        let br_ch = u0 - st.in_hpf;
+                        let nm_ch = u0 - st.boost_hpf;
+                        let mixed = match in_sel {
+                            1 => br_ch,
+                            2 => nm_ch,
+                            _ => br_ch * 0.62 + nm_ch * 0.48, // 4-input jumper blend
+                        };
+                        let sig = if bright_wt > 0.0 {
+                            st.bright_lp += a_br * (mixed - st.bright_lp);
+                            mixed + (mixed - st.bright_lp) * bright_wt
+                        } else {
+                            mixed
+                        };
+                        let v1 = st.pre[0].process_fast_precomp(sig, g_v1, 1.0, 1.0, a_fk, 0.42, a_cc, a_mil, asym1);
+                        pk_st[0] = pk_st[0].max(v1.abs());
+                        let v2 = st.pre[1].process_fast_precomp(v1, g_v2, 1.0, 1.0, a_fk, 0.36, a_cc, a_mil, asym2);
+                        let cf = st.process_cf(v2);
+                        pk_st[1] = pk_st[1].max(cf.abs());
+                        os_out[k] = st.tmb.process_fast(cf, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, 0.96);
+                    }
+                    *sample = st.os2.downsample(os_out[0], os_out[1]);
+                }
+                (
+                    m_comp * 0.215,
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * 1.34,
+                        pc: pwr_pc,
+                        bias_asym: m_warm_asym * 0.88,
+                        sag_amt: 0.42,
+                        sag_atk: 0.020,
+                        sag_dec: 0.9994,
+                        variac_scale: 1.0,
+                        a_nfb: one_pole_alpha_fast(1850.0, fs),
+                        pres_g: pres_norm * 0.68,
+                        a_depth: one_pole_alpha_fast(95.0, fs),
+                        depth_boost: 0.10 + m_nfb_bloom * 0.55,
+                        a_cut: one_pole_alpha_fast(9800.0, fs),
+                        ot_sat: 0.40,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_mid,
+                    },
+                )
+            }
+            BuiltinAmpId::UsHigh65 => {
+                // US High 65 (High Gain): 5-stage cascaded triode with tight low-cut coupling caps,
+                // 39k cold-clipper (4x OS), tight 6L6GC Resonance & Presence.
+                let res_norm = if p6.is_finite() { p6.clamp(0.0, 100.0) * 0.01 } else { 0.5 };
+                let bright_on = p7 >= 0.5;
+                let tight_on = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.82, pres_norm, fs);
+
+                let a_in = one_pole_alpha_fast(if tight_on { 220.0 } else { 150.0 }, fs_os2);
+                let a_br = one_pole_alpha_fast(2100.0, fs_os2);
+                let a_fk = one_pole_alpha_fast(14.0, fs_os2);
+                let a_cc = one_pole_alpha_fast(if tight_on { 115.0 } else { 78.0 }, fs_os2);
+                let a_cc4 = one_pole_alpha_fast(85.0, fs_os2 * 2.0);
+                let a_mil = one_pole_alpha_fast(7200.0, fs_os2);
+                let a_snub4 = one_pole_alpha_fast(13_500.0, fs_os2 * 2.0);
+                let a_peak = one_pole_alpha_fast(1350.0, fs_os2);
+                let bright_wt = if bright_on { 0.85 * (1.0 - gain_norm * 0.65) } else { 0.0 };
+
+                let g_v1a = 1.25 + gain_taper * 26.0;
+                let g_v1b = 1.35 + gain_taper * 14.0;
+                let g_v2a = 1.35 + gain_taper * 8.0;
+                let g_v3a = 1.60 + gain_taper * 6.5;
+
+                let a_ts_lo = one_pole_alpha_fast(108.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(540.0, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(2450.0, fs_os2);
+                let g_ts_lo = 0.26 + b_norm * 0.92;
+                let g_ts_mid = 0.20 + m_norm * 0.86;
+                let g_ts_hi = 0.28 + t_norm * 1.18;
+
+                let pwr_pc = PowerStagePrecomp::new(1.36, 0.22);
+                let asym_a = TriodeAsym::from_bias(0.24);
+                let asym_b = TriodeAsym::from_bias(0.36);
+                let asym_c = TriodeAsym::from_bias(0.64); // 39k cold clipper
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    let (u_even, u_odd) = st.os2.upsample(dry);
+                    let mut os_out = [0.0f32; 2];
+                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
+                        st.in_hpf += a_in * (u0 - st.in_hpf);
+                        let hp = u0 - st.in_hpf;
+                        st.bright_lp += a_br * (hp - st.bright_lp);
+                        let sig = hp + (hp - st.bright_lp) * bright_wt;
+
+                        let v1a = st.pre[0].process_fast_precomp(sig, g_v1a, 1.0, 1.0, a_fk, 0.36, a_cc, a_mil, asym_a);
+                        pk_st[0] = pk_st[0].max(v1a.abs());
+                        let v1b = st.pre[1].process_fast_precomp(v1a, g_v1b, 1.0, 1.0, a_fk, 0.56, a_cc, a_mil, asym_b);
+                        st.peaker_lp += a_peak * (v1b - st.peaker_lp);
+                        let pk = v1b * 0.62 + (v1b - st.peaker_lp) * 0.82;
+                        let v2a = st.pre[2].process_fast_precomp(pk, g_v2a, 1.0, 1.0, a_fk, 0.48, a_cc, a_mil, asym_b);
+                        let (c0, c1) = st.os4.upsample(v2a);
+                        let y0 = st.pre[3].process_fast_precomp(c0, g_v3a, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, asym_c);
+                        let y1 = st.pre[3].process_fast_precomp(c1, g_v3a, 1.0, 1.0, 0.1, 0.0, a_cc4, a_snub4, asym_c);
+                        let v3a = st.os4.downsample(y0, y1);
+                        pk_st[2] = pk_st[2].max(v3a.abs());
+                        let cf = st.process_cf(v3a);
+                        os_out[k] = st.tmb.process_fast(cf, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, 0.90);
+                    }
+                    *sample = st.os2.downsample(os_out[0], os_out[1]);
+                }
+                (
+                    m_comp * 0.168,
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * 1.48,
+                        pc: pwr_pc,
+                        bias_asym: m_warm_asym * 0.80,
+                        sag_amt: 0.16,
+                        sag_atk: 0.018,
+                        sag_dec: 0.9995,
+                        variac_scale: 1.0,
+                        a_nfb: one_pole_alpha_fast(2200.0, fs),
+                        pres_g: pres_norm * 0.78,
+                        a_depth: one_pole_alpha_fast(85.0, fs),
+                        depth_boost: 0.06 + res_norm * 0.44 + m_nfb_bloom * 0.50,
+                        a_cut: one_pole_alpha_fast(8600.0, fs),
+                        ot_sat: 0.22,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
+            }
+            BuiltinAmpId::BoutiqueOds => {
+                // Boutique ODS (Crunch/Smooth Lead): Clean input -> mid-focused TMB stack
+                // -> cascaded warm OD stages -> smooth soft-knee bloom.
+                let od_mode = p6 >= 0.5;
+                let bright_on = p7 >= 0.5;
+                let mid_boost = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.76, pres_norm, fs);
+
+                let a_in = one_pole_alpha_fast(48.0, fs_os2);
+                let a_br = one_pole_alpha_fast(2150.0, fs_os2);
+                let a_fk = one_pole_alpha_fast(5.2, fs_os2);
+                let a_cc = one_pole_alpha_fast(if od_mode { 28.0 } else { 12.0 }, fs_os2);
+                let a_mil = one_pole_alpha_fast(if od_mode { 8400.0 } else { 11_800.0 }, fs_os2);
+                let bright_wt = if bright_on { 0.80 * (1.0 - gain_norm * 0.82) } else { 0.0 };
+
+                let g_v1 = (1.10 + gain_taper * 14.0) * if od_mode { 1.25 } else { 1.0 };
+                let g_od1 = 1.05 + gain_taper * 9.0;
+                let g_od2 = 1.00 + gain_taper * 4.5;
+                let mid_eff = if mid_boost { (m_norm + 0.38).min(1.35) } else { m_norm };
+
+                let a_ts_lo = one_pole_alpha_fast(125.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(680.0, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(2250.0, fs_os2);
+                let g_ts_lo = 0.32 + b_norm * 0.82;
+                let g_ts_mid = 0.32 + mid_eff * 0.88;
+                let g_ts_hi = 0.28 + t_norm * 1.02;
+
+                let pwr_pc = PowerStagePrecomp::new(0.98, 0.24);
+                let asym1 = TriodeAsym::from_bias(0.10);
+                let asym2 = TriodeAsym::from_bias(0.18);
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    let (u_even, u_odd) = st.os2.upsample(dry);
+                    let mut os_out = [0.0f32; 2];
+                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
+                        st.in_hpf += a_in * (u0 - st.in_hpf);
+                        let hp = u0 - st.in_hpf;
+                        let sig = if bright_wt > 0.0 {
+                            st.bright_lp += a_br * (hp - st.bright_lp);
+                            hp + (hp - st.bright_lp) * bright_wt
+                        } else {
+                            hp
+                        };
+                        let v1 = st.pre[0].process_fast_precomp(sig, g_v1, 1.0, 1.0, a_fk, 0.28, a_cc, a_mil, asym1);
+                        pk_st[0] = pk_st[0].max(v1.abs());
+                        let ts = st.tmb.process_fast(v1, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, 1.02);
+                        let mut out_p = st.pre[1].process_fast_precomp(ts, 1.40, 1.0, 1.0, a_fk, 0.24, a_cc, a_mil, asym1);
+                        if od_mode {
+                            let od1 = st.pre[2].process_fast_precomp(out_p, g_od1, 1.0, 1.0, a_fk, 0.30, a_cc, a_mil, asym2);
+                            out_p = st.pre[3].process_fast_precomp(od1, g_od2, 1.0, 1.0, a_fk, 0.26, a_cc, a_mil, asym2);
+                            pk_st[2] = pk_st[2].max(out_p.abs());
+                        }
+                        os_out[k] = out_p;
+                    }
+                    *sample = st.os2.downsample(os_out[0], os_out[1]);
+                }
+                (
+                    m_comp * if od_mode { 0.210 } else { 0.275 },
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * 1.05,
+                        pc: pwr_pc,
+                        bias_asym: m_warm_asym * 0.70,
+                        sag_amt: 0.26,
+                        sag_atk: 0.022,
+                        sag_dec: 0.9995,
+                        variac_scale: 1.0,
+                        a_nfb: one_pole_alpha_fast(2000.0, fs),
+                        pres_g: pres_norm * 0.56,
+                        a_depth: one_pole_alpha_fast(95.0, fs),
+                        depth_boost: 0.06 + m_nfb_bloom * 0.45,
+                        a_cut: one_pole_alpha_fast(10_500.0, fs),
+                        ot_sat: 0.24,
+                        a_ot_hpf,
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
+            }
+            BuiltinAmpId::StudioBass15 | BuiltinAmpId::TubeBass300 => {
+                // Dedicated Bass Tube Amps (`BASS15` 1x15 studio / `BS300` 300W 6550/KT88 head):
+                // Flat-center Baxandall/James Bass & Treble + 5-pos Mid Shift + Ultra-Lo / Ultra-Hi switches.
+                let is_300 = matches!(amp, BuiltinAmpId::TubeBass300);
+                let mid_shift_idx = ((p6 + 0.5) as usize).min(4);
+                let ultra_lo = p7 >= 0.5;
+                let ultra_hi = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.80, pres_norm, fs);
+
+                const MID_FREQS: [f32; 5] = [220.0, 450.0, 800.0, 1600.0, 3000.0];
+                let mid_fc = MID_FREQS[mid_shift_idx];
+                let a_in = one_pole_alpha_fast(22.0, fs_os2);
+                let a_fk = one_pole_alpha_fast(3.8, fs_os2);
+                let a_cc = one_pole_alpha_fast(12.0, fs_os2);
+                let a_mil = one_pole_alpha_fast(if is_300 { 11_200.0 } else { 9800.0 }, fs_os2);
+                let a_ulo = one_pole_alpha_fast(95.0, fs_os2);
+                let a_uhi = one_pole_alpha_fast(2800.0, fs_os2);
+                let g_v1 = 1.65 + gain_taper * if is_300 { 9.5 } else { 7.8 };
+                let g_v2 = 1.45 + gain_taper * if is_300 { 3.2 } else { 2.5 };
+
+                let a_ts_lo = one_pole_alpha_fast(92.0, fs_os2);
+                let a_ts_mid = one_pole_alpha_fast(mid_fc, fs_os2);
+                let a_ts_hi = one_pole_alpha_fast(2600.0, fs_os2);
+                let g_ts_lo = (0.35 + b_norm * 0.95) * if ultra_lo { 1.38 } else { 1.0 };
+                let g_ts_mid = (0.28 + m_norm * 0.88) * if ultra_lo { 0.82 } else { 1.0 };
+                let g_ts_hi = (0.28 + t_norm * 0.96) * if ultra_hi { 1.48 } else { 1.0 };
+
+                let pwr_pc = PowerStagePrecomp::new(if is_300 { 0.92 } else { 0.86 }, if is_300 { 0.34 } else { 0.30 });
+                let asym = TriodeAsym::from_bias(if is_300 { 0.16 } else { 0.14 });
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    let (u_even, u_odd) = st.os2.upsample(dry);
+                    let mut os_out = [0.0f32; 2];
+                    for (k, u0) in [u_even, u_odd].into_iter().enumerate() {
+                        st.in_hpf += a_in * (u0 - st.in_hpf);
+                        let hp = u0 - st.in_hpf;
+                        let mut shaped = hp;
+                        if ultra_lo {
+                            st.boost_hpf += a_ulo * (shaped - st.boost_hpf);
+                            shaped += st.boost_hpf * 0.42;
+                        }
+                        if ultra_hi {
+                            st.bright_lp += a_uhi * (shaped - st.bright_lp);
+                            shaped += (shaped - st.bright_lp) * 0.55;
+                        }
+                        let v1 = st.pre[0].process_fast_precomp(shaped, g_v1, 1.0, 1.0, a_fk, 0.22, a_cc, a_mil, asym);
+                        pk_st[0] = pk_st[0].max(v1.abs());
+                        let ts = st.tmb.process_fast(v1, a_ts_lo, a_ts_mid, a_ts_hi, g_ts_lo, g_ts_mid, g_ts_hi, 0.96);
+                        let v2 = st.pre[1].process_fast_precomp(ts, g_v2, 1.0, 1.0, a_fk, 0.20, a_cc, a_mil, asym);
+                        pk_st[1] = pk_st[1].max(v2.abs());
+                        os_out[k] = v2;
+                    }
+                    *sample = st.os2.downsample(os_out[0], os_out[1]);
+                }
+                (
+                    m_comp * if is_300 { 0.255 } else { 0.270 },
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * if is_300 { 0.98 } else { 0.92 },
+                        pc: pwr_pc,
+                        bias_asym: m_warm_asym * 0.65,
+                        sag_amt: if is_300 { 0.14 } else { 0.22 },
+                        sag_atk: 0.024,
+                        sag_dec: if is_300 { 0.9996 } else { 0.9995 },
+                        variac_scale: 1.0,
+                        a_nfb: one_pole_alpha_fast(1800.0, fs),
+                        pres_g: pres_norm * 0.50,
+                        a_depth: one_pole_alpha_fast(68.0, fs),
+                        depth_boost: if is_300 { 0.28 } else { 0.24 } + m_nfb_bloom * 0.45,
+                        a_cut: one_pole_alpha_fast(if is_300 { 12_000.0 } else { 11_000.0 }, fs),
+                        ot_sat: if is_300 { 0.34 } else { 0.30 },
+                        a_ot_hpf: one_pole_alpha_fast(28.0, fs),
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
+            }
+            BuiltinAmpId::AcousticStudioPre => {
+                // Acoustic Studio Pre: high-headroom clean preamp with warm body resonance EQ,
+                // anti-feedback SVF notch (`p3` freq 60..400Hz, `p5` depth 0..100%),
+                // top-end air sheen (`p4`), gentle optical compression (`p6`), phase inv (`p7`),
+                // and 80Hz low cut (`p8`). Default `Cab Match` (`p9`) = 0 (FlatResistive).
+                let notch_norm = if mid.is_finite() { (mid * 0.01).clamp(0.0, 1.0) } else { 0.5 };
+                let notch_fc = 60.0 + notch_norm * 340.0;
+                let notch_depth = pres * 0.01;
+                let comp_amt = p6.clamp(0.0, 100.0) * 0.01;
+                let phase_sign = if p7 >= 0.5 { -1.0f32 } else { 1.0f32 };
+                let low_cut_on = p8 >= 0.5;
+                let cab_load = cab_load_for_match_param(amp, p9);
+                st.power.reactive.configure(cab_load, 0.50, 0.0, fs);
+
+                let a_in = one_pole_alpha_fast(if low_cut_on { 80.0 } else { 24.0 }, fs);
+                let a_body = one_pole_alpha_fast(185.0, fs);
+                let a_air = one_pole_alpha_fast(6500.0, fs);
+                let body_g = (b_norm - 0.5) * 1.1;
+                let air_g = (t_norm - 0.5) * 1.25;
+                let pre_gain = (4.75 + gain_norm * 9.50) * phase_sign;
+
+                // SVF notch coeffs reused on `st.cf_lp`, `st.cf_u` (bandpass state)
+                let f_svf = (2.0 * fast_sin_cos_rad(core::f32::consts::PI * (notch_fc / fs).clamp(0.001, 0.15)).0).clamp(0.004, 0.5);
+                let q_inv = 0.18; // sharp feedback-suppressor notch
+
+                for sample in buf.iter_mut() {
+                    let dry = if sample.is_finite() { *sample } else { 0.0 };
+                    pk_in = pk_in.max(dry.abs());
+                    st.in_hpf += a_in * (dry - st.in_hpf);
+                    let mut x = (dry - st.in_hpf) * pre_gain;
+
+                    // Body shelf & Air sheen
+                    st.bright_lp += a_body * (x - st.bright_lp);
+                    x += st.bright_lp * body_g;
+                    st.peaker_lp += a_air * (x - st.peaker_lp);
+                    x += (x - st.peaker_lp) * air_g;
+
+                    // Anti-feedback SVF notch
+                    if notch_depth > 0.01 {
+                        let hp = x - st.cf_lp - q_inv * st.cf_u;
+                        st.cf_u += f_svf * hp;
+                        st.cf_lp += f_svf * st.cf_u;
+                        x -= notch_depth * q_inv * st.cf_u;
+                    }
+
+                    // Gentle optical compression using `st.cf_f1` as envelope follower
+                    let mag = x.abs();
+                    if mag > st.cf_f1 {
+                        st.cf_f1 += 0.004 * (mag - st.cf_f1);
+                    } else {
+                        st.cf_f1 += 0.00018 * (mag - st.cf_f1);
+                    }
+                    if comp_amt > 0.01 && st.cf_f1 > 0.20 {
+                        let over = (st.cf_f1 - 0.20) * 3.5 * comp_amt;
+                        let gr = 1.0 / (1.0 + over);
+                        x *= gr * (1.0 + comp_amt * 0.28);
+                    }
+
+                    // Soft high-headroom rail clip so extreme inputs stay musical
+                    let y = fast_tanh_wb(x * 2.2) * (1.0 / 2.2);
+                    pk_st[0] = pk_st[0].max(y.abs());
+                    *sample = y;
+                }
+                (
+                    m_comp * 0.175,
+                    PowerStageBlockCfg {
+                        pwr_drive: m_drive * 1.0,
+                        pc: PowerStagePrecomp::new(1.20, 0.0),
+                        bias_asym: 0.0,
+                        sag_amt: 0.0,
+                        sag_atk: 0.0,
+                        sag_dec: 0.9999,
+                        variac_scale: 1.0,
+                        a_nfb: one_pole_alpha_fast(2000.0, fs),
+                        pres_g: 0.0,
+                        a_depth: one_pole_alpha_fast(90.0, fs),
+                        depth_boost: 0.0,
+                        a_cut: one_pole_alpha_fast(18_500.0, fs),
+                        ot_sat: 0.0,
+                        a_ot_hpf: one_pole_alpha_fast(22.0, fs),
+                        a_ot_lpf: a_ot_lpf_hi,
+                    },
+                )
+            }
         };
         pk_st[3] = st.power.process_power_stage_block(buf, &pwr_cfg);
         st.power.reactive.process_block(buf);
@@ -4793,7 +5613,7 @@ pub const BUILTIN_AMP_METAS: [BuiltinAmpMeta; BUILTIN_AMP_COUNT] = [
         id: BuiltinAmpId::CaliDoubleClean,
         short_name: "DBLCAL",
         full_name: "Twin Cali Clean",
-        topology: "V1A 290V -> Mid-Scoop TMB + 120pF Bright -> V1B -> 6L6GC (820R/100R NFB) -> 2x12 Reactive",
+        topology: "V1A 290V -> Deep Mid-Scoop TMB + Glassy Bright -> V1B -> Dual-6L6GC -> 2x12 Reactive",
         oversampling: 2,
         est_total_cycles_64: 22_900,
         est_cpu_pct: 2.9,
@@ -4868,6 +5688,86 @@ pub const BUILTIN_AMP_METAS: [BuiltinAmpMeta; BUILTIN_AMP_COUNT] = [
         est_total_cycles_64: 35_400,
         est_cpu_pct: 4.4,
         stages: &STAGES_TRDCH3,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::BritDom30,
+        short_name: "DOM30",
+        full_name: "Brit Dom 30",
+        topology: "ECC83/EF86 Voice -> Chime TMB -> Cathode-Biased Push-Pull EL84 (GZ34/Tight) -> 2x12",
+        oversampling: 2,
+        est_total_cycles_64: 23_000,
+        est_cpu_pct: 2.9,
+        stages: &STAGES_CHIM30,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::Tweed59,
+        short_name: "TWD59",
+        full_name: "Tweed 59",
+        topology: "Warm V1 -> V2 + CF -> Passive TMB -> 5AR4 Tube-Sag Push-Pull 6L6 -> 2x12 Open-Back",
+        oversampling: 2,
+        est_total_cycles_64: 23_200,
+        est_cpu_pct: 2.9,
+        stages: &STAGES_DBLCAL,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::BritPlex68,
+        short_name: "PLX68",
+        full_name: "Brit Plex 68",
+        topology: "4-Input Jumper Br/Norm -> Bright Cap -> Cascaded V1/V2 + CF -> EL34 Crunch -> 4x12",
+        oversampling: 2,
+        est_total_cycles_64: 25_800,
+        est_cpu_pct: 3.2,
+        stages: &STAGES_STK800,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::UsHigh65,
+        short_name: "USHI65",
+        full_name: "US High 65",
+        topology: "Tight HPF -> 5-Stage Cascaded + 39k Cold V3A (4x) -> CF -> 6L6GC Res/Pres -> 4x12",
+        oversampling: 4,
+        est_total_cycles_64: 35_800,
+        est_cpu_pct: 4.5,
+        stages: &STAGES_TRDCH3,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::BoutiqueOds,
+        short_name: "BTQODS",
+        full_name: "Boutique ODS",
+        topology: "Clean Input -> Mid-Focused TMB -> Dual Warm OD Stages -> Soft-Knee 6L6 -> 2x12",
+        oversampling: 2,
+        est_total_cycles_64: 24_600,
+        est_cpu_pct: 3.1,
+        stages: &STAGES_DBLCAL,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::StudioBass15,
+        short_name: "BASS15",
+        full_name: "Studio Bass 15",
+        topology: "Ultra-Lo/Hi -> Tube Pre -> James/Baxandall + 5-Pos Mid Shift -> Warm Power -> Flat Load",
+        oversampling: 2,
+        est_total_cycles_64: 22_400,
+        est_cpu_pct: 2.8,
+        stages: &STAGES_CT120,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::TubeBass300,
+        short_name: "BS300",
+        full_name: "Tube Bass 300",
+        topology: "Ultra-Lo/Hi -> Dual-Triode Pre -> 5-Pos Mid Shift -> 6550/KT88 Punch -> Flat Load",
+        oversampling: 2,
+        est_total_cycles_64: 22_800,
+        est_cpu_pct: 2.8,
+        stages: &STAGES_CT120,
+    },
+    BuiltinAmpMeta {
+        id: BuiltinAmpId::AcousticStudioPre,
+        short_name: "ACPRE",
+        full_name: "Acoustic Studio Pre",
+        topology: "Phase/80Hz Cut -> Body/Air EQ -> Anti-Feedback SVF Notch -> Optical Comp -> Clean Headroom",
+        oversampling: 1,
+        est_total_cycles_64: 9_600,
+        est_cpu_pct: 1.2,
+        stages: &STAGES_DBLCAL,
     },
 ];
 

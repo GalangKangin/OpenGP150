@@ -283,7 +283,7 @@ pub enum UiPage {
     QuickKnobMenu,
 }
 
-pub const GLOBAL_MENU_ITEMS: usize = 35;
+pub const GLOBAL_MENU_ITEMS: usize = 41;
 pub const GLOBAL_CATEGORY_COUNT: usize = 6;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const QUICK_KNOB_MENU_ITEMS: usize = 12;
@@ -291,10 +291,10 @@ pub const EXP_MENU_ITEMS: usize = 17;
 pub const DRUM_MENU_ITEMS: usize = 6;
 pub const HELP_GUIDE_PAGES: u8 = 5;
 
-/// Canonical 6-category partition of all 35 `GLOBAL_MENU_ITEMS` indices (`0..35`).
+/// Canonical 6-category partition of all 41 `GLOBAL_MENU_ITEMS` indices (`0..41`).
 pub const GLOBAL_CAT_AUDIO: &[u8] = &[1, 23, 2, 3, 14, 29, 30, 31, 4, 5, 6, 12];
 pub const GLOBAL_CAT_CALIB: &[u8] = &[0, 27];
-pub const GLOBAL_CAT_MIDI_EXP: &[u8] = &[9, 10, 11, 19, 20, 13, 18];
+pub const GLOBAL_CAT_MIDI_EXP: &[u8] = &[9, 10, 11, 19, 20, 13, 18, 35, 36, 37, 38, 39, 40];
 pub const GLOBAL_CAT_ENGINE: &[u8] = &[16, 22, 21];
 pub const GLOBAL_CAT_LOOPER: &[u8] = &[24];
 pub const GLOBAL_CAT_SYSTEM: &[u8] = &[17, 32, 33, 34, 7, 8, 15, 25, 26, 28];
@@ -398,12 +398,11 @@ fn build_global_subpage_rows(cat: u8, cur_item_pos: usize, out: &mut [(u8, bool)
             push(1, false);
         }
         2 => {
-            // MIDI/EXP: 9, 10, 11, 19, 20 | 13, 18
+            // MIDI/EXP: 9, 10, 11, 19, 20 | 13, 18, 35..=40 (Enabled Modes + Hybrid Layout)
             push(4, true);
             for p in 0..5 { push(p, false); }
             push(5, true);
-            push(5, false);
-            push(6, false);
+            for p in 5..13 { push(p, false); }
         }
         3 => {
             // ENGINE: 16, 22, 21
@@ -1802,6 +1801,8 @@ fn global_item_eq(idx: usize, a: &crate::GlobalSettings, b: &crate::GlobalSettin
         32 => a.startup_view == b.startup_view,
         33 => true,
         34 => a.fs_ab_hold_mode == b.fs_ab_hold_mode,
+        35..=39 => a.enabled_fs_modes == b.enabled_fs_modes,
+        40 => a.hybrid_layout == b.hybrid_layout,
         _ => true,
     }
 }
@@ -2374,6 +2375,11 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             && state.page == UiPage::Home
             && state.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED
             && state.global.footswitch_mode != 1;
+        let simplified_stomp_inline = !state.tuner_enabled
+            && !custom_active
+            && state.page == UiPage::Home
+            && state.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED
+            && state.global.footswitch_mode == 1;
         let simplified_home_changed = prev_opt
             .map(|p| {
                 (!p.tuner_enabled
@@ -2381,6 +2387,11 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     && p.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED
                     && p.global.footswitch_mode != 1)
                     != simplified_home
+                    || (!p.tuner_enabled
+                        && p.page == UiPage::Home
+                        && p.global.startup_view == crate::STARTUP_VIEW_SIMPLIFIED
+                        && p.global.footswitch_mode == 1)
+                        != simplified_stomp_inline
             })
             .unwrap_or(false);
         let custom_layout_changed = prev_opt
@@ -2400,7 +2411,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
 
         let prev = prev_opt.unwrap_or(cur_snap);
 
-        if redraw_all && !is_fullscreen_page && !simplified_home {
+        if redraw_all && !is_fullscreen_page && !simplified_home && !simplified_stomp_inline {
             if full_clear
                 || prev_opt.is_none()
                 || page_changed
@@ -2718,6 +2729,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         }
 
         match state.page {
+            UiPage::Home if simplified_stomp_inline => {
+                render_simplified_stomp_inline(sink, state, &prev, &preset_name, redraw_all);
+            }
             UiPage::Home if simplified_home => {
                 render_simplified_home(sink, state, &prev, &preset_name, redraw_all);
             }
@@ -3227,13 +3241,40 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || sel_empty != prev_sel_empty
                 {
                     if sel_empty {
-                        lcd_draw_bytes(sink, 212, 43, b"[EMPTY]     ", MUTED, CARD_BG, 1);
+                        lcd_draw_rect(sink, 206, 41, 68, 11, CARD_BG);
+                        lcd_draw_bytes(sink, 212, 43, b"[EMPTY]", MUTED, CARD_BG, 1);
+                    } else if sel_cat == 4 {
+                        lcd_draw_rect(sink, 206, 41, 68, 11, CARD_BG);
+                        let ctag = amp_category_tag(crate::effect_model_from_id(state.selected_effect_id, sel));
+                        let mut st = *b"CLN [ON] ";
+                        st[0..3].copy_from_slice(ctag);
+                        let slen = if sel_on {
+                            8
+                        } else {
+                            st[5..8].copy_from_slice(b"BYP");
+                            st[8] = b']';
+                            9
+                        };
+                        let badge_col = if !sel_on { AMBER } else { CYAN };
+                        lcd_draw_bytes(sink, 208, 43, &st[..slen], badge_col, CARD_BG, 1);
                     } else {
-                        let mut st = *b"[ON ] L+R ";
-                        if !sel_on {
+                        lcd_draw_rect(sink, 206, 41, 68, 11, CARD_BG);
+                        let route_tag = if sel_cat == CAT_USB_FX_LOOP {
+                            b"L+R"
+                        } else {
+                            route_badge_3(sel_route)
+                        };
+                        let mut st = *b"[ON] L+R ";
+                        let slen = if sel_on {
+                            st[5..8].copy_from_slice(route_tag);
+                            8
+                        } else {
                             st[1..4].copy_from_slice(b"BYP");
-                        }
-                        st[6..9].copy_from_slice(if sel_cat == CAT_USB_FX_LOOP { b"L+R" } else { route_badge_3(sel_route) });
+                            st[4] = b']';
+                            st[5] = b' ';
+                            st[6..9].copy_from_slice(route_tag);
+                            9
+                        };
                         let badge_col = if !sel_on {
                             AMBER
                         } else if sel_cat == CAT_USB_FX_LOOP || sel_route == 0 {
@@ -3243,7 +3284,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         } else {
                             AMBER
                         };
-                        lcd_draw_bytes(sink, 212, 43, &st, badge_col, CARD_BG, 1);
+                        lcd_draw_bytes(sink, 212, 43, &st[..slen], badge_col, CARD_BG, 1);
                     }
                 }
                 if redraw_all || cursor != prev_cursor || count != prev_count || state.param_editing != prev.param_editing {
@@ -4153,6 +4194,26 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         // Clear list area when scroll or subpage changes so headers/rows never leave ghosts
                         if scroll_changed {
                             lcd_draw_rect(sink, 8, 60, 304, 154, BG);
+                            lcd_draw_rect(sink, 314, 60, 4, 154, BG);
+                            let total_h: u16 = rows[..row_len]
+                                .iter()
+                                .map(|&(_, is_hdr)| global_row_pitch(is_hdr))
+                                .sum();
+                            if total_h > GLOBAL_LIST_BUDGET_PX {
+                                let top_y: u16 = rows[..top_row]
+                                    .iter()
+                                    .map(|&(_, is_hdr)| global_row_pitch(is_hdr))
+                                    .sum();
+                                let track_h = GLOBAL_LIST_BUDGET_PX;
+                                let max_top = total_h.saturating_sub(track_h).max(1);
+                                let thumb_h = ((track_h as u32 * track_h as u32) / total_h.max(1) as u32)
+                                    .clamp(16, track_h as u32) as u16;
+                                let thumb_y = 60
+                                    + ((top_y.min(max_top) as u32 * (track_h - thumb_h) as u32)
+                                        / max_top as u32) as u16;
+                                lcd_draw_rect(sink, 315, 60, 2, track_h, BORDER);
+                                lcd_draw_rect(sink, 315, thumb_y, 2, thumb_h, accent);
+                            }
                         }
 
                         let mut y = 60u16;
@@ -4287,12 +4348,25 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                                     },
                                 ),
                                 33 => (b"QuickKnob ", *b"OPEN >  "),
-                                _ => (
+                                34 => (
                                     b"A+B Hold  ",
                                     if g.fs_ab_hold_mode == crate::FS_AB_HOLD_CYCLE_MODES {
                                         *b"CycleMd "
                                     } else {
                                         *b"Looper  "
+                                    },
+                                ),
+                                35 => (b"En Preset ", fmt_bool_8((g.enabled_fs_modes & (1 << 0)) != 0)),
+                                36 => (b"En Stomp  ", fmt_bool_8((g.enabled_fs_modes & (1 << 1)) != 0)),
+                                37 => (b"En Scene  ", fmt_bool_8((g.enabled_fs_modes & (1 << 2)) != 0)),
+                                38 => (b"En Hybrid ", fmt_bool_8((g.enabled_fs_modes & (1 << 3)) != 0)),
+                                39 => (b"En Setlist", fmt_bool_8((g.enabled_fs_modes & (1 << 4)) != 0)),
+                                _ => (
+                                    b"Hybrid Lay",
+                                    match g.hybrid_layout {
+                                        crate::HYBRID_LAYOUT_PRESET_FIRST => *b"PstFirst",
+                                        crate::HYBRID_LAYOUT_SCENE_PRESET => *b"Scn+Pst ",
+                                        _ => *b"Classic ",
                                     },
                                 ),
                             };
@@ -6817,6 +6891,11 @@ fn render_simplified_home<S: LcdSink>(
             let mut m1 = [b' '; 9];
             copy_label(&mut m1, name_b);
             lcd_draw_bytes(sink, 12, 102, &m1, MUTED, CARD_BG, 1);
+            if !is_empty && sel_cat == 4 {
+                let ctag = amp_category_tag(crate::effect_model_from_id(state.selected_effect_id, sel));
+                let cx = 39u16.saturating_sub(measure_aa_text_width(ctag, 1) / 2);
+                lcd_draw_bytes(sink, cx, 118, ctag, CYAN, CARD_BG, 1);
+            }
             let st_txt = if is_empty { b"Empty " } else if on { b"Active" } else { b"Bypass" };
             let st_col = if on { GREEN } else { UI_MATTE_TEXT_DIM };
             draw_aa_round_dot(sink, 15, 153, 30, if on { GREEN } else { UI_MATTE_TRACK }, CARD_BG);
@@ -6885,6 +6964,252 @@ fn render_simplified_home<S: LcdSink>(
                 );
                 lcd_draw_rect(sink, bx + 10, by + 32, 4, 4, if on { dot_col } else { UI_MATTE_TRACK_DIM });
             }
+        }
+    }
+}
+
+/// Compact 3-letter flash `.rodata` category tag for the 16 built-in Whitebox AMP models.
+pub const fn amp_category_tag(model: usize) -> &'static [u8] {
+    match crate::whitebox::amp_category(model) {
+        crate::whitebox::AmpCategory::Clean => b"CLN",
+        crate::whitebox::AmpCategory::Crunch => b"CRN",
+        crate::whitebox::AmpCategory::HighGain => b"HIG",
+        crate::whitebox::AmpCategory::Bass => b"BSS",
+        crate::whitebox::AmpCategory::Acoustic => b"ACO",
+    }
+}
+
+/// Unified Simplified Stomp Edit screen (`UiPage::Home` when
+/// `startup_view == STARTUP_VIEW_SIMPLIFIED && footswitch_mode == 1`):
+/// - Top bar (`y=0..26`): top-edge split meter + Patch ID/Name + `STOMP` pill + status/battery
+/// - Mid zone (`y=28..108`): clean 2x6 (12-block) simplified chain grid with highlighted selection
+/// - Bottom zone (`y=110..239`): 3 smooth AA rotary Quick Knobs bound to `selected_block`'s top 3 params
+#[inline(never)]
+#[allow(unused_unsafe)]
+fn render_simplified_stomp_inline<S: LcdSink>(
+    sink: &mut S,
+    state: &LcdUiState<'_>,
+    prev: &CachedUiState,
+    preset_name: &[u8; 13],
+    redraw_all: bool,
+) {
+    const BG: u16 = UI_MATTE_BG;
+    const TOP_BG: u16 = UI_MATTE_TOP;
+    const CARD_BG: u16 = UI_MATTE_SURFACE;
+    const BORDER: u16 = UI_MATTE_HAIRLINE;
+    const WHITE: u16 = UI_MATTE_TEXT_PRI;
+    const MUTED: u16 = UI_MATTE_TEXT_SEC;
+    const DIM: u16 = UI_MATTE_TEXT_DIM;
+    const CYAN: u16 = UI_MATTE_ACCENT;
+    const AMBER: u16 = UI_MATTE_SEM_EDIT;
+    const GREEN: u16 = UI_MATTE_SEM_OK;
+    const RED: u16 = UI_MATTE_SEM_WARN;
+    const CAT_COLORS: [u16; 12] = [
+        rgb565(76, 175, 80), rgb565(171, 71, 188), rgb565(245, 130, 32),
+        rgb565(229, 57, 53), rgb565(229, 57, 53), rgb565(232, 197, 71),
+        rgb565(216, 67, 57), rgb565(38, 166, 154), rgb565(41, 182, 246),
+        rgb565(67, 209, 88), rgb565(255, 112, 67), rgb565(156, 163, 175),
+    ];
+
+    let sel = (state.selected_block as usize).min(11);
+    let sel_cat = (state.block_categories[sel] as usize).min(11);
+    let is_empty = ((state.empty_mask >> sel) & 1) != 0;
+    let descs = crate::effect_param_descs(state.selected_effect_id, sel);
+
+    unsafe {
+        if redraw_all {
+            lcd_draw_rect(sink, 0, 0, LCD_WIDTH, LCD_HEIGHT, BG);
+        }
+        // Top-edge split meter (`y=0..3`)
+        draw_top_edge_meter(
+            sink,
+            state.input_meter_level,
+            state.input_meter_peak,
+            state.input_meter_clip,
+            state.meter_level,
+            state.output_meter_peak,
+            state.meter_clip,
+        );
+        if redraw_all
+            || state.slot != prev.slot
+            || *preset_name != prev.preset_name
+            || state.preset_dirty != prev.preset_dirty
+            || state.battery_pct != prev.battery_pct
+            || state.bt_active != prev.bt_active
+            || state.usb_configured != prev.usb_configured
+        {
+            lcd_draw_rect(sink, 0, 4, LCD_WIDTH, 22, TOP_BG);
+            lcd_draw_rect(sink, 0, 26, LCD_WIDTH, 1, BORDER);
+            let mut pbuf = [b'P', b'0', b'0', b'1', b' '];
+            format_u16_pad(crate::normalize_preset_slot(state.slot), &mut pbuf[1..4], 3);
+            if state.preset_dirty {
+                pbuf[4] = b'*';
+            }
+            lcd_draw_bytes(sink, 6, 10, &pbuf, AMBER, TOP_BG, 1);
+            let mut full_name = [b' '; 18];
+            let mut fname_len = 0usize;
+            for &b in state.preset_name.iter().take(18) {
+                full_name[fname_len] = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
+                fname_len += 1;
+            }
+            while fname_len > 0 && full_name[fname_len - 1] == b' ' {
+                fname_len -= 1;
+            }
+            if fname_len == 0 {
+                let n = preset_name.len().min(13);
+                full_name[..n].copy_from_slice(&preset_name[..n]);
+                fname_len = n;
+                while fname_len > 0 && full_name[fname_len - 1] == b' ' {
+                    fname_len -= 1;
+                }
+            }
+            while fname_len > 0 && measure_aa_text_width(&full_name[..fname_len], 1) > 128 {
+                fname_len -= 1;
+            }
+            let name_slice = &full_name[..fname_len];
+            let name_w = measure_aa_text_width(name_slice, 1);
+            lcd_draw_bytes(sink, 38, 10, name_slice, WHITE, TOP_BG, 1);
+            let pill_x = (38 + name_w + 8).clamp(122, 174);
+            lcd_draw_rect(sink, pill_x, 8, 42, 13, AMBER);
+            let sw = measure_aa_text_width(b"STOMP", 1);
+            lcd_draw_bytes(sink, (pill_x + 21).saturating_sub(sw / 2), 10, b"STOMP", BG, AMBER, 1);
+            lcd_draw_bytes(sink, 224, 10, b"BT", if state.bt_active { CYAN } else { BORDER }, TOP_BG, 1);
+            lcd_draw_bytes(sink, 244, 10, b"USB", if state.usb_configured { GREEN } else { DIM }, TOP_BG, 1);
+            let mut bbuf = *b"100%";
+            format_u16_pad(state.battery_pct.min(100) as u16, &mut bbuf[0..3], 3);
+            lcd_draw_bytes(sink, 282, 10, &bbuf, if state.battery_pct <= 20 { RED } else { GREEN }, TOP_BG, 1);
+        }
+
+        // Mid zone (`y=28..108`): clean 2x6 simplified 12-block chain grid
+        if redraw_all
+            || state.active_mask != prev.active_mask
+            || state.empty_mask != prev.empty_mask
+            || *state.order != prev.order
+            || *state.block_categories != prev.block_categories
+            || state.selected_block != prev.selected_block
+        {
+            lcd_draw_rect(sink, 0, 27, LCD_WIDTH, 82, BG);
+            for pos in 0..12usize {
+                let row = pos / 6;
+                let col = pos % 6;
+                let bx = 6 + (col as u16) * 52;
+                let by = if row == 0 { 32u16 } else { 71u16 };
+                let bw = 46u16;
+                let bh = 33u16;
+                if col > 0 {
+                    lcd_draw_rect(sink, bx - 6, by + 16, 6, 1, UI_MATTE_TRACK);
+                }
+                let slot = (state.order[pos] as usize).min(11);
+                let cat = (state.block_categories[slot] as usize).min(11);
+                let emp = ((state.empty_mask >> slot) & 1) != 0;
+                let on = !emp && ((state.active_mask >> slot) & 1) != 0;
+                let is_sel = slot == sel;
+                let accent = if emp { UI_MATTE_TRACK_DIM } else if on { CAT_COLORS[cat] } else { UI_MATTE_TRACK };
+                let tbg = if is_sel { UI_MATTE_SURFACE_HI } else if on { CARD_BG } else { BG };
+                lcd_draw_rect(sink, bx, by, bw, bh, tbg);
+                lcd_draw_rect(sink, bx, by, bw, 2, accent);
+                if is_sel {
+                    draw_box_outline(sink, bx, by, bw, bh, 1, WHITE);
+                } else {
+                    draw_box_outline(sink, bx, by, bw, bh, 1, BORDER);
+                }
+                let tag = short_cat_tag(cat);
+                let tw = measure_aa_text_width(tag, 1);
+                let tx = bx + (bw.saturating_sub(tw)) / 2;
+                lcd_draw_bytes(
+                    sink,
+                    tx,
+                    by + 9,
+                    tag,
+                    if emp { UI_MATTE_TRACK } else if on { WHITE } else { DIM },
+                    tbg,
+                    1,
+                );
+                lcd_draw_rect(sink, bx + (bw / 2) - 2, by + 24, 4, 3, if on { accent } else { UI_MATTE_TRACK_DIM });
+            }
+            lcd_draw_rect(sink, 0, 109, LCD_WIDTH, 1, BORDER);
+        }
+
+        // Bottom zone (`y=110..239`): selected block header + 3 AA rotary Quick Knobs + hint
+        let knobs_dirty = redraw_all
+            || state.selected_block != prev.selected_block
+            || state.selected_effect_id != prev.selected_effect_id
+            || *state.selected_model_label != prev.selected_model_label
+            || *state.block_params != prev.block_params
+            || state.active_mask != prev.active_mask;
+        if knobs_dirty {
+            lcd_draw_rect(sink, 0, 110, LCD_WIDTH, 130, BG);
+            let tag = short_cat_tag(sel_cat);
+            lcd_draw_bytes(sink, 10, 114, tag, CYAN, BG, 1);
+            let mut tx = 10 + measure_aa_text_width(tag, 1) + 6;
+            if !is_empty && sel_cat == 4 {
+                let ctag = amp_category_tag(crate::effect_model_from_id(state.selected_effect_id, sel));
+                lcd_draw_bytes(sink, tx, 114, ctag, AMBER, BG, 1);
+                tx += measure_aa_text_width(ctag, 1) + 6;
+            }
+            let lbl_str = crate::decode_cstr(state.selected_model_label).trim();
+            let fallback = crate::model_name(
+                sel_cat,
+                crate::effect_model_from_id(state.selected_effect_id, sel),
+            ).1;
+            let name_b = if is_empty {
+                b"Empty slot".as_slice()
+            } else if !lbl_str.is_empty() {
+                lbl_str.as_bytes()
+            } else {
+                fallback.as_bytes()
+            };
+            let max_c = name_b.len().min(18);
+            lcd_draw_bytes(sink, tx, 114, &name_b[..max_c], WHITE, BG, 1);
+
+            let total_pages = descs.len().div_ceil(3).max(1);
+            let mut pg = *b"P1/1";
+            pg[3] = b'1' + (total_pages.saturating_sub(1).min(8) as u8);
+            lcd_draw_bytes(sink, 286, 114, &pg, MUTED, BG, 1);
+
+            if is_empty || descs.is_empty() {
+                let msg = b"Empty slot - PRESS:Full to pick effect";
+                let mw = measure_aa_text_width(msg, 1);
+                lcd_draw_bytes(sink, 160u16.saturating_sub(mw / 2), 166, msg, DIM, BG, 1);
+            } else {
+                const CX: [u16; 3] = [58, 160, 262];
+                for k in 0..3usize {
+                    if let Some(d) = descs.get(k) {
+                        let val = read_desc_param_val(d, state.selected_effect_id, sel, state.block_params);
+                        let span = (d.max - d.min).max(1.0e-5);
+                        let pct_q10: u16 = if d.unit == crate::ParamUnit::Toggle {
+                            if val > (d.min + span * 0.5) { 1000 } else { 0 }
+                        } else if d.step >= 1.0 && span <= 16.0 {
+                            let max_idx = (span / d.step + 0.5) as i32;
+                            let step_idx = (((val - d.min) / d.step) + 0.5) as i32;
+                            ((step_idx.clamp(0, max_idx) * 1000) / max_idx.max(1)) as u16
+                        } else {
+                            (((val - d.min) / span).clamp(0.0, 1.0) * 1000.0 + 0.5) as u16
+                        };
+                        let mut tmp = [0u8; 16];
+                        let tn = crate::format_param_value(d, val, sel_cat, &mut tmp);
+                        let trimmed = tmp[..tn]
+                            .iter()
+                            .position(|&c| c != b' ')
+                            .map(|s| &tmp[s..tn])
+                            .unwrap_or(&tmp[..tn]);
+                        draw_rotary_knob_q10(
+                            sink,
+                            CX[k],
+                            168,
+                            d.name.as_bytes(),
+                            trimmed,
+                            pct_q10,
+                            CYAN,
+                            true,
+                            BG,
+                        );
+                    }
+                }
+            }
+            let hint = b"PARA:Block  PRESS:Full  BACK:Stomp";
+            let hw = measure_aa_text_width(hint, 1);
+            lcd_draw_bytes(sink, 160u16.saturating_sub(hw / 2), 226, hint, DIM, BG, 1);
         }
     }
 }

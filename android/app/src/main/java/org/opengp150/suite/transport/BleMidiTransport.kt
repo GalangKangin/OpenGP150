@@ -959,7 +959,16 @@ class BleMidiTransport private constructor(
                 null
             }
         }
-        val res = BulkTransferRunner.run(adapter, target, slot, data, onProgress = onProgress)
+        val res = BulkTransferRunner.run(
+            adapter = adapter,
+            target = target,
+            slot = slot,
+            data = data,
+            windowChunks = org.opengp150.suite.protocol.BulkConst.BLE_WINDOW_CHUNKS,
+            interChunkDelayMs = 10L,
+            isBle = true,
+            onProgress = onProgress,
+        )
         lastError = res.exceptionOrNull()?.message
         return res
     }

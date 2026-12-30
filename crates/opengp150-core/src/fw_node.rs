@@ -3894,7 +3894,10 @@ impl FwNode {
                     && val >= 64
                 {
                     self.global.footswitch_mode =
-                        (self.global.footswitch_mode + 1) % if self.global.setlist_in_cycle { 5 } else { 4 };
+                        crate::fs_ctrl::FootswitchCtrl::next_enabled_mode(
+                            self.global.footswitch_mode,
+                            self.global.enabled_fs_modes,
+                        );
                     out.handled = true;
                     out.dirty_global = true;
                     out.need_ui_redraw = true;
@@ -4371,8 +4374,28 @@ impl FwNode {
                 }
                 6 => return, // Off
                 7 => {
-                    // Pitch Bend Pedal target: prefers any MOD slot loaded with `Red Bend` (`model == 7`)
-                    let target = self
+                    // Pitch Bend Pedal target: sweeps `EXPPCH` (PRE model 8, param 0 = Sweep) whenever
+                    // present, preserving `WHAMMR` (MOD model 7, param 1) binding; falls back to MOD slot.
+                    let mut hit_any = false;
+                    if let Some(s) = self
+                        .dsp
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, sl)| {
+                            !crate::is_effect_empty(sl.effect_id)
+                                && effect_category_from_id(sl.effect_id, i) == 0
+                                && effect_model_from_id(sl.effect_id, i) == 8
+                        })
+                        .map(|(i, _)| i)
+                    {
+                        auto_engage_check(s, self);
+                        self.dsp.slots[s].params[0] = pct_f;
+                        let off = crate::preset_param_offset(s, 0);
+                        self.active_preset[off..off + 4].copy_from_slice(&pct_f.to_le_bytes());
+                        hit_any = true;
+                    }
+                    if let Some(s) = self
                         .dsp
                         .slots
                         .iter()
@@ -4383,18 +4406,20 @@ impl FwNode {
                                 && effect_model_from_id(sl.effect_id, i) == 7
                         })
                         .map(|(i, _)| i)
-                        .or_else(|| self.find_slot_by_category(8));
-                    if let Some(s) = target {
+                    {
                         auto_engage_check(s, self);
-                        let p_idx = if effect_model_from_id(self.dsp.slots[s].effect_id, s) == 7 {
-                            1
-                        } else {
-                            2
-                        };
-                        let v = pct_f;
-                        self.dsp.slots[s].params[p_idx] = v;
-                        let off = 0x84 + s * 0x44 + 8 + p_idx * 4;
-                        self.active_preset[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                        self.dsp.slots[s].params[1] = pct_f;
+                        let off = crate::preset_param_offset(s, 1);
+                        self.active_preset[off..off + 4].copy_from_slice(&pct_f.to_le_bytes());
+                        hit_any = true;
+                    }
+                    if !hit_any
+                        && let Some(s) = self.find_slot_by_category(8)
+                    {
+                        auto_engage_check(s, self);
+                        self.dsp.slots[s].params[2] = pct_f;
+                        let off = crate::preset_param_offset(s, 2);
+                        self.active_preset[off..off + 4].copy_from_slice(&pct_f.to_le_bytes());
                     }
                     return;
                 }
@@ -4939,6 +4964,10 @@ impl FwNode {
                             self.battery_charging,
                             max_len,
                         );
+                        if st.state == BulkState::Receiving {
+                            self.bulk_commit_pending = false;
+                            self.bulk_reboot_requested = false;
+                        }
                         reply_status = Some(st);
                     }
                     BULK_OP_CHUNK if body.len() > 6 => {
