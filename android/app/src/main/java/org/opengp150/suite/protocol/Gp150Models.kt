@@ -88,6 +88,7 @@ data class GlobalSettings(
     val fsAbHoldMode: Int = FS_AB_HOLD_DIRECT_LOOPER, // 0=Direct Looper, 1=Cycle Modes
     val enabledFsModes: Int = DEFAULT_ENABLED_FS_MODES, // 5-bit mask: bit0=Preset,1=Stomp,2=Scene,3=Hybrid,4=Setlist
     val hybridLayout: Int = HYBRID_LAYOUT_CLASSIC, // 0=Classic, 1=Preset-First, 2=Scene+Preset
+    val adcInputMode: Int = ADC_INPUT_MODE_DUAL_AUTO, // 0=Dual Auto, 1=Left 0dB, 2=Right +20dB
 ) {
     fun encode(): ByteArray {
         val out = ByteArray(WIRE_LEN)
@@ -191,11 +192,16 @@ data class GlobalSettings(
         out[87] = fsAbHoldMode.coerceIn(0, FS_AB_HOLD_CYCLE_MODES).toByte()
         out[88] = sanitizeEnabledFsModes(enabledFsModes).toByte()
         out[89] = hybridLayout.coerceIn(0, HYBRID_LAYOUT_SCENE_PRESET).toByte()
+        out[90] = adcInputMode.coerceIn(0, ADC_INPUT_MODE_RIGHT_20DB).toByte()
         return out
     }
 
     companion object {
-        const val WIRE_LEN = 90
+        const val WIRE_LEN = 91
+        const val ADC_INPUT_MODE_DUAL_AUTO = 0
+        const val ADC_INPUT_MODE_LEFT_0DB = 1
+        const val ADC_INPUT_MODE_RIGHT_20DB = 2
+        val ADC_INPUT_MODE_LABELS = listOf("Dual Auto", "Left 0 dB", "Right +20 dB")
         const val FS_AB_HOLD_DIRECT_LOOPER = 0
         const val FS_AB_HOLD_CYCLE_MODES = 1
         const val DEFAULT_ENABLED_FS_MODES = 0x1F
@@ -459,6 +465,11 @@ data class GlobalSettings(
                     (bytes[89].toInt() and 0xFF).coerceIn(0, HYBRID_LAYOUT_SCENE_PRESET)
                 } else {
                     HYBRID_LAYOUT_CLASSIC
+                },
+                adcInputMode = if (bytes.size > 90) {
+                    (bytes[90].toInt() and 0xFF).coerceIn(0, ADC_INPUT_MODE_RIGHT_20DB)
+                } else {
+                    ADC_INPUT_MODE_DUAL_AUTO
                 },
             )
         }
@@ -1412,8 +1423,13 @@ data class TelemetrySnapshot(
     val exp1BActive: Boolean = false,
     val activeScene: Int = 0,
     val sceneValid: Boolean = false,
+    val usbLoopSendPeak: Float = 0f,
+    val usbLoopReturnPeak: Float = 0f,
+    val usbLoopSendClip: Boolean = false,
+    val usbLoopReturnClip: Boolean = false,
 ) {
     companion object {
+        const val WIRE_LEN = 44
         private fun cleanPeak(v: Float): Float = if (v.isFinite()) v.coerceIn(0f, 4f) else 0f
 
         fun decode(bytes: ByteArray): TelemetrySnapshot? {
@@ -1423,7 +1439,12 @@ data class TelemetrySnapshot(
             val batteryCharging = bytes.size >= 37 && (flags and 0x08) != 0
             val grRaw = if (bytes.size >= 38) (bytes[37].toInt() and 0xFF).coerceAtMost(240) else 0
             val activeScene = if (bytes.size >= 39) (bytes[38].toInt() and 0xFF).coerceIn(0, 3) else 0
-            val sceneValid = bytes.size >= 40 && (bytes[39].toInt() and 0x01) != 0
+            val flags39 = if (bytes.size >= 40) (bytes[39].toInt() and 0xFF) else 0
+            val sceneValid = (flags39 and 0x01) != 0
+            val usbLoopSendClip = bytes.size >= 44 && (flags39 and 0x02) != 0
+            val usbLoopReturnClip = bytes.size >= 44 && (flags39 and 0x04) != 0
+            val usbLoopSendPeak = if (bytes.size >= 42) (leU16(bytes, 40) / 16383f).coerceIn(0f, 4f) else 0f
+            val usbLoopReturnPeak = if (bytes.size >= 44) (leU16(bytes, 42) / 16383f).coerceIn(0f, 4f) else 0f
             return TelemetrySnapshot(
                 activeSlot = leU16(bytes, 20).coerceIn(1, 99),
                 activeBlocksMask = leU16(bytes, 22),
@@ -1438,6 +1459,10 @@ data class TelemetrySnapshot(
                 exp1BActive = (flags and 0x40) != 0,
                 activeScene = activeScene,
                 sceneValid = sceneValid,
+                usbLoopSendPeak = usbLoopSendPeak,
+                usbLoopReturnPeak = usbLoopReturnPeak,
+                usbLoopSendClip = usbLoopSendClip,
+                usbLoopReturnClip = usbLoopReturnClip,
             )
         }
 

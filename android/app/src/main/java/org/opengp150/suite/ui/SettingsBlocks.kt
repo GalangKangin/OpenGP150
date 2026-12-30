@@ -554,6 +554,23 @@ internal fun AudioSettingsBlock(
 
         SettingsSubHeader("INPUT CALIBRATION", pal.amber)
 
+        Text("ADC Input Mode", style = MaterialTheme.typography.bodyMedium, color = pal.text, fontWeight = FontWeight.SemiBold)
+        SettingsSegmented(
+            options = GlobalSettings.ADC_INPUT_MODE_LABELS,
+            selectedIndex = g.adcInputMode.coerceIn(0, 2),
+            accentColor = pal.accent,
+            onSelect = { vm.updateGlobal(g.copy(adcInputMode = it)) },
+        )
+        Text(
+            text = when (g.adcInputMode) {
+                GlobalSettings.ADC_INPUT_MODE_LEFT_0DB -> "Left ADC only (0 dB): maximum headroom, zero crossfade."
+                GlobalSettings.ADC_INPUT_MODE_RIGHT_20DB -> "Right ADC only (+20 dB, compensated -20 dB): higher sensitivity for quiet pickups."
+                else -> "Dual ADC auto crossfade from Right (+20 dB) to Left (0 dB)."
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = pal.muted,
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,

@@ -18,7 +18,12 @@ class ProtocolTest {
         val id = BlockCatalog.effectIdForModel(category, 0)
         assertEquals(0xE40D0001L, id)
         assertEquals(category, BlockCatalog.categoryFromId(0, id))
-        assertTrue(BlockCatalog.paramSpecs(0, id).isEmpty())
+        val specs = BlockCatalog.paramSpecs(0, id)
+        assertEquals(2, specs.size)
+        assertEquals("Send", specs[0].label)
+        assertEquals("Return", specs[1].label)
+        assertEquals(-30f, specs[0].min, 0.001f)
+        assertEquals(12f, specs[1].max, 0.001f)
     }
 
     @Test
@@ -30,7 +35,7 @@ class ProtocolTest {
             trrsMicRoute = GlobalSettings.TRRS_MIC_ROUTE_USB_34,
         )
         val w0 = g0.encode()
-        assertEquals(90, w0.size)
+        assertEquals(91, w0.size)
         assertEquals(1, w0[77].toInt() and 0xFF)
         assertEquals(1, w0[78].toInt() and 0xFF)
         assertEquals(2, w0[79].toInt() and 0xFF)
@@ -81,7 +86,7 @@ class ProtocolTest {
             homeQuickKnobs = listOf(17, 18, 19),
         )
         val wire87 = simp.encode()
-        assertEquals(90, wire87.size)
+        assertEquals(91, wire87.size)
         assertEquals(1, wire87[80].toInt() and 0xFF)
         assertEquals(listOf(5, 10, 12), listOf(wire87[81].toInt(), wire87[82].toInt(), wire87[83].toInt()))
         assertEquals(listOf(18, 19, 20), listOf(wire87[84].toInt(), wire87[85].toInt(), wire87[86].toInt()))
@@ -170,7 +175,7 @@ class ProtocolTest {
             homeQuickKnobs = listOf(GlobalSettings.encodeSlotParam(11, 17), 0, 14),
         )
         val wire = g.encode()
-        assertEquals(90, wire.size)
+        assertEquals(91, wire.size)
         val dec = GlobalSettings.decode(wire)!!
         assertEquals(GlobalSettings.STARTUP_VIEW_CUSTOM, dec.startupView)
         assertEquals(g.fssdQuickKnobs, dec.fssdQuickKnobs)
@@ -243,7 +248,7 @@ class ProtocolTest {
         assertEquals(GlobalSettings.FS_AB_HOLD_DIRECT_LOOPER, GlobalSettings().fsAbHoldMode)
         val cycleGs = GlobalSettings(fsAbHoldMode = GlobalSettings.FS_AB_HOLD_CYCLE_MODES)
         val cycleWire = cycleGs.encode()
-        assertEquals(90, cycleWire.size)
+        assertEquals(91, cycleWire.size)
         assertEquals(1, cycleWire[87].toInt() and 0xFF)
         assertEquals(GlobalSettings.FS_AB_HOLD_CYCLE_MODES, GlobalSettings.decode(cycleWire)!!.fsAbHoldMode)
         assertEquals(GlobalSettings.FS_AB_HOLD_DIRECT_LOOPER, GlobalSettings.decode(cycleWire.copyOfRange(0, 87))!!.fsAbHoldMode)
@@ -390,7 +395,7 @@ class ProtocolTest {
             globalCcStompMode = 85,
         )
         val wire = g.encode()
-        assertEquals(90, wire.size)
+        assertEquals(91, wire.size)
         assertEquals(1, wire[61].toInt() and 0xFF)
         assertEquals(1, wire[62].toInt() and 0xFF)
         assertEquals(g, GlobalSettings.decode(wire))
@@ -427,7 +432,7 @@ class ProtocolTest {
             hybridLayout = GlobalSettings.HYBRID_LAYOUT_PRESET_FIRST,
         )
         val fsWire = fsGs.encode()
-        assertEquals(90, fsWire.size)
+        assertEquals(91, fsWire.size)
         val fsDec = GlobalSettings.decode(fsWire)!!
         assertEquals(0b01010, fsDec.enabledFsModes)
         assertEquals(GlobalSettings.HYBRID_LAYOUT_PRESET_FIRST, fsDec.hybridLayout)
@@ -438,6 +443,37 @@ class ProtocolTest {
         // Legacy 88-byte decode falls back to 0x0F (or 0x1F if setlistInCycle)
         val leg88 = fsWire.copyOfRange(0, 88)
         assertEquals(0x0F, GlobalSettings.decode(leg88)!!.enabledFsModes)
+        // adcInputMode round-trip + legacy 90 B fallback
+        val adcGs = GlobalSettings(adcInputMode = GlobalSettings.ADC_INPUT_MODE_RIGHT_20DB)
+        val adcWire = adcGs.encode()
+        assertEquals(91, adcWire.size)
+        assertEquals(GlobalSettings.ADC_INPUT_MODE_RIGHT_20DB, GlobalSettings.decode(adcWire)!!.adcInputMode)
+        assertEquals(GlobalSettings.ADC_INPUT_MODE_DUAL_AUTO, GlobalSettings.decode(adcWire.copyOfRange(0, 90))!!.adcInputMode)
+        // TelemetrySnapshot 44 B USB FX Loop Send/Return meters & clip flags + legacy 40 B decode
+        assertEquals(44, TelemetrySnapshot.WIRE_LEN)
+        val tel44 = ByteArray(44)
+        tel44[20] = 1
+        tel44[39] = 0b0000_0011 // sceneValid + sendClip (returnClip false)
+        val sPkRaw = (0.98f * 16383f).toInt()
+        val rPkRaw = (0.42f * 16383f).toInt()
+        tel44[40] = (sPkRaw and 0xFF).toByte(); tel44[41] = ((sPkRaw ushr 8) and 0xFF).toByte()
+        tel44[42] = (rPkRaw and 0xFF).toByte(); tel44[43] = ((rPkRaw ushr 8) and 0xFF).toByte()
+        val dec44 = TelemetrySnapshot.decode(tel44)!!
+        assertTrue(dec44.sceneValid)
+        assertTrue(dec44.usbLoopSendClip)
+        assertFalse(dec44.usbLoopReturnClip)
+        assertTrue(kotlin.math.abs(dec44.usbLoopSendPeak - 0.98f) < 0.005f)
+        assertTrue(kotlin.math.abs(dec44.usbLoopReturnPeak - 0.42f) < 0.005f)
+        val dec40Leg = TelemetrySnapshot.decode(tel44.copyOfRange(0, 40))!!
+        assertEquals(0f, dec40Leg.usbLoopSendPeak)
+        assertEquals(0f, dec40Leg.usbLoopReturnPeak)
+        // USB FX Loop catalog params (Send / Return -30..+12 dB default 0)
+        val loopSpecs = BlockCatalog.paramSpecs(BlockCatalog.CAT_USB_FX_LOOP, BlockCatalog.effectIdForModel(BlockCatalog.CAT_USB_FX_LOOP, 0))
+        assertEquals(2, loopSpecs.size)
+        assertEquals("Send", loopSpecs[0].label)
+        assertEquals(-30f, loopSpecs[0].min)
+        assertEquals(12f, loopSpecs[0].max)
+        assertEquals("Return", loopSpecs[1].label)
         assertEquals(GlobalSettings.HYBRID_LAYOUT_CLASSIC, GlobalSettings.decode(leg88)!!.hybridLayout)
         val leg88Set = GlobalSettings(setlistInCycle = true).encode().copyOfRange(0, 88)
         assertEquals(0x1F, GlobalSettings.decode(leg88Set)!!.enabledFsModes)
@@ -1223,7 +1259,7 @@ class ProtocolTest {
             sceneLedColors = listOf(1, 4, 5, GlobalSettings.FS_LED_WHITE),
         )
         val wire = g.encode()
-        assertEquals(90, wire.size)
+        assertEquals(91, wire.size)
         val dec = GlobalSettings.decode(wire)
         assertNotNull(dec)
         assertEquals(75, dec!!.exp1ToeThresh)

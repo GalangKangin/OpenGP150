@@ -129,6 +129,19 @@ pub const HYBRID_LAYOUT_PRESET_FIRST: u8 = 1;
 /// `GlobalSettings.hybrid_layout`: Scene+Preset (`Tap A=Scene-, Tap B=Scene+, Hold A=Preset-, Hold B=Preset+`).
 pub const HYBRID_LAYOUT_SCENE_PRESET: u8 = 2;
 
+/// `GlobalSettings.adc_input_mode`: Dual-gain auto crossfade (`Right +20 dB` -> `Left 0 dB`).
+pub const ADC_INPUT_MODE_DUAL_AUTO: u8 = 0;
+/// `GlobalSettings.adc_input_mode`: Left ADC channel only (`0 dB` high headroom).
+pub const ADC_INPUT_MODE_LEFT_0DB: u8 = 1;
+/// `GlobalSettings.adc_input_mode`: Right ADC channel only (`+20 dB` compensated by `1 / 10.01`).
+pub const ADC_INPUT_MODE_RIGHT_20DB: u8 = 2;
+
+/// `CAT_USB_FX_LOOP` parameter indices and gain range (`dB`, default `0.0 dB`).
+pub const USB_FX_SEND_PARAM_IDX: usize = 0;
+pub const USB_FX_RETURN_PARAM_IDX: usize = 1;
+pub const USB_FX_LEVEL_MIN_DB: f32 = -30.0;
+pub const USB_FX_LEVEL_MAX_DB: f32 = 12.0;
+
 /// Number of built-in Quick Knob targets (`0..=19`).
 pub const QUICK_KNOB_TARGET_COUNT: usize = 20;
 /// First direct `(slot, param_idx)` Quick Knob ID (`20 + slot * 18 + param_idx`).
@@ -701,10 +714,18 @@ pub struct CustomTelemetry {
     pub active_scene: u8,
     /// True when `active_scene` was populated by firmware (`bytes[39] & 0x01 != 0`).
     pub scene_valid: bool,
+    /// Post-gain `USB FX Loop` Send peak (`0.0..=4.0` linear).
+    pub usb_loop_send_peak: f32,
+    /// Post-gain `USB FX Loop` Return peak (`0.0..=4.0` linear).
+    pub usb_loop_return_peak: f32,
+    /// True while `USB FX Loop` Send peak-hold `CLIP` (`>= -0.5 dBFS`) is latched.
+    pub usb_loop_send_clip: bool,
+    /// True while `USB FX Loop` Return peak-hold `CLIP` (`>= -0.5 dBFS`) is latched.
+    pub usb_loop_return_clip: bool,
 }
 
 impl CustomTelemetry {
-    pub const WIRE_LEN: usize = 40;
+    pub const WIRE_LEN: usize = 44;
 
     pub fn encode(&self, out: &mut [u8; Self::WIRE_LEN]) {
         out[0..4].copy_from_slice(&self.sai_blocks.to_le_bytes());
@@ -732,7 +753,21 @@ impl CustomTelemetry {
         let gr_mag = if self.gr_db.is_finite() { (-self.gr_db).clamp(0.0, 30.0) } else { 0.0 };
         out[37] = ((gr_mag * 8.0) + 0.5).min(240.0) as u8;
         out[38] = self.active_scene.min((SCENE_COUNT - 1) as u8);
-        out[39] = u8::from(self.scene_valid);
+        out[39] = u8::from(self.scene_valid)
+            | (u8::from(self.usb_loop_send_clip) << 1)
+            | (u8::from(self.usb_loop_return_clip) << 2);
+        let send_pk = if self.usb_loop_send_peak.is_finite() {
+            self.usb_loop_send_peak.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        let ret_pk = if self.usb_loop_return_peak.is_finite() {
+            self.usb_loop_return_peak.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        out[40..42].copy_from_slice(&((send_pk * 16383.0) as u16).to_le_bytes());
+        out[42..44].copy_from_slice(&((ret_pk * 16383.0) as u16).to_le_bytes());
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -754,7 +789,20 @@ impl CustomTelemetry {
         let gr_raw = bytes.get(37).copied().unwrap_or(0).min(240);
         let gr_db = -(gr_raw as f32) * 0.125;
         let active_scene = bytes.get(38).copied().unwrap_or(0).min((SCENE_COUNT - 1) as u8);
-        let scene_valid = (bytes.get(39).copied().unwrap_or(0) & 0x01) != 0;
+        let flags39 = bytes.get(39).copied().unwrap_or(0);
+        let scene_valid = (flags39 & 0x01) != 0;
+        let usb_loop_send_clip = bytes.len() >= 44 && (flags39 & 0x02) != 0;
+        let usb_loop_return_clip = bytes.len() >= 44 && (flags39 & 0x04) != 0;
+        let usb_loop_send_peak = if bytes.len() >= 42 {
+            (u16::from_le_bytes([bytes[40], bytes[41]]) as f32 / 16383.0).clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        let usb_loop_return_peak = if bytes.len() >= 44 {
+            (u16::from_le_bytes([bytes[42], bytes[43]]) as f32 / 16383.0).clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
         let raw_in = f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
         let raw_out = f32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
         let input_peak = if raw_in.is_finite() { raw_in.clamp(0.0, 4.0) } else { 0.0 };
@@ -783,6 +831,10 @@ impl CustomTelemetry {
             exp1_b_active,
             active_scene,
             scene_valid,
+            usb_loop_send_peak,
+            usb_loop_return_peak,
+            usb_loop_send_clip,
+            usb_loop_return_clip,
         })
     }
 }
@@ -1271,14 +1323,14 @@ pub enum CpuMode {
 }
 
 /// Verified RT1062 OPP register parameters `(mhz, pll_arm_div_select, arm_podf, ipg_podf, dcdc_trg)`
-/// (`DCDC_REG3`: `0x0E=1.150V`, `0x12=1.250V`, `0x13=1.275V`, `0x15=1.325V`, `0x18=1.400V`).
+/// (`DCDC_REG3`: `0x0E=1.150V`, `0x12=1.250V`, `0x14=1.300V`, `0x16=1.350V`, `0x18=1.400V`).
 #[inline]
 pub const fn opp_config_for_mhz(target_mhz: u16) -> (u16, u32, u32, u32, u32) {
     match target_mhz {
         0..=564 => (528, 88, 1, 3, 0x0E),   // VCO 1056 MHz / 2 = 528 MHz @ 1.150 V
         565..=660 => (600, 100, 1, 3, 0x12),// VCO 1200 MHz / 2 = 600 MHz @ 1.250 V
-        661..=756 => (720, 60, 0, 3, 0x13), // VCO  720 MHz / 1 = 720 MHz @ 1.275 V
-        757..=828 => (792, 66, 0, 3, 0x15), // VCO  792 MHz / 1 = 792 MHz @ 1.325 V
+        661..=756 => (720, 60, 0, 3, 0x14), // VCO  720 MHz / 1 = 720 MHz @ 1.300 V
+        757..=828 => (792, 66, 0, 3, 0x16), // VCO  792 MHz / 1 = 792 MHz @ 1.350 V
         _ => (864, 72, 0, 3, 0x18),         // VCO 1728 MHz / 2 / 1 = 864 MHz @ 1.400 V
     }
 }
@@ -2452,6 +2504,7 @@ pub struct GlobalSettings {
     pub fs_ab_hold_mode: u8,     // 0=Direct Looper (default), 1=Cycle Modes (Stomp->Scene->Preset->Looper)
     pub enabled_fs_modes: u8,    // 5-bit mask: bit0=Preset, bit1=Stomp, bit2=Scene, bit3=Hybrid, bit4=Setlist (default 0x1F)
     pub hybrid_layout: u8,       // 0=Classic, 1=Preset-First, 2=Scene+Preset
+    pub adc_input_mode: u8,      // 0=Dual ADC Auto, 1=Left ADC Only (0 dB), 2=Right ADC Only (+20 dB)
 }
 
 impl Default for GlobalSettings {
@@ -2535,7 +2588,7 @@ pub fn recommend_input_trim_db(peak_linear: f32, current_trim_db: i8) -> i8 {
 }
 
 impl GlobalSettings {
-    pub const WIRE_LEN: usize = 90;
+    pub const WIRE_LEN: usize = 91;
 
     pub const fn zeroed() -> Self {
         Self {
@@ -2607,6 +2660,7 @@ impl GlobalSettings {
             fs_ab_hold_mode: FS_AB_HOLD_DIRECT_LOOPER,
             enabled_fs_modes: DEFAULT_ENABLED_FS_MODES,
             hybrid_layout: HYBRID_LAYOUT_CLASSIC,
+            adc_input_mode: ADC_INPUT_MODE_DUAL_AUTO,
         }
     }
 
@@ -2680,6 +2734,7 @@ impl GlobalSettings {
             fs_ab_hold_mode: FS_AB_HOLD_DIRECT_LOOPER,
             enabled_fs_modes: DEFAULT_ENABLED_FS_MODES,
             hybrid_layout: HYBRID_LAYOUT_CLASSIC,
+            adc_input_mode: ADC_INPUT_MODE_DUAL_AUTO,
         }
     }
 
@@ -2776,6 +2831,7 @@ impl GlobalSettings {
         let mask = self.enabled_fs_modes & DEFAULT_ENABLED_FS_MODES;
         out[88] = if mask == 0 { 0x01 } else { mask };
         out[89] = self.hybrid_layout.min(HYBRID_LAYOUT_SCENE_PRESET);
+        out[90] = self.adc_input_mode.min(ADC_INPUT_MODE_RIGHT_20DB);
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -2977,6 +3033,11 @@ impl GlobalSettings {
                 .copied()
                 .unwrap_or(HYBRID_LAYOUT_CLASSIC)
                 .min(HYBRID_LAYOUT_SCENE_PRESET),
+            adc_input_mode: bytes
+                .get(90)
+                .copied()
+                .unwrap_or(ADC_INPUT_MODE_DUAL_AUTO)
+                .min(ADC_INPUT_MODE_RIGHT_20DB),
         })
     }
 }
@@ -4749,6 +4810,11 @@ const PARAMS_USER_FX_GENERIC: [BlockParamDesc; 8] = [
     pdesc(7, "Param 8", 0.0, 100.0, 1.0, 50.0, ParamUnit::Percent, ParamTaper::Linear),
 ];
 
+const PARAMS_USB_FX_LOOP: [BlockParamDesc; 2] = [
+    pdesc(0, "Send", USB_FX_LEVEL_MIN_DB, USB_FX_LEVEL_MAX_DB, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+    pdesc(1, "Return", USB_FX_LEVEL_MIN_DB, USB_FX_LEVEL_MAX_DB, 0.5, 0.0, ParamUnit::Db, ParamTaper::Linear),
+];
+
 pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [BlockParamDesc] {
     if is_effect_empty(effect_id) {
         return &[];
@@ -4828,7 +4894,7 @@ pub fn effect_param_descs(effect_id: u32, fallback_slot: usize) -> &'static [Blo
         (10, 4) => &PARAMS_RVB_SHIMMER,
         (10, _) => &PARAMS_RVB_STD,
         (12, _) => &PARAMS_AMP_MIX,
-        (CAT_USB_FX_LOOP, _) => &[],
+        (CAT_USB_FX_LOOP, _) => &PARAMS_USB_FX_LOOP,
         _ => &PARAMS_VOL,
     }
 }
@@ -6248,4 +6314,161 @@ pub const fn scale_splash_pulse(box_x: u16, box_y: u16, box_w: u16, box_h: u16) 
         i += 1;
     }
     out
+}
+
+/// Persistent Cortex-M7 crash dump magic (`"OGCF"`).
+pub const FAULT_DUMP_MAGIC: [u8; 4] = *b"OGCF";
+pub const FAULT_DUMP_VERSION: u8 = 1;
+pub const FAULT_DUMP_WIRE_LEN: usize = 64;
+pub const FAULT_FLAG_LCD_READY: u8 = 1 << 0;
+pub const FAULT_FLAG_AUTO_REBOOT: u8 = 1 << 1;
+pub const FAULT_FLAG_BOOT_LOOP_DFU: u8 = 1 << 2;
+pub const FAULT_FLAG_PERSISTED: u8 = 1 << 3;
+
+/// Fixed 64-byte CRC-protected Cortex-M7F exception record stored in OCRAM mailbox
+/// (`0x2027_FF00`) during a fault and persisted to QSPI NOR (`0x00FF_E000`) on next boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FaultDumpRecord {
+    pub version: u8,
+    pub vec: u8,
+    pub flags: u8,
+    pub boot_loop_count: u8,
+    pub pc: u32,
+    pub lr: u32,
+    pub sp: u32,
+    pub cfsr: u32,
+    pub hfsr: u32,
+    pub bfar: u32,
+    pub mmfar: u32,
+    pub xpsr: u32,
+    pub r0: u32,
+    pub r1: u32,
+    pub boot_stage: u32,
+    pub uptime_ms: u32,
+    pub fw_build_id: u32,
+}
+
+impl FaultDumpRecord {
+    #[inline]
+    pub fn encode(&self, out: &mut [u8; FAULT_DUMP_WIRE_LEN]) {
+        out[0..4].copy_from_slice(&FAULT_DUMP_MAGIC);
+        out[4] = if self.version == 0 { FAULT_DUMP_VERSION } else { self.version };
+        out[5] = self.vec;
+        out[6] = self.flags;
+        out[7] = self.boot_loop_count;
+        out[8..12].copy_from_slice(&self.pc.to_le_bytes());
+        out[12..16].copy_from_slice(&self.lr.to_le_bytes());
+        out[16..20].copy_from_slice(&self.sp.to_le_bytes());
+        out[20..24].copy_from_slice(&self.cfsr.to_le_bytes());
+        out[24..28].copy_from_slice(&self.hfsr.to_le_bytes());
+        out[28..32].copy_from_slice(&self.bfar.to_le_bytes());
+        out[32..36].copy_from_slice(&self.mmfar.to_le_bytes());
+        out[36..40].copy_from_slice(&self.xpsr.to_le_bytes());
+        out[40..44].copy_from_slice(&self.r0.to_le_bytes());
+        out[44..48].copy_from_slice(&self.r1.to_le_bytes());
+        out[48..52].copy_from_slice(&self.boot_stage.to_le_bytes());
+        out[52..56].copy_from_slice(&self.uptime_ms.to_le_bytes());
+        out[56..60].copy_from_slice(&self.fw_build_id.to_le_bytes());
+        let crc = crc32_ieee_const(&out[0..60]);
+        out[60..64].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < FAULT_DUMP_WIRE_LEN {
+            return None;
+        }
+        if bytes[0..4] != FAULT_DUMP_MAGIC || bytes[4] != FAULT_DUMP_VERSION {
+            return None;
+        }
+        let expected_crc = crc32_ieee_const(&bytes[0..60]);
+        let stored_crc = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+        if stored_crc != expected_crc {
+            return None;
+        }
+        let r_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        Some(Self {
+            version: bytes[4],
+            vec: bytes[5],
+            flags: bytes[6],
+            boot_loop_count: bytes[7],
+            pc: r_u32(8),
+            lr: r_u32(12),
+            sp: r_u32(16),
+            cfsr: r_u32(20),
+            hfsr: r_u32(24),
+            bfar: r_u32(28),
+            mmfar: r_u32(32),
+            xpsr: r_u32(36),
+            r0: r_u32(40),
+            r1: r_u32(44),
+            boot_stage: r_u32(48),
+            uptime_ms: r_u32(52),
+            fw_build_id: r_u32(56),
+        })
+    }
+
+    pub const fn vector_name(vec: u8) -> &'static str {
+        match vec {
+            2 => "NMI",
+            3 => "HardFault",
+            4 => "MemManage",
+            5 => "BusFault",
+            6 => "UsageFault",
+            11 => "SVCall",
+            12 => "DebugMon",
+            14 => "PendSV",
+            15 => "SysTick",
+            _ => "IRQ/Unknown",
+        }
+    }
+
+    /// Pure `no_std` CFSR bit decoder writing `|`-separated fault flags into `out`.
+    pub fn write_cfsr_flags(cfsr: u32, out: &mut [u8; 160]) -> &str {
+        if cfsr == 0 {
+            return "none";
+        }
+        let bits: &[(u32, &[u8])] = &[
+            (1 << 0, b"IACCVIOL"),
+            (1 << 1, b"DACCVIOL"),
+            (1 << 3, b"MUNSTKERR"),
+            (1 << 4, b"MSTKERR"),
+            (1 << 5, b"MLSPERR"),
+            (1 << 7, b"MMARVALID"),
+            (1 << 8, b"IBUSERR"),
+            (1 << 9, b"PRECISERR"),
+            (1 << 10, b"IMPRECISERR"),
+            (1 << 11, b"UNSTKERR"),
+            (1 << 12, b"STKERR"),
+            (1 << 13, b"LSPERR"),
+            (1 << 15, b"BFARVALID"),
+            (1 << 16, b"UNDEFINSTR"),
+            (1 << 17, b"INVSTATE"),
+            (1 << 18, b"INVPC"),
+            (1 << 19, b"NOCP"),
+            (1 << 24, b"UNALIGNED"),
+            (1 << 25, b"DIVBYZERO"),
+        ];
+        let mut pos = 0usize;
+        for &(mask, name) in bits {
+            if (cfsr & mask) != 0 {
+                let need = if pos > 0 { 1 + name.len() } else { name.len() };
+                if pos + need > out.len() {
+                    break;
+                }
+                if pos > 0 {
+                    out[pos] = b'|';
+                    pos += 1;
+                }
+                out[pos..pos + name.len()].copy_from_slice(name);
+                pos += name.len();
+            }
+        }
+        if pos == 0 {
+            "other"
+        } else {
+            core::str::from_utf8(&out[..pos]).unwrap_or("other")
+        }
+    }
 }

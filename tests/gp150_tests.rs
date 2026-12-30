@@ -1184,7 +1184,7 @@ fn mode2_firmware_update_packets_encode_and_reassemble() {
 
 #[test]
 fn global_hp_mode_trs_trrs_wire_roundtrip() {
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     let mut g = GlobalSettings::default();
     assert_eq!(g.hp_mode, 0);
     assert_eq!(g.usb_charge, 0);
@@ -7081,7 +7081,7 @@ fn global_settings_exp_mux_31b_roundtrip_legacy_24b_decode_and_exp2_target() {
         ..GlobalSettings::defaults()
     };
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     g.encode(&mut wire);
 
     let decoded = GlobalSettings::decode(&wire).expect("34-byte GlobalSettings decode");
@@ -7948,7 +7948,7 @@ fn custom_ext_diag_exp_adc_roundtrip_and_compat() {
 #[test]
 fn global_settings_legacy_34b_migration_and_40b_roundtrip() {
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     assert_eq!(g.midi_in_source, 3);
     assert_eq!(g.ext_jack_mode, 0);
     assert_eq!(g.footswitch_mode, 0);
@@ -9653,7 +9653,7 @@ fn pass1_global_parametric_eq_response() {
     use opengp150_core::GlobalSettings;
 
     let mut g = GlobalSettings::defaults();
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     g.eq_enabled = true;
     g.eq_post = false; // Pre-EQ path tested via apply_global_pre_eq_stereo
     g.eq_low_cut_hz = 120;
@@ -17301,7 +17301,7 @@ fn trrs_mic_global_settings_wire_roundtrip_and_legacy_compat() {
         TRRS_MIC_ROUTE_USB_34,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
 
     // 1. Defaults match specification.
     let def = GlobalSettings::defaults();
@@ -17600,7 +17600,7 @@ fn scene_switch_updates_telemetry_push_event_and_preset_read() {
                 assert_eq!(tel.active_blocks_mask, expected_mask);
 
                 let mut tel_wire = [0u8; CustomTelemetry::WIRE_LEN];
-                assert_eq!(CustomTelemetry::WIRE_LEN, 40);
+                assert_eq!(CustomTelemetry::WIRE_LEN, 44);
                 tel.encode(&mut tel_wire);
                 assert_eq!(tel_wire[38], scene_idx);
                 assert_eq!(tel_wire[39], 1);
@@ -17716,7 +17716,7 @@ fn global_settings_startup_view_wire_roundtrip_and_legacy_compat() {
         STARTUP_VIEW_SIMPLIFIED,
     };
 
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     assert_eq!(QUICK_KNOB_TARGET_COUNT, 20);
     assert_eq!(QUICK_KNOB_SHORT_LABELS.len(), 20);
     assert_eq!(QUICK_KNOB_NAMES.len(), 20);
@@ -18232,6 +18232,10 @@ fn desktop_view_modes_white_fs_led_tuner_parity_and_multiscreen_custom_lcd() {
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
+            usb_loop_send_level: 0,
+            usb_loop_send_clip: false,
+            usb_loop_return_level: 0,
+            usb_loop_return_clip: false,
             ext_host_cursor: 0,
             global_subpage: None,
             global_cursor: 0,
@@ -18694,4 +18698,99 @@ fn rotary_knob_drag_no_deadlock_and_edge_bounds_safe() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("rotary knob drag deadlocked!");
     assert!(final_val > 70.0, "expected dragged knob value > 70.0 (got {final_val})");
+}
+
+#[test]
+fn fault_dump_record_roundtrip_crc_and_decode_helpers() {
+    use opengp150_core::{
+        FAULT_DUMP_WIRE_LEN, FAULT_FLAG_AUTO_REBOOT, FAULT_FLAG_LCD_READY, FAULT_FLAG_PERSISTED,
+        FaultDumpRecord,
+    };
+
+    let rec = FaultDumpRecord {
+        version: 1,
+        vec: 3,
+        flags: FAULT_FLAG_LCD_READY | FAULT_FLAG_AUTO_REBOOT | FAULT_FLAG_PERSISTED,
+        boot_loop_count: 1,
+        pc: 0x8000_C26A,
+        lr: 0x2000_76BC,
+        sp: 0x2000_7600,
+        cfsr: (1 << 16) | (1 << 9) | (1 << 15),
+        hfsr: 1 << 30,
+        bfar: 0xDEAD_BEEF,
+        mmfar: 0x0000_0000,
+        xpsr: 0x6100_0000,
+        r0: 0x1234_5678,
+        r1: 0x9ABC_DEF0,
+        boot_stage: 0xB00F_0001,
+        uptime_ms: 4242,
+        fw_build_id: 2026123001,
+    };
+    let mut wire = [0u8; FAULT_DUMP_WIRE_LEN];
+    rec.encode(&mut wire);
+    let dec = FaultDumpRecord::decode(&wire).expect("valid FaultDumpRecord must decode");
+    assert_eq!(dec, rec);
+    assert_eq!(FaultDumpRecord::vector_name(3), "HardFault");
+    assert_eq!(FaultDumpRecord::vector_name(11), "SVCall");
+    let mut cfsr_buf = [0u8; 160];
+    let summary = FaultDumpRecord::write_cfsr_flags(rec.cfsr, &mut cfsr_buf);
+    assert!(summary.contains("UNDEFINSTR"));
+    assert!(summary.contains("PRECISERR"));
+    assert!(summary.contains("BFARVALID"));
+
+    // Flipping any byte must fail CRC32 check.
+    let mut bad = wire;
+    bad[10] ^= 0x01;
+    assert!(FaultDumpRecord::decode(&bad).is_none());
+}
+
+#[test]
+fn fw_node_fl_inspect_fault_clear_and_reboot_subcommands() {
+    use opengp150::protocol::{Parser, RxEvent};
+    use opengp150_core::{
+        CMD_CUSTOM_FL_INSPECT, FAULT_DUMP_WIRE_LEN, FaultDumpRecord, fw_node::FwNode,
+    };
+
+    let mut node = opengp150::link::box_fw_node();
+    let rec = FaultDumpRecord {
+        version: 1,
+        vec: 11,
+        flags: 3,
+        boot_loop_count: 2,
+        pc: 0x8001_2A32,
+        lr: 0x8001_0B8D,
+        ..Default::default()
+    };
+    rec.encode(&mut node.last_fault);
+
+    let send = |n: &mut FwNode, sub: u8| -> Vec<u8> {
+        let mut out = Vec::new();
+        n.handle_command(3, CMD_CUSTOM_FL_INSPECT, &[sub], 7, |pkt| {
+            out.push(pkt.to_vec());
+        });
+        let mut p = Parser::default();
+        for f in &out {
+            if let Some(RxEvent::Packet(pkt)) = p.receive(f).expect("parse SysEx reply") {
+                return pkt.body;
+            }
+        }
+        panic!("no reply packet decoded for sub={sub}");
+    };
+
+    // sub=2 returns 64-byte FaultDumpRecord
+    let body2 = send(&mut node, 2);
+    assert_eq!(body2.len(), FAULT_DUMP_WIRE_LEN);
+    assert_eq!(FaultDumpRecord::decode(&body2), Some(rec));
+
+    // sub=3 zeroes last_fault and requests NOR sector clear
+    let body3 = send(&mut node, 3);
+    assert_eq!(body3.len(), FAULT_DUMP_WIRE_LEN);
+    assert!(body3.iter().all(|&b| b == 0));
+    assert!(node.clear_fault_requested);
+    assert!(node.last_fault.iter().all(|&b| b == 0));
+
+    // sub=4 requests clean clickless reboot
+    let body4 = send(&mut node, 4);
+    assert_eq!(body4, vec![1u8]);
+    assert!(node.bulk_reboot_requested);
 }

@@ -379,6 +379,7 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
             g.trrs_mic_vol = (g.trrs_mic_vol as i32 + d * step).clamp(0, 100) as u8;
         }
         31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
+        41 => g.adc_input_mode = (g.adc_input_mode as i32 + d).rem_euclid(3) as u8,
         _ => return false,
     }
     true
@@ -1378,6 +1379,20 @@ impl SimState {
                         }
                     }
                 }
+            } else {
+                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
+                let p_idx = if knob_idx == 1 {
+                    opengp150_core::USB_FX_SEND_PARAM_IDX
+                } else {
+                    opengp150_core::USB_FX_RETURN_PARAM_IDX
+                };
+                let step = if self.node.global.fine_param_step { 0.1f32 } else { 0.5f32 };
+                let cur = self.node.dsp.slots[sel].params[p_idx];
+                let base = if cur.is_finite() { cur } else { 0.0 };
+                self.node.dsp.slots[sel].params[p_idx] = (base + delta as f32 * step).clamp(
+                    opengp150_core::USB_FX_LEVEL_MIN_DB,
+                    opengp150_core::USB_FX_LEVEL_MAX_DB,
+                );
             }
             return;
         }
@@ -1802,6 +1817,10 @@ impl SimState {
             global: &ui_global,
             usb_loop_status,
             usb_loop_diag: (0, 0),
+            usb_loop_send_level: (self.meter_level as u16 * 88 / 100) as u8,
+            usb_loop_send_clip: self.meter_clip,
+            usb_loop_return_level: (self.meter_level as u16 * 74 / 100) as u8,
+            usb_loop_return_clip: false,
             ext_host: self.ext_host,
             ext_host_cursor: self.ext_host_cursor,
             global_subpage: self.global_subpage,

@@ -341,6 +341,16 @@ class MainViewModel : ViewModel() {
         private set
     var rawAdcPeakLinear by mutableStateOf(0f)
         private set
+    var usbLoopSendPeakLinear by mutableStateOf(0f)
+        private set
+    var usbLoopReturnPeakLinear by mutableStateOf(0f)
+        private set
+    var usbLoopSendClip by mutableStateOf(false)
+        private set
+    var usbLoopReturnClip by mutableStateOf(false)
+        private set
+    private var usbLoopSendClipUntilMs: Long = 0L
+    private var usbLoopReturnClipUntilMs: Long = 0L
     var defaultStompVisual by mutableStateOf(true)
         private set
     var settingsFilterIdx by mutableIntStateOf(0)
@@ -509,6 +519,20 @@ class MainViewModel : ViewModel() {
                             meterClip = false
                         }
                         grDb = if (editGrSlot != null && t.grDb.isFinite()) t.grDb.coerceIn(-30f, 0f) else 0f
+                        usbLoopSendPeakLinear = if (t.usbLoopSendPeak.isFinite()) t.usbLoopSendPeak.coerceIn(0f, 4f) else 0f
+                        usbLoopReturnPeakLinear = if (t.usbLoopReturnPeak.isFinite()) t.usbLoopReturnPeak.coerceIn(0f, 4f) else 0f
+                        if (t.usbLoopSendClip || usbLoopSendPeakLinear >= 0.944f) {
+                            usbLoopSendClip = true
+                            usbLoopSendClipUntilMs = now + 1500L
+                        } else if (usbLoopSendClip && now >= usbLoopSendClipUntilMs) {
+                            usbLoopSendClip = false
+                        }
+                        if (t.usbLoopReturnClip || usbLoopReturnPeakLinear >= 0.944f) {
+                            usbLoopReturnClip = true
+                            usbLoopReturnClipUntilMs = now + 1500L
+                        } else if (usbLoopReturnClip && now >= usbLoopReturnClipUntilMs) {
+                            usbLoopReturnClip = false
+                        }
                         if (connectionKind != TransportKind.DEMO) {
                             if (pendingPresetSlot != null && now < pendingPresetUntilMs) {
                                 if (t.activeSlot == pendingPresetSlot) {

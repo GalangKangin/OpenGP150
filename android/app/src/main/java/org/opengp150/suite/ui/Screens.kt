@@ -763,6 +763,7 @@ fun RigScreen(
                         }
                     }
                     if (isUsbFxLoop) {
+                        val pal = LocalStudioColors.current
                         val loopHint = when {
                             !vm.supportsUsbFxLoop -> "USB FX Loop requires compatible firmware."
                             vm.globalSync == GlobalSync.UNAVAILABLE -> "Retry global settings in Setup to check USB audio mode."
@@ -771,7 +772,79 @@ fun RigScreen(
                                 "Select FX Loop under Setup > Audio > USB Mode."
                             else -> "Route USB inputs 1-2 through your host DSP and back to outputs 1-2 at 48 kHz."
                         }
-                        Text(loopHint, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
+                        Text(loopHint, style = MaterialTheme.typography.bodySmall, color = pal.muted)
+                        Spacer(Modifier.height(6.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(pal.cardElevated)
+                                .border(1.dp, pal.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                Triple("SEND", vm.usbLoopSendPeakLinear, vm.usbLoopSendClip),
+                                Triple("RET ", vm.usbLoopReturnPeakLinear, vm.usbLoopReturnClip),
+                            ).forEach { (label, peak, clip) ->
+                                val db = if (peak < 0.001f) -60f else (20f * kotlin.math.log10(peak.toDouble()).toFloat())
+                                val frac = ((db + 60f) / 60f).coerceIn(0f, 1f)
+                                val barColor = when {
+                                    clip || frac >= 0.90f -> pal.red
+                                    frac >= 0.72f -> pal.amber
+                                    else -> pal.accent
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = pal.muted,
+                                        modifier = Modifier.width(34.dp),
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(10.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(pal.canvas)
+                                            .border(1.dp, pal.border, RoundedCornerShape(4.dp)),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(frac)
+                                                .height(10.dp)
+                                                .background(barColor),
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (clip) pal.red else pal.canvas)
+                                            .border(1.dp, if (clip) pal.red else pal.border, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            "CLIP",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (clip) pal.canvas else pal.muted,
+                                        )
+                                    }
+                                    Text(
+                                        if (peak < 0.001f) "-inf" else "%+.1fdB".format(db),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (clip) pal.red else pal.text,
+                                        modifier = Modifier.width(50.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
                     }
                     if (BlockCatalog.isDynamicsEffect(mod.slot, mod.effectId)) {
                         val grMag = (-vm.grDb).coerceIn(0f, 30f)

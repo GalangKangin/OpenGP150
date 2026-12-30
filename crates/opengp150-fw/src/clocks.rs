@@ -388,13 +388,13 @@ pub unsafe fn ramp_dcdc_for_mhz(target_mhz: u16, up: bool) {
                 cur_trg = (cur_trg + 1).min(dcdc_trg);
                 DCDC_REG3.modify(|v| (v & !0x1F) | cur_trg);
                 dsb();
-                for _ in 0..20_000u32 {
+                for _ in 0..80_000u32 {
                     core::hint::spin_loop();
                 }
                 spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
             }
             if dcdc_trg > orig_trg {
-                for _ in 0..50_000u32 {
+                for _ in 0..200_000u32 {
                     core::hint::spin_loop();
                 }
             }
@@ -457,13 +457,13 @@ unsafe fn set_arm_clock_core(target_mhz: u16, lower_dcdc_now: bool) -> u32 {
             cur_trg = (cur_trg + 1).min(dcdc_trg);
             DCDC_REG3.modify(|v| (v & !0x1F) | cur_trg);
             dsb();
-            for _ in 0..20_000u32 {
+            for _ in 0..80_000u32 {
                 core::hint::spin_loop();
             }
             spin_wait_mask32(DCDC_REG0_ADDR, 0x8000_0000, true, 200_000);
         }
         if dcdc_trg > orig_trg {
-            for _ in 0..50_000u32 {
+            for _ in 0..200_000u32 {
                 core::hint::spin_loop();
             }
         }
@@ -488,6 +488,9 @@ unsafe fn set_arm_clock_core(target_mhz: u16, lower_dcdc_now: bool) -> u32 {
         mmio_modify32(CCM_ANALOG_PLL_ARM, |v| v & !0x1_0000);
         mmio_modify32(CCM_CBCDR, |v| v & !(1 << 25));
         spin_wait_mask32(CCM_CDHIPR, 1 << 5, false, 100_000);
+        SCB_ICIALLU.write(0);
+        dsb();
+        isb();
 
         if lower_dcdc_now {
             while dcdc_trg < cur_trg {
@@ -724,26 +727,68 @@ pub unsafe fn clear_sticky_boot_flags() {
     }
 }
 
-/// Writes a persistent boot-stage breadcrumb into `SNVS_LPGPR` (`0x400D_4068`), surviving
-/// soft resets and black-screen hangs so the next boot reports the exact last reached stage.
+const SNVS_HPCOMR: usize = 0x400D_4004;
+const OCRAM_BOOT_STAGE_ADDR: usize = 0x2027_FF90;
+
+#[inline(always)]
 #[unsafe(link_section = ".text.itcm")]
-pub unsafe fn boot_stage_mark(stage: u8, detail: u16) {
+unsafe fn snvs_unlock_lp_itcm() {
     unsafe {
         mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
         dsb();
-        SNVS_LPGPR.write(0xB000_0000 | ((stage as u32) << 16) | (detail as u32));
+        mmio_modify32(SNVS_HPCOMR, |v| v | (1 << 31)); // NPSWA_EN
         dsb();
     }
 }
 
-/// Writes a persistent exception breadcrumb (`0xBFVV_PPPP`) into `SNVS_LPGPR` before LCD checks.
+#[inline(always)]
+#[unsafe(link_section = ".text.itcm")]
+unsafe fn mirror_boot_stage_ocram(val: u32) {
+    unsafe {
+        core::ptr::write_volatile(OCRAM_BOOT_STAGE_ADDR as *mut u32, val);
+        mmio_write32(0xE000_EF68, OCRAM_BOOT_STAGE_ADDR as u32 & !31); // SCB_DCCMVAC
+        dsb();
+    }
+}
+
+/// Reads the persisted boot stage from `SNVS_LPGPR`, falling back to OCRAM `0x2027_FF90`
+/// if `SNVS_LPGPR` reads zero after a `WDOG1` reset.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn read_boot_stage() -> u32 {
+    unsafe {
+        snvs_unlock_lp_itcm();
+        let lp = SNVS_LPGPR.read();
+        if (lp >> 24) == 0xB0 || (lp >> 24) == 0xBF {
+            return lp;
+        }
+        let oc = core::ptr::read_volatile(OCRAM_BOOT_STAGE_ADDR as *const u32);
+        if (oc >> 24) == 0xB0 || (oc >> 24) == 0xBF {
+            return oc;
+        }
+        lp
+    }
+}
+
+/// Writes a persistent boot-stage breadcrumb into `SNVS_LPGPR` (`0x400D_4068`) and OCRAM
+/// (`0x2027_FF90`), surviving soft resets and black-screen hangs so the next boot reports the stage.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn boot_stage_mark(stage: u8, detail: u16) {
+    unsafe {
+        snvs_unlock_lp_itcm();
+        let val = 0xB000_0000 | ((stage as u32) << 16) | (detail as u32);
+        SNVS_LPGPR.write(val);
+        mirror_boot_stage_ocram(val);
+    }
+}
+
+/// Writes a persistent exception breadcrumb (`0xBFVV_PPPP`) into `SNVS_LPGPR` and OCRAM before LCD checks.
 #[unsafe(link_section = ".text.itcm")]
 pub unsafe fn boot_fault_mark(vec: u32, pc: u32) {
     unsafe {
-        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
-        dsb();
-        SNVS_LPGPR.write(0xBF00_0000 | ((vec & 0xFF) << 16) | (pc & 0xFFFF));
-        dsb();
+        snvs_unlock_lp_itcm();
+        let val = 0xBF00_0000 | ((vec & 0xFF) << 16) | (pc & 0xFFFF);
+        SNVS_LPGPR.write(val);
+        mirror_boot_stage_ocram(val);
     }
 }
 
@@ -756,10 +801,9 @@ pub unsafe fn read_prev_boot_diag() -> (u32, u32, u32) {
     const USB1_DEVICEADDR: usize = 0x402E_0154;
     unsafe {
         mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
-        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
-        dsb();
+        snvs_unlock_lp_itcm();
         isb();
-        let prev_lpgpr = SNVS_LPGPR.read();
+        let prev_lpgpr = read_boot_stage();
         let gpr0 = IOMUXC_SNVS_GPR0.read();
         let srsr = mmio_read32(SRC_SRSR);
         let usb_clk_on = (mmio_read32(CCM_CCGR6) & 0x3) != 0;
@@ -851,8 +895,9 @@ pub unsafe fn sanitize_dirty_bootloader_jump() {
 /// `IOMUXC_SNVS_GPR0` / `SNVS_LPGPR`, resets FlexSPI1 cleanly, waits `wait_us`, and performs either
 /// a `WDOG1` SoC hardware reset (with `SCB_AIRCR` fallback) or `SCB_AIRCR.SYSRESETREQ`.
 #[unsafe(link_section = ".text.itcm")]
-unsafe fn prepare_and_reset_with_snvs_gpr0(
+unsafe fn prepare_and_reset_with_snvs_gpr0_and_lpgpr(
     gpr0_val: u32,
+    lpgpr_val: Option<u32>,
     wait_us: u32,
     use_wdog_reset: bool,
 ) -> ! {
@@ -912,15 +957,12 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
         isb();
 
         mmio_modify32(CCM_CCGR2, |v| v | (3 << 30)); // IOMUXC_SNVS_GPR
-        mmio_modify32(CCM_CCGR5, |v| v | (0xF << 8)); // SNVS_HP / SNVS_LP
-        dsb();
+        snvs_unlock_lp_itcm();
         IOMUXC_SNVS_GPR0.write(gpr0_val);
-        let mark = if gpr0_val == 0x5A5A_5A5A {
-            0xB0DF_5A5A
-        } else {
-            0xB0AA_0000
-        };
-        SNVS_LPGPR.write(mark);
+        if let Some(mark) = lpgpr_val {
+            SNVS_LPGPR.write(mark);
+            mirror_boot_stage_ocram(mark);
+        }
         dsb();
         if gpr0_val == 0 && IOMUXC_SNVS_GPR0.read() != 0 {
             IOMUXC_SNVS_GPR0.write(0);
@@ -968,11 +1010,26 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
     }
 }
 
+#[unsafe(link_section = ".text.itcm")]
 pub unsafe fn reboot_to_bootloader() -> ! {
-    unsafe { prepare_and_reset_with_snvs_gpr0(0x5A5A_5A5A, 500_000, false) }
+    unsafe { prepare_and_reset_with_snvs_gpr0_and_lpgpr(0x5A5A_5A5A, Some(0xB0DF_5A5A), 500_000, false) }
 }
 
 /// Resets cleanly into the newly programmed application in SPI NOR (`0x0003_8000`).
+#[unsafe(link_section = ".text.itcm")]
 pub unsafe fn system_reset_into_app() -> ! {
-    unsafe { prepare_and_reset_with_snvs_gpr0(0, 100_000, true) }
+    unsafe { prepare_and_reset_with_snvs_gpr0_and_lpgpr(0, Some(0xB0AA_0000), 100_000, true) }
+}
+
+/// Performs a 1-shot clean internal `WDOG1` SoC hardware reset right after arriving from
+/// a dirty Mode 2 USB bootloader jump, marking `SNVS_LPGPR = 0xB0C1_EAF0`.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn clean_soc_reset_after_bootloader() -> ! {
+    unsafe { prepare_and_reset_with_snvs_gpr0_and_lpgpr(0, Some(0xB0C1_EAF0), 80_000, true) }
+}
+
+/// Auto-restarts the application after a logged fault while preserving `0xBFVV_PPPP` in `SNVS_LPGPR`.
+#[unsafe(link_section = ".text.itcm")]
+pub unsafe fn system_reset_into_app_preserving_fault() -> ! {
+    unsafe { prepare_and_reset_with_snvs_gpr0_and_lpgpr(0, None, 100_000, true) }
 }

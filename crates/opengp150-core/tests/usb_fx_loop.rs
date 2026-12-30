@@ -19,11 +19,18 @@ fn usb_loop_mode_round_trips_without_changing_existing_modes() {
 }
 
 #[test]
-fn usb_loop_effect_is_distinct_from_legacy_slots_and_has_no_routing_parameters() {
+fn usb_loop_effect_is_distinct_from_legacy_slots_and_has_send_return_params() {
     let id = default_effect_id_for_category(13);
     assert_eq!(id, 0xE40D_0001);
     assert_eq!(effect_category_from_id(id, 4), 13);
-    assert!(effect_param_descs(id, 4).is_empty());
+    let descs = effect_param_descs(id, 4);
+    assert_eq!(descs.len(), 2);
+    assert_eq!(descs[0].min, -30.0);
+    assert_eq!(descs[0].max, 12.0);
+    assert_eq!(descs[0].default, 0.0);
+    assert_eq!(descs[1].min, -30.0);
+    assert_eq!(descs[1].max, 12.0);
+    assert_eq!(descs[1].default, 0.0);
 }
 
 #[test]

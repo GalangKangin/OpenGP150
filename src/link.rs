@@ -1420,6 +1420,30 @@ impl TargetLink {
             .map_err(|_| format!("invalid boot diag length: {} bytes", pkt.body.len()))
     }
 
+    pub fn fault_diag(&mut self) -> Result<Option<opengp150_core::FaultDumpRecord>, String> {
+        let pkt = self
+            .command(3, CMD_CUSTOM_FL_INSPECT, &[2], true)?
+            .ok_or_else(|| "missing fault diagnostic reply".to_string())?;
+        if pkt.body.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        Ok(opengp150_core::FaultDumpRecord::decode(&pkt.body))
+    }
+
+    pub fn clear_fault_diag(&mut self) -> Result<(), String> {
+        let _ = self
+            .command(3, CMD_CUSTOM_FL_INSPECT, &[3], true)?
+            .ok_or_else(|| "missing clear-fault reply".to_string())?;
+        Ok(())
+    }
+
+    pub fn reboot_app(&mut self) -> Result<(), String> {
+        let _ = self
+            .command(3, CMD_CUSTOM_FL_INSPECT, &[4], true)?
+            .ok_or_else(|| "missing reboot reply".to_string())?;
+        Ok(())
+    }
+
     pub fn audio_hw_diag(&mut self) -> Result<[u8; 32], String> {
         let pkt = self
             .command(3, CMD_CUSTOM_AUDIO_DIAG, &[], true)?

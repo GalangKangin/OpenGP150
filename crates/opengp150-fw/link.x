@@ -99,4 +99,4 @@ SECTIONS
 
 ASSERT(__ebss <= ORIGIN(DTCM) + 16K, "DTCM .data+.bss must leave at least 16 KiB stack headroom");
 ASSERT(__eocram_dma <= ORIGIN(OCRAM) + 16K, "OCRAM DMA buffers must fit inside MPU Region 6 (16 KiB non-cacheable)");
-ASSERT(__eocram_bss <= ORIGIN(OCRAM) + LENGTH(OCRAM), "OCRAM cacheable BSS overflowed 512 KiB OCRAM2");
+ASSERT(__eocram_bss <= ORIGIN(OCRAM) + LENGTH(OCRAM) - 256, "OCRAM cacheable BSS overflowed (top 256 B reserved for crash mailbox)");

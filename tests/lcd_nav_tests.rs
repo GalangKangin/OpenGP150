@@ -174,7 +174,7 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
 
     // Verify Global Menu counts cover all 41 items including Def View (32), Quick Knobs > (33),
     // A+B Hold (34), En Preset..En Setlist (35..=39), and Hybrid Lay (40).
-    assert_eq!(GLOBAL_MENU_ITEMS, 41);
+    assert_eq!(GLOBAL_MENU_ITEMS, 42);
     let total_cat_items: usize = (0..6u8).map(|c| global_category_items(c).len()).sum();
     assert_eq!(total_cat_items, GLOBAL_MENU_ITEMS);
     let sys_items = global_category_items(5);
@@ -244,7 +244,11 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
-            ext_host_cursor: 0,
+            usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
+        ext_host_cursor: 0,
             global_subpage: None,
             global_cursor: 0,
             global_eq_cursor: 0,
@@ -470,7 +474,11 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
-            ext_host_cursor: 0,
+            usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
+        ext_host_cursor: 0,
             global_subpage: None,
             global_cursor: 0,
             global_eq_cursor: 0,
@@ -595,7 +603,11 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
-            ext_host_cursor: 0,
+            usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
+        ext_host_cursor: 0,
             global_subpage: None,
             global_cursor: 0,
             global_eq_cursor: 0,
@@ -725,6 +737,10 @@ fn fssd_renders_top_meter_and_3_column_bar_dock_with_valid_fallback() {
         usb_loop_status: 0,
         usb_loop_diag: (0, 0),
         ext_host: opengp150_core::ext_host::HostView::EMPTY,
+        usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
         ext_host_cursor: 0,
         global_subpage: Some(5),
         global_cursor: 2,
@@ -1112,7 +1128,11 @@ fn tuner_ext_pitch_and_two_page_render() {
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
-            ext_host_cursor: 0,
+            usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
+        ext_host_cursor: 0,
             global_subpage: None,
             global_cursor: 0,
             global_eq_cursor: 0,
@@ -1219,7 +1239,7 @@ fn exp1_b_target_wire_roundtrip_legacy_compat_and_routing() {
     use opengp150_core::GlobalSettings;
 
     // 1. Round-trip every exp_target (0..=7) and exp1_b_target (0..=7) within the 90-byte wire.
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     for a in 0..=7u8 {
         for b in 0..=7u8 {
             let mut g = GlobalSettings::defaults();
@@ -1344,7 +1364,11 @@ fn block_params_rotary_renders_lr_routing_indicator_below_efx_name() {
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
-            ext_host_cursor: 0,
+            usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
+        ext_host_cursor: 0,
             global_subpage: None,
             global_cursor: 0,
             global_eq_cursor: 0,
@@ -1677,6 +1701,10 @@ fn exp1_hard_press_3step_calibration_and_false_trigger_rejection() {
         usb_loop_status: 0,
         usb_loop_diag: (0, 0),
         ext_host: opengp150_core::ext_host::HostView::EMPTY,
+        usb_loop_send_level: 0,
+        usb_loop_send_clip: false,
+        usb_loop_return_level: 0,
+        usb_loop_return_clip: false,
         ext_host_cursor: 0,
         global_subpage: None,
         global_cursor: 0,

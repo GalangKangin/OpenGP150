@@ -42,6 +42,9 @@ fn print_help() {
            opengp150 --probe [1..99]          Read preset & IR/NAM slots from GP-150\n  \
            opengp150 --flash-diag             Read live SPI NOR JEDEC/SR1-3/FlexSPI1 diagnostics\n  \
            opengp150 --audio-diag             Read live SAI1/eDMA/codec + NAM + MIDI runtime telemetry\n  \
+           opengp150 --fault-diag             Read persistent crash dump & decode PC/LR/CFSR symbols\n  \
+           opengp150 --clear-fault            Clear persisted crash dump on GP-150\n  \
+           opengp150 --reboot                 Cleanly restart GP-150 App Mode & wait for USB reconnect\n  \
            opengp150 --midi-diag              Read live USB/BLE/TRS MIDI & Stomp diagnostics\n  \
            opengp150 --send-midi <hex...>     Send raw USB-MIDI bytes (e.g. \"C0 01\" or \"B0 14 7F\")\n  \
            opengp150 --ext-jack <0|1|2>       Set EXP/FS jack mode (0=DualFS, 1=ExtEXP, 2=TRSMidi)\n  \
@@ -491,7 +494,205 @@ fn cmd_audio_diag() -> i32 {
         }
         Err(e) => println!("BootDiag: err={e}"),
     }
+    match link.fault_diag() {
+        Ok(Some(f)) => print_fault_dump(&f),
+        Ok(None) => println!("LastFault: none"),
+        Err(e) => println!("LastFault: err={e}"),
+    }
     0
+}
+
+fn lookup_elf_symbol(addr: u32) -> Option<String> {
+    if addr == 0 {
+        return None;
+    }
+    let data = std::fs::read("target/thumbv7em-none-eabihf/release/opengp150-fw").ok()?;
+    if data.len() < 52 || &data[0..4] != b"\x7fELF" || data[4] != 1 || data[5] != 1 {
+        return None;
+    }
+    let u16_le = |off: usize| -> Option<u16> {
+        let s = data.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32_le = |off: usize| -> Option<u32> {
+        let s = data.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let e_shoff = u32_le(32)? as usize;
+    let e_shentsize = u16_le(46)? as usize;
+    let e_shnum = u16_le(48)? as usize;
+    let e_shstrndx = u16_le(50)? as usize;
+    if e_shentsize < 40 || e_shstrndx >= e_shnum {
+        return None;
+    }
+    let shstr_off = u32_le(e_shoff + e_shstrndx * e_shentsize + 16)? as usize;
+    let cstr = |off: usize| -> Option<&str> {
+        let rest = data.get(off..)?;
+        let nul = rest.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&rest[..nul]).ok()
+    };
+    let mut symtab = None;
+    let mut strtab_off = None;
+    for i in 0..e_shnum {
+        let base = e_shoff + i * e_shentsize;
+        let name_off = u32_le(base)? as usize;
+        let sh_type = u32_le(base + 4)?;
+        let sh_offset = u32_le(base + 16)? as usize;
+        let sh_size = u32_le(base + 20)? as usize;
+        let sh_entsize = u32_le(base + 36)? as usize;
+        if sh_type == 2 && sh_entsize >= 16 {
+            symtab = Some((sh_offset, sh_size, sh_entsize));
+        } else if cstr(shstr_off + name_off) == Some(".strtab") {
+            strtab_off = Some(sh_offset);
+        }
+    }
+    let (sym_off, sym_sz, ent_sz) = symtab?;
+    let str_off = strtab_off?;
+    let needle = addr & !1;
+    let mut best: Option<(u32, String)> = None;
+    let n = sym_sz / ent_sz;
+    for i in 0..n {
+        let base = sym_off + i * ent_sz;
+        let st_name = u32_le(base)? as usize;
+        let st_value = u32_le(base + 4)? & !1;
+        let st_size = u32_le(base + 8)?;
+        if st_value == 0 || needle < st_value {
+            continue;
+        }
+        if st_size > 0 && needle >= st_value.saturating_add(st_size) {
+            continue;
+        }
+        if let Some(nm) = cstr(str_off + st_name)
+            && !nm.is_empty()
+            && !nm.starts_with('$')
+            && best.as_ref().is_none_or(|(bv, _)| st_value >= *bv)
+        {
+            best = Some((st_value, nm.to_string()));
+        }
+    }
+    best.map(|(bv, nm)| format!("{nm}+0x{:X}", needle - bv))
+}
+
+fn print_fault_dump(f: &opengp150_core::FaultDumpRecord) {
+    let pc_sym = lookup_elf_symbol(f.pc).map(|s| format!(" ({s})")).unwrap_or_default();
+    let lr_sym = lookup_elf_symbol(f.lr).map(|s| format!(" ({s})")).unwrap_or_default();
+    let mut cfsr_buf = [0u8; 160];
+    let cfsr_desc = opengp150_core::FaultDumpRecord::write_cfsr_flags(f.cfsr, &mut cfsr_buf);
+    let hfsr_desc = match (f.hfsr & (1 << 30) != 0, f.hfsr & (1 << 1) != 0) {
+        (true, true) => "FORCED|VECTTBL",
+        (true, false) => "FORCED",
+        (false, true) => "VECTTBL",
+        _ => "none",
+    };
+    println!(
+        "LastFault: VEC={} ({}) | loop={} flags=0x{:02X} persisted={} uptime={}ms build=#{} stage=0x{:08X}",
+        f.vec,
+        opengp150_core::FaultDumpRecord::vector_name(f.vec),
+        f.boot_loop_count,
+        f.flags,
+        (f.flags & opengp150_core::FAULT_FLAG_PERSISTED) != 0,
+        f.uptime_ms,
+        f.fw_build_id,
+        f.boot_stage
+    );
+    println!("  PC=0x{:08X}{pc_sym}", f.pc);
+    println!("  LR=0x{:08X}{lr_sym}", f.lr);
+    println!(
+        "  SP=0x{:08X} xPSR=0x{:08X} R0=0x{:08X} R1=0x{:08X}",
+        f.sp, f.xpsr, f.r0, f.r1
+    );
+    println!(
+        "  CFSR=0x{:08X} ({cfsr_desc}) | HFSR=0x{:08X} ({hfsr_desc}) | BFAR=0x{:08X} MMFAR=0x{:08X}",
+        f.cfsr, f.hfsr, f.bfar, f.mmfar
+    );
+}
+
+fn cmd_fault_diag() -> i32 {
+    let mut link = match cli_connect() {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.fault_diag() {
+        Ok(Some(f)) => {
+            print_fault_dump(&f);
+            0
+        }
+        Ok(None) => {
+            println!("LastFault: none");
+            0
+        }
+        Err(e) => {
+            eprintln!("FaultDiag error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_clear_fault() -> i32 {
+    let mut link = match cli_connect() {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    match link.clear_fault_diag() {
+        Ok(()) => {
+            println!("Cleared persisted crash dump.");
+            0
+        }
+        Err(e) => {
+            eprintln!("ClearFault error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_reboot() -> i32 {
+    let mut link = match cli_connect() {
+        Ok(l) => TargetLink::Hardware(l),
+        Err(e) => {
+            eprintln!("Connect failed: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = link.reboot_app() {
+        eprintln!("Reboot request failed: {e}");
+        return 1;
+    }
+    drop(link);
+    println!("Reboot command sent; waiting for GP-150 USB reconnect...");
+    std::thread::sleep(std::time::Duration::from_millis(4000));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Ok(hw) = cli_connect() {
+            let mut l = TargetLink::Hardware(hw);
+            println!("Rebooted & reconnected cleanly!");
+            if let Ok(bd) = l.boot_diag() {
+                let prev = u32::from_le_bytes(bd[0..4].try_into().unwrap());
+                let cur = u32::from_le_bytes(bd[4..8].try_into().unwrap());
+                let srsr = u32::from_le_bytes(bd[8..12].try_into().unwrap());
+                let ent = u32::from_le_bytes(bd[12..16].try_into().unwrap());
+                println!(
+                    "BootDiag: prev=0x{prev:08X} cur=0x{cur:08X} srsr=0x{srsr:08X} entry=0x{ent:08X}"
+                );
+            }
+            if let Ok(Some(f)) = l.fault_diag() {
+                print_fault_dump(&f);
+            } else {
+                println!("LastFault: none");
+            }
+            return 0;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("Timed out waiting for GP-150 to reconnect after reboot.");
+            return 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 fn print_midi_diag(md: &opengp150::protocol::MidiDiagSnapshot) {
@@ -726,6 +927,11 @@ fn cmd_probe(slot: Option<u16>) -> i32 {
                     g.midi_tx_feedback,
                     g.midi_clock_sync,
                 );
+            }
+            match link.fault_diag() {
+                Ok(Some(f)) => print_fault_dump(&f),
+                Ok(None) => println!("LastFault: none"),
+                Err(_) => {}
             }
         }
         Err(_) => println!("Firmware: Stock GP-150 (Factory HT-MIDI Mode 2)"),
@@ -1811,6 +2017,9 @@ fn main() {
             "--scan-ble" => cmd_scan_ble(),
             "--flash-diag" => cmd_flash_diag(),
             "--audio-diag" => cmd_audio_diag(),
+            "--fault-diag" => cmd_fault_diag(),
+            "--clear-fault" => cmd_clear_fault(),
+            "--reboot" => cmd_reboot(),
             "--midi-diag" => cmd_midi_diag(),
             "--send-midi" => {
                 if args.len() < 2 {

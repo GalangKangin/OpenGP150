@@ -2,6 +2,16 @@
 
 All notable changes to **OpenGP150** are documented in this file.
 
+## [0.6.2-hotfix.4](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2-hotfix.3...v0.6.2-hotfix.4) (2026-12-30)
+
+### Features & Fixes
+
+* **audio,adc,core,fw,ui,android,wasm:** add selectable **ADC Input Mode** (`Dual ADC (Auto)`, `Left ADC Only (0 dB)`, `Right ADC Only (+20 dB)` compensated by `1 / 10.01`, both DC blockers continuously updated for click-free switching) in `GlobalSettings` (`WIRE_LEN: 90 -> 91`, byte `90`) across firmware DMA ISR, LCD `AUDIO` (`GLOBAL_MENU_ITEMS = 42`), Desktop Suite, Android Suite, Emulator, and Web WASM
+* **usb,fx-loop,core,fw,ui,android,wasm:** add per-preset **USB FX Loop Send/Return Levels** (`-30..+12 dB`, default `0.0 dB` with legacy `50.0` out-of-range unity guard) plus independent real-time Send/Return bar meters and `1.5 s` peak-hold `CLIP` indicators (`>= -0.5 dBFS`) in `CustomTelemetry` (`WIRE_LEN: 40 -> 44`) across DSP engine, LCD (`K1:Host / K2:Send / K3:Return`, enlarged `14 px` `CLIP` pills eliminating 1 px overflow), Desktop Suite, Android Suite, Emulator, and Web WASM
+* **lcd,stomp,simplified,core,fw,emu:** restore the classic full `2×6` Rig View edit screen when entering Edit from Stomp/FSSD in Simplified mode, and add clear color-coded `L` (cyan) / `R` (amber) / `L+R` routing indicators across Simplified Home (left selected-block card + bottom 12-block strip) and Block Edit (top banner for all blocks including `AMP` + color-coded rotary sub-bar with right-aligned AMP category tag)
+* **fw,dvfs,fault,cli,ui:** fix post-flash warm-boot `FAULT VEC=3` (`NOCP`) by adding a 1-shot clean internal `WDOG1` SoC reset after Mode 2 USB bootloader jumps, raising `720/792 MHz` `DCDC_REG3` targets (`0x13→0x14` `1.300 V`, `0x15→0x16` `1.350 V`) with longer upward rail settling & post-PLL1 L1 I-Cache invalidation, wrapping `set_arm_clock_fast` in `with_irq_off()`, mirroring `adc_input_mode` atomically to remove the `dma_isr_muted_loading` `FW_NODE` borrow, enabling `SNVS_HPCOMR[NPSWA_EN]` + OCRAM `0x2027_FF90` boot-stage mirroring, and adding **persistent 64-byte CRC-protected crash dumps** (`0x2027_FF00` -> QSPI `0x00FF_E000`) with **auto-self-restart** (3-fault boot-loop DFU guard), CLI `--fault-diag` (with ELF symbol decoding) / `--clear-fault` / `--reboot`, auto-printed `LastFault:` in `--probe` and `--audio-diag`, and Desktop Suite `Reboot Pedal` / `Read Fault Log` / `Clear Fault`
+* **ci,windows,clippy:** fix GitHub Actions **Firmware `clippy`** (`core::f32::consts::TAU * core::f32::consts::LOG2_E` in `dsp.rs`) and **Windows Suite** (`community_update_tests` synthetic DI `hf_rat` spread assertion), and update Android unit tests for `91 B` `GlobalSettings` and 2-param `USB FX Loop`
+
 ## [0.6.2-hotfix.3](https://github.com/GalangKangin/OpenGP150/compare/v0.6.2-hotfix.2...v0.6.2-hotfix.3) (2026-12-30)
 
 ### Features & Improvements

@@ -302,6 +302,11 @@ mod bare_metal {
     unsafe extern "C" fn reset_init() -> ! {
         unsafe {
             let (prev_lpgpr, srsr, entry_flags) = clocks::read_prev_boot_diag();
+            if (entry_flags & 0x06) != 0 && prev_lpgpr != 0xB0C1_EAF0 {
+                clocks::boot_stage_mark(0x0E, srsr as u16);
+                clocks::sanitize_dirty_bootloader_jump();
+                clocks::clean_soc_reset_after_bootloader();
+            }
             clocks::boot_stage_mark(0x01, srsr as u16);
             clocks::sanitize_dirty_bootloader_jump();
             clocks::boot_stage_mark(0x02, srsr as u16);
@@ -397,32 +402,142 @@ mod bare_metal {
         );
     }
 
+    const CRASH_MAILBOX_ADDR: usize = 0x2027_FF00;
+    const CRASH_LOOP_ADDR: usize = 0x2027_FF80;
+    const CRASH_LOOP_MAGIC: u32 = 0x4C4F_4F50;
+
+    #[inline(always)]
+    #[unsafe(link_section = ".text.Default_Handler")]
+    unsafe fn clean_dcache_line_itcm(addr: u32) {
+        unsafe {
+            write_volatile(0xE000_EF68 as *mut u32, addr & !31);
+            hal::dsb();
+        }
+    }
+
+    #[inline(always)]
+    #[unsafe(link_section = ".text.Default_Handler")]
+    fn fault_crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        let mut i = 0usize;
+        while i < data.len() {
+            crc ^= data[i] as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+                bit += 1;
+            }
+            i += 1;
+        }
+        !crc
+    }
+
+    #[inline(always)]
+    #[unsafe(link_section = ".text.Default_Handler")]
+    fn fault_write_u32(dst: &mut [u8], off: usize, val: u32) {
+        let b = val.to_le_bytes();
+        dst[off] = b[0];
+        dst[off + 1] = b[1];
+        dst[off + 2] = b[2];
+        dst[off + 3] = b[3];
+    }
+
     #[unsafe(link_section = ".text.Default_Handler")]
     unsafe extern "C" fn default_handler_inner(frame: *const u32) -> ! {
         unsafe {
+            // Mask interrupts and immediately halt SAI1 eDMA channels so audio stops glitching.
+            core::arch::asm!("cpsid i", options(nomem, nostack));
+            write_volatile(0x400E_801A as *mut u8, 10);
+            write_volatile(0x400E_801A as *mut u8, 26);
+            hal::dsb();
+
+            let prev_stage = clocks::read_boot_stage();
+            let uptime = TICK_MS.load(Ordering::Relaxed);
             let icsr = read_volatile(0xE000_ED04 as *const u32);
             let vec = icsr & 0x1FF;
-            let fault_pc = if !frame.is_null() {
-                read_volatile(frame.add(6))
-            } else {
-                0
-            };
-            clocks::boot_fault_mark(vec, fault_pc);
-            if LCD_READY.load(core::sync::atomic::Ordering::Acquire) {
-                let cfsr = read_volatile(0xE000_ED28 as *const u32);
-                let hfsr = read_volatile(0xE000_ED2C as *const u32);
-                let bfar = read_volatile(0xE000_ED38 as *const u32);
-                let pc = if !frame.is_null() {
-                    read_volatile(frame.add(6))
-                } else {
-                    0
-                };
-                let lr = if !frame.is_null() {
-                    read_volatile(frame.add(5))
-                } else {
-                    0
-                };
+            let cfsr = read_volatile(0xE000_ED28 as *const u32);
+            let hfsr = read_volatile(0xE000_ED2C as *const u32);
+            let mmfar = read_volatile(0xE000_ED34 as *const u32);
+            let bfar = read_volatile(0xE000_ED38 as *const u32);
 
+            let frame_addr = frame as usize;
+            let frame_ok = (frame_addr & 3) == 0 && (0x2000_0000..=0x2000_7FE0).contains(&frame_addr);
+            let (r0, r1, lr, pc, xpsr) = if frame_ok {
+                (
+                    read_volatile(frame.add(0)),
+                    read_volatile(frame.add(1)),
+                    read_volatile(frame.add(5)),
+                    read_volatile(frame.add(6)),
+                    read_volatile(frame.add(7)),
+                )
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+
+            let lp = CRASH_LOOP_ADDR as *mut u32;
+            let lp_magic = read_volatile(lp);
+            let lp_prev = read_volatile(lp.add(1));
+            let lp_chk = read_volatile(lp.add(3));
+            let loop_cnt: u8 = if lp_magic == CRASH_LOOP_MAGIC
+                && lp_chk == (CRASH_LOOP_MAGIC ^ lp_prev)
+                && uptime < 15_000
+            {
+                (lp_prev as u8).saturating_add(1)
+            } else {
+                1
+            };
+            write_volatile(lp, CRASH_LOOP_MAGIC);
+            write_volatile(lp.add(1), loop_cnt as u32);
+            write_volatile(lp.add(2), uptime);
+            write_volatile(lp.add(3), CRASH_LOOP_MAGIC ^ (loop_cnt as u32));
+            clean_dcache_line_itcm(CRASH_LOOP_ADDR as u32);
+
+            let lcd_ready = LCD_READY.load(core::sync::atomic::Ordering::Acquire);
+            let mut flags = u8::from(lcd_ready) * opengp150_core::FAULT_FLAG_LCD_READY;
+            if loop_cnt < 3 {
+                flags |= opengp150_core::FAULT_FLAG_AUTO_REBOOT;
+            } else {
+                flags |= opengp150_core::FAULT_FLAG_BOOT_LOOP_DFU;
+            }
+
+            let mut dump = [0u8; opengp150_core::FAULT_DUMP_WIRE_LEN];
+            dump[0..4].copy_from_slice(&opengp150_core::FAULT_DUMP_MAGIC);
+            dump[4] = opengp150_core::FAULT_DUMP_VERSION;
+            dump[5] = vec.min(255) as u8;
+            dump[6] = flags;
+            dump[7] = loop_cnt;
+            fault_write_u32(&mut dump, 8, pc);
+            fault_write_u32(&mut dump, 12, lr);
+            fault_write_u32(&mut dump, 16, frame_addr as u32);
+            fault_write_u32(&mut dump, 20, cfsr);
+            fault_write_u32(&mut dump, 24, hfsr);
+            fault_write_u32(&mut dump, 28, bfar);
+            fault_write_u32(&mut dump, 32, mmfar);
+            fault_write_u32(&mut dump, 36, xpsr);
+            fault_write_u32(&mut dump, 40, r0);
+            fault_write_u32(&mut dump, 44, r1);
+            fault_write_u32(&mut dump, 48, prev_stage);
+            fault_write_u32(&mut dump, 52, uptime);
+            fault_write_u32(&mut dump, 56, opengp150_core::FW_BUILD_ID);
+            let crc = fault_crc32_ieee(&dump[0..60]);
+            fault_write_u32(&mut dump, 60, crc);
+
+            let mb = CRASH_MAILBOX_ADDR as *mut u8;
+            let mut i = 0usize;
+            while i < dump.len() {
+                write_volatile(mb.add(i), dump[i]);
+                i += 1;
+            }
+            clean_dcache_line_itcm(CRASH_MAILBOX_ADDR as u32);
+            clean_dcache_line_itcm((CRASH_MAILBOX_ADDR + 32) as u32);
+            clean_dcache_line_itcm((CRASH_MAILBOX_ADDR + 64) as u32);
+
+            clocks::boot_fault_mark(vec, pc);
+            if lcd_ready {
                 let mut line1 = *b"FAULT VEC=000 PC=00000000";
                 line1[10] = b'0' + ((vec / 100) % 10) as u8;
                 line1[11] = b'0' + ((vec / 10) % 10) as u8;
@@ -437,22 +552,40 @@ mod bare_metal {
                 write_hex32(&mut line3[3..11], bfar);
                 write_hex32(&mut line3[15..23], lr);
 
-                lpspi::lcd_draw_rect(0, 64, lpspi::LCD_WIDTH, 84, 0xF800);
-                lpspi::lcd_draw_bytes(8, 68, &line1, 0xFFFF, 0xF800, 2);
-                lpspi::lcd_draw_bytes(8, 96, &line2, 0xFFFF, 0xF800, 2);
-                lpspi::lcd_draw_bytes(8, 124, &line3, 0xFFFF, 0xF800, 2);
+                let line4: &[u8] = if loop_cnt < 3 {
+                    b"LOGGED! AUTO-RESTART..."
+                } else {
+                    b"3x FAULT -> DFU MODE"
+                };
+
+                lpspi::lcd_draw_rect(0, 56, lpspi::LCD_WIDTH, 114, 0xF800);
+                lpspi::lcd_draw_bytes(8, 60, &line1, 0xFFFF, 0xF800, 2);
+                lpspi::lcd_draw_bytes(8, 86, &line2, 0xFFFF, 0xF800, 2);
+                lpspi::lcd_draw_bytes(8, 112, &line3, 0xFFFF, 0xF800, 2);
+                lpspi::lcd_draw_bytes(8, 140, line4, 0xFFE0, 0xF800, 2);
             }
-            // Blink both footswitch LEDs red (active-low 74HC595) using ITCM/DTCM only.
+            // Brief red LED warning (~1.2 s: 3 quick blinks) before auto-restart / DFU fallback.
             let mut sr = [0u8; 1];
-            loop {
+            let mut blinks = 0u32;
+            while blinks < 3 {
                 controls_uart::shift_reg_exchange(&SR_FS_RED, &mut sr);
-                for _ in 0..800_000u32 {
+                let mut d = 0u32;
+                while d < 800_000u32 {
                     core::hint::spin_loop();
+                    d += 1;
                 }
                 controls_uart::shift_reg_exchange(&SR_ALL_OFF, &mut sr);
-                for _ in 0..800_000u32 {
+                d = 0;
+                while d < 800_000u32 {
                     core::hint::spin_loop();
+                    d += 1;
                 }
+                blinks += 1;
+            }
+            if loop_cnt < 3 {
+                clocks::system_reset_into_app_preserving_fault();
+            } else {
+                clocks::reboot_to_bootloader();
             }
         }
     }
@@ -571,6 +704,7 @@ mod bare_metal {
     }
 
     static USB_REC_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
+    static ADC_INPUT_MODE_ATOM: AtomicU8 = AtomicU8::new(0);
     static USB_LOOP_MODE: AtomicBool = AtomicBool::new(false);
     static USB_LOOP_STATUS: AtomicU8 = AtomicU8::new(0);
     // Audio DMA ISR is the only owner of the transition state.
@@ -669,9 +803,10 @@ mod bare_metal {
             let _ = usb1::uac2_pop_playback(&mut usb_pb_l, &mut usb_pb_r);
             let bt_active = BT_AUDIO_ACTIVE.load(Ordering::Relaxed);
             let bt_aligner = BT_ALIGNER.borrow_mut();
+            let adc_mode = ADC_INPUT_MODE_ATOM.load(Ordering::Relaxed);
             for i in 0..AUDIO_BLOCK_SAMPLES {
                 let base = rx_half + i * 6;
-                dry_l[i] = adc.process_sample(rx[base], rx[base + 3]);
+                dry_l[i] = adc.process_sample_mode(rx[base], rx[base + 3], adc_mode);
                 if bt_active {
                     bt_l[i] = (rx[base + 1] as f32) * INV_BT_SCALE;
                     bt_r[i] = (rx[base + 4] as f32) * INV_BT_SCALE;
@@ -1043,10 +1178,11 @@ mod bare_metal {
 
             let bt_active = BT_AUDIO_ACTIVE.load(Ordering::Relaxed);
             let read_aux_pk = node.global.hp_mode != 0;
+            let adc_mode = node.global.adc_input_mode;
             let mut bt_blk_pk = 0.0f32;
             let mut aux_blk_pk = 0.0f32;
             if !bt_active && !read_aux_pk {
-                adc.process_block_sai6(&rx[rx_half..rx_half + AUDIO_BLOCK_SAMPLES * 6], dry_l);
+                adc.process_block_sai6_mode(&rx[rx_half..rx_half + AUDIO_BLOCK_SAMPLES * 6], dry_l, adc_mode);
             } else {
                 adc.raw_adc_block_peak = 0.0;
                 for i in 0..AUDIO_BLOCK_SAMPLES {
@@ -1055,7 +1191,7 @@ mod bare_metal {
                     // - DATA01 (L1=1, R1=4): JieLi (U12) Bluetooth Audio stereo I2S stream
                     // - DATA02 (L2=2, R2=5): TRRS Headset Mic / AUX input
                     let base = rx_half + i * 6;
-                    dry_l[i] = adc.process_sample(rx[base], rx[base + 3]);
+                    dry_l[i] = adc.process_sample_mode(rx[base], rx[base + 3], adc_mode);
                     if bt_active {
                         let bl = (rx[base + 1] as f32) * INV_BT_SCALE;
                         let br = (rx[base + 4] as f32) * INV_BT_SCALE;
@@ -1412,7 +1548,9 @@ mod bare_metal {
                 };
                 if clocks::current_cpu_mhz() < pre_mhz {
                     clocks::ramp_dcdc_for_mhz(pre_mhz, true);
-                    clocks::set_arm_clock_fast(pre_mhz);
+                    with_irq_off(|| {
+                        clocks::set_arm_clock_fast(pre_mhz);
+                    });
                     clocks::ramp_dcdc_for_mhz(pre_mhz, false);
                     node.dsp.cpu_mhz = clocks::current_cpu_mhz();
                 }
@@ -3050,6 +3188,10 @@ mod bare_metal {
             global: &ui_global,
             usb_loop_status: USB_LOOP_STATUS.load(Ordering::Relaxed),
             usb_loop_diag: usb1::uac2_loop_diag(),
+            usb_loop_send_level: peak_to_meter_pct(node.dsp.usb_loop_send_peak),
+            usb_loop_send_clip: node.dsp.usb_loop_send_clip(),
+            usb_loop_return_level: peak_to_meter_pct(node.dsp.usb_loop_return_peak),
+            usb_loop_return_clip: node.dsp.usb_loop_return_clip(),
             ext_host: panel.ext_host.view(),
             ext_host_cursor: panel.ext_host_cursor,
             global_subpage: panel.global_subpage,
@@ -3359,6 +3501,9 @@ mod bare_metal {
             }
             40 => {
                 g.hybrid_layout = (g.hybrid_layout as i32 + d).rem_euclid(3) as u8;
+            }
+            41 => {
+                g.adc_input_mode = (g.adc_input_mode as i32 + d).rem_euclid(3) as u8;
             }
             _ => return false,
         }
@@ -3701,6 +3846,25 @@ mod bare_metal {
             init_setlist_bank_from_flash(node);
             bt.init_defaults();
             let target_slot = restore_from_nor_flash(node);
+            {
+                let mut raw_fault = [0u8; opengp150_core::FAULT_DUMP_WIRE_LEN];
+                let mb = CRASH_MAILBOX_ADDR as *const u8;
+                for i in 0..raw_fault.len() {
+                    raw_fault[i] = read_volatile(mb.add(i));
+                }
+                if let Some(mut rec) = opengp150_core::FaultDumpRecord::decode(&raw_fault) {
+                    rec.flags |= opengp150_core::FAULT_FLAG_PERSISTED;
+                    rec.encode(&mut raw_fault);
+                    node.last_fault = raw_fault;
+                    let _ = flexspi::save_crash_dump(&raw_fault);
+                    write_volatile(CRASH_MAILBOX_ADDR as *mut u32, 0);
+                    clean_dcache_line_itcm(CRASH_MAILBOX_ADDR as u32);
+                } else if flexspi::load_crash_dump(&mut raw_fault)
+                    && opengp150_core::FaultDumpRecord::decode(&raw_fault).is_some()
+                {
+                    node.last_fault = raw_fault;
+                }
+            }
             lpspi::lcd_draw_boot_progress(75);
             node.switch_preset(target_slot);
             if node.dsp.nam.loaded && !node.dsp.nam.prewarmed {
@@ -3789,6 +3953,7 @@ mod bare_metal {
             // Priority 2 for SAI1 1.33 ms audio block ISR so USB_OTG1 (priority 1) can service 125 us ISO uframes.
             USB_LOOP_MODE.store(node.global.usb_mode == opengp150_core::USB_MODE_FX_LOOP, Ordering::Relaxed);
             USB_REC_GAIN_BITS.store(usb_rec_vol_to_gain(node.global.usb_rec_vol).to_bits(), Ordering::Relaxed);
+            ADC_INPUT_MODE_ATOM.store(node.global.adc_input_mode, Ordering::Relaxed);
             hal::nvic_enable_irq(10, 2, 0);
             clocks::boot_stage_mark(0x08, BOOT_SRSR.load(Ordering::Relaxed) as u16);
             lpspi::lcd_draw_boot_progress(92);
@@ -4009,10 +4174,24 @@ mod bare_metal {
             let mut dvfs_last_mode: u8 = node.global.cpu_mode;
             let mut bulk_muted_audio = false;
             let mut ota_reboot_due_ms: Option<u32> = None;
+            let mut loop_guard_cleared = false;
 
             loop {
                 let mut did_work = false;
                 let now_loop_ms = TICK_MS.load(Ordering::Relaxed);
+                ADC_INPUT_MODE_ATOM.store(node.global.adc_input_mode, Ordering::Relaxed);
+                if !loop_guard_cleared && now_loop_ms >= 15_000 {
+                    write_volatile(CRASH_LOOP_ADDR as *mut u32, 0);
+                    clean_dcache_line_itcm(CRASH_LOOP_ADDR as u32);
+                    loop_guard_cleared = true;
+                }
+                if node.clear_fault_requested {
+                    node.clear_fault_requested = false;
+                    let _ = flexspi::clear_crash_dump();
+                    write_volatile(CRASH_MAILBOX_ADDR as *mut u32, 0);
+                    clean_dcache_line_itcm(CRASH_MAILBOX_ADDR as u32);
+                    node.last_fault = [0u8; opengp150_core::FAULT_DUMP_WIRE_LEN];
+                }
                 if node.pending_exp_disengage_mask != 0 {
                     with_irq_off(|| node.drain_pending_exp_disengage());
                 }
@@ -4902,50 +5081,6 @@ mod bare_metal {
                             ui_dirty = true;
                         } else {
                         match panel.page {
-                            lpspi::UiPage::Home
-                                if node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED
-                                    && node.global.footswitch_mode == 1 =>
-                            {
-                                let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
-                                let eid = with_irq_off(|| node.dsp.slots[sel].effect_id);
-                                let descs = effect_param_descs(eid, sel);
-                                let mut any_changed = false;
-                                let mut needs_muted = false;
-                                for (k, &dk) in knob_deltas.iter().enumerate() {
-                                    if dk != 0
-                                        && let Some(d) = descs.get(k)
-                                        && param_needs_muted_switch(eid, sel, d.param_idx as usize)
-                                    {
-                                        needs_muted = true;
-                                    }
-                                }
-                                if needs_muted {
-                                    begin_preset_switch(node);
-                                }
-                                let mut apply = || {
-                                    for (k, &dk) in knob_deltas.iter().enumerate() {
-                                        if dk != 0 && k < descs.len() {
-                                            adjust_block_param(node, sel, k, dk);
-                                            any_changed = true;
-                                        }
-                                    }
-                                    if any_changed {
-                                        node.save_active_to_bank_if_auto();
-                                    }
-                                    node.dsp.slots[sel].effect_id
-                                };
-                                let new_eid = if needs_muted {
-                                    let e = apply();
-                                    finish_switch_fade_in(node);
-                                    e
-                                } else {
-                                    with_irq_off(apply)
-                                };
-                                if any_changed {
-                                    sync_panel_param_menu_eid(&mut panel, new_eid, false);
-                                    pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
-                                }
-                            }
                             lpspi::UiPage::Home => {
                                 let targets = with_irq_off(|| node.global.home_quick_knobs);
                                 step_custom_quick_knobs(
@@ -4959,10 +5094,38 @@ mod bare_metal {
                                 );
                             }
                             lpspi::UiPage::BlockParams if external_page => {
-                                if panel.ext_host_cursor == 0 {
-                                    panel.ext_host.browse(i32::from(d_k1));
-                                } else if d_k1 != 0 {
-                                    panel.ext_host.tweak(usize::from(panel.ext_host_cursor - 1), i32::from(d_k1));
+                                if d_k1 != 0 {
+                                    if panel.ext_host_cursor == 0 {
+                                        panel.ext_host.browse(i32::from(d_k1));
+                                    } else {
+                                        panel.ext_host.tweak(usize::from(panel.ext_host_cursor - 1), i32::from(d_k1));
+                                    }
+                                }
+                                if d_k2 != 0 || d_k3 != 0 {
+                                    let sel = (panel.selected_block as usize).min(BLOCK_COUNT - 1);
+                                    with_irq_off(|| {
+                                        let step = if node.global.fine_param_step { 0.1f32 } else { 0.5f32 };
+                                        if d_k2 != 0 {
+                                            let cur = node.dsp.slots[sel].params[opengp150_core::USB_FX_SEND_PARAM_IDX];
+                                            let base = if cur.is_finite() { cur } else { 0.0 };
+                                            node.dsp.slots[sel].params[opengp150_core::USB_FX_SEND_PARAM_IDX] =
+                                                (base + d_k2 as f32 * step).clamp(
+                                                    opengp150_core::USB_FX_LEVEL_MIN_DB,
+                                                    opengp150_core::USB_FX_LEVEL_MAX_DB,
+                                                );
+                                        }
+                                        if d_k3 != 0 {
+                                            let cur = node.dsp.slots[sel].params[opengp150_core::USB_FX_RETURN_PARAM_IDX];
+                                            let base = if cur.is_finite() { cur } else { 0.0 };
+                                            node.dsp.slots[sel].params[opengp150_core::USB_FX_RETURN_PARAM_IDX] =
+                                                (base + d_k3 as f32 * step).clamp(
+                                                    opengp150_core::USB_FX_LEVEL_MIN_DB,
+                                                    opengp150_core::USB_FX_LEVEL_MAX_DB,
+                                                );
+                                        }
+                                        node.save_active_to_bank_if_auto();
+                                    });
+                                    pending_bank_save = Some((node.active_slot, now_ms.wrapping_add(600)));
                                 }
                             }
                             lpspi::UiPage::BlockParams => {

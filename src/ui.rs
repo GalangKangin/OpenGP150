@@ -880,6 +880,7 @@ pub struct OpenGp150App {
     auto_trim_live_peak: f32,
     auto_trim_msg: String,
     pending_factory_reset_scope: Option<u8>,
+    last_fault_status: Option<String>,
     setlist_bank: opengp150_core::setlist::SetlistBank,
     setlist_edit_idx: usize,
     setlist_name_draft: String,
@@ -1263,6 +1264,7 @@ impl Default for OpenGp150App {
             auto_trim_live_peak: 0.0,
             auto_trim_msg: String::new(),
             pending_factory_reset_scope: None,
+            last_fault_status: None,
             setlist_bank: opengp150_core::setlist::SetlistBank::empty(),
             setlist_edit_idx: 0,
             setlist_name_draft: String::new(),
@@ -6835,6 +6837,111 @@ impl OpenGp150App {
                                         &mut learn_req,
                                     );
                                 };
+                            }
+
+                            // Live USB FX Loop Send & Return Metering + peak-hold CLIP badges
+                            if cat == opengp150_core::CAT_USB_FX_LOOP {
+                                let (send_pk, ret_pk, send_clip, ret_clip) = self
+                                    .custom_telemetry
+                                    .map(|t| {
+                                        (
+                                            opengp150_core::dsp::sanitize_meter_peak(t.usb_loop_send_peak),
+                                            opengp150_core::dsp::sanitize_meter_peak(t.usb_loop_return_peak),
+                                            t.usb_loop_send_clip,
+                                            t.usb_loop_return_clip,
+                                        )
+                                    })
+                                    .unwrap_or((0.0, 0.0, false, false));
+                                let pk_to_db_str = |pk: f32| -> String {
+                                    if pk < 0.001 {
+                                        "-inf dB".to_string()
+                                    } else {
+                                        let db = 20.0 * pk.log10();
+                                        format!("{db:+5.1} dB")
+                                    }
+                                };
+                                let pk_to_frac = |pk: f32| -> f32 {
+                                    if pk < 0.001 {
+                                        0.0
+                                    } else {
+                                        ((20.0 * pk.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+                                    }
+                                };
+                                Frame::new()
+                                    .fill(pal.card_alt)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        for (label, pk, clip) in [
+                                            ("SEND LEVEL", send_pk, send_clip),
+                                            ("RETURN LEVEL", ret_pk, ret_clip),
+                                        ] {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [88.0, 16.0],
+                                                    egui::Label::new(
+                                                        RichText::new(label).strong().small().color(pal.muted),
+                                                    ),
+                                                );
+                                                let bar_w = (ui.available_width() - 122.0).max(80.0);
+                                                let (bar_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(bar_w, 12.0),
+                                                    Sense::hover(),
+                                                );
+                                                let bp = ui.painter_at(bar_rect);
+                                                bp.rect_filled(bar_rect, 3.0, pal.canvas);
+                                                bp.rect_stroke(
+                                                    bar_rect,
+                                                    3.0,
+                                                    Stroke::new(1.0_f32, pal.border),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                let frac = pk_to_frac(pk);
+                                                let fill_w = (bar_rect.width() - 4.0) * frac;
+                                                if fill_w > 0.5 {
+                                                    let col = if clip || frac >= 0.90 {
+                                                        pal.danger
+                                                    } else if frac >= 0.72 {
+                                                        pal.warn
+                                                    } else {
+                                                        pal.accent
+                                                    };
+                                                    bp.rect_filled(
+                                                        Rect::from_min_size(
+                                                            Pos2::new(bar_rect.left() + 2.0, bar_rect.top() + 2.0),
+                                                            Vec2::new(fill_w, bar_rect.height() - 4.0),
+                                                        ),
+                                                        2.0,
+                                                        col,
+                                                    );
+                                                }
+                                                let clip_fill = if clip { pal.danger } else { pal.canvas };
+                                                let clip_fg = if clip { Color32::WHITE } else { pal.muted };
+                                                Frame::new()
+                                                    .fill(clip_fill)
+                                                    .corner_radius(CornerRadius::same(3))
+                                                    .stroke(Stroke::new(1.0_f32, if clip { pal.danger } else { pal.border }))
+                                                    .inner_margin(Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(RichText::new("CLIP").strong().size(12.0).color(clip_fg));
+                                                    });
+                                                ui.add_sized(
+                                                    [62.0, 16.0],
+                                                    egui::Label::new(
+                                                        RichText::new(pk_to_db_str(pk))
+                                                            .monospace()
+                                                            .small()
+                                                            .color(if clip { pal.danger } else { pal.text }),
+                                                    ),
+                                                );
+                                            });
+                                            if label == "SEND LEVEL" {
+                                                ui.add_space(4.0);
+                                            }
+                                        }
+                                    });
+                                ui.add_space(6.0);
                             }
 
                             // Live Dynamics Gain Reduction meter — ONLY shown while editing Comp/NR blocks!
@@ -13739,6 +13846,33 @@ impl OpenGp150App {
             ui.add_space(2.0);
 
             Self::global_sub_header(ui, "INPUT CALIBRATION", pal);
+            Self::global_setting_row(ui, "ADC Input Mode", pal, |ui| {
+                if segmented_control(
+                    ui,
+                    "g_adc_input_mode",
+                    &mut self.global.adc_input_mode,
+                    &[
+                        (opengp150_core::ADC_INPUT_MODE_DUAL_AUTO, "Dual Auto"),
+                        (opengp150_core::ADC_INPUT_MODE_LEFT_0DB, "Left 0 dB"),
+                        (opengp150_core::ADC_INPUT_MODE_RIGHT_20DB, "Right +20 dB"),
+                    ],
+                    pal.accent,
+                    pal,
+                    true,
+                ) {
+                    changed = true;
+                }
+            });
+            let adc_caption = match self.global.adc_input_mode {
+                opengp150_core::ADC_INPUT_MODE_LEFT_0DB => {
+                    "Left ADC only (0 dB): maximum headroom, zero crossfade."
+                }
+                opengp150_core::ADC_INPUT_MODE_RIGHT_20DB => {
+                    "Right ADC only (+20 dB, compensated -20 dB): higher sensitivity for quiet pickups."
+                }
+                _ => "Dual Auto crossfades Right (+20 dB) to Left (0 dB) based on signal envelope.",
+            };
+            ui.label(RichText::new(adc_caption).size(9.5).color(pal.muted));
             Self::global_setting_row(ui, "Input Trim / Pad", pal, |ui| {
                 changed |= widget_committed(
                     &ui.add(
@@ -15003,6 +15137,68 @@ impl OpenGp150App {
                     self.system_tab = SystemTab::SysExLog;
                 }
             });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let has_hw = self.link.as_ref().is_some_and(|l| !l.is_virtual());
+                if ui
+                    .add_enabled(has_hw, egui::Button::new(RichText::new("Reboot Pedal").small()))
+                    .on_hover_text("Cleanly restarts the GP-150 into App Mode.")
+                    .clicked()
+                    && let Some(link) = self.link.as_mut()
+                {
+                    match link.reboot_app() {
+                        Ok(()) => {
+                            self.custom_info = None;
+                            self.custom_telemetry = None;
+                            self.status_msg = "Reboot sent to GP-150 — wait ~4s for USB reconnect.".to_string();
+                        }
+                        Err(e) => self.status_msg = format!("Reboot failed: {e}"),
+                    }
+                }
+                if ui
+                    .add_enabled(has_hw, egui::Button::new(RichText::new("Read Fault Log").small()))
+                    .clicked()
+                    && let Some(link) = self.link.as_mut()
+                {
+                    match link.fault_diag() {
+                        Ok(Some(f)) => {
+                            let mut cfsr_buf = [0u8; 160];
+                            let cfsr_desc = opengp150_core::FaultDumpRecord::write_cfsr_flags(
+                                f.cfsr,
+                                &mut cfsr_buf,
+                            );
+                            self.last_fault_status = Some(format!(
+                                "VEC={} ({}) PC=0x{:08X} LR=0x{:08X} CFSR=0x{:08X} ({cfsr_desc}) loop={}",
+                                f.vec,
+                                opengp150_core::FaultDumpRecord::vector_name(f.vec),
+                                f.pc,
+                                f.lr,
+                                f.cfsr,
+                                f.boot_loop_count
+                            ));
+                        }
+                        Ok(None) => self.last_fault_status = Some("No recorded fault.".to_string()),
+                        Err(e) => self.last_fault_status = Some(format!("Read error: {e}")),
+                    }
+                }
+                if ui
+                    .add_enabled(has_hw, egui::Button::new(RichText::new("Clear Fault").small()))
+                    .clicked()
+                    && let Some(link) = self.link.as_mut()
+                {
+                    match link.clear_fault_diag() {
+                        Ok(()) => {
+                            self.last_fault_status = Some("Fault log cleared.".to_string());
+                        }
+                        Err(e) => self.last_fault_status = Some(format!("Clear error: {e}")),
+                    }
+                }
+            });
+            if let Some(msg) = &self.last_fault_status {
+                ui.add_space(2.0);
+                let col = if msg.starts_with("VEC=") { pal.danger } else { pal.muted };
+                ui.label(RichText::new(msg).small().color(col));
+            }
             if self.ogp_share_code_open {
                 ui.add_space(4.0);
                 ui.add(
@@ -19218,6 +19414,10 @@ impl OpenGp150App {
             global: &preview_global,
             usb_loop_status: 0,
             usb_loop_diag: (0, 0),
+            usb_loop_send_level: 0,
+            usb_loop_send_clip: false,
+            usb_loop_return_level: 0,
+            usb_loop_return_clip: false,
             ext_host: opengp150_core::ext_host::HostView::EMPTY,
             ext_host_cursor: 0,
             global_subpage: None,

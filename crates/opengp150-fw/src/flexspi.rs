@@ -280,7 +280,8 @@ pub unsafe fn reload_sdram_app_from_nor() -> u8 {
                     let chunk_len = if rem < 128 { rem } else { 128 };
                     let mut chunk_ok = false;
                     let mut attempt = 0u8;
-                    while attempt < 4 {
+                    let mut max_attempts = 4u8;
+                    while attempt < max_attempts {
                         if read_fast_verified(s2_off + off, &mut buf[..chunk_len], &mut stepped_down)
                         {
                             let mut w = 0usize;
@@ -323,9 +324,10 @@ pub unsafe fn reload_sdram_app_from_nor() -> u8 {
                                 break;
                             }
                         }
-                        if !stepped_down {
+                        if !stepped_down && attempt + 1 >= max_attempts {
                             set_rxclksrc_div(0, 7);
                             stepped_down = true;
+                            max_attempts = 8;
                         }
                         attempt += 1;
                     }
@@ -1586,4 +1588,27 @@ pub unsafe fn erase_user_fx_slot_if_present(slot: usize) -> bool {
     } else {
         true
     }
+}
+
+/// Dedicated free 4 KiB SPI NOR sector for persistent crash dumps (above User FX `0x00FE_C000`,
+/// inside `FLASH_SAVE_BASE..FLASH_TOTAL_SIZE_BYTES`, zero status-register writes).
+pub const FLASH_CRASH_LOG_ADDR: u32 = 0x00FF_E000;
+
+/// Persists a validated 64-byte `FaultDumpRecord` to `FLASH_CRASH_LOG_ADDR` (`0x00FF_E000`).
+pub fn save_crash_dump(raw: &[u8; opengp150_core::FAULT_DUMP_WIRE_LEN]) -> bool {
+    unsafe {
+        erase_sector_4k(FLASH_CRASH_LOG_ADDR)
+            && program_page(FLASH_CRASH_LOG_ADDR, raw)
+            && verify_span_ip(FLASH_CRASH_LOG_ADDR, raw)
+    }
+}
+
+/// Loads a persisted 64-byte `FaultDumpRecord` from `FLASH_CRASH_LOG_ADDR` if `OGCF` magic is present.
+pub fn load_crash_dump(out: &mut [u8; opengp150_core::FAULT_DUMP_WIRE_LEN]) -> bool {
+    unsafe { ip_read(FLASH_CRASH_LOG_ADDR, out) && out[0..4] == opengp150_core::FAULT_DUMP_MAGIC }
+}
+
+/// Erases the persistent crash-dump sector (`0x00FF_E000`).
+pub fn clear_crash_dump() -> bool {
+    unsafe { erase_sector_4k(FLASH_CRASH_LOG_ADDR) }
 }

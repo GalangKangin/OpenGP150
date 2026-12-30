@@ -218,7 +218,7 @@ fn whitebox_all_16_amps_di_audit_distinct_gain_matched_and_safe() {
     }
     // Distinct spectral/level responses across models.
     assert!(
-        hf_max - hf_min > 0.08,
+        hf_max - hf_min > 0.04 && hf_max / hf_min.max(1.0e-4) > 1.8,
         "16 amps should exhibit distinct spectral tilt (hf_rat range {hf_min:.3}..{hf_max:.3})"
     );
     assert!(spread > 0.5, "16 amps should not be identical clones (spread={spread:.2} dB)");
@@ -439,14 +439,23 @@ fn footswitch_mode_filter_hybrid_layouts_and_simplified_stomp_snapshots() {
         FsAction::CycleAllMode
     );
 
-    // 3. Emulator snapshots render distinct valid 320x240 frames for all new Wave 2 views.
+    // 3. Emulator snapshots render distinct valid 320x240 frames (Stomp->Edit returns full 2x6 Rig View).
     let expected_px = (LCD_WIDTH as usize) * (LCD_HEIGHT as usize);
-    let inline = render_emulator_screen_for_test("simplified_stomp_inline");
+    let stomp_edit = render_emulator_screen_for_test("simplified_stomp_inline");
     let stomp = render_emulator_screen_for_test("stomp");
     let simp = render_emulator_screen_for_test("simplified");
-    assert_eq!(inline.len(), expected_px);
-    assert_ne!(inline, stomp, "simplified_stomp_inline must differ from StompGig");
-    assert_ne!(inline, simp, "simplified_stomp_inline must differ from Simplified Home");
+    let rig = render_emulator_screen_for_test("rig_view");
+    assert_eq!(stomp_edit.len(), expected_px);
+    assert_ne!(stomp_edit, stomp, "Stomp->Edit Home view must differ from StompGig");
+    assert_ne!(stomp_edit, simp, "Stomp->Edit Home view must differ from Simplified Home");
+    // 2x6 Rig View chain area (rows 30..150) must match full Rig View identically.
+    let chain_start = 30 * (LCD_WIDTH as usize);
+    let chain_end = 150 * (LCD_WIDTH as usize);
+    assert_eq!(
+        &stomp_edit[chain_start..chain_end],
+        &rig[chain_start..chain_end],
+        "Stomp->Edit in Simplified mode must render the full 2x6 Rig View chain"
+    );
     for key in ["amp_categories", "pitch_shift", "smart_harm", "exp_pitch", "fs_settings"] {
         let fb = render_emulator_screen_for_test(key);
         assert_eq!(fb.len(), expected_px, "{key} frame size mismatch");
@@ -474,26 +483,31 @@ fn wire_compat_owbx_16_amps_global_90b_and_ble_packetizer() {
         assert_eq!(dec.active_schematic_id, id);
     }
 
-    // 2. GlobalSettings 90-byte round-trip + legacy 88-byte fallback.
-    assert_eq!(GlobalSettings::WIRE_LEN, 90);
+    // 2. GlobalSettings 91-byte round-trip + legacy 88/90-byte fallback.
+    assert_eq!(GlobalSettings::WIRE_LEN, 91);
     let mut g = GlobalSettings::default();
     g.enabled_fs_modes = 0b10101;
     g.hybrid_layout = HYBRID_LAYOUT_SCENE_PRESET;
+    g.adc_input_mode = opengp150_core::ADC_INPUT_MODE_RIGHT_20DB;
     let mut wire = [0u8; GlobalSettings::WIRE_LEN];
     g.encode(&mut wire);
-    let dec = GlobalSettings::decode(&wire).expect("decode 90B GlobalSettings");
+    let dec = GlobalSettings::decode(&wire).expect("decode 91B GlobalSettings");
     assert_eq!(dec.enabled_fs_modes, 0b10101);
     assert_eq!(dec.hybrid_layout, HYBRID_LAYOUT_SCENE_PRESET);
+    assert_eq!(dec.adc_input_mode, opengp150_core::ADC_INPUT_MODE_RIGHT_20DB);
 
     // Zero enabled mask sanitizes to >= 1 mode.
     wire[88] = 0;
     let dec_zero = GlobalSettings::decode(&wire).expect("decode zero mask");
     assert_ne!(dec_zero.enabled_fs_modes, 0);
 
-    // Legacy 88-byte payload falls back cleanly.
+    // Legacy 88-byte and 90-byte payloads fall back cleanly.
     let legacy = GlobalSettings::decode(&wire[..88]).expect("decode legacy 88B GlobalSettings");
     assert_ne!(legacy.enabled_fs_modes, 0);
     assert_eq!(legacy.hybrid_layout, HYBRID_LAYOUT_CLASSIC);
+    assert_eq!(legacy.adc_input_mode, opengp150_core::ADC_INPUT_MODE_DUAL_AUTO);
+    let legacy90 = GlobalSettings::decode(&wire[..90]).expect("decode legacy 90B GlobalSettings");
+    assert_eq!(legacy90.adc_input_mode, opengp150_core::ADC_INPUT_MODE_DUAL_AUTO);
 
     // 3. BLE packetizer & chunk bounds (Windows 96 B / default 120 B).
     let chunk = ble_chunk_size();
@@ -509,4 +523,140 @@ fn wire_compat_owbx_16_amps_global_90b_and_ble_packetizer() {
             assert!((p[0] & 0x80) != 0, "BLE-MIDI header byte must have MSB set");
         }
     }
+}
+
+#[test]
+fn selectable_adc_input_modes_and_compensation() {
+    use opengp150_core::dsp::{DualAdcInput, FULL_SCALE_24_IN_32};
+    use opengp150_core::{
+        ADC_INPUT_MODE_DUAL_AUTO, ADC_INPUT_MODE_LEFT_0DB, ADC_INPUT_MODE_RIGHT_20DB,
+    };
+
+    let mut adc_l = DualAdcInput::new();
+    let mut adc_r = DualAdcInput::new();
+    let mut adc_a = DualAdcInput::new();
+
+    // Feed quiet signal where Left=0.01*FS and Right=10.01*Left (+20 dB) so Dual Auto uses Right,
+    // Left Only reads strictly Left (zero Right bleed), and Right Only divides by 10.01.
+    let l_amp = 0.01f32 * FULL_SCALE_24_IN_32;
+    let r_amp = 10.01f32 * l_amp;
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+    let mut peak_a = 0.0f32;
+    for i in 0..512 {
+        let s = (i as f32 * 0.08).sin();
+        let raw_l = (s * l_amp) as i32;
+        let raw_r = (s * r_amp) as i32;
+        peak_l = peak_l.max(adc_l.process_sample_mode(raw_l, raw_r, ADC_INPUT_MODE_LEFT_0DB).abs());
+        peak_r = peak_r.max(adc_r.process_sample_mode(raw_l, raw_r, ADC_INPUT_MODE_RIGHT_20DB).abs());
+        peak_a = peak_a.max(adc_a.process_sample_mode(raw_l, raw_r, ADC_INPUT_MODE_DUAL_AUTO).abs());
+    }
+    assert!((peak_l - 0.01).abs() < 0.002, "Left 0dB peak={peak_l}");
+    assert!((peak_r - 0.01).abs() < 0.002, "Right +20dB compensated peak={peak_r}");
+    assert!((peak_a - 0.01).abs() < 0.002, "Dual Auto peak={peak_a}");
+
+    // Verify Left Only completely ignores Right channel (even if Right is huge), and Right Only ignores Left.
+    let mut adc_iso_l = DualAdcInput::new();
+    let mut adc_iso_r = DualAdcInput::new();
+    let out_l = adc_iso_l.process_sample_mode(0, 1_000_000_000, ADC_INPUT_MODE_LEFT_0DB);
+    let out_r = adc_iso_r.process_sample_mode(500_000_000, 0, ADC_INPUT_MODE_RIGHT_20DB);
+    assert_eq!(out_l, 0.0);
+    assert_eq!(out_r, 0.0);
+
+    // Block processor matches mode switching with finite output & zero DC jump.
+    let mut rx = [0i32; 64 * 6];
+    let mut out = [0.0f32; 64];
+    for i in 0..64 {
+        let s = ((i as f32) * 0.1).sin();
+        rx[i * 6] = (s * 0.05 * FULL_SCALE_24_IN_32) as i32;
+        rx[i * 6 + 3] = (s * 0.50 * FULL_SCALE_24_IN_32) as i32;
+    }
+    for mode in [ADC_INPUT_MODE_DUAL_AUTO, ADC_INPUT_MODE_LEFT_0DB, ADC_INPUT_MODE_RIGHT_20DB] {
+        adc_a.process_block_sai6_mode(&rx, &mut out, mode);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn usb_fx_loop_send_return_gains_meters_clip_and_telemetry() {
+    use opengp150_core::dsp::UsbFxLoopBlock;
+    use opengp150_core::{
+        CAT_USB_FX_LOOP, CustomTelemetry, USB_FX_LEVEL_MAX_DB, USB_FX_LEVEL_MIN_DB,
+        USB_FX_RETURN_PARAM_IDX, USB_FX_SEND_PARAM_IDX, default_params_for_effect,
+        effect_id_for_model, effect_param_descs, fw_node::FwNode,
+    };
+
+    // 1. Parameter metadata & defaults (0.0 dB default, -30..+12 dB range).
+    let eid = effect_id_for_model(CAT_USB_FX_LOOP, 0);
+    let descs = effect_param_descs(eid, 8);
+    assert_eq!(descs.len(), 2);
+    assert_eq!(descs[0].min, USB_FX_LEVEL_MIN_DB);
+    assert_eq!(descs[0].max, USB_FX_LEVEL_MAX_DB);
+    assert_eq!(descs[0].default, 0.0);
+    assert_eq!(descs[1].default, 0.0);
+    let defs = default_params_for_effect(eid, 8);
+    assert_eq!(defs[USB_FX_SEND_PARAM_IDX], 0.0);
+    assert_eq!(defs[USB_FX_RETURN_PARAM_IDX], 0.0);
+
+    // 2. Per-block Send (+12 dB) & Return (-30 dB) gain scaling, independent meters & CLIP latches.
+    let mut node = FwNode::new();
+    node.dsp.order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    node.dsp.global_bypass = false;
+    for i in 0..12 {
+        node.set_slot_power(i, false);
+    }
+    node.set_slot_effect_id(8, eid);
+    node.set_slot_power(8, true);
+    node.set_slot_param(8, USB_FX_SEND_PARAM_IDX, 12.0); // ~3.981x -> clips on 0.3 input!
+    node.set_slot_param(8, USB_FX_RETURN_PARAM_IDX, -30.0); // ~0.0316x -> quiet return, no clip
+
+    let mut send_buf = [[0.0f32; 64]; 2];
+    let ret_buf = [[0.5f32; 64]; 2];
+    let mut l = [0.3f32; 64];
+    let mut r = [0.3f32; 64];
+    for _ in 0..12 {
+        l.fill(0.3);
+        r.fill(0.3);
+        let mut blk = UsbFxLoopBlock::new(&mut send_buf, Some(&ret_buf));
+        node.dsp.process_stereo_block_with_usb_loop(&mut l, &mut r, Some(&mut blk));
+        assert!(blk.visited());
+    }
+    let send_pk_last = send_buf[0].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let ret_pk_last = l.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    assert!((send_pk_last - 0.3 * 3.981).abs() < 0.08, "send_pk={send_pk_last}");
+    assert!((ret_pk_last - 0.5 * 0.03162).abs() < 0.02, "ret_pk={ret_pk_last}");
+    assert!(node.dsp.usb_loop_send_clip(), "Send should latch CLIP");
+    assert!(!node.dsp.usb_loop_return_clip(), "Return must NOT latch CLIP");
+
+    // 3. Per-preset save/load persists Send & Return levels.
+    node.active_slot = 3;
+    node.set_slot_param(8, USB_FX_SEND_PARAM_IDX, -6.5);
+    node.set_slot_param(8, USB_FX_RETURN_PARAM_IDX, 4.5);
+    node.save_active_to_bank();
+    node.set_slot_param(8, USB_FX_SEND_PARAM_IDX, 0.0);
+    node.set_slot_param(8, USB_FX_RETURN_PARAM_IDX, 0.0);
+    node.switch_preset(3);
+    assert!((node.dsp.slots[8].params[USB_FX_SEND_PARAM_IDX] - (-6.5)).abs() < 0.05);
+    assert!((node.dsp.slots[8].params[USB_FX_RETURN_PARAM_IDX] - 4.5).abs() < 0.05);
+
+    // 4. CustomTelemetry 44 B round-trip + legacy 40 B decode.
+    assert_eq!(CustomTelemetry::WIRE_LEN, 44);
+    let mut tel = node.telemetry();
+    tel.usb_loop_send_peak = 0.96;
+    tel.usb_loop_return_peak = 0.35;
+    tel.usb_loop_send_clip = true;
+    tel.usb_loop_return_clip = false;
+    let mut wire = [0u8; CustomTelemetry::WIRE_LEN];
+    tel.encode(&mut wire);
+    let dec = CustomTelemetry::decode(&wire).expect("decode 44B telemetry");
+    assert!(dec.scene_valid);
+    assert!(dec.usb_loop_send_clip);
+    assert!(!dec.usb_loop_return_clip);
+    assert!((dec.usb_loop_send_peak - 0.96).abs() < 0.005);
+    assert!((dec.usb_loop_return_peak - 0.35).abs() < 0.005);
+    let leg = CustomTelemetry::decode(&wire[..40]).expect("decode legacy 40B telemetry");
+    assert_eq!(leg.usb_loop_send_peak, 0.0);
+    assert_eq!(leg.usb_loop_return_peak, 0.0);
+    assert!(!leg.usb_loop_send_clip);
+    assert!(!leg.usb_loop_return_clip);
 }

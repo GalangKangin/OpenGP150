@@ -294,6 +294,8 @@ pub struct FwNode {
     pub dirty_save_slot: Option<u16>,
     pub flash_diag: [u8; 16],
     pub boot_diag: [u8; 16],
+    pub last_fault: [u8; crate::FAULT_DUMP_WIRE_LEN],
+    pub clear_fault_requested: bool,
     pub audio_diag: [u8; 32],
     pub bt_diag: [u8; 32],
     pub bt_corr: [i8; 3],
@@ -459,6 +461,8 @@ impl FwNode {
             dirty_save_slot: None,
             flash_diag: [0u8; 16],
             boot_diag: [0u8; 16],
+            last_fault: [0u8; crate::FAULT_DUMP_WIRE_LEN],
+            clear_fault_requested: false,
             audio_diag: [0u8; 32],
             bt_diag: [0u8; 32],
             bt_corr: [0; 3],
@@ -1272,6 +1276,10 @@ impl FwNode {
             exp1_b_active: self.exp1_b_active,
             active_scene: self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8),
             scene_valid: true,
+            usb_loop_send_peak: crate::dsp::sanitize_meter_peak(self.dsp.usb_loop_send_peak),
+            usb_loop_return_peak: crate::dsp::sanitize_meter_peak(self.dsp.usb_loop_return_peak),
+            usb_loop_send_clip: self.dsp.usb_loop_send_clip(),
+            usb_loop_return_clip: self.dsp.usb_loop_return_clip(),
         }
     }
 
@@ -5318,12 +5326,30 @@ impl FwNode {
                 self.emit_packet(3, CMD_CUSTOM_SLOT_ROUTES, &routes, tag, &mut emit_sysex);
             }
             CMD_CUSTOM_FL_INSPECT => {
-                let diag = if body.first() == Some(&1) {
-                    self.boot_diag
-                } else {
-                    self.flash_diag
-                };
-                self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &diag, tag, &mut emit_sysex);
+                match body.first().copied().unwrap_or(0) {
+                    1 => {
+                        let diag = self.boot_diag;
+                        self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &diag, tag, &mut emit_sysex);
+                    }
+                    2 => {
+                        let diag = self.last_fault;
+                        self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &diag, tag, &mut emit_sysex);
+                    }
+                    3 => {
+                        self.last_fault = [0u8; crate::FAULT_DUMP_WIRE_LEN];
+                        self.clear_fault_requested = true;
+                        let zeros = [0u8; crate::FAULT_DUMP_WIRE_LEN];
+                        self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &zeros, tag, &mut emit_sysex);
+                    }
+                    4 => {
+                        self.bulk_reboot_requested = true;
+                        self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &[1u8], tag, &mut emit_sysex);
+                    }
+                    _ => {
+                        let diag = self.flash_diag;
+                        self.emit_packet(3, CMD_CUSTOM_FL_INSPECT, &diag, tag, &mut emit_sysex);
+                    }
+                }
             }
             CMD_CUSTOM_AUDIO_DIAG => {
                 let diag = self.audio_diag;

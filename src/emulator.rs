@@ -217,6 +217,9 @@ fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
         40 => {
             g.hybrid_layout = (g.hybrid_layout as i32 + d).rem_euclid(3) as u8;
         }
+        41 => {
+            g.adc_input_mode = (g.adc_input_mode as i32 + d).rem_euclid(3) as u8;
+        }
         _ => return false,
     }
     true
@@ -602,8 +605,38 @@ fn render_node_to_fb(
         param_scroll: rs.param_scroll,
         param_editing: rs.param_editing,
         global: &ui_global,
-        usb_loop_status: 0,
+        usb_loop_status: if node.global.usb_mode == opengp150_core::USB_MODE_FX_LOOP {
+            2
+        } else {
+            0
+        },
         usb_loop_diag: (0, 0),
+        usb_loop_send_level: ((node.dsp.usb_loop_send_peak.clamp(0.0, 1.0) * 100.0) as u8).max(
+            if rs.page == UiPage::BlockParams
+                && effect_category_from_id(node.dsp.slots[sel].effect_id, sel)
+                    == opengp150_core::CAT_USB_FX_LOOP
+            {
+                (rs.meter_level as u16 * 88 / 100) as u8
+            } else {
+                0
+            },
+        ),
+        usb_loop_send_clip: node.dsp.usb_loop_send_clip()
+            || (rs.meter_clip
+                && rs.page == UiPage::BlockParams
+                && effect_category_from_id(node.dsp.slots[sel].effect_id, sel)
+                    == opengp150_core::CAT_USB_FX_LOOP),
+        usb_loop_return_level: ((node.dsp.usb_loop_return_peak.clamp(0.0, 1.0) * 100.0) as u8).max(
+            if rs.page == UiPage::BlockParams
+                && effect_category_from_id(node.dsp.slots[sel].effect_id, sel)
+                    == opengp150_core::CAT_USB_FX_LOOP
+            {
+                (rs.meter_level as u16 * 72 / 100) as u8
+            } else {
+                0
+            },
+        ),
+        usb_loop_return_clip: node.dsp.usb_loop_return_clip(),
         ext_host: opengp150_core::ext_host::HostView::EMPTY,
         ext_host_cursor: 0,
         global_subpage: rs.global_subpage,
@@ -786,6 +819,29 @@ fn render_snapshot_fb(screen: &str) -> (String, FramebufferSink) {
             page = UiPage::GlobalMenu;
             global_subpage = Some(0);
             global_cursor = 0;
+        }
+        "global_audio_adc" => {
+            node.global.adc_input_mode = opengp150_core::ADC_INPUT_MODE_RIGHT_20DB;
+            page = UiPage::GlobalMenu;
+            global_subpage = Some(0);
+            global_cursor = 1;
+        }
+        "usb_fx_loop_meters" => {
+            node.global.usb_mode = opengp150_core::USB_MODE_FX_LOOP;
+            node.set_slot_effect_id(
+                8,
+                opengp150_core::effect_id_for_model(opengp150_core::CAT_USB_FX_LOOP, 0),
+            );
+            node.set_slot_power(8, true);
+            node.dsp.slots[8].params[opengp150_core::USB_FX_SEND_PARAM_IDX] = -3.5;
+            node.dsp.slots[8].params[opengp150_core::USB_FX_RETURN_PARAM_IDX] = 2.0;
+            node.dsp.usb_loop_send_peak = 0.96;
+            node.dsp.usb_loop_send_clip_hold = 600;
+            node.dsp.usb_loop_return_peak = 0.58;
+            node.dsp.usb_loop_return_clip_hold = 0;
+            page = UiPage::BlockParams;
+            selected_block = 8;
+            meter_level = 76;
         }
         "global_calib" => {
             page = UiPage::GlobalMenu;
@@ -1910,19 +1966,6 @@ impl EmulatorApp {
             return;
         }
         match self.page {
-            UiPage::Home
-                if self.node.global.startup_view == opengp150_core::STARTUP_VIEW_SIMPLIFIED
-                    && self.node.global.footswitch_mode == 1 =>
-            {
-                let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
-                let eid = self.node.dsp.slots[sel].effect_id;
-                let descs = effect_param_descs(eid, sel);
-                if idx < descs.len() {
-                    adjust_block_param(&mut self.node, sel, idx, delta);
-                    self.clamp_param_menu(false);
-                    self.preset_dirty = true;
-                }
-            }
             UiPage::StompGig | UiPage::Home | UiPage::CustomMain => {
                 let target_id = match self.page {
                     UiPage::StompGig => self.node.global.fssd_quick_knobs[idx.min(2)],
@@ -1960,6 +2003,25 @@ impl EmulatorApp {
             UiPage::BlockParams => {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
                 let eid = self.node.dsp.slots[sel].effect_id;
+                if effect_category_from_id(eid, sel) == opengp150_core::CAT_USB_FX_LOOP {
+                    let step = if self.node.global.fine_param_step { 0.1f32 } else { 0.5f32 };
+                    if idx == 1 || idx == 2 {
+                        let p_idx = if idx == 1 {
+                            opengp150_core::USB_FX_SEND_PARAM_IDX
+                        } else {
+                            opengp150_core::USB_FX_RETURN_PARAM_IDX
+                        };
+                        let cur = self.node.dsp.slots[sel].params[p_idx];
+                        let base = if cur.is_finite() { cur } else { 0.0 };
+                        self.node.dsp.slots[sel].params[p_idx] = (base + delta as f32 * step)
+                            .clamp(
+                                opengp150_core::USB_FX_LEVEL_MIN_DB,
+                                opengp150_core::USB_FX_LEVEL_MAX_DB,
+                            );
+                        self.preset_dirty = true;
+                    }
+                    return;
+                }
                 let descs = effect_param_descs(eid, sel);
                 let is_rotary_edit = opengp150_core::is_rotary_block_edit(
                     self.node.global.startup_view,

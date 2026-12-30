@@ -167,6 +167,12 @@ impl DualAdcInput {
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(always)]
     pub fn process_sample(&mut self, raw_l: i32, raw_r: i32) -> f32 {
+        self.process_sample_mode(raw_l, raw_r, crate::ADC_INPUT_MODE_DUAL_AUTO)
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(always)]
+    pub fn process_sample_mode(&mut self, raw_l: i32, raw_r: i32, mode: u8) -> f32 {
         const RIGHT_GAIN_RATIO: f32 = 10.01;
         const HOLD_SAMPLES: u16 = 1920; // 40 ms @ 48 kHz eliminates Low-E 164 Hz ripple chatter
         const ENV_DECAY: f32 = 0.99985;
@@ -202,21 +208,34 @@ impl DualAdcInput {
         } else {
             self.env_l *= ENV_DECAY;
         }
-        let mut w_tgt = ((self.env_l - XFADE_LO) * INV_XFADE_SPAN).clamp(0.0, 1.0);
-        if r_ac.abs() >= RIGHT_CLIP_GUARD {
-            self.env_l = self.env_l.max(XFADE_LO + XFADE_SPAN);
-            self.hold_samples = HOLD_SAMPLES;
-            w_tgt = 1.0;
-            // Rapid smooth transition avoids a 1-sample step click while protecting from Right rail clip.
-            self.w_smooth += 0.25 * (1.0 - self.w_smooth);
-        } else if w_tgt > self.w_smooth {
-            self.w_smooth += 0.08 * (w_tgt - self.w_smooth);
-        } else {
-            self.w_smooth += 0.00025 * (w_tgt - self.w_smooth);
-        }
-        let _ = w_tgt;
-        let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
-        let combined = (r_safe * INV_RIGHT_RATIO) * (1.0 - self.w_smooth) + l_ac * self.w_smooth;
+        let combined = match mode {
+            crate::ADC_INPUT_MODE_LEFT_0DB => {
+                self.w_smooth = 1.0;
+                l_ac
+            }
+            crate::ADC_INPUT_MODE_RIGHT_20DB => {
+                self.w_smooth = 0.0;
+                let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
+                r_safe * INV_RIGHT_RATIO
+            }
+            _ => {
+                let mut w_tgt = ((self.env_l - XFADE_LO) * INV_XFADE_SPAN).clamp(0.0, 1.0);
+                if r_ac.abs() >= RIGHT_CLIP_GUARD {
+                    self.env_l = self.env_l.max(XFADE_LO + XFADE_SPAN);
+                    self.hold_samples = HOLD_SAMPLES;
+                    w_tgt = 1.0;
+                    // Rapid smooth transition avoids a 1-sample step click while protecting from Right rail clip.
+                    self.w_smooth += 0.25 * (1.0 - self.w_smooth);
+                } else if w_tgt > self.w_smooth {
+                    self.w_smooth += 0.08 * (w_tgt - self.w_smooth);
+                } else {
+                    self.w_smooth += 0.00025 * (w_tgt - self.w_smooth);
+                }
+                let _ = w_tgt;
+                let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
+                (r_safe * INV_RIGHT_RATIO) * (1.0 - self.w_smooth) + l_ac * self.w_smooth
+            }
+        };
         if combined.is_finite() {
             let norm = combined.abs() * INV_SCALE;
             if norm > self.raw_adc_peak {
@@ -237,6 +256,13 @@ impl DualAdcInput {
     #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
     #[inline(never)]
     pub fn process_block_sai6(&mut self, rx: &[i32], dry_l: &mut [f32; 64]) {
+        self.process_block_sai6_mode(rx, dry_l, crate::ADC_INPUT_MODE_DUAL_AUTO);
+    }
+
+    /// Register-cached 64-sample block processor honoring selectable ADC Input Mode (`0=Dual Auto, 1=Left 0dB, 2=Right +20dB`).
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    #[inline(never)]
+    pub fn process_block_sai6_mode(&mut self, rx: &[i32], dry_l: &mut [f32; 64], mode: u8) {
         const RIGHT_GAIN_RATIO: f32 = 10.01;
         const HOLD_SAMPLES: u16 = 1920;
         const ENV_DECAY: f32 = 0.99985;
@@ -288,18 +314,31 @@ impl DualAdcInput {
             } else {
                 env_l *= ENV_DECAY;
             }
-            let w_tgt = ((env_l - XFADE_LO) * INV_XFADE_SPAN).clamp(0.0, 1.0);
-            if r_ac.abs() >= RIGHT_CLIP_GUARD {
-                env_l = env_l.max(XFADE_HI);
-                hold_samples = HOLD_SAMPLES;
-                w_smooth += 0.25 * (1.0 - w_smooth);
-            } else if w_tgt > w_smooth {
-                w_smooth += 0.08 * (w_tgt - w_smooth);
-            } else {
-                w_smooth += 0.00025 * (w_tgt - w_smooth);
-            }
-            let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
-            let combined = (r_safe * INV_RIGHT_RATIO) * (1.0 - w_smooth) + l_ac * w_smooth;
+            let combined = match mode {
+                crate::ADC_INPUT_MODE_LEFT_0DB => {
+                    w_smooth = 1.0;
+                    l_ac
+                }
+                crate::ADC_INPUT_MODE_RIGHT_20DB => {
+                    w_smooth = 0.0;
+                    let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
+                    r_safe * INV_RIGHT_RATIO
+                }
+                _ => {
+                    let w_tgt = ((env_l - XFADE_LO) * INV_XFADE_SPAN).clamp(0.0, 1.0);
+                    if r_ac.abs() >= RIGHT_CLIP_GUARD {
+                        env_l = env_l.max(XFADE_HI);
+                        hold_samples = HOLD_SAMPLES;
+                        w_smooth += 0.25 * (1.0 - w_smooth);
+                    } else if w_tgt > w_smooth {
+                        w_smooth += 0.08 * (w_tgt - w_smooth);
+                    } else {
+                        w_smooth += 0.00025 * (w_tgt - w_smooth);
+                    }
+                    let r_safe = r_ac.clamp(-FULL_SCALE_24_IN_32, FULL_SCALE_24_IN_32);
+                    (r_safe * INV_RIGHT_RATIO) * (1.0 - w_smooth) + l_ac * w_smooth
+                }
+            };
             let norm = combined.abs() * INV_SCALE;
             if norm > raw_adc_peak {
                 raw_adc_peak = norm;
@@ -1685,6 +1724,12 @@ pub struct DspEngine {
     pub amp_out_peak: f32,
     pub output_peak: f32,
     pub output_clip: bool,
+    pub usb_loop_send_peak: f32,
+    pub usb_loop_return_peak: f32,
+    pub usb_loop_send_clip_hold: u16,
+    pub usb_loop_return_clip_hold: u16,
+    usb_loop_send_gain_smooth: f32,
+    usb_loop_return_gain_smooth: f32,
     /// When true, `apply_global_io_stereo` skips `output_vol` scaling so the wet DSP bus stays
     /// full-scale studio level for USB capture while firmware applies `out_trim` strictly to the DAC.
     pub skip_output_vol_in_dsp: bool,
@@ -2102,6 +2147,12 @@ impl DspEngine {
             amp_out_peak: 0.0,
             output_peak: 0.0,
             output_clip: false,
+            usb_loop_send_peak: 0.0,
+            usb_loop_return_peak: 0.0,
+            usb_loop_send_clip_hold: 0,
+            usb_loop_return_clip_hold: 0,
+            usb_loop_send_gain_smooth: 1.0,
+            usb_loop_return_gain_smooth: 1.0,
             skip_output_vol_in_dsp: false,
             dynamics_gr_db: [0.0; BLOCK_COUNT],
             blocks_processed: 0,
@@ -2325,6 +2376,18 @@ impl DspEngine {
         }
     }
 
+    /// Returns `true` while the `USB FX Loop` Send peak-hold CLIP indicator (`>= -0.5 dBFS`) is latched.
+    #[inline]
+    pub fn usb_loop_send_clip(&self) -> bool {
+        self.usb_loop_send_clip_hold > 0
+    }
+
+    /// Returns `true` while the `USB FX Loop` Return peak-hold CLIP indicator (`>= -0.5 dBFS`) is latched.
+    #[inline]
+    pub fn usb_loop_return_clip(&self) -> bool {
+        self.usb_loop_return_clip_hold > 0
+    }
+
     /// Attaches the `.sdram_bss` `UserFxBank` storage on bare-metal firmware (`0 B` DTCM/OCRAM).
     #[cfg(target_os = "none")]
     pub unsafe fn attach_user_fx_bank(&mut self, bank: &mut crate::user_fx::UserFxBank) {
@@ -2414,6 +2477,12 @@ impl DspEngine {
         self.nam_b_smooth_init = false;
         self.nam_ood_env = [0.0; 7];
         self.amp_mix_blend_smooth = -1.0;
+        self.usb_loop_send_peak = 0.0;
+        self.usb_loop_return_peak = 0.0;
+        self.usb_loop_send_clip_hold = 0;
+        self.usb_loop_return_clip_hold = 0;
+        self.usb_loop_send_gain_smooth = 1.0;
+        self.usb_loop_return_gain_smooth = 1.0;
         self.rvb_g_smooth = [-1.0; FX_BANKS];
         self.rvb_shim_smooth = [-1.0; FX_BANKS];
         self.rvb_damp_smooth = [-1.0; FX_BANKS];
@@ -3167,6 +3236,12 @@ impl DspEngine {
         self.amp_mix_align_a_idx = 0;
         self.amp_mix_align_idx = 0;
         self.amp_mix_blend_smooth = -1.0;
+        self.usb_loop_send_peak = 0.0;
+        self.usb_loop_return_peak = 0.0;
+        self.usb_loop_send_clip_hold = 0;
+        self.usb_loop_return_clip_hold = 0;
+        self.usb_loop_send_gain_smooth = 1.0;
+        self.usb_loop_return_gain_smooth = 1.0;
         self.amp_mix_eq_lo = 0.0;
         self.amp_mix_eq_hi = 0.0;
         self.amp_mix_nam_guarded = false;
@@ -3296,6 +3371,12 @@ impl DspEngine {
                 self.amp_mix_align_a_idx = 0;
                 self.amp_mix_align_idx = 0;
                 self.amp_mix_blend_smooth = -1.0;
+        self.usb_loop_send_peak = 0.0;
+        self.usb_loop_return_peak = 0.0;
+        self.usb_loop_send_clip_hold = 0;
+        self.usb_loop_return_clip_hold = 0;
+        self.usb_loop_send_gain_smooth = 1.0;
+        self.usb_loop_return_gain_smooth = 1.0;
                 self.amp_mix_eq_lo = 0.0;
                 self.amp_mix_eq_hi = 0.0;
                 self.amp_mix_a_nam_ts = [BiquadState::zeroed(); 3];
@@ -3637,6 +3718,7 @@ impl DspEngine {
         let mut blk_mod = 0u32;
         let mut blk_eq = 0u32;
         let mut blk_other = 0u32;
+        let mut usb_loop_visited = false;
 
         if !self.global_bypass {
             let mut is_stereo = left[..n] != right[..n];
@@ -3703,10 +3785,84 @@ impl DspEngine {
                 }
                 if cat == crate::CAT_USB_FX_LOOP {
                     if let Some(loop_block) = usb_loop.as_deref_mut() {
+                        const USB_LOOP_CLIP_THRESH: f32 = 0.944; // -0.5 dBFS
+                        const USB_LOOP_CLIP_HOLD_BLOCKS: u16 = 1125; // ~1.5 s @ 750 blocks/s
+                        const USB_LOOP_GAIN_ALPHA: f32 = 0.015;
                         if !is_stereo {
                             right.copy_from_slice(left);
                         }
+                        let raw_send_db = self.slots[slot_idx].params[crate::USB_FX_SEND_PARAM_IDX];
+                        let raw_ret_db = self.slots[slot_idx].params[crate::USB_FX_RETURN_PARAM_IDX];
+                        // Sanitize non-finite or legacy uninitialized values (e.g. `50.0` default) to `0.0 dB`
+                        // so upgrading presets never triggers an unexpected +12 dB boost.
+                        let send_db = if raw_send_db.is_finite()
+                            && (crate::USB_FX_LEVEL_MIN_DB..=crate::USB_FX_LEVEL_MAX_DB).contains(&raw_send_db)
+                        {
+                            raw_send_db
+                        } else {
+                            0.0
+                        };
+                        let ret_db = if raw_ret_db.is_finite()
+                            && (crate::USB_FX_LEVEL_MIN_DB..=crate::USB_FX_LEVEL_MAX_DB).contains(&raw_ret_db)
+                        {
+                            raw_ret_db
+                        } else {
+                            0.0
+                        };
+                        let send_tgt = if send_db == 0.0 { 1.0 } else { exp10_db(send_db).clamp(0.0, 4.0) };
+                        let ret_tgt = if ret_db == 0.0 { 1.0 } else { exp10_db(ret_db).clamp(0.0, 4.0) };
+                        let mut sg = if self.usb_loop_send_gain_smooth.is_finite() {
+                            self.usb_loop_send_gain_smooth
+                        } else {
+                            send_tgt
+                        };
+                        let mut send_pk = 0.0f32;
+                        for i in 0..n {
+                            sg += USB_LOOP_GAIN_ALPHA * (send_tgt - sg);
+                            let sl = left[i] * sg;
+                            let sr = right[i] * sg;
+                            left[i] = sl;
+                            right[i] = sr;
+                            let a = sl.abs().max(sr.abs());
+                            if a > send_pk {
+                                send_pk = a;
+                            }
+                        }
+                        self.usb_loop_send_gain_smooth = sg;
                         loop_block.exchange(left, right);
+                        let mut rg = if self.usb_loop_return_gain_smooth.is_finite() {
+                            self.usb_loop_return_gain_smooth
+                        } else {
+                            ret_tgt
+                        };
+                        let mut ret_pk = 0.0f32;
+                        for i in 0..n {
+                            rg += USB_LOOP_GAIN_ALPHA * (ret_tgt - rg);
+                            let rl = left[i] * rg;
+                            let rr = right[i] * rg;
+                            left[i] = rl;
+                            right[i] = rr;
+                            let a = rl.abs().max(rr.abs());
+                            if a > ret_pk {
+                                ret_pk = a;
+                            }
+                        }
+                        self.usb_loop_return_gain_smooth = rg;
+                        let sp = sanitize_meter_peak(send_pk);
+                        let rp = sanitize_meter_peak(ret_pk);
+                        self.usb_loop_send_peak = sp.max(self.usb_loop_send_peak * 0.90);
+                        self.usb_loop_return_peak = rp.max(self.usb_loop_return_peak * 0.90);
+                        if sp >= USB_LOOP_CLIP_THRESH {
+                            self.usb_loop_send_clip_hold = USB_LOOP_CLIP_HOLD_BLOCKS;
+                        } else {
+                            self.usb_loop_send_clip_hold = self.usb_loop_send_clip_hold.saturating_sub(1);
+                        }
+                        if rp >= USB_LOOP_CLIP_THRESH {
+                            self.usb_loop_return_clip_hold = USB_LOOP_CLIP_HOLD_BLOCKS;
+                        } else {
+                            self.usb_loop_return_clip_hold = self.usb_loop_return_clip_hold.saturating_sub(1);
+                        }
+                        usb_loop_visited = true;
                         is_stereo = true;
                     }
                     continue;
@@ -3932,6 +4088,12 @@ impl DspEngine {
         self.mod_cycles = ema(self.mod_cycles, blk_mod);
         self.eq_cycles = ema(self.eq_cycles, blk_eq);
         self.other_fx_cycles = ema(self.other_fx_cycles, blk_other);
+        if !usb_loop_visited {
+            self.usb_loop_send_peak = sanitize_meter_peak(self.usb_loop_send_peak * 0.85);
+            self.usb_loop_return_peak = sanitize_meter_peak(self.usb_loop_return_peak * 0.85);
+            self.usb_loop_send_clip_hold = self.usb_loop_send_clip_hold.saturating_sub(1);
+            self.usb_loop_return_clip_hold = self.usb_loop_return_clip_hold.saturating_sub(1);
+        }
 
         if self.scene_ramp_pos > 0 {
             const SCENE_RAMP_INV: f32 = 1.0 / 48.0;
@@ -6514,7 +6676,7 @@ impl DspEngine {
             [1.0, 0.0, 0.0, 0.0, 0.0]
         };
         let tone_hz = 1200.0 + tone_norm * tone_norm * 16_000.0;
-        let tone_alpha = (1.0 - exp2_f32(-6.283_185_5 * 1.442_695 * tone_hz / sr)).clamp(0.05, 0.99);
+        let tone_alpha = (1.0 - exp2_f32(-core::f32::consts::TAU * core::f32::consts::LOG2_E * tone_hz / sr)).clamp(0.05, 0.99);
         let win_len = if mono_wsola { 1024.0f32 } else { 1280.0f32 };
         let ratio_coef = if exp_smooth { 0.008f32 } else { 0.04f32 };
         let proc_l = route != 2;

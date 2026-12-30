@@ -598,7 +598,10 @@ object BlockCatalog {
                 ParamSpec(14, "Phs/Rte", 0f, 3f, 1f, "", true),
                 ParamSpec(15, "Routing", 0f, 1f, 1f, "", true),
             )
-            CAT_USB_FX_LOOP -> emptyList()
+            CAT_USB_FX_LOOP -> listOf(
+                ParamSpec(0, "Send", -30f, 12f, 0.5f, "dB"),
+                ParamSpec(1, "Return", -30f, 12f, 0.5f, "dB"),
+            )
             else -> listOf(
                 ParamSpec(0, "Volume", 0f, 100f, 0.1f, "%"),
                 ParamSpec(1, "Min Vol", 0f, 100f, 0.1f, "%"),
